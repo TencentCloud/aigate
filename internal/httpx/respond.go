@@ -23,7 +23,7 @@ import (
 	"strconv"
 )
 
-// MaxBodyBytes 限制请求体解码的最大字节数。
+// MaxBodyBytes 限制请求体解码的最大字节数（管理面、用户面与未单独配置的路径共用）。
 const MaxBodyBytes = 1 << 20
 
 // ErrBodyTooLarge 表示请求体超过 MaxBodyBytes（与「JSON 非法」可区分）。
@@ -68,12 +68,22 @@ func WriteErrorDetail(w http.ResponseWriter, status int, d ErrorDetail) {
 // ReadBody 读取请求体（上限 MaxBodyBytes），并关闭 body；
 // 超限时返回 ErrBodyTooLarge，读取失败时返回底层错误。
 func ReadBody(r *http.Request) ([]byte, error) {
+	return ReadBodyLimit(r, MaxBodyBytes)
+}
+
+// ReadBodyLimit 读取请求体（上限 limit 字节），并关闭 body；limit <= 0 时按 MaxBodyBytes 处理。
+// 数据面用它施加 -max-request-body-mb 配置的上限：Codex 等客户端每轮都携带完整历史与截图，
+// 单个请求体常超过 1 MiB。超限时返回 ErrBodyTooLarge，读取失败时返回底层错误。
+func ReadBodyLimit(r *http.Request, limit int64) ([]byte, error) {
 	defer r.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(r.Body, MaxBodyBytes+1))
+	if limit <= 0 {
+		limit = MaxBodyBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > MaxBodyBytes {
+	if int64(len(data)) > limit {
 		return nil, ErrBodyTooLarge
 	}
 	return data, nil

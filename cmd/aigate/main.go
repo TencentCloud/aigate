@@ -171,6 +171,7 @@ func run() error {
 	proxyHandler := proxy.NewHandler(store, usage, cfg.QuotaExceededStatus)
 	// auto 伪模型路由取价目：与记账共用同一个 billingSource，复用其缓存与失效机制。
 	proxyHandler.SetAutoPriceSource(billingSource)
+	proxyHandler.SetMaxRequestBodyBytes(int64(cfg.MaxRequestBodyMB) << 20)
 	if err := proxyHandler.SetResponseStorage(cfg.AllowResponseStorage); err != nil {
 		return fmt.Errorf("configure response storage: %w", err)
 	}
