@@ -36,6 +36,10 @@ import (
 // 且没有任何报错。两个配置项是同一类缺陷，共用同一个上界与同一条校验。
 const maxRetentionDays = 36500
 
+// maxRequestBodyMB 是 -max-request-body-mb 的上界（MiB）。
+// 请求体整块读入内存，内存占用约等于「上限 × 并发请求数」，因此不允许配置成无上限。
+const maxRequestBodyMB = 1024
+
 const (
 	// DBTypeSQLite 本地开发/体验用的嵌入式数据库。
 	DBTypeSQLite = "sqlite"
@@ -55,6 +59,7 @@ type Config struct {
 	AllowResponseStorage         bool          // Responses 站点级存储开关（默认 true；false 时有状态能力整体不可用）
 	ResponseRetentionDays        int           // Responses 会话状态保留天数（0 = 不清理）
 	ResponseBackgroundTimeout    time.Duration // Responses background:true 的后台执行超时（默认 30 分钟）
+	MaxRequestBodyMB             int           // 数据面请求体上限（MiB，默认 1；Codex 等带完整历史与截图的客户端需调大）
 	QuotaExceededStatus          int           // 配额超限状态码（M2 使用；默认 429）
 	InitAdminToken               string        // 初始管理员 token（为空时首次启动自动生成并打印一次）
 	AllowPrivateUpstreams        bool          // 是否放行私网/回环上游地址（SSRF 严格模式开关，默认 false）
@@ -100,6 +105,11 @@ func Load(args []string) (*Config, error) {
 		return nil, err
 	}
 
+	maxRequestBodyDefault, err := envInt("AIGATE_MAX_REQUEST_BODY_MB", 1)
+	if err != nil {
+		return nil, err
+	}
+
 	fs := flag.NewFlagSet("aigate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	cfg := &Config{}
@@ -137,6 +147,12 @@ func Load(args []string) (*Config, error) {
 		"response-background-timeout",
 		responseBackgroundTimeoutDefault,
 		"max run time of a background:true Responses job (e.g. 30m, 90s)",
+	)
+	fs.IntVar(
+		&cfg.MaxRequestBodyMB,
+		"max-request-body-mb",
+		maxRequestBodyDefault,
+		"data-plane request body limit in MiB (admin API stays at 1 MiB)",
 	)
 	fs.IntVar(
 		&cfg.QuotaExceededStatus,
@@ -248,6 +264,10 @@ func (c *Config) validate() error {
 	// 这类配置错误应当在启动期暴露，而不是变成一片 failed 行。
 	if c.ResponseBackgroundTimeout <= 0 {
 		return fmt.Errorf("response-background-timeout must be positive")
+	}
+	// 数据面请求体上限：下限 1 MiB 与历史行为一致，上限防止误配成「几乎不限」把内存打满。
+	if c.MaxRequestBodyMB < 1 || c.MaxRequestBodyMB > maxRequestBodyMB {
+		return fmt.Errorf("max-request-body-mb must be between 1 and %d", maxRequestBodyMB)
 	}
 	if c.QuotaExceededStatus != 429 && c.QuotaExceededStatus != 403 {
 		return fmt.Errorf("quota-exceeded-status must be 429 or 403")
