@@ -269,3 +269,27 @@ func TestDataPlane_MaxRequestBody(t *testing.T) {
 	assertStatus(t, resp, http.StatusOK)
 	_ = readBody(t, resp)
 }
+
+// TestResponsesPassthrough_RetryBeforeFirstByte 覆盖直通路线的 max_retries：首个 429 被重试，客户端拿到 200。
+func TestResponsesPassthrough_RetryBeforeFirstByte(t *testing.T) {
+	var calls atomic.Int32
+	e := newEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"slow down"}}`)
+			return
+		}
+		respondConstantJSON(http.StatusOK, okResponsesBody)(w, r)
+	})
+	rm := newResponsesAIModel("gpt-x", e.upstream.URL)
+	rm.CompatOptions = `{"max_retries":1}`
+	m := mustCreateAIModel(t, e.store, rm)
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+	resp := e.postResponses(t, token, `{"model":"gpt-x","input":"hi"}`)
+	assertStatus(t, resp, http.StatusOK)
+	_ = readBody(t, resp)
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2", calls.Load())
+	}
+}
