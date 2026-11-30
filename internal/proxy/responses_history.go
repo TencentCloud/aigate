@@ -78,6 +78,9 @@ func cleanPassthroughHistory(reqBody map[string]any, compat model.CompatOptions)
 		out = append(out, raw)
 	}
 	reqBody["input"] = out
+	if compat.RepairHistory {
+		repairHistory(reqBody, false)
+	}
 }
 
 // keepPassthroughReasoning 决定一条历史推理项是否转发给 openai-responses 上游。
@@ -146,11 +149,20 @@ func stripItemImages(item map[string]any) {
 	}
 }
 
-// cleanMessagesHistory 在 messages 路线转换前修复工具调用历史：
-//   - function_call 的 arguments 不是 JSON 对象时，取开头第一个完整对象（"{...}{}" 等）；修不好则连同其结果一起丢弃；
-//   - 重复的 call_id 重命名（保持调用与结果的配对）；
-//   - 没有结果的调用、没有调用的结果丢弃（Anthropic 要求严格配对）。
+// cleanMessagesHistory 在 messages 路线转换前修复历史（repairHistory 全部规则 + 严格配对）。
+// Anthropic 要求 tool_use 与 tool_result 严格配对，因此没有结果的调用、没有调用的结果一律丢弃。
 func cleanMessagesHistory(reqBody map[string]any) {
+	repairHistory(reqBody, true)
+}
+
+// repairHistory 修复历史 input（规则与 codex-gateway 的 H1–H6 对齐）：
+//   - 名为 __unknown_tool__ 的占位调用（上游转换遗留）连同其结果丢弃；
+//   - function_call 的 arguments 不是 JSON 对象时，取开头第一个完整对象（"{...}{}" 等），修不好则连同其结果丢弃；
+//   - 重复的 call_id 重命名（保持调用与结果的配对）；
+//   - 助手文本被序列化成 "[{type=text, text=...}]" 时展开；
+//   - dropOrphans 为 true 时丢弃没有结果的调用与没有调用的结果；
+//   - 去掉其他上游格式、或前缀与 item 类型不符的 id（store:false 下 id 可省略，带错的 id 会被严格上游拒绝）。
+func repairHistory(reqBody map[string]any, dropOrphans bool) {
 	items, ok := reqBody["input"].([]any)
 	if !ok {
 		return
@@ -159,6 +171,10 @@ func cleanMessagesHistory(reqBody map[string]any) {
 	for i, raw := range items {
 		item, _ := raw.(map[string]any)
 		if itemType(item) != "function_call" {
+			continue
+		}
+		if item["name"] == unknownToolName {
+			drop[i] = true
 			continue
 		}
 		args, _ := item["arguments"].(string)
@@ -186,7 +202,108 @@ func cleanMessagesHistory(reqBody map[string]any) {
 		pairs = pairCallsAndOutputs(items)
 	}
 	renameDuplicateCallIDs(items, pairs)
-	reqBody["input"] = dropOrphanToolItems(items)
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		unwrapSerializedAssistantText(item)
+	}
+	if dropOrphans {
+		items = dropOrphanToolItems(items)
+	}
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		dropInvalidItemID(item)
+	}
+	reqBody["input"] = items
+}
+
+const (
+	// unknownToolName 是上游转换遗留的占位工具名（调用无法执行，只会让新上游报错）。
+	unknownToolName = "__unknown_tool__"
+	// serializedTextPrefix / serializedTextSuffix / serializedTextSeparator 是被错误序列化的内容数组形态。
+	serializedTextPrefix    = "[{type=text, text="
+	serializedTextSuffix    = "}]"
+	serializedTextSeparator = "}, {type=text, text="
+)
+
+// itemIDPrefixByType 是 OpenAI Responses 对各类 input item id 要求的前缀。
+var itemIDPrefixByType = map[string]string{
+	"message":               "msg_",
+	"function_call":         "fc_",
+	"custom_tool_call":      "ctc_",
+	"reasoning":             "rs_",
+	"web_search_call":       "ws_",
+	"image_generation_call": "ig_",
+}
+
+// validItemIDPrefixes 是未列入上表的类型可接受的 id 前缀。
+var validItemIDPrefixes = []string{"msg_", "fc_", "fco_", "rs_", "ctc_", "ws_", "ig_", "cmp_", "at_"}
+
+// dropInvalidItemID 去掉严格上游会拒绝的 item id。
+func dropInvalidItemID(item map[string]any) {
+	id, ok := item["id"].(string)
+	if !ok {
+		return
+	}
+	invalid := strings.HasPrefix(id, "resp_chat_")
+	kind := itemType(item)
+	if !invalid && kind == "reasoning" {
+		// 没有密文的推理项带 id 时，store:false 下上游会按 id 查存储并报 not found；保留摘要即可。
+		enc, _ := item["encrypted_content"].(string)
+		invalid = enc == ""
+	}
+	if !invalid {
+		if prefix, known := itemIDPrefixByType[kind]; known {
+			invalid = !strings.HasPrefix(id, prefix)
+		} else {
+			invalid = true
+			for _, prefix := range validItemIDPrefixes {
+				if strings.HasPrefix(id, prefix) {
+					invalid = false
+					break
+				}
+			}
+		}
+	}
+	if invalid {
+		delete(item, "id")
+	}
+}
+
+// unwrapSerializedAssistantText 把 "[{type=text, text=A}, {type=text, text=B}]" 还原为 "AB"
+// （某些上游的 Responses 转换会把内容数组序列化进文本，模型随后会模仿这种格式）。
+func unwrapSerializedAssistantText(item map[string]any) {
+	if itemType(item) != "message" || item["role"] != "assistant" {
+		return
+	}
+	parts, _ := item["content"].([]any)
+	for _, raw := range parts {
+		part, _ := raw.(map[string]any)
+		text, ok := part["text"].(string)
+		if !ok {
+			continue
+		}
+		if clean, ok := unwrapSerializedText(text); ok {
+			part["text"] = clean
+		}
+	}
+}
+
+func unwrapSerializedText(text string) (string, bool) {
+	rest, ok := strings.CutPrefix(text, serializedTextPrefix)
+	if !ok {
+		return "", false
+	}
+	var inner, trailer string
+	if pos := strings.LastIndex(rest, serializedTextSuffix); pos >= 0 {
+		inner, trailer = rest[:pos], rest[pos+len(serializedTextSuffix):]
+	} else {
+		return "", false
+	}
+	joined := strings.Join(strings.Split(inner, serializedTextSeparator), "")
+	if trailer = strings.TrimSpace(trailer); trailer != "" && trailer != "..." {
+		joined += "\n\n" + trailer
+	}
+	return joined, true
 }
 
 // repairToolArguments 返回可用的 arguments：空串与 JSON 对象原样；"{...}{}" 取第一个对象；否则 false。

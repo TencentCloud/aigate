@@ -3260,6 +3260,9 @@ components:
           enum: [keep, openai_only, drop]
         strip_images:
           type: boolean
+        repair_history:
+          type: boolean
+          description: openai-responses 直通前修复历史（非法 id、工具参数、重复 call_id、占位调用、序列化文本）
         max_retries:
           type: integer
           minimum: 0

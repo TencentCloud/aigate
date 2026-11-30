@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values are rejected with a `400` naming the field). It adapts Responses traffic per
   model: default / capped `max_output_tokens`, default `reasoning.effort`, fixed
   `upstream_headers` (e.g. `anthropic-beta`), `reasoning_history` filtering for
-  `openai-responses` passthrough (`keep` / `openai_only` / `drop`, so switching models
+  `openai-responses` passthrough (`keep` / `openai_only` / `drop`), `repair_history`
+  (drops foreign or mismatched item ids and repairs tool-call history, so switching models
   mid-session no longer fails with `400`), and `strip_images`. Models without the option
   behave exactly as before. Upgrade path: `sql/20261130-model-compat-options.sql`.
 - **Responses ⇄ Anthropic Messages route** — with `compat_options.responses_route:
