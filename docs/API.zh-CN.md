@@ -65,7 +65,7 @@ Tencent Cloud AIGate 是自托管的 LLM API 网关：**纯 API 服务**（无�
 
 ### 请求体限制
 
-- 所有 JSON 请求体上限为 **1 MiB**。超限**直接拒绝、不做截断**：数据面返回 `413`，管理面与用户面返回 `400`，文案均为 `request body too large`。
+- 所有 JSON 请求体默认上限为 **1 MiB**；数据面（`/v1/*`）上限可用 `-max-request-body-mb`（`AIGATE_MAX_REQUEST_BODY_MB`，1–1024）调整。超限**直接拒绝、不做截断**：数据面返回 `413`，管理面与用户面返回 `400`，文案均为 `request body too large`。
 - 写接口要求 JSON 对象请求体；空请求体返回 `400`：数据面文案为 `invalid json body`，管理面与用户面附带解析器原因（如 `invalid json body: EOF`）。
 
 ## 2. 数据面
@@ -171,7 +171,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 |--------|-----------|------|
 | 401 | `missing API key` / `invalid API key` | 无 `Authorization` 头（missing）vs 格式错误、未知或已禁用（invalid）。 |
 | 400 | `failed to read request body` | 请求体读取失败。 |
-| 413 | `request body too large` | 请求体超过 1 MiB；直接拒绝，不截断。 |
+| 413 | `request body too large` | 请求体超过数据面上限（默认 1 MiB，`-max-request-body-mb`）；直接拒绝，不截断。 |
 | 400 | `invalid json body` | 请求体不是 JSON 对象。 |
 | 400 | `requested model is not bound to this key` | 显式 `model` 未命中任何启用绑定。 |
 | 400 | `no available model for this key` | 未提供 `model` 且无启用 `primary` 绑定。 |
@@ -248,7 +248,7 @@ message_start → content_block_start → content_block_delta* → content_block
 |--------|--------------|------|
 | 401 | `authentication_error` | 密钥缺失或无效/已禁用。 |
 | 400 | `invalid_request_error` | 请求体不可读、JSON 非法、`model` 缺失，或 `max_tokens` 缺失/为 0；也包括转换失败。 |
-| 413 | `invalid_request_error` | 请求体超过 1 MiB；直接拒绝，不截断。 |
+| 413 | `invalid_request_error` | 请求体超过数据面上限（默认 1 MiB，`-max-request-body-mb`）；直接拒绝，不截断。 |
 | 429 / 403 | `rate_limit_error` | 配额超限（状态码同 `-quota-exceeded-status` 配置）；带 `Retry-After` 头。 |
 | 500 | `api_error` | 内部错误，或服务端不支持流式。 |
 | 502 | `api_error` | 无法连接上游，或上游响应无法转换。 |
@@ -460,6 +460,26 @@ response.created → response.in_progress
 
 直通路径原样转发上游自身的 Responses 事件流，仅改写终态事件里的 `id` / `model`。用量在流结束后记录。
 
+**模型兼容选项（`compat_options`）**
+
+模型的 `compat_options`（见 §4 `POST /admin/models`）用于让 `/v1/responses` 流量适配其上游。所有字段均可选；空对象表示「不做适配」，行为与上文一致。
+
+| 字段 | 类型 | 作用 |
+|------|------|------|
+| `default_max_output_tokens` | integer | 客户端未给 `max_output_tokens` 时补上的默认值（否则 Anthropic 默认 4096，Agent 长任务会以 `incomplete` 结束）。 |
+| `max_output_tokens_limit` | integer | `max_output_tokens` 的模型级封顶；密钥 `max_tokens` 仍生效，取更严者。 |
+| `default_reasoning_effort` | string | 客户端未给 `reasoning.effort` 时补上的默认值（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。 |
+| `upstream_headers` | object | 每次上游调用都附带的固定头（如 `anthropic-beta`），优先于透传的 `custom_http_headers`；鉴权与传输层头会被拒绝；最多 32 项。 |
+| `responses_route` | string | 仅 `anthropic-messages` 模型：`chat`（默认）经 chat completions 转换；`messages` 直接做 Responses ⇄ Anthropic Messages 转换，见下文。 |
+| `anthropic_thinking` | object | `messages` 路线：原样下发的 `thinking` 对象（如 `{"type":"adaptive"}`）。`type: adaptive` 时 `reasoning.effort` 映射为 `output_config.effort`；未配置时按 `reasoning.effort` 生成 `{"type":"enabled","budget_tokens":N}`。 |
+| `reasoning_history` | string | `openai-responses` 模型：转发哪些历史 `reasoning` 项——`keep`（默认）、`openai_only`（丢弃明文推理与非 OpenAI 密文，用于会话中途从其他模型切入）或 `drop`。 |
+| `strip_images` | bool | 把输入图片替换为一句文字说明（上游拒绝或静默忽略图片时使用）。 |
+| `max_retries` | integer | `messages` 路线：**向客户端写出任何字节之前**，对连接失败、`429`、`5xx`、`529` 的重试次数（0–5，退避 1 秒、3 秒）。 |
+| `stream_idle_timeout_seconds` | integer | `messages` 路线：两次上游 SSE 事件之间允许的最长静默（0–3600，`0` 不限）；超时以 `response.failed` 结束。 |
+
+`messages` 路线保留了 chat 转换会丢失的信息：`instructions` 与开头的 `system` / `developer` 消息合并为 `system`；思考块以 `reasoning` 项返回，其 `encrypted_content`（前缀 `aigate-anthropic-thinking-v1:`）在下一轮回放带签名的原始块；`custom` 工具（如 Codex 的 `apply_patch`）投影为只有一个 `input` 字符串参数的函数，并以 `custom_tool_call` 返回；`namespace` 工具被展平；托管工具被丢弃；工具结果中的图片挪到独立的 user 消息。转换前会修复历史（非对象参数、重复 `call_id`、未配对的调用/结果）。上游以 `400` 拒绝回放的思考签名时，去掉历史思考块重试一次。流式请求遇到上下文超限的 `400` 时以 `response.failed`（`code: context_length_exceeded`）结束，Codex 据此压缩历史后重试。任何路线下，`messages` 路线产生的推理项在 `openai-responses` 直通前都会被丢弃。
+
+
 **后台执行（`background: true`）**
 
 1. 网关先完成鉴权、模型解析与配额校验——**被拒的请求不会在库里留下行**；随后建一行
@@ -482,7 +502,7 @@ response.created → response.in_progress
 |--------|-----------|------|
 | 401 | `missing API key` / `invalid API key` | 无 `Authorization` 头 vs 格式错误、未知或已禁用。 |
 | 400 | `failed to read request body` | 请求体读取失败。 |
-| 413 | `request body too large` | 请求体超过 1 MiB；直接拒绝，不截断。 |
+| 413 | `request body too large` | 请求体超过数据面上限（默认 1 MiB，`-max-request-body-mb`）；直接拒绝，不截断。 |
 | 400 | `invalid json body` | 请求体不是 JSON 对象。 |
 | 400 | `invalid input` / `invalid tools` | `input` 无法产出任何消息 / `tools` 不是数组（转换路径）。 |
 | 400 | `invalid store` / `invalid background` | 字段不是布尔值。 |
@@ -734,6 +754,7 @@ OpenAI 入口返回 `{"type":"refusal","name":...}`；System One 上游的 422 `
 | `model_type` | string | 上游协议：`openai-completions`、`anthropic-messages`、`openai-responses`、`openai-decisions`、`systemone` 或 `gemini-generate-content`。同时决定 `url` 的拼接方式（见 §6「运行须知」）。 |
 | `billing_mode` | string | 计费口径：`per_token`（默认，如实记账）或 `input_only`（completion 记 0）。决策类 `model_type` 创建时缺省为 `input_only`。 |
 | `custom_http_headers` | object \| null | 允许透传的头（字符串值）。 |
+| `compat_options` | object | `/v1/responses` 的模型兼容选项（见 §2 `POST /v1/responses`「模型兼容选项」）；未配置时为 `{}`。 |
 | `quota_day` | integer | 模型级日 token 配额；`-1` 表示不限。 |
 | `enabled` | bool | 禁用后立即不可路由。 |
 | `currency` | string | 计价币种（ISO 4217）。`""` 表示未配置，该模型不参与金额记账（见 §3.10「计费与金额」）。 |
@@ -761,6 +782,7 @@ OpenAI 入口返回 `{"type":"refusal","name":...}`；System One 上游的 422 `
 | `model_type` | string | **是** | — | 必须为 `openai-completions`、`anthropic-messages`、`openai-responses`、`openai-decisions`、`systemone` 或 `gemini-generate-content`。 |
 | `billing_mode` | string | 否 | 按 `model_type` 推 | `per_token` 或 `input_only`；决策类模型缺省为 `input_only`。 |
 | `custom_http_headers` | object | 否 | 无 | 字符串值的 JSON 对象；`null` 存为空值。 |
+| `compat_options` | object | 否 | `{}` | 严格校验：未知字段或越界取值返回 `400`，文案指明字段（如 `compat_options.responses_route must be one of: chat, messages`）。 |
 | `quota_day` | integer | 否 | `-1` | |
 | `enabled` | bool | 否 | `true` | |
 | `user_key_required` | bool | 否 | `false` | 自备 Key（BYOK）模式：模型**不保存**共享密钥，转发密钥取绑定行。与 `api_key`（非空）或 `credential_id > 0` 同时出现返回 `400`；创建后不可变更。 |
@@ -825,6 +847,7 @@ curl -X POST http://127.0.0.1:8080/admin/models \
 | `credential_id` | integer | `> 0` 必须引用存在的凭据；`0` 解除引用。 |
 | `model_type` | string | 必须是合法枚举。 |
 | `custom_http_headers` | object \| null | 对象则替换；`null` 清空。 |
+| `compat_options` | object \| null | 对象则整体替换；`null` 或 `{}` 清空；校验同创建。 |
 | `quota_day` | integer | |
 | `enabled` | bool | |
 | `user_key_required` | bool | 不可变更：传值与当前不同返回 `400 user_key_required cannot be changed after creation`。自备 Key 模型携带非空 `api_key` 或 `credential_id > 0` 返回 `400`。 |
@@ -2235,7 +2258,7 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
 |------|------|
 | 上游 URL 拼接 | 见下方「上游 URL 拼接规则」。`url` 末尾的斜杠会被去除。 |
 | SSRF 策略 | 出站请求（上游与 webhook 接收端）默认校验，会**拒绝私网/回环地址**。本地端点需以 `-allow-private-upstreams`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`）启动。 |
-| 请求体大小 | 每请求 1 MiB；超限直接拒绝（数据面 413、管理面/用户面 400），不截断。 |
+| 请求体大小 | 默认每请求 1 MiB（数据面可用 `-max-request-body-mb` 调整）；超限直接拒绝（数据面 413、管理面/用户面 400），不截断。 |
 | 业务时区 | 仅影响配额窗口与用量/日期记账口径，不改变 API 响应。 |
 | 用量写入 | 用量异步写入；极端负载下可能丢失少量条目，网关不承担计费真源职责。 |
 | 投递保留 | `webhook_deliveries` 记录无限保留——没有 TTL、裁剪或表容量上限。 |

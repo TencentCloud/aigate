@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Model compatibility options (`compat_options`) for `/v1/responses`** — `ai_models`
+  gains a `compat_options` JSON object (also on `POST`/`PUT /admin/models`, the model
+  response and `POST /admin/import`), strictly validated (unknown fields and out-of-range
+  values are rejected with a `400` naming the field). It adapts Responses traffic per
+  model: default / capped `max_output_tokens`, default `reasoning.effort`, fixed
+  `upstream_headers` (e.g. `anthropic-beta`), `reasoning_history` filtering for
+  `openai-responses` passthrough (`keep` / `openai_only` / `drop`, so switching models
+  mid-session no longer fails with `400`), and `strip_images`. Models without the option
+  behave exactly as before. Upgrade path: `sql/20261130-model-compat-options.sql`.
+- **Responses ⇄ Anthropic Messages route** — with `compat_options.responses_route:
+  "messages"`, `anthropic-messages` models are translated directly instead of through chat
+  completions, keeping `system`, signed thinking blocks (replayed on the next turn via
+  `reasoning.encrypted_content`), adaptive or budget thinking with effort mapping,
+  `custom` tools such as Codex `apply_patch` (returned as `custom_tool_call`), namespace
+  tools and images inside tool results. History is repaired before conversion; the route
+  retries before the first byte (`max_retries`), retries once without history thinking
+  when a signature is rejected, enforces `stream_idle_timeout_seconds`, and turns a
+  context-length `400` into `response.failed` with `code: context_length_exceeded` so
+  Codex compacts and retries. Streaming, non-streaming, `store` and `background` are
+  supported.
+- **Configurable data-plane body limit** — `-max-request-body-mb` /
+  `AIGATE_MAX_REQUEST_BODY_MB` (default `1`, range 1–1024) raises the `/v1/*` request body
+  limit for agent clients that resend full histories and screenshots; admin and user
+  planes stay at 1 MiB.
+
 - **Request-log plugin capability (pluggable raw request/response capture)** — request
   logging is now a replaceable capability: one `requestlog.Plugin` interface, a named
   registry (`Register` / `Names` / `Open`), and an edge middleware that tees the raw
@@ -235,6 +260,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/billing-calendar`, `/currency-rates`, the settlement-currency setting, cost
   columns in usage and a spend card on the dashboard; `aigatectl` gains
   `prices`, `calendar` and `rates`.
+
+### Fixed
+
+- **Responses passthrough stream truncation** — the passthrough SSE writer now reports the
+  full byte count to its caller, so long streams are no longer cut short.
 
 ### Added
 

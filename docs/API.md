@@ -64,7 +64,7 @@ On startup the gateway ensures that at least one `role=admin` user exists:
 
 ### Request body limits
 
-- All JSON request bodies are capped at **1 MiB**. Larger bodies are rejected outright — never truncated: the data plane returns `413`, the admin and user planes return `400`, all with `request body too large`.
+- All JSON request bodies are capped at **1 MiB** by default; the data plane (`/v1/*`) limit is configurable with `-max-request-body-mb` (`AIGATE_MAX_REQUEST_BODY_MB`, 1–1024). Larger bodies are rejected outright — never truncated: the data plane returns `413`, the admin and user planes return `400`, all with `request body too large`.
 - Write endpoints require a JSON object body. An empty body yields `400`: the data plane reports `invalid json body`; the admin and user planes append the parser cause, e.g. `invalid json body: EOF`.
 
 ## 2. Data plane
@@ -166,7 +166,7 @@ The response uses `Content-Type: text/event-stream` with `Cache-Control: no-cach
 |--------|-----------|-------|
 | 401 | `missing API key` / `invalid API key` | No `Authorization` header (`missing`) vs malformed, unknown, or disabled key (`invalid`). |
 | 400 | `failed to read request body` | The request body could not be read. |
-| 413 | `request body too large` | The request body exceeds 1 MiB; rejected outright, never truncated. |
+| 413 | `request body too large` | The request body exceeds the data-plane limit (default 1 MiB, `-max-request-body-mb`); rejected outright, never truncated. |
 | 400 | `invalid json body` | The body is not a JSON object. |
 | 400 | `requested model is not bound to this key` | An explicit `model` did not match any enabled binding. |
 | 400 | `no available model for this key` | No `model` supplied and no enabled `primary` binding exists. |
@@ -238,7 +238,7 @@ All errors use the Anthropic envelope:
 |--------|--------------|-------|
 | 401 | `authentication_error` | Missing or invalid/disabled key. |
 | 400 | `invalid_request_error` | Unreadable body, invalid JSON, missing `model`, or missing/zero `max_tokens`; also a translation failure. |
-| 413 | `invalid_request_error` | The request body exceeds 1 MiB; rejected outright, never truncated. |
+| 413 | `invalid_request_error` | The request body exceeds the data-plane limit (default 1 MiB, `-max-request-body-mb`); rejected outright, never truncated. |
 | 429 / 403 | `rate_limit_error` | Quota exceeded (same status as configured by `-quota-exceeded-status`); a `Retry-After` header is set. |
 | 500 | `api_error` | Internal error, or streaming not supported by the server. |
 | 502 | `api_error` | Could not connect to the upstream, or the upstream response could not be translated. |
@@ -473,6 +473,26 @@ as `status: "completed"`.
 The passthrough path relays the upstream's own Responses event stream as-is, rewriting only `id` /
 `model` in terminal events. Usage is recorded after the stream ends.
 
+**Model compatibility options (`compat_options`)**
+
+A model's `compat_options` (see §4 `POST /admin/models`) adapts `/v1/responses` traffic to its upstream. All fields are optional; an empty object means "no adaptation" and keeps the behaviour described above.
+
+| Field | Type | Effect |
+|-------|------|--------|
+| `default_max_output_tokens` | integer | Filled in when the client sends no `max_output_tokens` (Anthropic otherwise defaults to 4096 and long agent turns end as `incomplete`). |
+| `max_output_tokens_limit` | integer | Model-level cap on `max_output_tokens`; the key's `max_tokens` still applies and the stricter value wins. |
+| `default_reasoning_effort` | string | Filled in when the client sends no `reasoning.effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `upstream_headers` | object | Fixed headers sent on every upstream call (e.g. `anthropic-beta`); they win over passthrough `custom_http_headers`. Authentication and transport headers are rejected. At most 32 entries. |
+| `responses_route` | string | `anthropic-messages` models only: `chat` (default) translates through chat completions; `messages` translates Responses ⇄ Anthropic Messages directly — see below. |
+| `anthropic_thinking` | object | `messages` route: the `thinking` object sent upstream as-is (e.g. `{"type":"adaptive"}`). With `type: adaptive`, `reasoning.effort` maps to `output_config.effort`. When unset, a `reasoning.effort` yields `{"type":"enabled","budget_tokens":N}`. |
+| `reasoning_history` | string | `openai-responses` models: which history `reasoning` items are forwarded — `keep` (default), `openai_only` (drop plain-text reasoning and non-OpenAI ciphertext, e.g. after switching from another model mid-session) or `drop`. |
+| `strip_images` | bool | Replace input images with a short text note (upstreams that reject or silently ignore images). |
+| `max_retries` | integer | `messages` route: retries (0–5, backoff 1 s then 3 s) on connection errors, `429`, `5xx` and `529` **before any byte reaches the client**. |
+| `stream_idle_timeout_seconds` | integer | `messages` route: longest silence between upstream SSE events (0–3600, `0` = unlimited); on timeout the stream ends with `response.failed`. |
+
+The `messages` route keeps what the chat translation loses: `instructions` and leading `system` / `developer` messages become `system`; thinking blocks are returned as `reasoning` items whose `encrypted_content` (prefix `aigate-anthropic-thinking-v1:`) replays the signed block on the next turn; `custom` tools (e.g. Codex `apply_patch`) are projected to a single `input` string parameter and returned as `custom_tool_call`; `namespace` tools are flattened; hosted tools are dropped; images inside tool results move to their own user message. History is repaired before conversion (non-object arguments, duplicate `call_id`s and unpaired calls/results). If the upstream rejects a replayed thinking signature with `400`, the request is retried once without history thinking. A context-length `400` on a streaming request ends as `response.failed` with `code: context_length_exceeded`, so Codex compacts the history and retries. On every route, reasoning items produced by the `messages` route are dropped before an `openai-responses` passthrough.
+
+
 **Background execution (`background: true`)**
 
 1. The gateway first completes authentication, model resolution and quota checks — **a rejected
@@ -500,7 +520,7 @@ database, so polling another instance still observes the correct status.
 |--------|-----------|-------|
 | 401 | `missing API key` / `invalid API key` | No `Authorization` header vs malformed, unknown or disabled. |
 | 400 | `failed to read request body` | The request body could not be read. |
-| 413 | `request body too large` | Body exceeds 1 MiB; rejected outright, never truncated. |
+| 413 | `request body too large` | Body exceeds the data-plane limit (default 1 MiB, `-max-request-body-mb`); rejected outright, never truncated. |
 | 400 | `invalid json body` | The body is not a JSON object. |
 | 400 | `invalid input` / `invalid tools` | `input` produced no message / `tools` is not an array (translation path). |
 | 400 | `invalid store` / `invalid background` | A field that must be boolean is not. |
@@ -720,6 +740,7 @@ Model objects returned by the API:
 | `model_type` | string | Upstream protocol: `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone` or `gemini-generate-content`. It also determines how `url` is joined (see "Upstream URL joining" in §6). |
 | `billing_mode` | string | Billing basis: `per_token` (default, recorded as reported) or `input_only` (completion recorded as 0). Decision `model_type`s default to `input_only` on creation. |
 | `custom_http_headers` | object \| null | Allowed headers for passthrough (string values). |
+| `compat_options` | object | Model compatibility options for `/v1/responses` (see "Model compatibility options" in §2 `POST /v1/responses`); `{}` when unset. |
 | `quota_day` | integer | Model-level daily token quota; `-1` means unlimited. |
 | `enabled` | bool | Disabled models are immediately unroutable. |
 | `currency` | string | Pricing currency (ISO 4217). `""` = unconfigured, and the model does not participate in cost accounting (see "Cost billing" in §3.10). |
@@ -747,6 +768,7 @@ Model objects returned by the API:
 | `model_type` | string | **yes** | — | Must be `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone` or `gemini-generate-content`. |
 | `billing_mode` | string | no | derived | `per_token` or `input_only`; decision models default to `input_only`. |
 | `custom_http_headers` | object | no | none | JSON object of string values; `null` stores an empty value. |
+| `compat_options` | object | no | `{}` | Strictly validated: unknown fields or out-of-range values yield `400` with a message naming the field (e.g. `compat_options.responses_route must be one of: chat, messages`). |
 | `quota_day` | integer | no | `-1` | |
 | `enabled` | bool | no | `true` | |
 | `user_key_required` | bool | no | `false` | BYOK mode: the model stores **no** shared key and the per-binding key is used instead. Rejected with `400` when combined with a non-empty `api_key` or a `credential_id > 0`; the flag cannot be changed after creation. |
@@ -811,6 +833,7 @@ Partial update. Only the fields present in the body are changed (absent fields a
 | `credential_id` | integer | `> 0` must reference an existing credential; `0` detaches the reference. |
 | `model_type` | string | Must be a valid enum. |
 | `custom_http_headers` | object \| null | An object replaces the value; `null` clears it. |
+| `compat_options` | object \| null | An object replaces the whole value; `null` or `{}` clears it. Same validation as on create. |
 | `quota_day` | integer | |
 | `enabled` | bool | |
 | `user_key_required` | bool | Immutable: sending a value that differs from the current one is rejected with `400 user_key_required cannot be changed after creation`. For BYOK models, a non-empty `api_key` or `credential_id > 0` is rejected with `400`. |
@@ -2220,7 +2243,7 @@ See [docs/deploy.md](deploy.md) for the full runbook, including the warning to b
 |-------|--------|
 | Upstream URL joining | See "Upstream URL joining" below. Trailing slashes on `url` are trimmed. |
 | SSRF policy | Outbound requests (upstreams and webhook receivers) are validated by default, which **rejects private/loopback addresses**. Local endpoints require `-allow-private-upstreams` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`). |
-| Body size | 1 MiB per request; larger bodies are rejected (`413` on the data plane, `400` on the admin/user planes) — never truncated. |
+| Body size | 1 MiB per request by default (data plane: `-max-request-body-mb`); larger bodies are rejected (`413` on the data plane, `400` on the admin/user planes) — never truncated. |
 | Business timezone | Affects quota windows and usage/date bookkeeping only; it does not change API responses. |
 | Usage write path | Usage is written asynchronously; under extreme load a small number of entries can be dropped and the gateway is not the billing source of truth. |
 | Delivery retention | `webhook_deliveries` rows are kept indefinitely — there is no TTL, pruning, or table cap. |
