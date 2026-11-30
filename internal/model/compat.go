@@ -76,6 +76,10 @@ type CompatOptions struct {
 	ReasoningHistory string `json:"reasoning_history,omitempty"`
 	// StripImages 把请求中的图片替换为文字说明（上游不支持图片输入、或会静默忽略图片时使用）。
 	StripImages bool `json:"strip_images,omitempty"`
+	// RepairHistory 直通前修复历史 input（openai-responses）：去掉其他上游格式或前缀与类型不符的 item id、
+	// 修复/丢弃非法工具参数、重命名重复 call_id、丢弃占位工具调用、展开被序列化的助手文本。
+	// 会话中途从其他模型切入时，严格校验 id 前缀的上游（如 OpenAI）否则会 400。messages 路线恒做修复。
+	RepairHistory bool `json:"repair_history,omitempty"`
 	// MaxRetries messages 路线在首字节写出前的上游重试次数（连接失败、429、5xx、529）；0 表示不重试。
 	MaxRetries int `json:"max_retries,omitempty"`
 	// StreamIdleTimeoutSeconds messages 路线流式响应两次上游数据之间允许的最长静默；0 表示不限。
@@ -92,6 +96,7 @@ func (o CompatOptions) IsZero() bool {
 		len(o.AnthropicThinking) == 0 &&
 		o.ReasoningHistory == "" &&
 		!o.StripImages &&
+		!o.RepairHistory &&
 		o.MaxRetries == 0 &&
 		o.StreamIdleTimeoutSeconds == 0
 }

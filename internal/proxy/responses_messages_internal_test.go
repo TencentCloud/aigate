@@ -457,3 +457,43 @@ func TestMessagesErrorClassification(t *testing.T) {
 		t.Fatal("retryable status classification wrong")
 	}
 }
+
+// TestRepairHistory_Passthrough 覆盖 repair_history：外来 id 去掉、前缀与类型不符的 id 去掉、
+// 合法 id 保留、占位调用连同结果丢弃、序列化文本展开；直通不做孤立项丢弃。
+func TestRepairHistory_Passthrough(t *testing.T) {
+	req := map[string]any{"input": []any{
+		map[string]any{"type": "message", "id": "2e47f409-5ba8", "role": "assistant", "content": []any{
+			map[string]any{"type": "output_text", "text": "[{type=text, text=A}, {type=text, text=B}]"},
+		}},
+		map[string]any{"type": "custom_tool_call", "id": "fc_wrong", "call_id": "c1", "name": "apply_patch", "input": "x"},
+		map[string]any{"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"},
+		map[string]any{"type": "function_call", "id": "fc_ok", "call_id": "c2", "name": "shell", "arguments": "{}"},
+		map[string]any{"type": "function_call", "call_id": "c3", "name": unknownToolName, "arguments": "{}"},
+		map[string]any{"type": "function_call_output", "call_id": "c3", "output": "unsupported"},
+	}}
+	cleanPassthroughHistory(req, model.CompatOptions{RepairHistory: true})
+	items := req["input"].([]any)
+	if len(items) != 4 {
+		t.Fatalf("items = %d: %v", len(items), items)
+	}
+	msg := items[0].(map[string]any)
+	if _, has := msg["id"]; has {
+		t.Fatalf("foreign message id kept: %v", msg)
+	}
+	if text := msg["content"].([]any)[0].(map[string]any)["text"]; text != "AB" {
+		t.Fatalf("serialized text not unwrapped: %q", text)
+	}
+	if _, has := items[1].(map[string]any)["id"]; has {
+		t.Fatalf("custom_tool_call with fc_ id kept: %v", items[1])
+	}
+	if items[3].(map[string]any)["id"] != "fc_ok" {
+		t.Fatalf("valid id removed or orphan dropped on passthrough: %v", items[3])
+	}
+
+	// 未开启时直通不改动 id。
+	req = map[string]any{"input": []any{map[string]any{"type": "message", "id": "uuid-1", "role": "user", "content": "hi"}}}
+	cleanPassthroughHistory(req, model.CompatOptions{})
+	if req["input"].([]any)[0].(map[string]any)["id"] != "uuid-1" {
+		t.Fatal("ids must stay untouched without repair_history")
+	}
+}
