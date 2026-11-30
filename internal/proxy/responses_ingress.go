@@ -642,12 +642,13 @@ func (s *responsesPassthroughStream) takeTerminal() map[string]any {
 
 // Write 实现 io.Writer：按行切分后逐行处理。
 func (s *responsesPassthroughStream) Write(p []byte) (int, error) {
+	n := len(p)
 	for len(p) > 0 {
 		if idx := bytes.IndexByte(p, '\n'); idx >= 0 {
 			line := append(s.pending, p[:idx+1]...)
 			s.pending = nil
 			if _, err := s.writeLine(line); err != nil {
-				return len(p), err
+				return n - len(p), err
 			}
 			p = p[idx+1:]
 			continue
@@ -658,7 +659,7 @@ func (s *responsesPassthroughStream) Write(p []byte) (int, error) {
 		break
 	}
 	s.flusher.Flush()
-	return len(p), nil
+	return n, nil
 }
 
 // close 写出残留的最后一行片段（上游末行不带换行时）。
