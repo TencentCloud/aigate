@@ -250,6 +250,10 @@ func (h *Handler) executeResponseBackground(ctx, persist context.Context, bg *re
 		h.runResponseBackgroundPassthrough(ctx, persist, bg, start)
 		return
 	}
+	if usesMessagesRoute(bg.resolved) {
+		h.runResponseBackgroundMessages(ctx, persist, bg, start)
+		return
+	}
 	h.runResponseBackgroundConversion(ctx, persist, bg, start)
 }
 
