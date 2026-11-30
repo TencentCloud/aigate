@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS `ai_models` (
     `supports_image`      TINYINT(1)      NOT NULL DEFAULT 0,
     -- effort_levels: accepted reasoning_effort ladder, comma separated; '' = not configured
     `effort_levels`       VARCHAR(128)    NOT NULL DEFAULT '',
+    -- compat_options: per-model upstream compatibility options (JSON object); '' or '{}' = none
+    `compat_options`      TEXT            NOT NULL,
     `created_at`          DATETIME(3)     NOT NULL,
     `updated_at`          DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),

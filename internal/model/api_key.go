@@ -104,6 +104,8 @@ type Resolved struct {
 	APIKey            string
 	QuotaDay          int
 	CustomHTTPHeaders map[string]string
+	// Compat 模型级兼容选项（零值表示不做适配）。
+	Compat CompatOptions
 }
 
 var (
@@ -474,6 +476,7 @@ func (s *Store) resolvedFromAIModel(ctx context.Context, m AIModel, bindingKey s
 		APIKey:            apiKey,
 		QuotaDay:          m.QuotaDay,
 		CustomHTTPHeaders: m.GetCustomHTTPHeaders(),
+		Compat:            m.GetCompatOptions(),
 	}, nil
 }
 
