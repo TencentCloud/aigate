@@ -54,6 +54,8 @@ type modelResponse struct {
 	SupportsImage bool `json:"supports_image"`
 	// EffortLevels 支持的 reasoning_effort 等级（升序）；未配置时为空数组。
 	EffortLevels []string `json:"effort_levels"`
+	// CompatOptions 模型级兼容选项（见 internal/model/compat.go）；未配置时为空对象。
+	CompatOptions model.CompatOptions `json:"compat_options"`
 	// CurrentPrice 当前生效的价目快照；无价目时为 null。
 	CurrentPrice *priceResponse `json:"current_price"`
 	CreatedAt    time.Time      `json:"created_at"`
@@ -82,6 +84,7 @@ type modelCreateRequest struct {
 	MaxOutputTokens   *int             `json:"max_output_tokens"`
 	SupportsImage     *bool            `json:"supports_image"`
 	EffortLevels      *[]string        `json:"effort_levels"`
+	CompatOptions     *json.RawMessage `json:"compat_options"`
 }
 
 // modelUpdateRequest 是局部更新请求：指针字段用于区分「未传」与「零值」。
@@ -105,6 +108,7 @@ type modelUpdateRequest struct {
 	MaxOutputTokens   *int             `json:"max_output_tokens"`
 	SupportsImage     *bool            `json:"supports_image"`
 	EffortLevels      *[]string        `json:"effort_levels"`
+	CompatOptions     *json.RawMessage `json:"compat_options"`
 }
 
 // handleCreateModel 创建模型；成功后失效该模型的计价缓存（币种/开关即刻对数据面生效）。
@@ -120,6 +124,11 @@ func handleCreateModel(store *model.Store, src *billing.StoreSource) http.Handle
 			return
 		}
 		headers, _, err := resolveCustomHeaders(req.CustomHTTPHeaders)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		compat, _, err := resolveCompatOptions(req.CompatOptions)
 		if err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, err.Error())
 			return
@@ -158,6 +167,7 @@ func handleCreateModel(store *model.Store, src *billing.StoreSource) http.Handle
 			ModelType:         req.ModelType,
 			BillingMode:       billingMode,
 			CustomHTTPHeaders: headers,
+			CompatOptions:     compat,
 			QuotaDay:          -1,
 			Enabled:           true,
 			Currency:          currency,
@@ -307,6 +317,14 @@ func handleUpdateModel(store *model.Store, src *billing.StoreSource) http.Handle
 		if present {
 			fields["custom_http_headers"] = headers
 		}
+		compat, present, err := resolveCompatOptions(req.CompatOptions)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if present {
+			fields["compat_options"] = compat
+		}
 
 		m, err := store.UpdateAIModel(r.Context(), id, fields)
 		if err != nil {
@@ -365,6 +383,7 @@ func toModelResponse(m *model.AIModel) modelResponse {
 		MaxOutputTokens:   m.MaxOutputTokens,
 		SupportsImage:     m.SupportsImage,
 		EffortLevels:      model.SplitEffortLevels(m.EffortLevels),
+		CompatOptions:     m.GetCompatOptions(),
 		CreatedAt:         m.CreatedAt,
 		UpdatedAt:         m.UpdatedAt,
 	}
@@ -599,6 +618,23 @@ func resolveCustomHeaders(raw *json.RawMessage) (string, bool, error) {
 		return "", false, fmt.Errorf("custom_http_headers cannot be encoded")
 	}
 	return string(encoded), true, nil
+}
+
+// resolveCompatOptions 严格解析 compat_options：
+// 返回值 (存储用 JSON 字符串, 请求中是否出现, 错误)。null / {} 表示清空，落 "{}"。
+func resolveCompatOptions(raw *json.RawMessage) (string, bool, error) {
+	if raw == nil {
+		return "{}", false, nil
+	}
+	opts, err := model.ParseCompatOptions(*raw)
+	if err != nil {
+		return "", false, err
+	}
+	encoded, err := model.EncodeCompatOptions(opts)
+	if err != nil {
+		return "", false, err
+	}
+	return encoded, true, nil
 }
 
 // writeLookupError 统一处理「查找/更新目标」错误：不存在 → 404，其余 → 500。

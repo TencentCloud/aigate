@@ -199,6 +199,7 @@ type modelResp struct {
 	URL               string            `json:"url"`
 	ModelType         string            `json:"model_type"`
 	CustomHTTPHeaders map[string]string `json:"custom_http_headers"`
+	CompatOptions     map[string]any    `json:"compat_options"`
 	QuotaDay          int               `json:"quota_day"`
 	Enabled           bool              `json:"enabled"`
 	UserKeyRequired   bool              `json:"user_key_required"`

@@ -15,6 +15,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -71,6 +72,8 @@ type importModel struct {
 	ModelType string `json:"model_type"`
 	QuotaDay  *int   `json:"quota_day"`
 	Enabled   *bool  `json:"enabled"`
+	// CompatOptions 模型级兼容选项（与 POST /admin/models 同一校验口径）；省略表示不配置。
+	CompatOptions *json.RawMessage `json:"compat_options"`
 }
 
 // importKey 是待导入的数据面密钥；token 为明文（哈希后比对幂等键），user/group 按名字引用。
@@ -342,15 +345,21 @@ func (r *importRun) importModels(items []importModel) {
 			)
 			continue
 		}
+		compat, _, err := resolveCompatOptions(item.CompatOptions)
+		if err != nil {
+			r.record(importKindModel, ref, importActionError, err.Error())
+			continue
+		}
 		m := &model.AIModel{
-			Provider:  provider,
-			ModelID:   modelID,
-			ModelName: item.ModelName,
-			URL:       item.URL,
-			APIKey:    item.APIKey,
-			ModelType: item.ModelType,
-			QuotaDay:  -1,
-			Enabled:   true,
+			Provider:      provider,
+			ModelID:       modelID,
+			ModelName:     item.ModelName,
+			URL:           item.URL,
+			APIKey:        item.APIKey,
+			ModelType:     item.ModelType,
+			CompatOptions: compat,
+			QuotaDay:      -1,
+			Enabled:       true,
 		}
 		if item.QuotaDay != nil {
 			m.QuotaDay = *item.QuotaDay

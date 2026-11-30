@@ -86,9 +86,11 @@ type AIModel struct {
 	SupportsImage bool `gorm:"not null;default:false"`
 	// EffortLevels 支持的 reasoning_effort 等级，逗号分隔（如 "low,medium,high"）；空串表示未配置。
 	// 纯能力声明，不按等级校验请求。
-	EffortLevels string    `gorm:"size:128;not null;default:''"`
-	CreatedAt    time.Time `gorm:"not null"`
-	UpdatedAt    time.Time `gorm:"not null"`
+	EffortLevels string `gorm:"size:128;not null;default:''"`
+	// CompatOptions 模型级兼容选项（JSON 对象字符串，见 compat.go）；空串或 "{}" 表示未配置。
+	CompatOptions string    `gorm:"type:text;not null"`
+	CreatedAt     time.Time `gorm:"not null"`
+	UpdatedAt     time.Time `gorm:"not null"`
 }
 
 // GetCustomHTTPHeaders 解析自定义请求头配置。
