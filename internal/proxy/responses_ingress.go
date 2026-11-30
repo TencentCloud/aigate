@@ -97,7 +97,7 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. 读取并解析 Responses 原始 body（未知字段保留在 map 中）。
-	respBody, err := httpx.ReadBody(r)
+	respBody, err := h.readRequestBody(r)
 	if err != nil {
 		if errors.Is(err, httpx.ErrBodyTooLarge) {
 			httpx.WriteError(w, http.StatusRequestEntityTooLarge, msgBodyTooLarge)
@@ -141,6 +141,15 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 		h.writeIngressError(w, r, http.StatusBadRequest, fmt.Sprintf(msgDecisionOnChatRoute, resolved.ModelType))
 		return
 	}
+	// 模型级兼容选项（compat_options）：补默认值 / 模型级封顶后再按密钥上限复压（取更严）。
+	// 必须在模型解析之后：兼容选项随命中的模型而定。
+	if !resolved.Compat.IsZero() {
+		applyResponsesCompatDefaults(reqBody, resolved.Compat)
+		prepareResponsesTokens(key, reqBody)
+		if resolved.ModelType == model.ModelTypeResponses {
+			cleanPassthroughHistory(reqBody, resolved.Compat)
+		}
+	}
 
 	// 7. background:true：落 queued 行 → 立即返回 → goroutine 后台执行（design §5.6）。
 	//    必须排在 §5.4.1 第 4/5 步**之后**：模型解析与配额拒绝属于「请求未被受理」，
@@ -152,11 +161,20 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. 按上游协议二选一。
-	if resolved.ModelType == model.ModelTypeResponses {
+	switch {
+	case resolved.ModelType == model.ModelTypeResponses:
 		h.forwardResponsesPassthrough(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
+		return
+	case usesMessagesRoute(resolved):
+		h.forwardViaMessages(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
 		return
 	}
 	h.forwardViaChatConversion(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
+}
+
+// usesMessagesRoute 报告该模型是否走 Responses ⇄ Messages 直译路线（而不是 chat 转换）。
+func usesMessagesRoute(resolved *model.Resolved) bool {
+	return resolved.ModelType == model.ModelTypeAnthropic && resolved.Compat.MessagesRoute()
 }
 
 // startResponsesBackground 处理 background:true：建 queued 行、立即回包、启动后台 goroutine。
@@ -185,7 +203,7 @@ func (h *Handler) startResponsesBackground(
 		requestedModel: requestedModel,
 		reqBody:        reqBody,
 		passthrough:    resolved.ModelType == model.ModelTypeResponses,
-		customHeaders:  extractCustomHeaders(r, resolved.CustomHTTPHeaders),
+		customHeaders:  upstreamHeaders(r, resolved),
 	}
 	if err := h.startResponseBackground(bg); err != nil {
 		slog.Error("create background response state failed", "error", err, "model", resolved.ModelID)
@@ -268,7 +286,7 @@ func (h *Handler) forwardViaChatConversion(
 	}
 
 	p := provider.GetProvider(resolved.ModelType)
-	customHeaders := extractCustomHeaders(r, resolved.CustomHTTPHeaders)
+	customHeaders := upstreamHeaders(r, resolved)
 	ctx := r.Context()
 
 	if isStream {
@@ -511,7 +529,7 @@ func (h *Handler) forwardResponsesPassthrough(
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+resolved.APIKey)
-	for k, v := range extractCustomHeaders(r, resolved.CustomHTTPHeaders) {
+	for k, v := range upstreamHeaders(r, resolved) {
 		if req.Header.Get(k) == "" {
 			req.Header.Set(k, v)
 		}
