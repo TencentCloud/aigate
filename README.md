@@ -65,6 +65,9 @@ For the `aigatectl` management CLI, see [docs/CLI.md](docs/CLI.md).
 
 - **Built for model access, not general API traffic.** Routing, quotas,
   credentials, usage and webhooks are first-class concepts, not plugin chains.
+  Where a capability needs another backend, its **implementation is replaceable**
+  rather than chained: request logging ships `none` / `sqlite` / `es` behind one
+  interface (see [docs/request-log.md](docs/request-log.md)).
 - **Production-extracted.** AIGate is the model-access layer of
   [ClawPro](https://cloud.tencent.com/document/product/213/129156), so its
   behavior reflects request patterns and failure modes that have already run in
@@ -276,14 +279,21 @@ precedence over the default.
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | Capacity of the async usage-write queue (must be >= 1) |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | Capacity of the webhook event queue (must be >= 1) |
 | `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | Days to retain `webhook_deliveries` rows (`0` = keep forever; must be >= 0) |
+| `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | Responses storage switch; `false` makes `store`/`previous_response_id`/`conversation`/`background` return 400 |
+| `-response-retention-days` | `AIGATE_RESPONSE_RETENTION_DAYS` | `7` | Days to retain `response_states` rows (`0` = keep forever; must be 0–36500) |
+| `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | Run-time cap for `background:true` jobs (timed-out or restart-orphaned rows become `failed`; must be positive) |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | Status code for quota rejection (`429` or `403`) |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | (empty) | Bootstrap admin token; generated and printed once when empty |
 | `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false` | Allow private/loopback upstreams (relaxes SSRF strict mode) |
 | `-master-key` | `AIGATE_MASTER_KEY` | (empty) | 64-hex or base64 32-byte key for AES-256-GCM; empty = plaintext + warning |
 | `-migrate-encrypt` | — | `false` | One-off: encrypt existing plaintext secret rows, then exit (requires a master key) |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite` or `es` |
+| `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON config passed verbatim to the request-log plugin |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | JSON config file path (takes precedence); put ES credentials here so they stay out of argv |
 
 Invalid configuration is rejected at startup rather than silently defaulted.
-`-version` prints `Tencent Cloud AIGate 0.1.0` and exits. The authoritative table lives in
+`-version` prints the version, commit, build time and Go version and exits; the same
+data is served at runtime by `GET /version`. The authoritative table lives in
 [docs/deploy.md](docs/deploy.md).
 
 ## Documentation

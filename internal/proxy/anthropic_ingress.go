@@ -118,6 +118,44 @@ func anthropicErrorKindForStatus(status int) string {
 	}
 }
 
+// ingressKind 标识当前请求属于哪条数据面入口，决定错误信封与上游协议守卫。
+type ingressKind int
+
+const (
+	ingressChat ingressKind = iota
+	ingressResponses
+	ingressAnthropic
+	ingressDecisions
+	ingressSystemOne
+)
+
+// ingressFormat 返回请求所属的入口格式。以 ServeMux 记录的路由模式为准，
+// 回退到路径比较（直接调用 handler 的场景）。
+//
+// 决策入口与 Responses 入口同样使用 OpenAI 风格错误信封，故只有 Anthropic
+// 需要单独分支；但类型必须分得出来，否则 chat 入口的协议守卫无从判断。
+func ingressFormat(r *http.Request) ingressKind {
+	path := r.URL.Path
+	if r.Pattern != "" {
+		path = r.Pattern
+		if i := strings.IndexByte(path, ' '); i >= 0 {
+			path = path[i+1:]
+		}
+	}
+	switch path {
+	case anthropicMessagesPath:
+		return ingressAnthropic
+	case "/v1/responses", "/responses":
+		return ingressResponses
+	case "/v1/decisions", "/decisions":
+		return ingressDecisions
+	case "/v1/systemone", "/systemone":
+		return ingressSystemOne
+	default:
+		return ingressChat
+	}
+}
+
 // isAnthropicIngressRoute 判断当前请求是否命中 /v1/messages 路由。
 // 以 ServeMux 记录的路由模式为准，回退到路径比较（直接调用 handler 的场景）。
 func isAnthropicIngressRoute(r *http.Request) bool {
@@ -392,12 +430,16 @@ func (h *Handler) forwardViaOpenAIConversion(
 		if err != nil {
 			// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
 			slog.Error("upstream stream error", "error", err, "model", resolved.ModelID)
-			// 未写出任何数据（如连接失败）：返回 502，与非流式语义一致。
+			// 未写出任何数据（如连接失败）：返回 502，与非流式语义一致；
+			// 此时没有计费依据，不记。
 			if !tw.Wrote() {
 				writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgUpstreamConnect)
 				return
 			}
 			// 已写出部分事件后中断：不补发收尾事件，让客户端感知到流不完整。
+			// 记账完整性：上游已开始回包、客户端已收到一半内容，这次请求就是被消耗掉的，
+			// 必须落库（金额按已抓到的 usage 计算；未收到 usage 帧时为 0，但行不能丢）。
+			h.logUsage(key, resolved, streamResultUsage(result), http.StatusBadGateway, start)
 			return
 		}
 		if statusCode >= http.StatusBadRequest && !tw.Wrote() {
@@ -480,17 +522,25 @@ func streamResultUsage(result *provider.StreamResult) *provider.Usage {
 
 // --- 用量解析（直通路径） ---
 
-// anthropicUsageFields 是 Anthropic usage 对象中的四个 token 字段。
+// anthropicUsageFields 是 Anthropic usage 对象中的四个 token 字段，外加上游自报成本。
 type anthropicUsageFields struct {
 	InputTokens              int `json:"input_tokens"`
 	OutputTokens             int `json:"output_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	// Cost 上游自报的本次请求成本；缺省或 <=0 视为未报。
+	Cost *float64 `json:"cost"`
 }
 
 // toProviderUsage 组装记账口径的用量；统一走 provider.NewAnthropicUsage，避免两处口径漂移。
+// NewAnthropicUsage 的签名与 provider 侧共用，自报成本在此处补上。
 func (u anthropicUsageFields) toProviderUsage() *provider.Usage {
-	return provider.NewAnthropicUsage(u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens)
+	usage := provider.NewAnthropicUsage(u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens)
+	// 上游报 0 视为未报，与「完全没报」同口径。
+	if u.Cost != nil && *u.Cost > 0 {
+		usage.ReportedCost = u.Cost
+	}
+	return usage
 }
 
 // anthropicUsageFromBody 从非流式 Anthropic 响应体中解析 usage；无 usage 时返回 nil。
@@ -576,6 +626,10 @@ func (u *anthropicStreamUsage) apply(usage map[string]any) {
 	if n, ok := anthJSONInt(usage["cache_creation_input_tokens"]); ok {
 		u.fields.CacheCreationInputTokens = n
 		u.seen = true
+	}
+	// 自报成本只在新事件带了正数成本时覆盖，没带时保留已累积值（与 token 字段同口径）。
+	if v, ok := usage["cost"].(float64); ok && v > 0 {
+		u.fields.Cost = &v
 	}
 }
 

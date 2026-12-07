@@ -5,6 +5,7 @@ import { useI18n } from "@/i18n";
 import type { MessageKey } from "@/i18n/en";
 
 import { Brand } from "./Brand";
+import { BuildInfoBadge } from "./BuildInfoBadge";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { useModalA11y } from "./ui/useModalA11y";
 import { LangSwitch } from "./LangSwitch";
@@ -18,12 +19,14 @@ const GROUPS: { title: MessageKey; items: { key: MessageKey; to: string }[] }[] 
     items: [
       { key: "nav.dashboard", to: "/" },
       { key: "nav.usage", to: "/usage" },
+      { key: "nav.requestLogs", to: "/request-logs" },
     ],
   },
   {
     title: "nav.resources",
     items: [
       { key: "nav.providers", to: "/providers" },
+      { key: "nav.routers", to: "/model-routers" },
     ],
   },
   {
@@ -32,6 +35,13 @@ const GROUPS: { title: MessageKey; items: { key: MessageKey; to: string }[] }[] 
       { key: "nav.keys", to: "/keys" },
       { key: "nav.users", to: "/users" },
       { key: "nav.groups", to: "/groups" },
+    ],
+  },
+  {
+    title: "nav.billing",
+    items: [
+      { key: "nav.billingCalendar", to: "/billing-calendar" },
+      { key: "nav.currencyRates", to: "/currency-rates" },
     ],
   },
   {
@@ -134,6 +144,7 @@ export function AppLayout() {
             <Brand name={t("app.name")} />
           </div>
           <SidebarNavLinks />
+          <BuildInfoBadge />
         </aside>
       )}
 
@@ -151,6 +162,7 @@ export function AppLayout() {
               <Brand name={t("app.name")} />
             </div>
             <SidebarNavLinks onNavigate={closeMobile} />
+            <BuildInfoBadge />
           </aside>
           <div
             aria-hidden="true"

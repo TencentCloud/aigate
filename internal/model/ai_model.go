@@ -29,9 +29,27 @@ import (
 
 // 模型接口类型。
 const (
-	ModelTypeOpenAI    = protocol.TypeOpenAICompletions // OpenAI 兼容端点（URL 含 /v1，转发时拼 /chat/completions）
-	ModelTypeAnthropic = protocol.TypeAnthropicMessages // Anthropic Messages（URL 为 host，转发时拼 /v1/messages）
+	ModelTypeOpenAI    = protocol.TypeOpenAICompletions     // OpenAI 兼容端点（URL 含 /v1，转发时拼 /chat/completions）
+	ModelTypeAnthropic = protocol.TypeAnthropicMessages     // Anthropic Messages（URL 为 host，转发时拼 /v1/messages）
+	ModelTypeResponses = protocol.TypeOpenAIResponses       // OpenAI Responses（URL 含 /v1，转发时拼 /responses）
+	ModelTypeDecisions = protocol.TypeOpenAIDecisions       // OpenAI Decisions（URL 含 /v1，转发时拼 /decisions）
+	ModelTypeSystemOne = protocol.TypeSystemOne             // TypeSafe System One（URL 含 /v1，转发时拼 /systemone）
+	ModelTypeGemini    = protocol.TypeGeminiGenerateContent // Google Gemini（URL 含 /v1beta，转发时拼 /models/{model}:generateContent）
 )
+
+// 计费口径（ai_models.billing_mode）。
+const (
+	// BillingModePerToken 按上游返回的 prompt/completion 如实记账（chat 模型默认）。
+	BillingModePerToken = "per_token"
+	// BillingModeInputOnly 只按输入计费：completion_tokens 记 0，total_tokens 等于 prompt_tokens。
+	// 决策模型的 output_tokens 通常免费，按原值记账会让用量报表与账单不一致。
+	BillingModeInputOnly = "input_only"
+)
+
+// ValidBillingMode 报告 billing_mode 是否为合法取值。
+func ValidBillingMode(m string) bool {
+	return m == BillingModePerToken || m == BillingModeInputOnly
+}
 
 // AIModel 上游模型配置。
 type AIModel struct {
@@ -44,6 +62,7 @@ type AIModel struct {
 	APIKey            string `gorm:"size:1024;not null;default:''"                 json:"-"`
 	CredentialID      uint   `gorm:"not null;default:0;index"` // >0 时引用凭据，转发时实时解析
 	ModelType         string `gorm:"size:32;not null;default:'openai-completions'"`
+	BillingMode       string `gorm:"size:32;not null;default:'per_token'"`
 	CustomHTTPHeaders string `gorm:"type:text;not null"` // JSON 对象字符串
 	QuotaDay          int    `gorm:"not null;default:-1"`
 	Enabled           bool   `gorm:"not null;default:true"`
@@ -51,9 +70,25 @@ type AIModel struct {
 	//   - false：使用模型共享密钥（credential 引用或 api_key），绑定行密钥被忽略；
 	//   - true：不保存共享密钥，转发密钥只取密钥绑定行（api_key_models.api_key），缺则不可解析。
 	// 创建时确定，不允许变更。
-	UserKeyRequired bool      `gorm:"not null;default:false"`
-	CreatedAt       time.Time `gorm:"not null"`
-	UpdatedAt       time.Time `gorm:"not null"`
+	UserKeyRequired bool `gorm:"not null;default:false"`
+	// Currency 模型计价币种（ISO 4217 三位大写）；空串表示未配置，不参与金额记账。
+	Currency string `gorm:"size:3;not null;default:''"`
+	// EnablePeakPricing 是否启用峰谷定价；关闭时所有请求都按 offpeak_* 三列计价。
+	EnablePeakPricing bool `gorm:"not null;default:false"`
+	// UseUpstreamCost 是否优先采信上游自报的 usage.cost（>0 时直接采信，不再自算）。
+	UseUpstreamCost bool `gorm:"not null;default:true"`
+	// ContextWindow 上下文窗口 token 数；0 表示未配置。纯能力声明，不参与转发判定。
+	ContextWindow int `gorm:"not null;default:0"`
+	// MaxOutputTokens 模型单次最多能产出多少 token；0 表示未配置。
+	// 纯能力声明：经 /v1/models 告知调用方，不参与网关的任何强制逻辑（输出上限只由密钥级决定）。
+	MaxOutputTokens int `gorm:"not null;default:0"`
+	// SupportsImage 是否支持图片输入；纯能力声明，不拦截含图请求。
+	SupportsImage bool `gorm:"not null;default:false"`
+	// EffortLevels 支持的 reasoning_effort 等级，逗号分隔（如 "low,medium,high"）；空串表示未配置。
+	// 纯能力声明，不按等级校验请求。
+	EffortLevels string    `gorm:"size:128;not null;default:''"`
+	CreatedAt    time.Time `gorm:"not null"`
+	UpdatedAt    time.Time `gorm:"not null"`
 }
 
 // GetCustomHTTPHeaders 解析自定义请求头配置。
@@ -136,7 +171,7 @@ func (s *Store) UpdateAIModel(ctx context.Context, id uint, fields map[string]an
 	return s.GetAIModel(ctx, id)
 }
 
-// DeleteAIModel 删除模型并清理其密钥绑定（单事务）。
+// DeleteAIModel 删除模型并清理其密钥绑定与价目快照（单事务）。
 // 与来源仓库语义一致：若被删模型是某密钥的 primary 且该密钥仍绑定其他模型，
 // 先把剩余绑定中 sort_order 最小（并列取 id 最小）者提升为 primary，再清理绑定。
 func (s *Store) DeleteAIModel(ctx context.Context, id uint) error {
@@ -146,6 +181,10 @@ func (s *Store) DeleteAIModel(ctx context.Context, id uint) error {
 		}
 		if err := tx.Where("ai_model_id = ?", id).Delete(&APIKeyModel{}).Error; err != nil {
 			return fmt.Errorf("delete model bindings: %w", err)
+		}
+		// 价目快照随模型一起删除，避免留下无人引用、也不会再被计价读取的历史行。
+		if err := tx.Where("ai_model_id = ?", id).Delete(&AIModelPrice{}).Error; err != nil {
+			return fmt.Errorf("delete model prices: %w", err)
 		}
 		if err := tx.Delete(&AIModel{}, id).Error; err != nil {
 			return fmt.Errorf("delete ai model: %w", err)
@@ -190,4 +229,69 @@ func (m *AIModel) decryptAPIKey() error {
 	}
 	m.APIKey = plain
 	return nil
+}
+
+// CountAIModelBindings 返回引用该模型的密钥绑定数量。
+func (s *Store) CountAIModelBindings(ctx context.Context, id uint) (int64, error) {
+	var n int64
+	if err := s.db.WithContext(ctx).Model(&APIKeyModel{}).Where("ai_model_id = ?", id).Count(&n).Error; err != nil {
+		return 0, fmt.Errorf("count model bindings: %w", err)
+	}
+	return n, nil
+}
+
+// effortLevelLadder 是 reasoning_effort 的合法等级，升序；用于校验与归一化顺序。
+// 参考 OpenAI / DeepSeek 的公开取值；"none" 表示关闭推理，同样是合法取值。
+var effortLevelLadder = map[string]bool{
+	"none": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true,
+}
+
+// effortLevelOrder 固定归一化后的输出顺序（与 effortLevelLadder 一致），避免「配的顺序」影响展示。
+var effortLevelOrder = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+// ValidateEffortLevels 校验 effort 等级列表：每个值必须是合法等级且不重复；空列表表示未配置。
+// 返回错误消息（英文，供对外 API 使用），空串表示通过。
+func ValidateEffortLevels(levels []string) string {
+	seen := make(map[string]bool, len(levels))
+	for _, raw := range levels {
+		level := strings.ToLower(strings.TrimSpace(raw))
+		if level == "" {
+			continue
+		}
+		if !effortLevelLadder[level] {
+			return "effort_levels contains an unknown level: " + level
+		}
+		if seen[level] {
+			return "effort_levels contains a duplicate level: " + level
+		}
+		seen[level] = true
+	}
+	return ""
+}
+
+// JoinEffortLevels 把等级列表归一化为存储用的逗号分隔串（小写、按阶梯升序、去空值）。
+// 入参应先经 ValidateEffortLevels 校验；非法值在此被丢弃而不是落库。
+func JoinEffortLevels(levels []string) string {
+	seen := make(map[string]bool, len(levels))
+	for _, raw := range levels {
+		seen[strings.ToLower(strings.TrimSpace(raw))] = true
+	}
+	out := make([]string, 0, len(seen))
+	for _, level := range effortLevelOrder {
+		if seen[level] {
+			out = append(out, level)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+// SplitEffortLevels 把存储串拆成等级列表；未配置时返回空切片（非 nil，便于 JSON 序列化为 []）。
+func SplitEffortLevels(stored string) []string {
+	out := []string{}
+	for _, part := range strings.Split(stored, ",") {
+		if level := strings.TrimSpace(part); level != "" {
+			out = append(out, level)
+		}
+	}
+	return out
 }

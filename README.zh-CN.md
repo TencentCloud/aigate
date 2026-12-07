@@ -61,7 +61,9 @@ make run
 ## 为什么用 AIGate
 
 - **为模型访问而做，不是通用 API 网关。** 路由、配额、凭据、用量和 Webhook
-  都是一等概念，不是插件链上的补丁。
+  都是一等概念，不是插件链上的补丁。一等概念不变，但**能力可替换实现**：请求日志
+  以同一个接口提供 `none` / `sqlite` / `es` 三种实现（见
+  [docs/request-log.zh-CN.md](docs/request-log.zh-CN.md)）。
 - **从生产里抽出来。** AIGate 是
   [ClawPro](https://cloud.tencent.com/document/product/213/129156) 的模型接入层，
   行为对应已经跑过生产的请求模式和失败模式。
@@ -242,14 +244,21 @@ Docker 说明与上游 SSRF 策略见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.m
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | 用量异步写入队列容量（须 >= 1） |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | webhook 事件投递队列容量（须 >= 1） |
 | `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | `webhook_deliveries` 记录保留天数（`0` = 永久保留；须 >= 0） |
+| `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | Responses 站点级存储开关；`false` 时 `store`/`previous_response_id`/`conversation`/`background` 一律 400 |
+| `-response-retention-days` | `AIGATE_RESPONSE_RETENTION_DAYS` | `7` | `response_states` 记录保留天数（`0` = 永久保留；须 0–36500） |
+| `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | `background:true` 任务超时（超时或重启遗留置 `failed`；须为正数） |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | 配额超限状态码（`429` 或 `403`） |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | （空） | 初始管理员 token；为空时自动生成并打印一次 |
 | `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false` | 放行私网/回环上游（放宽 SSRF 严格模式） |
 | `-master-key` | `AIGATE_MASTER_KEY` | （空） | AES-256-GCM 主密钥（64 hex 或 base64 的 32 字节）；空 = 明文 + 告警 |
 | `-migrate-encrypt` | — | `false` | 一次性开关：加密存量明文密钥行后退出（需主密钥） |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite` 或 `es` |
+| `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | （空） | 内联 JSON 配置，原样交给请求日志插件 |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | （空） | JSON 配置文件路径（优先）；ES 凭据放这里，避免出现在命令行 |
 
-非法配置会在启动阶段被直接拒绝，而不是静默兜底。`-version` 打印
-`Tencent Cloud AIGate 0.1.0` 后退出。权威配置表见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md)。
+非法配置会在启动阶段被直接拒绝，而不是静默兜底。`-version` 打印版本号、commit、
+构建时间与 Go 版本后退出；同样的数据在运行时由 `GET /version` 提供。权威配置表见
+[docs/deploy.zh-CN.md](docs/deploy.zh-CN.md)。
 
 ## 文档索引
 

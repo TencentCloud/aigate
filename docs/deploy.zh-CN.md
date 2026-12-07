@@ -24,7 +24,7 @@ bin/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token
 
 走 SQLite 时，网关在启动阶段自动建表，无需任何 schema 步骤。`make build` 单独产出
 二进制，`make test` 运行单测。执行 `bin/aigate -version` 会在不触碰数据库的情况下
-打印 `Tencent Cloud AIGate 0.1.0`。
+打印版本号、commit、构建时间与 Go 版本。
 
 ## 生产：MySQL
 
@@ -67,7 +67,8 @@ schema 变更需在 GORM 模型与 `sql/init.sql` 两处同步（`init.sql` 是�
 
 每项配置都同时提供命令行 flag 与 `AIGATE_*` 环境变量，优先级为：
 **flag > 环境变量 > 默认值**。配置在启动阶段校验；非法取值（未知 `db-type`、非法
-`timezone`、`usage-buffer < 1`、`webhook-buffer < 1`、`webhook-delivery-retention-days` 为负、`quota-exceeded-status` 非
+`timezone`、`usage-buffer < 1`、`webhook-buffer < 1`、`webhook-delivery-retention-days` 为负、
+`response-retention-days` 为负或超过 36500、`response-background-timeout` 非正数、`quota-exceeded-status` 非
 429/403、`addr`/`db-dsn` 为空、主密钥格式错误）会让进程直接退出，而不是静默兜底。
 
 | Flag | 环境变量 | 默认值 | 校验 / 说明 |
@@ -79,17 +80,43 @@ schema 变更需在 GORM 模型与 `sql/init.sql` 两处同步（`init.sql` 是�
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | 用量异步写入队列容量，须 >= 1。 |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | webhook 事件投递队列容量，须 >= 1；非法取值在启动阶段直接拒绝，不做静默归一。 |
 | `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | `webhook_deliveries` 记录的保留天数（`0` = 永久保留）；投递器启动时清理一次、此后每小时清理过期记录；须 >= 0。 |
+| `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | 站点级 Responses 存储开关。为 `false` 时全部请求按 `store:false` 处理，`store` / `previous_response_id` / `conversation` / `background` 一律返回 `400`（显式 `store:true` 明确拒绝，不静默改写）。 |
+| `-response-retention-days` | `AIGATE_RESPONSE_RETENTION_DAYS` | `7` | `response_states` 记录的保留天数（`0` = 永久保留）；网关启动时清理一次、此后每小时清理过期记录；须 >= 0 且 <= 36500。 |
+| `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | `background:true` 任务的总时长上限；超时或进程重启遗留的行被置为 `failed`；须为正数。 |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | 仅支持 `429` 或 `403`；配额校验拒绝请求时使用的状态码。 |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | （空） | 引导管理员 token；为空表示「自动生成并打印一次」。 |
 | `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false` | 为 true 时放宽 SSRF 严格模式，放行私网/回环上游。 |
 | `-master-key` | `AIGATE_MASTER_KEY` | （空） | AES-256-GCM 主密钥：64 位 hex 或 base64（解码后 32 字节）。为空则禁用加密（明文存储 + 启动告警）。见「密钥加密」。 |
 | `-migrate-encrypt` | — | `false` | 一次性启动开关：加密存量明文密钥行后退出（不起服务）。需同时配置 `-master-key`。见「密钥加密」。 |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite` 或 `es`；未知名字在启动阶段拒绝。启用后注册 `GET /admin/request-logs` 与 `GET /admin/request-logs/{id}`。 |
+| `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | （空） | 内联 JSON 对象，原样交给请求日志插件；非空时必须是合法 JSON 对象。 |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-request-log-config`；**ES 凭据请放这里**，不要放内联 flag 或命令行。 |
+
+请求日志插件**默认关闭**；核心存储 schema 未变，启用**不需要 SQL 迁移**。实现专属配置
+（含 ES 凭据）放在 `-request-log-config-file` 指向的 JSON 里，避免凭据出现在进程命令行，
+见 [docs/request-log.zh-CN.md](request-log.zh-CN.md)。
+
+启用 `-request-log=es` 时，**网关启动之前** ES 必须可达、索引必须可创建：`Init` 在启动时
+探测/创建索引（受 `timeout` 约束，默认 `5s`），失败即拒绝启动。而运行期 ES 故障只产生告警，
+绝不阻塞数据面。
 
 `-init-admin-token` 只在尚不存在管理员时生效。若管理员已存在，该 flag 被忽略并记
 一条日志。token 以哈希入库，明文不落库。
 
-`-version`（或 `--version`）会在任何配置/数据库动作之前打印 `Tencent Cloud AIGate 0.1.0`
-并退出；它不接受其它 flag。
+`-version`（或 `--version`）会在任何配置/数据库动作之前打印多行构建信息
+（`Tencent Cloud AIGate <版本号>`、`commit`、`dirty`、`build time`、`go version`）并退出；
+它不接受其它 flag。同样的数据在运行时由 `GET /version` 提供（见 `API.zh-CN.md`），
+额外包含 `started_at`。
+
+各字段的取值方式：
+
+- `version` 由构建期注入。`make build` 使用 `git describe --tags --always --dirty`，
+  因此本地构建可能是 `v0.1.0-59-g6d75021-dirty` 而不是裸的 `v0.1.0`；Docker 镜像取
+  `--build-arg VERSION=...`（CI 传 tag 名）。两种形式都不是严格 SemVer，不要按
+  SemVer 解析 `version`；判断工作区是否有未提交改动请看独立的 `dirty` 字段。
+- `commit` / `build_time` 未注入时取自 Go 工具链写入的 VCS 元数据。
+- `dirty` 只对直接在工作区构建出的二进制有意义。Docker 与 CI 构建复制的是干净树，
+  恒为 `false`。
 
 ## 密钥加密
 
@@ -272,3 +299,16 @@ make test-e2e   # 端到端冒烟（需要本地 MySQL）
 
 `make test-e2e` 会重置专用测试库、导入 `sql/init.sql`、构建二进制，并用 mock 上游
 驱动它。前置条件与环境变量覆盖见 `test/e2e/README.md`。
+
+### 升级到包含决策模型支持的版本（v0.2.0）
+
+新增了 `ai_models.billing_mode` 列。SQLite 部署由 AutoMigrate 在启动时自动加列；MySQL 部署
+**不会**自动迁移，需要在启动新版本之前手工执行：
+
+```sql
+ALTER TABLE ai_models ADD COLUMN billing_mode VARCHAR(32) NOT NULL DEFAULT 'per_token' AFTER model_type;
+```
+
+该语句只加列、不重写数据，可以在线执行、无需停机；存量行按 `per_token` 处理，行为与升级前一致。
+决策类模型（`model_type` 为 `openai-decisions` / `systemone`）在管理面创建时缺省落
+`input_only`。

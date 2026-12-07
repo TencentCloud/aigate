@@ -55,6 +55,10 @@ func Open(dbType, dsn string) (*Store, error) {
 	}
 	db, err := gorm.Open(dialector, &gorm.Config{
 		Logger: newDBLogger(),
+		// TranslateError 把驱动级错误翻译成 gorm 的可判定哨兵（如 gorm.ErrDuplicatedKey）。
+		// 没有它，唯一键冲突只是一句 "UNIQUE constraint failed" 文本，调用方无法与真正的
+		// 故障区分，只能一律按 ERROR 处理（response_states 的重复落库即依赖该判定）。
+		TranslateError: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
@@ -93,21 +97,30 @@ func sqliteDSNWithPragmas(dsn string) string {
 	return dsn + sep + "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 }
 
+// autoMigrateModels 是需要建表的全部 GORM 模型，顺序即建表顺序。
+// 独立成变量是给 schema 一致性测试用的：它与 sql/init.sql 必须一一对应。
+var autoMigrateModels = []any{
+	&User{},
+	&AIModel{},
+	&APIKey{},
+	&APIKeyModel{},
+	&LLMUsageLog{},
+	&DailyUsageSummary{},
+	&Group{},
+	&Setting{},
+	&Credential{},
+	&Webhook{},
+	&WebhookDelivery{},
+	&ResponseState{},
+	&AIModelPrice{},
+	&BillingCalendarDay{},
+	&CurrencyRate{},
+	&ModelRouter{},
+}
+
 // AutoMigrate 建表（仅用于 SQLite 本地开发；MySQL 生产使用 sql/init.sql）。
 func (s *Store) AutoMigrate() error {
-	return s.db.AutoMigrate(
-		&User{},
-		&AIModel{},
-		&APIKey{},
-		&APIKeyModel{},
-		&LLMUsageLog{},
-		&DailyUsageSummary{},
-		&Group{},
-		&Setting{},
-		&Credential{},
-		&Webhook{},
-		&WebhookDelivery{},
-	)
+	return s.db.AutoMigrate(autoMigrateModels...)
 }
 
 // Ping 检查数据库连通性。
@@ -131,6 +144,23 @@ func (s *Store) Close() error {
 // IsNotFound 判断是否为「记录不存在」错误。
 func IsNotFound(err error) bool {
 	return errors.Is(err, gorm.ErrRecordNotFound)
+}
+
+// IsDuplicated 判定是否为唯一键冲突（调用方据此映射 409）。
+//
+// 依赖 Open 开启 gorm.Config.TranslateError（把驱动错误翻译成 gorm.ErrDuplicatedKey）；
+// 同时保留驱动原文兜底，使关闭该开关时也不会把冲突误报成 500。
+func IsDuplicated(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") ||
+		strings.Contains(msg, "Duplicate entry") ||
+		strings.Contains(msg, "Error 1062")
 }
 
 // ValidationError 表示请求参数/配置层面的校验失败：调用方应映射为 400，

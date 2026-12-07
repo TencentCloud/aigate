@@ -11,6 +11,7 @@ info:
     - **管理面** `/admin/*`：以 `role=admin` 用户的访问 token（`gk-…`）经 `Authorization: Bearer` 鉴权。
     - **用户面** `/api/user/*`：任意启用用户（`user` / `admin`）的访问 token 均可访问，`user` 角色强制行级隔离到本人。
     - **健康检查** `/healthz`：无需鉴权。
+    - **构建信息** `/version`：无需鉴权，返回版本号、commit、构建时间与进程启动时间。
 
     约定：
 
@@ -49,6 +50,22 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Health'
+
+  /version:
+    get:
+      tags: [health]
+      summary: 构建信息
+      description: |
+        无需鉴权。返回当前运行二进制的版本号、commit、构建时间与进程启动时间，
+        供运维核对部署实际服务的代码版本；不含配置、依赖或内部端点信息。
+      security: []
+      responses:
+        '200':
+          description: 构建与启动信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BuildInfo'
 
   /v1/chat/completions:
     post:
@@ -102,6 +119,84 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/decisions:
+    post:
+      tags: [data-plane]
+      summary: OpenAI Decisions 决策入口
+      description: |
+        接受 OpenAI Decisions 请求体（`input` + `questions` 数组），返回 `answers` 数组，
+        顺序与请求 `questions` 一致。
+
+        **上游路径**：命中模型 `model_type` 为 `openai-decisions` 时同协议直通；
+        为 `systemone` 时由网关翻译（有损字段 `assets` 无法到达，会返回 400）。
+
+        不支持流式：`stream: true` 返回 400。别名 `POST /decisions` 行为完全一致。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionsRequest'
+      responses:
+        '200':
+          description: 决策结果（`answers` 数组 + 上游 `usage`）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/QuotaExceeded'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+
+  /v1/systemone:
+    post:
+      tags: [data-plane]
+      summary: TypeSafe System One 决策入口
+      description: |
+        接受 System One 请求体（`state` + `questions` 对象），返回以问题名为 key 的
+        `answers` 对象。
+
+        **上游路径**：命中模型 `model_type` 为 `systemone` 时同协议直通；
+        为 `openai-decisions` 时由网关翻译（`safety_identifier` 无法到达，会返回 400）。
+
+        不支持流式：`stream: true` 返回 400。别名 `POST /systemone` 行为完全一致。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SystemOneRequest'
+      responses:
+        '200':
+          description: 决策结果（`answers` 对象 + 上游 `usage`）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemOneResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: 上游（或本网关）拒绝了本次判断（`decision_refused`）
+          content:
+            application/json:
+              schema:
+                type: object
+        '429':
+          $ref: '#/components/responses/QuotaExceeded'
+        '502':
+          $ref: '#/components/responses/BadGateway'
 
   /v1/models:
     get:
@@ -175,6 +270,170 @@ paths:
           $ref: '#/components/responses/AnthropicInternalError'
         '502':
           $ref: '#/components/responses/AnthropicUpstreamError'
+
+  /v1/responses:
+    post:
+      tags: [data-plane]
+      summary: OpenAI Responses 入站（有状态 / 无状态，流式 / 非流式）
+      description: |
+        OpenAI Responses API 原生入站。鉴权为 `Authorization: Bearer sk-…`；错误统一为
+        `ErrorResponse`（`code` 等于 HTTP 状态码，不是 Anthropic 信封）。
+
+        **有状态字段**
+
+        | 字段 | 类型 | 缺省 | 说明 |
+        |---|---|---|---|
+        | `store` | bool | `true` | 是否把本轮的累积对话落库。非布尔值 → 400 `invalid store`。 |
+        | `previous_response_id` | string | — | 以该 ID 的历史为前缀续接。行不存在或不属于本用户 → 404 `previous response not found`（两者逐字节一致）。 |
+        | `conversation` | string 或 `{"id": "..."}` | — | 以会话中最新完成的一行为前缀续接；会话尚无可用行时按新会话处理。与 `previous_response_id` 互斥 → 400 `previous_response_id and conversation are mutually exclusive`。 |
+        | `background` | bool | `false` | 为 `true` 时立即返回 `queued` 对象，后台执行；`store` 恒为 `true`，显式 `store: false` → 400 `background requires store to be true`。非布尔值 → 400 `invalid background`。 |
+
+        **重要——`store` 缺省为 `true`**：不传 `store` 的请求同样会把本轮正文落库
+        （默认保留 `-response-retention-days` 天，默认 7 天）。要避免落库必须显式传
+        `"store": false`，或由站点以 `-allow-response-storage=false` 整体关闭。
+
+        **重要——`store: false` 不等于「不读库」**：携带 `previous_response_id` 或
+        `conversation` 时，网关仍会读取父行的历史内容并拼进本次 `input` 发给上游；
+        `store: false` 只表示「本轮结果不再写入存储」，不是隐私开关。
+
+        **站点关闭存储（`-allow-response-storage=false`）**：所有请求按 `store: false` 处理，
+        但下列情形一律 400（明确拒绝而非静默改写）——显式 `store: true`
+        （`response storage is disabled on this gateway`）、带 `previous_response_id`/`conversation`
+        （`response storage is disabled on this gateway, previous_response_id and conversation are unavailable`）、
+        `background: true`（`response storage is disabled on this gateway, background is unavailable`）。
+
+        **上游路径**：命中模型 `model_type` 为 `openai-responses` 时直通上游 `/responses`
+        （原样响应与 SSE）；为 `openai-completions` / `anthropic-messages` 时经 chat completions
+        转换（有损：reasoning item、内置工具等 Responses 专有结构被丢弃）。两条路径都强制上游
+        `store: false`，并在响应中把 `id` 改写为网关生成的 `resp_` + 32 位十六进制。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResponsesCreateRequest'
+      responses:
+        '200':
+          description: |
+            Responses 响应对象；流式时为 Responses SSE 事件序列。`background: true` 时返回
+            `status: queued` 的对象。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResponsesObject'
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  Responses SSE 事件序列（`event:` + `data:`）。转换路径发
+                  `response.created` → `response.in_progress` / `response.output_item.added` /
+                  `response.output_text.delta`* → `response.completed`（或 `response.incomplete` /
+                  `response.failed`）；直通路径原样转发上游事件，仅改写终态事件里的 `id` / `model`。
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '429':
+          $ref: '#/components/responses/QuotaExceeded'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+
+  /v1/responses/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ResponseID'
+    get:
+      tags: [data-plane]
+      summary: 读取一个已存储的响应
+      description: |
+        返回该行的响应对象（与 `POST /v1/responses` 的回包同一形状）。行不存在、不属于本用户
+        或已过期被清理时，一律 404 `previous response not found`（同文同码，不泄露存在性）。
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 响应对象
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResponsesObject'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ResponseNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags: [data-plane]
+      summary: 删除一个已完成的响应
+      description: |
+        仅终态（`completed` / `failed` / `incomplete` / `cancelled`）可删。在途（`queued` /
+        `in_progress`）→ 400 `response is still running, cancel it before deleting`，需先取消。
+        删除会话中最新一行会使该 `conversation` 回退到上一行，或（无更早行时）按新会话处理。
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 删除结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResponsesDeleted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ResponseNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/responses/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/ResponseID'
+    post:
+      tags: [data-plane]
+      summary: 取消一个在途的后台响应
+      description: |
+        `queued` / `in_progress` 的行被置为 `cancelled` 并中断其在途上游请求，返回取消后的
+        响应对象（`status: cancelled`）。
+
+        已终态的行返回 400，响应体是错误信封**加上当前响应对象**，便于客户端不必再发一次 GET：
+
+        ```json
+        {
+          "error": {"message": "response already finished and cannot be cancelled", "type": "invalid_request_error"},
+          "response": {"id": "resp_…", "object": "response", "status": "completed", "output": []}
+        }
+        ```
+
+        取消与完成竞争时以先到者为准：若终态已写入，取消只会返回该终态。
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 取消后的响应对象
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResponsesObject'
+        '400':
+          description: 行已终态，不可取消（响应体含当前响应对象）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResponsesCancelConflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ResponseNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /admin/models:
     get:
@@ -392,6 +651,481 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+
+  /admin/models/{id}/prices:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [admin]
+      summary: 列出模型价目快照
+      description: |
+        按 `effective_at` 倒序列出该模型的全部价目快照（新版本在前）。
+        价目为**追加式快照**：每笔请求取 `effective_at` 不晚于记账时刻的最新一条，
+        改动历史不影响已落库的金额。
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 价目列表（无价目时 `prices` 为空数组）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelPriceList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [admin]
+      summary: 追加一份模型价目快照
+      description: |
+        单价一律为**整数微元**，语义是「每百万 token 的微元数」：
+        `1` 元/百万 token 记作 `1000000`，`0.02` 元/百万记作 `20000`。
+        笔算口径为 `Σ(该档 token 数 × 该档单价_micros) / 1000000`，全程整数。
+
+        `peak_hours` 为 JSON **文本**（不是对象），由服务端校验后规范化落库：
+
+        - 空串、`null`、`{}` 表示无时段配置，落 `{}`；
+        - 否则必须形如
+          `{"timezone":"Asia/Shanghai","windows":[{"days":[1,2,3,4,5],"start":"09:00","end":"12:00"}]}`；
+          `timezone` 为 IANA 名称，`windows` 非空；`days` 取 Go `time.Weekday`
+          编号（0=周日 … 6=周六），指窗口**开始**的那一天，每个窗口至少有一个 0..6 的值；
+          `start`/`end` 为 `HH:MM`（`24:00` 合法），半开区间 `[start, end)`，
+          `end <= start` 表示跨午夜。
+
+        写入前即拒掉无法评估的时段：那样的配置在记账时会 fail-closed 取高峰价，
+        等于系统性多收钱。写入成功后立即失效数据面的计价缓存，无需重启。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModelPriceCreateRequest'
+      responses:
+        '201':
+          description: 已追加
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelPrice'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 该模型在同一 `effective_at` 已有价目（唯一键 `ai_model_id + effective_at`）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/model-prices/{id}:
+    delete:
+      tags: [admin]
+      summary: 删除一份价目快照
+      description: |
+        `{id}` 是**价目行** id（不是模型 id）。删除后立即失效该模型的计价缓存；
+        已按此价目记账的历史金额不受影响。
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 价目行 ID（正整数；非数字或 0 返回 400）
+          schema:
+            type: integer
+            format: uint
+            minimum: 1
+      responses:
+        '200':
+          description: 已删除
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ok'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/model-routers:
+    get:
+      tags: [admin]
+      summary: 列出模型路由规则（按匹配顺序）
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 规则列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  routers:
+                    type: array
+                    items: { $ref: '#/components/schemas/ModelRouter' }
+    post:
+      tags: [admin]
+      summary: 新建模型路由规则
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ModelRouterInput' }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelRouter' }
+        '400':
+          description: 校验失败（缺字段、非法作用域、未知策略、配置非法、优先级冲突）
+  /admin/model-routers/strategies:
+    get:
+      tags: [admin]
+      summary: 可用策略及其配置字段
+      description: |
+        下发每种策略的配置字段，供客户端渲染表单（不必硬编码策略）。
+        数据面未装配策略能力时返回 503。
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 策略列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  strategies:
+                    type: array
+                    items: { $ref: '#/components/schemas/RouterStrategy' }
+        '503':
+          description: 策略能力未装配
+  /admin/model-routers/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, minimum: 1 }
+    get:
+      tags: [admin]
+      summary: 读取单条模型路由规则
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 规则
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelRouter' }
+        '404':
+          description: 不存在
+    put:
+      tags: [admin]
+      summary: 更新模型路由规则（局部更新）
+      description: 未提供的字段保持不变；仅改 enabled 不会扰动作用域与优先级。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ModelRouterInput' }
+      responses:
+        '200':
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelRouter' }
+        '400':
+          description: 校验失败
+        '404':
+          description: 不存在
+    delete:
+      tags: [admin]
+      summary: 删除模型路由规则
+      description: 由它路由的请求将回退到各自密钥的主模型。
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: 已删除
+        '404':
+          description: 不存在
+  /admin/model-routers/{id}/preview:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, minimum: 1 }
+    post:
+      tags: [admin]
+      summary: 预览一条规则的路由结果
+      description: 用一个真实密钥跑一次该规则的策略判断，不向上游发送请求。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [api_key_id]
+              properties:
+                api_key_id: { type: integer, minimum: 1 }
+                request:
+                  type: object
+                  description: 一段请求体（通常含 messages），用于判断请求形态
+      responses:
+        '200':
+          description: 预览结果
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RouterPreview' }
+        '400':
+          description: 参数非法或规则/密钥不存在
+        '503':
+          description: 预览能力未装配
+  /admin/billing-calendar:
+    get:
+      tags: [admin]
+      summary: 读取计费日历
+      description: |
+        计费日历修正峰谷时段的星期匹配：登记为节假日的日期强制判为非高峰（即使
+        落在 `peak_hours` 的窗口内），登记为工作日则照常按窗口判定。
+        **未登记的日期按星期几推断：周一至周五视为工作日。**
+
+        实测口径：`days` 是 `date` 列的 `YYYY-MM-DD` 标签，业务时区日期，
+        与每日用量聚合同口径。
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: year
+          in: query
+          required: false
+          description: 4 位年份；缺省取业务时区的当年
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 9999
+        - name: month
+          in: query
+          required: false
+          description: 月份 1..12；给出时只返回该月，缺省返回全年
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 12
+      responses:
+        '200':
+          description: 该年（或该月）已登记的日期（未登记的日期不出现）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillingCalendar'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      tags: [admin]
+      summary: 批量登记计费日历（按日期覆盖写）
+      description: |
+        按日期 upsert：已登记的日期被覆盖，未登记的保持不变。写入成功后立即失效
+        数据面的日历缓存。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BillingCalendarUpsertRequest'
+      responses:
+        '200':
+          description: 已登记的日期（与请求顺序一致）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillingCalendarWriteResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/billing-calendar/{date}:
+    delete:
+      tags: [admin]
+      summary: 删除一天的日历登记
+      description: 删除后该日期回到「按星期几推断」的默认口径。
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: date
+          in: path
+          required: true
+          description: 日期标签 `YYYY-MM-DD`（非此格式返回 400）
+          schema:
+            type: string
+            pattern: '^\d{4}-\d{2}-\d{2}$'
+      responses:
+        '200':
+          description: 已删除（该日期原本未登记也返回 200）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ok'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/currency-rates:
+    get:
+      tags: [admin]
+      summary: 列出某币种对的汇率快照
+      description: |
+        汇率追加式快照：`rate_micros` 的语义是 **1 单位 `from` = `rate_micros/1e6`
+        单位 `to`**（FX 报价惯例，折算直接相乘）。记账时取记账时刻生效的最新一条。
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: 源币（ISO 4217 三位字母，大小写不敏感，服务端归一为大写）
+          schema:
+            type: string
+            pattern: '^[A-Za-z]{3}$'
+        - name: to
+          in: query
+          required: true
+          description: 目标币（ISO 4217 三位字母，同上）
+          schema:
+            type: string
+            pattern: '^[A-Za-z]{3}$'
+      responses:
+        '200':
+          description: 该币种对的全部汇率快照
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrencyRateList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [admin]
+      summary: 追加一条汇率快照
+      description: |
+        同一币种对同一 `effective_at` 重复追加返回 409。同币种折算恒为 1，
+        `from_currency` 与 `to_currency` 相同直接返回 400（不落行）。
+        写入成功后立即失效数据面的汇率缓存。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CurrencyRateCreateRequest'
+      responses:
+        '201':
+          description: 已追加
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrencyRate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 该币种对在同一 `effective_at` 已有汇率
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/currency-rates/{id}:
+    delete:
+      tags: [admin]
+      summary: 删除一条汇率快照
+      description: |
+        删除后立即失效数据面的汇率缓存；已按该汇率记账的历史金额不受影响。
+        （汇率行不存在不报错，删除本身幂等。）
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 汇率行 ID（正整数；非数字或 0 返回 400）
+          schema:
+            type: integer
+            format: uint
+            minimum: 1
+      responses:
+        '200':
+          description: 已删除
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ok'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /admin/credentials:
     get:
@@ -998,6 +1732,77 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /admin/request-logs:
+    get:
+      tags: [admin]
+      summary: 请求日志列表（按时间倒序）
+      description: |
+        仅当启用请求日志插件（`-request-log` 不为 `none`）时注册；未启用时路由不存在（404）。
+        列表行只含元数据，不含请求/响应正文与头；正文需按 id 调详情接口读取。
+        13 个筛选参数全部可选、可组合；`(page-1)*page_size + page_size` 不得超过
+        `MaxResultWindow = 10000`（两种实现共用同一约束），否则 400 `page out of range`。
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StartDateTime'
+        - $ref: '#/components/parameters/EndDateTime'
+        - $ref: '#/components/parameters/FilterAPIKeyID'
+        - $ref: '#/components/parameters/FilterAPIKeyHash'
+        - $ref: '#/components/parameters/FilterModel'
+        - $ref: '#/components/parameters/FilterPath'
+        - $ref: '#/components/parameters/FilterStatusCode'
+        - $ref: '#/components/parameters/FilterStream'
+        - $ref: '#/components/parameters/MinLatencyMS'
+        - $ref: '#/components/parameters/MaxLatencyMS'
+        - $ref: '#/components/parameters/FilterQ'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 请求日志分页（列表行不含正文）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestLogs'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: '`api_key_id` 指向的密钥不存在（`api key not found`）；插件未启用时本路由自身也不存在（404）。'
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/request-logs/{id}:
+    get:
+      tags: [admin]
+      summary: 请求日志详情
+      description: 返回完整 Entry（在列表行之上补出请求体、响应体与白名单头）。
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RequestLogID'
+      responses:
+        '200':
+          description: 完整请求日志行
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestLogDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /admin/settings:
     get:
       tags: [admin]
@@ -1583,6 +2388,15 @@ components:
         二者并存时 `x-api-key` 优先。
 
   parameters:
+    ResponseID:
+      name: id
+      in: path
+      required: true
+      description: |
+        网关生成的响应 ID：`resp_` + 32 位十六进制（如 `resp_0f3a…`）。空值按「不存在」处理（404）。
+      schema:
+        type: string
+        pattern: '^resp_[0-9a-f]{32}$'
     PathID:
       name: id
       in: path
@@ -1664,6 +2478,93 @@ components:
         minimum: 1
         maximum: 500
         default: 50
+    # 请求日志专用：start/end 同时接受 YYYY-MM-DD 与 RFC3339，
+    # 不能复用仅接受 YYYY-MM-DD 的 StartDate / EndDate（R39）。
+    StartDateTime:
+      name: start
+      in: query
+      required: false
+      description: |
+        起始时间（含）。`YYYY-MM-DD` 按业务时区整天解释，或 RFC3339 时刻
+        （含 `T`，如 `2026-11-25T10:30:00+08:00` / `...Z`）；统一归一为半开 UTC
+        区间 `[start, end)` 的起点。取值含 `T` 时按 RFC3339 解析。
+      schema:
+        type: string
+    EndDateTime:
+      name: end
+      in: query
+      required: false
+      description: |
+        结束时间。`YYYY-MM-DD` 含当日（靠 +1 天换算成排他上界）；RFC3339 时刻本身即**排他**上界。
+        两种实现都用 `created_at >= start AND created_at < end`；`start > end` → 400 `invalid time range`。
+      schema:
+        type: string
+    FilterAPIKeyHash:
+      name: api_key_hash
+      in: query
+      required: false
+      description: 直接按凭据 sha256 hex 过滤；密钥 rotate 后的旧日志用它查。与 api_key_id 同时给出时以 api_key_id 为准。
+      schema:
+        type: string
+    FilterModel:
+      name: model
+      in: query
+      required: false
+      description: 精确匹配从请求体解析出的模型名
+      schema:
+        type: string
+    FilterPath:
+      name: path
+      in: query
+      required: false
+      description: 精确匹配入口路径，如 `/v1/messages`
+      schema:
+        type: string
+    FilterStatusCode:
+      name: status_code
+      in: query
+      required: false
+      description: 精确匹配 HTTP 状态码（0 / 空 = 不过滤）
+      schema:
+        type: integer
+    FilterStream:
+      name: stream
+      in: query
+      required: false
+      description: 只取流式（true）或非流式（false）；不传表示不过滤
+      schema:
+        type: boolean
+    MinLatencyMS:
+      name: min_latency_ms
+      in: query
+      required: false
+      description: 延迟下界（毫秒，含端点）；0 = 不过该侧
+      schema:
+        type: integer
+        minimum: 0
+    MaxLatencyMS:
+      name: max_latency_ms
+      in: query
+      required: false
+      description: 延迟上界（毫秒，含端点）；0 = 不过该侧；min > max → 400 `invalid latency range`
+      schema:
+        type: integer
+        minimum: 0
+    FilterQ:
+      name: q
+      in: query
+      required: false
+      description: 全文检索，尽力而为（sqlite 用 LIKE、ES 用 multi_match，不承诺一致打分）
+      schema:
+        type: string
+    RequestLogID:
+      name: id
+      in: path
+      required: true
+      description: 请求日志 ID，16 随机字节的 32 位十六进制；与响应头 `X-AIGate-Request-Id` 一致。
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
 
   responses:
     BadRequest:
@@ -1706,7 +2607,12 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     QuotaExceeded:
-      description: 配额超限（状态码可配置为 429 或 403，默认 429），响应带 `Retry-After` 头
+      description: |
+        配额超限（状态码可配置为 429 或 403，默认 429），响应带 `Retry-After` 头。
+
+        错误体在统一三键之外补充两个可选字段：`unit` 告诉你 `used` / `limit` 是 token
+        还是金额（`token` / `cost`；旧规则默认 `token`），`currency` 只在金额口径下给出，
+        为平台结算币种。
       headers:
         Retry-After:
           description: 建议重试等待秒数
@@ -1715,7 +2621,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ErrorResponse'
+            $ref: '#/components/schemas/QuotaExceededErrorResponse'
     BodyTooLarge:
       description: 请求体超过 1 MiB（直接拒绝、不截断）
       content:
@@ -1763,6 +2669,22 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/AnthropicErrorResponse'
+    BadGateway:
+      description: |
+        数据面：无法连接上游。`message` 为 `failed to connect to LLM backend`（细节只记服务端日志，
+        不回显），或 Responses 入口的 `invalid upstream response`（上游响应无法解析）。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ResponseNotFound:
+      description: |
+        Responses 行不存在、不属于本用户，或已被保留期清理。三者同码同文
+        （`previous response not found`），用于防止枚举他人的响应 ID。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
 
   schemas:
     # ------------------------------------------------------------------
@@ -1775,6 +2697,38 @@ components:
           type: string
           example: ok
       required: [status]
+
+    BuildInfo:
+      type: object
+      description: |
+        构建与启动信息。`commit` / `build_time` 优先取链接器注入值，其次取 Go 工具链写入的
+        VCS 元数据；两者都不可得时为 `unknown`。`dirty=true` 表示构建时工作区有未提交改动，
+        该字段只对直接在工作区构建出的二进制有意义（Docker / CI 构建恒为 `false`）。
+        `version` 取自 `git describe`（例如 `v0.1.0-59-g6d75021-dirty`），不是严格 SemVer。
+      properties:
+        version:
+          type: string
+          description: 构建期注入的版本串（`git describe` 形式），不是严格 SemVer
+          example: v0.1.0
+        commit:
+          type: string
+          description: 完整 git commit，或 unknown
+          example: b5744933e2f316b6d50f780ed7f7c7fb1cb87dcc
+        build_time:
+          type: string
+          description: 构建（commit）时间，RFC3339 UTC，或 unknown
+          example: "2026-11-23T03:49:23Z"
+        dirty:
+          type: boolean
+          example: false
+        go_version:
+          type: string
+          example: go1.24.12
+        started_at:
+          type: string
+          description: 进程启动时间，RFC3339 UTC，或 unknown
+          example: "2026-11-23T05:56:29Z"
+      required: [version, commit, build_time, dirty, go_version, started_at]
 
     Ok:
       type: object
@@ -1896,7 +2850,27 @@ components:
               owned_by:
                 type: string
                 description: 模型的 `provider`
-            required: [id, object, created, owned_by]
+              context_window:
+                type: integer
+                nullable: true
+                description: 上下文窗口 token 数；未配置时为 `null`。纯能力声明，网关不据此拒绝请求。
+              max_output_tokens:
+                type: integer
+                nullable: true
+                description: |
+                  模型单次最多能产出的 token 数；未配置时为 `null`。
+                  纯能力声明，不压制请求——输出长度只由密钥级 `max_tokens` 限制。
+              supports_image:
+                type: boolean
+                description: 是否支持图片输入；未配置时为 `false`。纯能力声明，不拦截含图请求。
+              effort_levels:
+                type: array
+                nullable: true
+                items:
+                  type: string
+                  enum: [none, minimal, low, medium, high, xhigh, max]
+                description: 支持的 `reasoning_effort` 取值（升序）；未配置时为 `null`。纯能力声明。
+            required: [id, object, created, owned_by, supports_image]
       required: [object, data]
 
     AnthropicMessagesRequest:
@@ -2006,6 +2980,150 @@ components:
     # ------------------------------------------------------------------
     # 管理面：模型
     # ------------------------------------------------------------------
+    DecisionsRequest:
+      type: object
+      required: [model, input, questions]
+      properties:
+        model:
+          type: string
+          description: 该密钥绑定的模型名。
+        input:
+          description: 上下文；字符串，或 `{role, content}` 消息数组（content 为字符串或 part 数组）。
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+        questions:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            type: object
+            required: [type, instructions]
+            properties:
+              type:
+                type: string
+                enum: [predicate, choice, score, box]
+              name:
+                type: string
+                description: 缺省时按序号赋值，并在答案里回显。
+              instructions:
+                type: string
+              choices:
+                type: array
+                minItems: 2
+                maxItems: 255
+                description: 仅 `choice`；`value` 为字符串或布尔且必须唯一。
+                items:
+                  type: object
+                  required: [value]
+                  properties:
+                    value: {}
+                    description:
+                      type: string
+              levels:
+                type: array
+                minItems: 2
+                maxItems: 10
+                description: 仅 `score`，最低档在前。
+                items:
+                  type: object
+                  required: [label]
+                  properties:
+                    label:
+                      type: string
+                    description:
+                      type: string
+        safety_identifier:
+          type: string
+          description: 仅 `openai-decisions` 上游支持；跨协议时返回 400。
+
+    DecisionsResponse:
+      type: object
+      properties:
+        model:
+          type: string
+        answers:
+          type: array
+          description: 顺序与请求 `questions` 一致；拒答项为 `{"type":"refusal","name":...}`。
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+              name:
+                type: string
+              probability:
+                type: number
+              choice: {}
+              probabilities:
+                type: array
+                items:
+                  type: object
+              score:
+                type: number
+              confidence:
+                type: number
+              box:
+                type: object
+        usage:
+          type: object
+
+    SystemOneRequest:
+      type: object
+      required: [model, state, questions]
+      properties:
+        model:
+          type: string
+        state:
+          description: 上下文；字符串、对象或数组。
+          oneOf:
+            - type: string
+            - type: object
+            - type: array
+        questions:
+          type: object
+          minProperties: 1
+          maxProperties: 128
+          description: key 的顺序即答案顺序。
+          additionalProperties:
+            type: object
+            required: [type, instructions]
+            properties:
+              type:
+                type: string
+                enum: [noul, choice, score, box]
+              instructions:
+                type: string
+              criteria:
+                description: choice 为 1..255 个 key 的对象；score 为 1..10 个字符串的数组。
+                oneOf:
+                  - type: object
+                  - type: array
+                    items:
+                      type: string
+        images:
+          type: array
+          items:
+            type: string
+        assets:
+          type: object
+          description: 仅 `systemone` 上游支持；跨协议时返回 400。
+
+    SystemOneResponse:
+      type: object
+      properties:
+        model:
+          type: string
+        answers:
+          type: object
+          description: key 与请求 `questions` 一致。
+          additionalProperties:
+            type: object
+        usage:
+          type: object
+
     Model:
       type: object
       properties:
@@ -2022,7 +3140,20 @@ components:
           type: string
         model_type:
           type: string
-          enum: [openai-completions, anthropic-messages]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content]
+          description: |
+            上游协议（`ai_models.model_type` 的单一事实源）。它同时决定 `url` 的拼接方式：
+
+            - `openai-completions`：转发到 `<url>/chat/completions`
+            - `openai-responses`：转发到 `<url>/responses`（`url` 须含 `/v1`）
+            - `anthropic-messages`：转发到 `<url>/v1/messages`（`url` 只到 host）
+            - `openai-decisions`：转发到 `<url>/decisions`（`url` 须含 `/v1`）
+            - `systemone`：转发到 `<url>/systemone`（`url` 须含 `/v1`）
+            - `gemini-generate-content`：转发到 `<url>/models/{model}:generateContent`
+              （`url` 须含 `/v1beta`，如 `https://generativelanguage.googleapis.com/v1beta`；
+              流式走 `:streamGenerateContent?alt=sse`）
+
+            `url` 末尾的斜杠会被去除。未知或空值按 `openai-completions` 处理（兼容历史数据）。
         custom_http_headers:
           type: object
           nullable: true
@@ -2042,13 +3173,53 @@ components:
           type: integer
           format: uint
           description: 引用的凭据 ID；`0` 表示未引用（直接使用 `api_key`）
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$|^$'
+          description: |
+            模型计价币种（ISO 4217 三位大写）；空串表示未配置，该模型不参与金额记账。
+            每笔请求的 `cost_vendor_micros` 以此为币种。
+        enable_peak_pricing:
+          type: boolean
+          description: |
+            是否启用峰谷定价（默认 `false`）。关闭时**恒定按空闲价三列**计价；
+            开启后按价目快照里的 `peak_hours` 与计费日历判定，时段无法评估时
+            fail-closed 取高峰价。
+        use_upstream_cost:
+          type: boolean
+          description: |
+            是否优先采信上游自报的 `usage.cost`（默认 `true`）。开启且上游自报
+            `cost > 0` 时直接采用该值，不再按价目自算；未报或 `<= 0` 时回退自算。
+        context_window:
+          type: integer
+          description: 上下文窗口 token 数；`0` 表示未配置。仅作能力声明与展示，不据此拒绝请求。
+        max_output_tokens:
+          type: integer
+          description: |
+            模型单次最多能产出的 token 数；`0` 表示未配置。纯能力声明，经 `GET /v1/models`
+            下发给下游 Agent，**不参与任何强制逻辑**（输出上限只由密钥级 `max_tokens` 决定）。
+        supports_image:
+          type: boolean
+          description: 是否支持图片输入；仅作能力声明与展示，暂不拦截含图请求。
+        effort_levels:
+          type: array
+          items:
+            type: string
+            enum: [none, minimal, low, medium, high, xhigh, max]
+          description: 支持的 reasoning_effort 等级（按阶梯升序）；空数组表示未配置。仅作能力声明与展示。
+        current_price:
+          allOf:
+            - $ref: '#/components/schemas/ModelPrice'
+          nullable: true
+          readOnly: true
+          description: 当前生效的价目快照（`effective_at` 不晚于当前时刻的最新一条）；无价目时为 `null`。
         created_at:
           type: string
           format: date-time
         updated_at:
           type: string
           format: date-time
-      required: [id, provider, model_id, model_name, url, model_type, quota_day, enabled, user_key_required, credential_id, created_at, updated_at]
+      required: [id, provider, model_id, model_name, url, model_type, quota_day, enabled, user_key_required, credential_id, currency, enable_peak_pricing, use_upstream_cost, context_window, max_output_tokens, supports_image, effort_levels, created_at, updated_at]
 
     ModelList:
       type: object
@@ -2075,7 +3246,7 @@ components:
           description: 上游凭据（不会出现在任何响应中）
         model_type:
           type: string
-          enum: [openai-completions, anthropic-messages]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content]
         custom_http_headers:
           type: object
           nullable: true
@@ -2095,6 +3266,32 @@ components:
           type: integer
           format: uint
           description: 引用凭据 ID（须存在）
+        currency:
+          type: string
+          description: 模型计价币种（ISO 4217 三位，大小写不敏感，服务端归一为大写）；空串 = 未配置
+        enable_peak_pricing:
+          type: boolean
+          default: false
+        use_upstream_cost:
+          type: boolean
+          default: true
+        context_window:
+          type: integer
+          minimum: 0
+          default: 0
+        max_output_tokens:
+          type: integer
+          minimum: 0
+          default: 0
+        supports_image:
+          type: boolean
+          default: false
+        effort_levels:
+          type: array
+          items:
+            type: string
+            enum: [none, minimal, low, medium, high, xhigh, max]
+          description: 未知取值或重复取值返回 400；大小写不敏感，按阶梯升序落库。
       required: [model_id, url, model_type]
 
     ModelUpdateRequest:
@@ -2113,7 +3310,7 @@ components:
           type: string
         model_type:
           type: string
-          enum: [openai-completions, anthropic-messages]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content]
         custom_http_headers:
           type: object
           nullable: true
@@ -2127,6 +3324,28 @@ components:
         credential_id:
           type: integer
           format: uint
+        currency:
+          type: string
+          description: 计价币种（ISO 4217 三位）；空串清除币种配置。改动后立即失效该模型的计价缓存。
+        enable_peak_pricing:
+          type: boolean
+        use_upstream_cost:
+          type: boolean
+        context_window:
+          type: integer
+          minimum: 0
+        max_output_tokens:
+          type: integer
+          minimum: 0
+          description: 置 `0` 清除该能力声明。
+        supports_image:
+          type: boolean
+        effort_levels:
+          type: array
+          items:
+            type: string
+            enum: [none, minimal, low, medium, high, xhigh, max]
+          description: 整体替换；空数组清除。
 
     ConnectivityResult:
       type: object
@@ -2494,7 +3713,13 @@ components:
           default: 0
         token_quota_rules:
           type: string
-          description: 密钥级周期配额（规则数组 JSON，会校验与规范化）；空串 = 无密钥级限制
+          description: |
+            密钥级周期配额（规则数组 JSON，会校验与规范化）；空串 = 无密钥级限制。
+
+            规则对象的完整字段：`mode`（`day` / `month` / `year` / `custom`）、`limit`
+            （`-1` = 参与窗口计算但不限用量）、`unit`（**`token` 缺省 | `cost`**，见
+            `Group.token_quota_rules` 的说明）、`start` / `end` / `refresh`（仅 `custom` 有效）。
+            `unit=cost` 时 `limit` 为结算币种的整单位金额，上限 `9000000000000`。
         expires_at:
           type: string
           nullable: true
@@ -2613,6 +3838,19 @@ components:
           description: |
             配额规则 JSON **文本**：空串表示未配置（回退全局默认），`"[]"` 表示显式不限，
             其余为经校验与规范化后的规则数组。
+
+            规则对象字段：`mode`（`day` / `month` / `year` / `custom`）、`limit`
+            （`-1` = 参与窗口计算但不限用量）、`unit`、`start` / `end` / `refresh`
+            （仅 `custom` 有效）。
+
+            `unit` 取 `token`（缺省）或 `cost`，决定该规则按 token 还是按金额限额：
+
+            - `""` / `"token"`：窗口内 `SUM(total_tokens)` 与 `limit` 比较——旧规则的原有语义；
+            - `"cost"`：窗口内 `SUM(cost_platform_micros)` 与 `limit × 1_000_000` 比较，
+              `limit` 是结算币种的**整单位金额**，上限 `9000000000000`。
+
+            写入时 `unit=token`（含空串）会被规范化为省略该键，故存量规则文本逐字节不变。
+            429 响应的 `unit` / `currency` 告诉你本次拒绝的口径。
         global_token_quota_rules:
           type: string
           description: |
@@ -2675,7 +3913,15 @@ components:
           type: integer
           default: 5
           description: 每用户自助密钥数量上限；`0` = 不限
-      required: [default_token_quota_rules, global_token_quota_rules, global_quota_scope, user_key_limit]
+        platform_currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          default: CNY
+          description: |
+            平台结算币种（ISO 4217 三位大写，全局唯一，默认 `CNY`）。
+            每笔请求的 `cost_platform_micros` 按记账时刻的汇率折算到该币种并定死；
+            改动它只影响之后的新请求，不重算历史行。
+      required: [default_token_quota_rules, global_token_quota_rules, global_quota_scope, user_key_limit, platform_currency]
 
     SettingsUpdateRequest:
       type: object
@@ -2692,6 +3938,11 @@ components:
           type: integer
           minimum: 0
           description: 必须 `>= 0`；`0` = 不限
+        platform_currency:
+          type: string
+          description: |
+            平台结算币种（ISO 4217 三位，大小写不敏感，服务端归一为大写）；非法值返回 400。
+            非空即必须合法，不支持用空串清除（清除会静默丢掉全部折算口径）。
 
     # ------------------------------------------------------------------
     # 用量
@@ -2733,7 +3984,27 @@ components:
         request_count:
           type: integer
           format: int64
-      required: [prompt_tokens, completion_tokens, total_tokens, prompt_cache_read_tokens, prompt_cache_write_tokens, request_count]
+        currency:
+          type: string
+          description: |
+            本行金额的计价币种。仅 `group_by=model` 时唯一有意义；跨模型聚合时取
+            `MAX(currency)`（见 `mixed_currency`），币种混合时不要把各行相加。
+        cost_vendor_micros:
+          type: integer
+          format: int64
+          description: |
+            模型币种金额（微元）。**仅 `group_by=model` 时有意义**，其余维度币种可能混合、
+            不可相加，恒为 `0`。
+        cost_platform_micros:
+          type: integer
+          format: int64
+          description: |
+            平台结算币种金额（微元）。记账时刻已统一到 `platform_currency`，
+            任何聚合维度都可相加。
+        mixed_currency:
+          type: boolean
+          description: 本行跨越了多个计价币种（`MAX(currency) <> MIN(currency)`）；出现即表示金额需按模型分别看待。
+      required: [prompt_tokens, completion_tokens, total_tokens, prompt_cache_read_tokens, prompt_cache_write_tokens, request_count, cost_vendor_micros, cost_platform_micros]
 
     UsageSummary:
       type: object
@@ -2745,7 +4016,14 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UsageSummaryRow'
-      required: [group_by, rows]
+        total_cost_platform_micros:
+          type: integer
+          format: int64
+          description: 当前返回各行的 `cost_platform_micros` 之和（结算币种微元）
+        platform_currency:
+          type: string
+          description: '`total_cost_platform_micros` 的币种，取自 `settings.platform_currency`'
+      required: [group_by, rows, total_cost_platform_micros, platform_currency]
 
     UsageLog:
       type: object
@@ -2785,10 +4063,23 @@ components:
         latency:
           type: integer
           description: 请求耗时（毫秒）
+        currency:
+          type: string
+          description: |
+            本行**结算金额**（`cost_platform_micros`）的币种，取当前平台结算币种；
+            `cost_vendor_micros` 的币种是记账时的 `ai_models.currency`，本字段不适用于它。
+        cost_vendor_micros:
+          type: integer
+          format: int64
+          description: 记账时刻的模型币种金额（微元，币种见 `ai_models.currency`）；改价、改币种都不改写历史行。
+        cost_platform_micros:
+          type: integer
+          format: int64
+          description: 记账时刻的平台结算币种金额（微元，币种见 `currency` 与 `settings.platform_currency`）。
         created_at:
           type: string
           format: date-time
-      required: [id, api_key_id, user_id, group_id, ai_model_id, model, provider, prompt_tokens, completion_tokens, total_tokens, status_code, latency, created_at]
+      required: [id, api_key_id, user_id, group_id, ai_model_id, model, provider, prompt_tokens, completion_tokens, total_tokens, status_code, latency, currency, cost_vendor_micros, cost_platform_micros, created_at]
 
     UsageLogs:
       type: object
@@ -2805,6 +4096,483 @@ components:
         page_size:
           type: integer
       required: [logs, total, page, page_size]
+
+    # ------------------------------------------------------------------
+    # 管理面：请求日志
+    # ------------------------------------------------------------------
+    RequestLogRow:
+      type: object
+      description: |
+        列表行：只含元数据，绝不含请求/响应正文与头；完整字段由详情接口返回。
+        两种实现返回同一套字段与同一套筛选/分页语义。
+      properties:
+        id:
+          type: string
+          description: 请求 ID，16 随机字节的 32 位十六进制；与响应头 `X-AIGate-Request-Id` 一致。
+        created_at:
+          type: string
+          format: date-time
+          description: UTC 时间戳
+        method:
+          type: string
+        path:
+          type: string
+          description: 入口路径，如 `/v1/chat/completions`
+        model:
+          type: string
+          description: 尽力从请求体解析的模型名，解析失败为空串
+        api_key_hash:
+          type: string
+          description: 凭据 token 的 sha256 hex；绝不存明文
+        status_code:
+          type: integer
+        latency_ms:
+          type: integer
+          description: 请求耗时（毫秒）
+        stream:
+          type: boolean
+        error:
+          type: string
+          description: 仅 `status_code >= 400` 时的状态归类；成功为空串
+        truncated:
+          type: boolean
+          description: 任一侧正文超过 1 MiB 采集上限被截断
+      required: [id, created_at, method, path, model, api_key_hash, status_code, latency_ms, stream, error, truncated]
+
+    RequestLogDetail:
+      type: object
+      description: 详情：在 RequestLogRow 之上补出请求体、响应体与白名单头（头字段是 JSON 对象字符串，凭据头一律不入库）。
+      properties:
+        id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        method:
+          type: string
+        path:
+          type: string
+        model:
+          type: string
+        api_key_hash:
+          type: string
+        status_code:
+          type: integer
+        latency_ms:
+          type: integer
+        stream:
+          type: boolean
+        error:
+          type: string
+        truncated:
+          type: boolean
+        request_body:
+          type: string
+          description: 客户端发来的原始请求体文本（始终是请求体原文，与是否流式无关；不含响应 SSE）
+        response_body:
+          type: string
+          description: 原始响应体文本（流式时为原始 SSE 字节文本；仅响应体如此，请求体始终是原文）
+        request_headers:
+          type: string
+          description: 白名单请求头的 JSON 对象字符串
+        response_headers:
+          type: string
+          description: 白名单响应头的 JSON 对象字符串
+      required: [id, created_at, method, path, model, api_key_hash, status_code, latency_ms, stream, error, truncated, request_body, response_body, request_headers, response_headers]
+
+    RequestLogs:
+      type: object
+      properties:
+        logs:
+          type: array
+          description: 当前页行；空结果为 `[]` 而非 null
+          items:
+            $ref: '#/components/schemas/RequestLogRow'
+        total:
+          type: integer
+          format: int64
+          description: 匹配总数
+        page:
+          type: integer
+        page_size:
+          type: integer
+      required: [logs, total, page, page_size]
+
+    # ------------------------------------------------------------------
+    # 计费与金额
+    # ------------------------------------------------------------------
+    ModelPrice:
+      type: object
+      description: |
+        一份价目快照。六个单价都是**整数微元 / 每百万 token**（`1` 元/百万 = `1000000`），
+        峰谷两套都是原始值，不做乘数推导。
+      properties:
+        id:
+          type: integer
+          format: uint
+        ai_model_id:
+          type: integer
+          format: uint
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          description: 价目币种快照（写入时取请求值或模型当时币种）；改模型币种不改写历史。
+        effective_at:
+          type: string
+          format: date-time
+          description: 生效时刻（RFC 3339，UTC 输出）；记账时取不晚于记账时刻的最新一条
+        peak_hours:
+          type: string
+          description: 峰谷时段 JSON **文本**（结构见 `PeakHours`）；无时段时为 `"{}"`
+        peak_input_hit_micros:
+          type: integer
+          format: int64
+          description: 高峰价 · 输入（缓存命中），微元/百万 token
+        peak_input_miss_micros:
+          type: integer
+          format: int64
+          description: 高峰价 · 输入（缓存未命中），微元/百万 token
+        peak_output_micros:
+          type: integer
+          format: int64
+          description: 高峰价 · 输出，微元/百万 token
+        offpeak_input_hit_micros:
+          type: integer
+          format: int64
+          description: 空闲价 · 输入（缓存命中），微元/百万 token
+        offpeak_input_miss_micros:
+          type: integer
+          format: int64
+          description: 空闲价 · 输入（缓存未命中），微元/百万 token
+        offpeak_output_micros:
+          type: integer
+          format: int64
+          description: 空闲价 · 输出，微元/百万 token
+        created_at:
+          type: string
+          format: date-time
+      required: [id, ai_model_id, currency, effective_at, peak_hours, peak_input_hit_micros, peak_input_miss_micros, peak_output_micros, offpeak_input_hit_micros, offpeak_input_miss_micros, offpeak_output_micros, created_at]
+
+    ModelPriceList:
+      type: object
+      properties:
+        prices:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelPrice'
+      required: [prices]
+
+    ModelPriceCreateRequest:
+      type: object
+      description: |
+        追加一份价目快照。六个单价缺省为 `0`（`0` 就是合法单价，例如免费模型）。
+        同一模型同一 `effective_at` 重复追加返回 409。
+      properties:
+        currency:
+          type: string
+          description: 价目币种；缺省取模型当前 `currency`，两处都没有（或非法）时返回 400
+        effective_at:
+          type: string
+          format: date-time
+          description: RFC 3339 时间戳（必填）
+        peak_hours:
+          type: string
+          description: 峰谷时段 JSON 文本；空串 / `null` / `{}` = 无时段，结构见 `PeakHours`
+        peak_input_hit_micros:
+          type: integer
+          format: int64
+        peak_input_miss_micros:
+          type: integer
+          format: int64
+        peak_output_micros:
+          type: integer
+          format: int64
+        offpeak_input_hit_micros:
+          type: integer
+          format: int64
+        offpeak_input_miss_micros:
+          type: integer
+          format: int64
+        offpeak_output_micros:
+          type: integer
+          format: int64
+      required: [effective_at]
+
+    PeakHours:
+      type: object
+      description: |
+        `peak_hours` 文本反序列化后的结构（接口里以 JSON **字符串** 传递，这里给出形状）。
+        空对象 `{}` 表示无时段配置。
+
+        判定口径：
+
+        - 时区为 IANA 名称；`windows` 里每个窗口命中即为高峰；
+        - `days` 取 Go `time.Weekday`（0=周日 … 6=周六），指窗口**开始**的那一天；
+        - `start`/`end` 为 `HH:MM`，半开区间 `[start, end)`；`24:00` 合法；`end <= start`
+          表示跨午夜，此时次日 `[00:00, end)` 也算——按前一天是否在 `days` 里判定；
+        - 计费日历把某日登记为节假日时，该日整日强制非高峰（即使命中窗口）；
+        - **无法评估时 fail-closed 取高峰价**：时区非法、窗口时钟串非法、`days` 全越界
+          都算无法评估——前提是模型开了 `enable_peak_pricing`；没开则恒取空闲价。
+      properties:
+        timezone:
+          type: string
+          description: IANA 时区名，如 `Asia/Shanghai`；配置了 `windows` 时必填
+          example: Asia/Shanghai
+        windows:
+          type: array
+          items:
+            type: object
+            properties:
+              days:
+                type: array
+                description: 窗口开始日的星期编号（0..6，至少一个合法值）
+                items:
+                  type: integer
+                  minimum: 0
+                  maximum: 6
+                example: [1, 2, 3, 4, 5]
+              start:
+                type: string
+                pattern: '^([01][0-9]|2[0-4]):[0-5][0-9]$'
+                example: '09:00'
+              end:
+                type: string
+                pattern: '^([01][0-9]|2[0-4]):[0-5][0-9]$'
+                example: '12:00'
+            required: [days, start, end]
+
+    BillingCalendarDay:
+      type: object
+      properties:
+        date:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: 业务时区日期标签
+        is_workday:
+          type: boolean
+          description: '`true` = 工作日（含调休上班），`false` = 节假日（整日强制非高峰）'
+        note:
+          type: string
+          description: 备注（如「国庆」）
+      required: [date, is_workday, note]
+
+    BillingCalendar:
+      type: object
+      description: 只包含已登记的日期；未登记的日子按星期几推断（周一至周五为工作日）。
+      properties:
+        year:
+          type: integer
+          description: 本次查询的年份（缺省为业务时区当年）
+        days:
+          type: array
+          items:
+            $ref: '#/components/schemas/BillingCalendarDay'
+      required: [year, days]
+
+    BillingCalendarUpsertRequest:
+      type: object
+      properties:
+        days:
+          type: array
+          minItems: 1
+          description: 非空数组；`date` 不可重复，`is_workday` 必须显式给出
+          items:
+            type: object
+            properties:
+              date:
+                type: string
+                pattern: '^\d{4}-\d{2}-\d{2}$'
+              is_workday:
+                type: boolean
+              note:
+                type: string
+            required: [date, is_workday]
+      required: [days]
+
+    BillingCalendarWriteResult:
+      type: object
+      properties:
+        days:
+          type: array
+          items:
+            $ref: '#/components/schemas/BillingCalendarDay'
+      required: [days]
+
+    ModelRouter:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        description: { type: string }
+        strategy:
+          type: string
+          description: 策略名（落库字面量）；当前为 decision
+        config:
+          type: string
+          description: 策略私有配置的 JSON 字符串；形状由策略决定（见 RouterStrategy.fields）
+        scope:
+          type: string
+          enum: [global, group, user, key]
+          description: 作用域；越具体越优先（key > user > group > global）
+        scope_id:
+          type: integer
+          description: 作用域实体 id；global 恒为 0
+        priority:
+          type: integer
+          description: 同作用域内数字小者优先；同一 (scope, scope_id, priority) 不得重复
+        enabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ModelRouterInput:
+      type: object
+      required: [name, strategy, config, scope, scope_id, priority]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        strategy: { type: string }
+        config:
+          type: string
+          description: 策略配置 JSON 字符串；写入时由策略校验并规范化
+        scope:
+          type: string
+          enum: [global, group, user, key]
+        scope_id:
+          type: integer
+          description: 非 global 作用域必须 > 0；global 忽略并按 0 落库
+        priority: { type: integer }
+        enabled:
+          type: boolean
+          description: 缺省为 true
+    RouterStrategy:
+      type: object
+      properties:
+        name: { type: string }
+        title: { type: string }
+        description: { type: string }
+        fields:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              type:
+                type: string
+                enum: [string, int, bool, enum, model]
+              title: { type: string }
+              description: { type: string }
+              default: {}
+              enum:
+                type: array
+                items: { type: string }
+              min: { type: integer }
+              max: { type: integer }
+              required: { type: boolean }
+    RouterPreview:
+      type: object
+      properties:
+        router_id: { type: integer }
+        strategy: { type: string }
+        ai_model_id: { type: integer }
+        model_id: { type: string }
+        model_name: { type: string }
+        cause:
+          type: string
+          description: 判定原因（single_candidate / short_circuit / llm_classifier / fallback_primary）
+        detail:
+          type: object
+          additionalProperties: true
+        fallback:
+          type: boolean
+          description: true 表示策略未能决定，预览的是「回退到 primary」这一结果
+    CurrencyRate:
+      type: object
+      description: |
+        一条汇率快照：`rate_micros` 表示 **1 单位 `from_currency` = `rate_micros/1e6`
+        单位 `to_currency`**（FX 报价惯例）。
+      properties:
+        id:
+          type: integer
+          format: uint
+        from_currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        to_currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        effective_at:
+          type: string
+          format: date-time
+          description: 生效时刻（RFC 3339，UTC 输出）
+        rate_micros:
+          type: integer
+          format: int64
+          description: 汇率 × 1e6；取值 `1..1000000000`（1 单位源币至多等于 1000 单位目标币）
+        created_at:
+          type: string
+          format: date-time
+      required: [id, from_currency, to_currency, effective_at, rate_micros, created_at]
+
+    CurrencyRateList:
+      type: object
+      properties:
+        from_currency:
+          type: string
+        to_currency:
+          type: string
+        rates:
+          type: array
+          items:
+            $ref: '#/components/schemas/CurrencyRate'
+      required: [from_currency, to_currency, rates]
+
+    CurrencyRateCreateRequest:
+      type: object
+      description: |
+        追加一条汇率快照。同币种对（`from_currency == to_currency`）返回 400——
+        同币种折算恒为 1，不落行；同一 `effective_at` 重复追加返回 409。
+      properties:
+        from_currency:
+          type: string
+          pattern: '^[A-Za-z]{3}$'
+        to_currency:
+          type: string
+          pattern: '^[A-Za-z]{3}$'
+        effective_at:
+          type: string
+          format: date-time
+        rate_micros:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1000000000
+      required: [from_currency, to_currency, effective_at, rate_micros]
+
+    QuotaExceededErrorResponse:
+      type: object
+      description: |
+        配额超限的错误体：统一三键之外补充 `unit` 与 `currency`。
+        token 规则不带 `currency`（`omitempty`），cost 规则两者都有。
+      properties:
+        error:
+          type: object
+          properties:
+            message:
+              type: string
+            type:
+              type: string
+              example: error
+            code:
+              type: integer
+              description: 等于 HTTP 状态码
+            unit:
+              type: string
+              enum: [token, cost]
+              description: 被拒规则的计量单位；旧规则（无 `unit`）也输出字面量 `token`
+            currency:
+              type: string
+              description: 仅 `unit=cost` 时给出，为平台结算币种
+          required: [message, type, code, unit]
+      required: [error]
 
     # ------------------------------------------------------------------
     # 用户面
@@ -2871,9 +4639,16 @@ components:
         limit:
           type: integer
           description: '`-1` 表示参与窗口计算但不限用量'
+        unit:
+          type: string
+          enum: [token, cost]
+          description: |
+            规则的计量单位，恒为字面量：`token`（缺省，旧规则即此）或 `cost`。
+            `cost` 时 `limit` 是结算币种的**整单位金额**，`used` 是**微元**。
         used:
           type: integer
           format: int64
+          description: 窗口内用量；`unit=token` 时为 token 总量，`unit=cost` 时为结算币种金额（微元）
         active:
           type: boolean
           description: 规则当前是否生效
@@ -2887,7 +4662,7 @@ components:
           format: int64
           nullable: true
           description: 窗口终点（Unix 秒）；空表示无终止
-      required: [rule_index, mode, limit, used, active]
+      required: [rule_index, mode, limit, unit, used, active]
 
     QuotaView:
       type: object
@@ -2968,7 +4743,7 @@ components:
           type: string
         model_type:
           type: string
-          enum: [openai-completions, anthropic-messages]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content]
         quota_day:
           type: integer
           default: -1
@@ -3054,3 +4829,149 @@ components:
           items:
             $ref: '#/components/schemas/ImportDetail'
       required: [dry_run, summary, details]
+
+    # ------------------------------------------------------------------
+    # 数据面：OpenAI Responses
+    # ------------------------------------------------------------------
+    ResponsesCreateRequest:
+      type: object
+      description: |
+        OpenAI Responses 请求体。网关只读取并改写下列字段，其余字段原样转发给上游
+        （直通路径）。转换路径会把 Responses 形状映射到 chat completions。
+      properties:
+        model:
+          type: string
+          description: 目标模型。解析规则与 `/v1/chat/completions` 一致；缺失或空串时使用绑定的 `primary`。
+        input:
+          description: 输入内容。字符串，或 input item 数组（`message` / `function_call_output` 等）。
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+        instructions:
+          type: string
+          description: 系统提示。转换路径映射为 system 消息；**不写入**会话历史快照。
+        stream:
+          type: boolean
+          default: false
+        max_output_tokens:
+          type: integer
+          description: 受密钥 `max_tokens` 上限截断（上限 `> 0` 时）。
+        tools:
+          type: array
+          description: 工具数组（Responses 扁平形态）。非数组 → 400 `invalid tools`。内置工具在转换路径上被丢弃。
+          items:
+            type: object
+        tool_choice:
+          description: 工具选择。
+        text:
+          type: object
+          description: 输出格式等文本配置（转换路径由 `response_format` 映射而来）。
+        store:
+          type: boolean
+          default: true
+          description: |
+            **缺省为 `true`**：不传该字段时本轮正文同样落库（默认保留 7 天）。
+            显式 `false` 表示本轮结果不写入存储；非布尔值 → 400 `invalid store`。
+        previous_response_id:
+          type: string
+          description: |
+            以前一轮的历史为前缀续接。**无论 `store` 取值如何，网关都会读取该行的历史内容**并
+            拼进本次 `input` 发给上游。与 `conversation` 互斥。行不存在或不属于本用户 → 404
+            `previous response not found`。
+        conversation:
+          description: |
+            以会话中最新完成的一行为前缀续接（同样会读取历史）。与 `previous_response_id` 互斥。
+          oneOf:
+            - type: string
+            - type: object
+              properties:
+                id:
+                  type: string
+              required: [id]
+        background:
+          type: boolean
+          default: false
+          description: |
+            为 `true` 时立即返回 `status: queued` 的对象，任务在后台执行（受
+            `-response-background-timeout` 限制）。`store` 恒为 `true`，显式 `store: false`
+            → 400 `background requires store to be true`。
+      required: [input]
+
+    ResponsesObject:
+      type: object
+      description: |
+        Responses 响应对象。`id` 恒为网关生成的 `resp_` + 32 位十六进制（不透传上游 ID）。
+        流式请求的 `text/event-stream` 响应中，各事件的 `data` 为同一对象的快照。
+      properties:
+        id:
+          type: string
+          pattern: '^resp_[0-9a-f]{32}$'
+        object:
+          type: string
+          enum: [response]
+        created:
+          type: integer
+          description: 创建时刻的 Unix 秒（`queued` 后台对象带此字段）。
+        model:
+          type: string
+          description: 客户端请求的模型名（回显，非上游 ID）。
+        status:
+          type: string
+          enum: [queued, in_progress, completed, incomplete, failed, cancelled]
+        output:
+          type: array
+          description: 输出 item 数组（`message` / `function_call` 等）。
+          items:
+            type: object
+        incomplete_details:
+          type: object
+          description: 仅 `status=incomplete` 时出现；`reason` 如 `max_output_tokens`。
+          properties:
+            reason:
+              type: string
+        error:
+          type: object
+          nullable: true
+          description: 仅 `status=failed` 时出现的失败原因。
+        store:
+          type: boolean
+          description: 本行是否落库。由后台方式创建的行恒为 `true`。
+        usage:
+          type: object
+          nullable: true
+          description: 用量（输入/输出 token 等）；`queued` 时为 `null`。
+      required: [id, object, status, output]
+
+    ResponsesDeleted:
+      type: object
+      description: 删除结果。
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum: [response.deleted]
+        deleted:
+          type: boolean
+          enum: [true]
+      required: [id, object, deleted]
+
+    ResponsesCancelConflict:
+      type: object
+      description: |
+        取消一个已终态的行时的 400 响应体：错误信封 + 当前响应对象（客户端不必再发一次 GET）。
+      properties:
+        error:
+          type: object
+          properties:
+            message:
+              type: string
+              example: response already finished and cannot be cancelled
+            type:
+              type: string
+              example: invalid_request_error
+        response:
+          $ref: '#/components/schemas/ResponsesObject'
+      required: [error]

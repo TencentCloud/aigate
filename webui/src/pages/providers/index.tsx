@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import type { AIGateModel, ConnectivityResult, Credential, SecretItem } from "@/api/types";
+import { PriceEditor } from "@/components/PriceEditor";
 import { ConfirmDialog, Drawer } from "@/components/ui/Overlay";
 import { QueryError } from "@/components/ui/QueryError";
 import { useToast } from "@/components/ui/Toast";
@@ -55,6 +56,7 @@ export function ProvidersPage() {
   const [editing, setEditing] = useState<ProviderGroup | null>(null);
   const [creating, setCreating] = useState(false);
   const [editingModel, setEditingModel] = useState<AIGateModel | null>(null);
+  const [pricingModel, setPricingModel] = useState<AIGateModel | null>(null);
   const [deletingModel, setDeletingModel] = useState<AIGateModel | null>(null);
   const [deletingProvider, setDeletingProvider] = useState<ProviderGroup | null>(null);
 
@@ -209,7 +211,7 @@ export function ProvidersPage() {
                       {group.models.map((model) => (
                         <div
                           key={model.id}
-                          className="grid min-w-[760px] grid-cols-[minmax(200px,1.4fr)_minmax(120px,1fr)_80px_minmax(120px,0.8fr)_210px] items-center gap-2 rounded-lg bg-white px-3 py-2 text-sm"
+                          className="grid min-w-[980px] grid-cols-[minmax(160px,1.2fr)_minmax(90px,0.7fr)_80px_minmax(170px,1fr)_minmax(180px,1fr)_330px] items-center gap-3 rounded-lg bg-white px-3 py-2 text-sm"
                         >
                           <div className="min-w-0">
                             <div className="truncate font-medium">{model.model_name}</div>
@@ -219,9 +221,18 @@ export function ProvidersPage() {
                           <div>
                             {model.enabled ? <Badge tone="green">{t("common.enabled")}</Badge> : <Badge>{t("common.disabled")}</Badge>}
                           </div>
+                          <div className="truncate text-xs" data-testid="model-price-status">
+                            {/* 币种以价目快照为准：快照自带币种，模型币种为空也能正常计价。 */}
+                            {model.current_price ? (
+                              <Badge tone="green">{model.current_price.currency}</Badge>
+                            ) : (
+                              <span className="text-amber-600">{t("model.priceStatus.missing")}</span>
+                            )}
+                          </div>
                           <div className="truncate font-mono text-xs text-slate-500" title={model.url}>{model.url}</div>
                           <div className="flex justify-end gap-1">
                             <Button variant="ghost" onClick={() => void test(model.id)}>{t("model.test")}</Button>
+                            <Button variant="ghost" onClick={() => setPricingModel(model)}>{t("price.title")}</Button>
                             <Button variant="ghost" onClick={() => setEditingModel(model)}>{t("common.edit")}</Button>
                             <Button variant="ghost" className="text-red-600" onClick={() => setDeletingModel(model)}>
                               {t("common.delete")}
@@ -249,6 +260,16 @@ export function ProvidersPage() {
       ) : null}
 
       {editingModel ? <ModelDrawer model={editingModel} onClose={() => setEditingModel(null)} /> : null}
+
+      {pricingModel ? (
+        <PriceEditor
+          model={pricingModel}
+          onClose={() => {
+            setPricingModel(null);
+            void client.invalidateQueries({ queryKey: ["models"] });
+          }}
+        />
+      ) : null}
 
       <ConfirmDialog
         open={deletingModel !== null}
@@ -463,6 +484,10 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
           >
             <option value="openai-completions">openai-completions</option>
             <option value="anthropic-messages">anthropic-messages</option>
+            <option value="openai-responses">openai-responses</option>
+            <option value="gemini-generate-content">gemini-generate-content</option>
+            <option value="openai-decisions">openai-decisions</option>
+            <option value="systemone">systemone</option>
           </Select>
         </Field>
 
@@ -539,23 +564,64 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
   );
 }
 
+// EFFORT_OPTIONS 是 reasoning_effort 的可选等级（升序）；与后端 model.effortLevelLadder 同口径。
+const EFFORT_OPTIONS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/**
+ * ModelDrawer 只编辑模型自身的能力与身份：显示名、配额、启停，以及上下文窗口、
+ * 输出上限、图片支持、effort 等级。计价相关的配置（币种、峰谷开关、采信上游成本）
+ * 属于价目，统一在价目抽屉里改。
+ */
 function ModelDrawer({ model, onClose }: { model: AIGateModel; onClose: () => void }) {
   const { t } = useI18n();
   const client = useQueryClient();
   const [modelName, setModelName] = useState(model.model_name);
   const [quotaDay, setQuotaDay] = useState(model.quota_day);
   const [enabled, setEnabled] = useState(model.enabled);
+  // 空输入用空串承接（不能塞进 number，否则用户删空就变成 0 而无法区分「未配置」）。
+  const [contextWindow, setContextWindow] = useState(model.context_window > 0 ? String(model.context_window) : "");
+  const [maxOutputTokens, setMaxOutputTokens] = useState(
+    model.max_output_tokens > 0 ? String(model.max_output_tokens) : "",
+  );
+  const [supportsImage, setSupportsImage] = useState(model.supports_image);
+  const [efforts, setEfforts] = useState<string[]>(model.effort_levels);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  // parsePositive 把「可留空的非负整数」解析成数字：空串 → 0，非法 → null。
+  function parsePositive(raw: string): number | null {
+    const text = raw.trim();
+    if (text === "") return 0;
+    const n = Number(text);
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  }
 
   async function submit() {
+    setError("");
+    const context = parsePositive(contextWindow);
+    const output = parsePositive(maxOutputTokens);
+    if (context === null || output === null) {
+      setError(t("model.positiveIntegerRequired"));
+      return;
+    }
     setBusy(true);
     try {
       await api("/admin/models/" + model.id, {
         method: "PUT",
-        body: JSON.stringify({ model_name: modelName, quota_day: quotaDay, enabled }),
+        body: JSON.stringify({
+          model_name: modelName,
+          quota_day: quotaDay,
+          enabled,
+          context_window: context,
+          max_output_tokens: output,
+          supports_image: supportsImage,
+          effort_levels: efforts,
+        }),
       });
       await client.invalidateQueries({ queryKey: ["models"] });
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -583,6 +649,59 @@ function ModelDrawer({ model, onClose }: { model: AIGateModel; onClose: () => vo
           <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
           {t("common.enabled")}
         </label>
+
+        <div className="space-y-2 rounded-lg border border-slate-200 p-3">
+          <div className="text-sm font-medium text-slate-700">{t("model.capabilities")}</div>
+          <p className="text-xs text-slate-500">{t("model.capabilitiesHint")}</p>
+          <Field label={t("model.contextWindow")} hint={t("model.contextWindowHint")}>
+            <Input
+              type="number"
+              min={0}
+              value={contextWindow}
+              onChange={(e) => setContextWindow(e.target.value)}
+              placeholder="128000"
+              data-testid="model-context-window"
+            />
+          </Field>
+          <Field label={t("model.maxOutputTokens")} hint={t("model.maxOutputTokensHint")}>
+            <Input
+              type="number"
+              min={0}
+              value={maxOutputTokens}
+              onChange={(e) => setMaxOutputTokens(e.target.value)}
+              placeholder="8192"
+              data-testid="model-max-output-tokens"
+            />
+          </Field>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={supportsImage}
+              onChange={(e) => setSupportsImage(e.target.checked)}
+              data-testid="model-supports-image"
+            />
+            {t("model.supportsImage")}
+          </label>
+          <p className="text-xs text-slate-500">{t("model.supportsImageHint")}</p>
+          <div className="text-sm">{t("model.effortLevels")}</div>
+          <div className="flex flex-wrap gap-3 text-sm" data-testid="model-effort-levels">
+            {EFFORT_OPTIONS.map((level) => (
+              <label key={level} className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={efforts.includes(level)}
+                  onChange={(e) =>
+                    setEfforts(e.target.checked ? [...efforts, level] : efforts.filter((item) => item !== level))
+                  }
+                />
+                {level}
+              </label>
+            ))}
+          </div>
+          <p className="text-xs text-slate-500">{t("model.effortLevelsHint")}</p>
+        </div>
+
+        {error ? <ErrorText>{error}</ErrorText> : null}
       </div>
     </Drawer>
   );
