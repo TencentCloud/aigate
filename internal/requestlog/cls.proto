@@ -1,0 +1,45 @@
+//
+//
+// Tencent is pleased to support the open source community by making Tencent Cloud AIGate available.
+//
+// Copyright (C) 2026 Tencent.
+// All rights reserved.
+//
+// If you have downloaded a copy of the Tencent Cloud AIGate source code from Tencent,
+// please note that Tencent Cloud AIGate source code is licensed under the Apache 2.0 License,
+// A copy of the Apache 2.0 License is included in this file.
+//
+//
+
+// 本文件是腾讯云 CLS 日志上传协议的 protobuf 定义，内容与官方文档
+// https://cloud.tencent.com/document/api/614/59470 给出的 cls.proto 保持一致，
+// 包名与字段编号不可更改，否则服务端无法解析。
+syntax = "proto2";
+
+package cls;
+
+message Log {
+  message Content {
+    required string key = 1;   // 每组字段的 key
+    required string value = 2; // 每组字段的 value
+  }
+  required int64 time = 1;    // 时间戳，UNIX 毫秒
+  repeated Content contents = 2; // 一条日志里的多个 kv 组合
+}
+
+message LogTag {
+  required string key = 1;
+  required string value = 2;
+}
+
+message LogGroup {
+  repeated Log logs = 1;      // 多条日志合成的日志数组
+  optional string contextFlow = 2;
+  optional string filename = 3;
+  optional string source = 4;
+  repeated LogTag logTags = 5;
+}
+
+message LogGroupList {
+  repeated LogGroup logGroupList = 1;
+}

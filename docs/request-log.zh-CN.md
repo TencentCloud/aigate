@@ -22,12 +22,13 @@ tee 每个推理入口在客户端侧看到的原始请求/响应对，交给所
 实现名非空、非空的内联配置必须是 JSON 对象。对象内容归实现所有——核心里没有
 `es_endpoints` 这类字段。未知实现名在启动阶段直接拒绝。
 
-内置实现：`none`（空实现）、`sqlite`、`es`。
+内置实现：`none`（空实现）、`sqlite`、`es`、`cls`。
 
 ## 插件契约
 
 `internal/requestlog` 定义接口、具名注册表与选择器。契约文件只依赖标准库；实现文件可用
-各自需要的库（sqlite 用 `gorm.io/gorm` + `github.com/glebarez/sqlite`，es 用 `net/http`）。
+各自需要的库（sqlite 用 `gorm.io/gorm` + `github.com/glebarez/sqlite`，es 用 `net/http`，
+cls 用 `tencentcloud-sdk-go`）。
 管理面只依赖窄接口 `Reader`，永远不 import gorm。
 
 ```go
@@ -141,6 +142,59 @@ MySQL 生产部署要共享、可检索的存储请用 `es`。它不改 `sql/ini
 的不对称是刻意为之：启动之后 ES 故障只产生告警（异步写入器记录并丢弃批次、清理失败只记日志），
 绝不阻塞数据面。
 
+### cls
+
+腾讯云日志服务（CLS）。完整实现 `Write` / `Search` / `Get`，管理面列表与详情、WebUI 请求日志页语义不变。
+
+```json
+{
+  "region": "ap-guangzhou",
+  "topic_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+  "secret_id": "<AKID...>",
+  "secret_key": "<secret>",
+  "timeout": "10s",
+  "compress_type": "lz4"
+}
+```
+
+| 键 | 默认值 | 说明 |
+|----|--------|------|
+| `region` | （必填） | CLS 地域，如 `ap-guangzhou`。 |
+| `topic_id` | （必填） | 日志主题 ID（不是名称）。 |
+| `secret_id` / `secret_key` | （必填） | 永久密钥 AK/SK。 |
+| `timeout` | `10s` | SDK 请求超时，单位秒（向上取整到秒）。 |
+| `compress_type` | `""` | `lz4` / `zstd` / `""`（不压缩）。 |
+
+**没有 `retention_days`。** CLS 无法按条件删除日志，保留期由**日志主题的生命周期配置**负责，
+网关不清理（`Retention()` 恒为 `0`，不启动清理循环，`Prune` 是空操作）。
+
+**权限。** 该密钥需要同时具备此主题的**写入**权限与 **`ModifyIndex`**（控制面）权限。凭据优先
+通过 `-request-log-config-file` 提供，不要用内联配置，避免出现在进程命令行。
+
+实现基于 `tencentcloud-sdk-go`（云 API 通用 SDK，非 CLS 专用 SDK）的 `DescribeIndex` /
+`ModifyIndex` / `SearchLog` / `UploadLog`。`UploadLog` 的 `LogGroupList` 由本包手写的
+protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
+
+**启动即快速失败（fail-fast）。** `Init` 会 `DescribeIndex` 探测索引：不存在时自动 `ModifyIndex`
+创建，存在但缺字段时补齐（保留运维已加的规则）；探测失败、鉴权失败、主题不存在都拒绝启动。
+
+索引字段（`cls.go` 的 `clsIndexFields` 是单一事实源）：`id` / `method` / `path` / `model` /
+`api_key_hash` / `error` 为 `text`，`status_code` / `latency_ms` / `created_at` 为 `long`，
+`stream` / `truncated` 为 `text`（值 `"true"` / `"false"`，CLS 无布尔索引）。四个正文/头字段
+**不建索引**。
+
+**检索**：`SearchLog` 显式使用 CQL（`QuerySyntax=1`）。13 个筛选参数转成 CQL：字符串用
+`field:"value"`，数值范围用 `field>=a AND field<=b`（CQL 不支持 `[a TO b]`），`q` 作为裸词追加。
+
+**时间窗口**：缺省查询最近 7 天（`Search` / `Get` 都是）。
+
+**总数**：`SearchLogResponse` 没有直接的总数，`Search` 发两次调用——一次原始日志、一次
+`<条件> | select count(*)`。count 失败时 `total` 降级为 `0`，结果照常返回。
+
+**分页**：`Limit` 上限 1000，`cls` 的 `page_size` 上限为 1000（现有 `MaxPageSize=500` 落在其内）。
+
+**5MB 拆批**：单 LogGroup 的 value 总和上限 5MB，`Write` 按字节预算拆分多次 `UploadLog`。
+
 ## 读接口与全部 13 个筛选参数
 
 `GET /admin/request-logs`（列表）与 `GET /admin/request-logs/{id}`（详情）**仅在启用插件时
@@ -203,8 +257,9 @@ MySQL 生产部署要共享、可检索的存储请用 `es`。它不改 `sql/ini
   只记录白名单头（`Content-Type`、`Accept`、`User-Agent`、`X-Request-Id`、
   `X-AIGate-*`）。
 - **原始配置绝不写日志、绝不出现在 argv 展示里**：启动日志只带实现名。ES 的
-  `password` / `api_key` 就在这份配置里，因此**优先用 `-request-log-config-file`**
-  （权限受限的文件），不要用内联的 `-request-log-config`——后者会让凭据出现在进程命令行。
+  `password` / `api_key`、CLS 的 `secret_key` 就在这份配置里，因此**优先用
+  `-request-log-config-file`**（权限受限的文件），不要用内联的 `-request-log-config`——
+  后者会让凭据出现在进程命令行。
 - 正文是客户端看到的原始字节，每侧上限 1 MiB（超限置 `truncated`）。其中可能含
   prompt 等用户数据，请按合规要求设置保留期；不要把不可信地址写进 `endpoints`。
 
@@ -215,10 +270,14 @@ MySQL 生产部署要共享、可检索的存储请用 `es`。它不改 `sql/ini
 `Plugin.Prune(ctx, now-retention)` 清理一次；`none` 不启动清理循环。清理是尽力而为——
 失败只记日志，不回给调用方。
 
+**CLS 是例外**：它没有 `retention_days`，`Retention()` 恒为 `0`，不启动清理循环；
+保留期由 CLS 日志主题的生命周期配置负责。
+
 ## schema 归属
 
 每种实现**自带 schema**：sqlite 在自己的文件里对自己的 `request_logs` 表跑
-`AutoMigrate`；es 自己创建索引与 mappings。核心 `sql/init.sql` **未改动**，不新增
+`AutoMigrate`；es 自己创建索引与 mappings；cls 自己探测并创建日志主题的索引。核心
+`sql/init.sql` **未改动**，不新增
 `autoMigrateModels` 条目，**不需要 MySQL 迁移 / 增量脚本**。存量 MySQL 部署不会多出
 新表；启用 `sqlite` 时写到本地独立文件，启用 `es` 时写到配置的集群。两种后端仍须返回
 同一套字段、筛选与分页语义，保证管理面接口与 WebUI 契约一致。
@@ -243,3 +302,14 @@ MySQL 生产部署要共享、可检索的存储请用 `es`。它不改 `sql/ini
 - **`created_at` 精度。** `es` 把 `created_at` 映射为 `date_nanos`，并以 RFC3339Nano
   （纳秒精度）写入；sqlite 保留 Go `time.Time` 的完整精度。两种后端都按
   `created_at DESC, id DESC` 排序，用 `id` 打破并列以保证分页稳定。
+- **`cls` 没有 `retention_days`。** 保留期由 CLS 主题的生命周期配置负责，网关不清理。
+- **`cls` 必须给时间范围。** `Search` / `Get` 缺省查最近 7 天；`Get` 没有时间参数，因此
+  **无法查到 7 天前的单条**。
+- **`cls` 写入后不是立即可检索**，存在秒级延迟。
+- **`cls` 的 `q` 语义不同**：走 CQL 检索语义，与 `sqlite` 的 `LIKE`、`es` 的 `multi_match`
+  都不一致。
+- **`cls` 的 `Search` 每次发两次调用**（结果 + `count(*)`），count 失败时 `total` 降级为 0。
+- **`cls` 仅对 mock 测试，生产前请做真实集群冒烟。** `cls` 的测试只在进程内 mock 的 CLS
+  云 API 上进行。生产前请针对真实 CLS 主题及其实际索引/凭据做一次冒烟（建索引、`UploadLog`、
+  `SearchLog`、count）。
+- **`cls` 需要 `ModifyIndex` 权限**，因为启动时会自动建索引。

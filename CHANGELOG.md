@@ -39,6 +39,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   contract, per-implementation configuration, retention and the three-step recipe to
   add another implementation.
 
+- **Request-log `cls` implementation (Tencent Cloud Log Service)** — a fourth built-in
+  implementation writes captured request/response records to Tencent Cloud CLS and fully
+  implements `Write` / `Search` / `Get`, so the admin list/detail and the WebUI page work
+  unchanged. Built on `tencentcloud-sdk-go` (`DescribeIndex` / `ModifyIndex` /
+  `SearchLog` / `UploadLog`); the `LogGroupList` for `UploadLog` uses a hand-written
+  protobuf encoder, so no `protoc` toolchain is needed. `Init` probes the topic index and
+  creates or fills it automatically (**fail-fast**: refuses to start if this fails), so
+  the key needs `ModifyIndex`. Configuration is `region`, `topic_id`, `secret_id`,
+  `secret_key`, `timeout`, `compress_type`. **No `retention_days`**: CLS cannot delete by
+  condition, so retention is owned by the log topic lifecycle configuration and the
+  gateway never prunes. `Search` / `Get` default to the last 7 days; `Search` issues two
+  calls (results + `count(*)`) with `total` degrading to 0 if the count fails; `page_size`
+  is capped at 1000; `q` uses CQL search semantics.
+
 - **`auto` pseudo-model (cost-aware routing)** — `GET /v1/models` now lists an `auto`
   entry (owned_by `aigate`) when enabled, and `model: "auto"` on
   `/v1/chat/completions`, `/v1/messages` and `/v1/responses` is routed to the cheapest

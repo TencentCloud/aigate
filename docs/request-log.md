@@ -28,14 +28,14 @@ validates the *shape*: a non-empty name, and that a non-empty inline config is a
 object. The content of that object belongs to the implementation — the core has no
 `es_endpoints`-style field. An unknown implementation name is rejected at startup.
 
-Built-in implementations: `none` (no-op), `sqlite`, `es`.
+Built-in implementations: `none` (no-op), `sqlite`, `es`, `cls`.
 
 ## Plugin contract
 
 `internal/requestlog` defines the interface, the named registry and the selector. The
 contract files depend only on the standard library; implementation files may depend on
 whatever they need (`gorm.io/gorm` + `github.com/glebarez/sqlite` for sqlite, `net/http`
-for es). The admin plane depends only on the narrow `Reader` interface, never on gorm.
+for es, `tencentcloud-sdk-go` for cls). The admin plane depends only on the narrow `Reader` interface, never on gorm.
 
 ```go
 type Plugin interface {
@@ -160,6 +160,68 @@ asymmetry with runtime is intentional: after startup, ES failures are warn-only 
 async writer logs and drops batches, prune failures are logged) and never block the data
 plane.
 
+### cls
+
+Tencent Cloud Log Service (CLS). Fully implements `Write` / `Search` / `Get`; the admin
+list/detail and the WebUI request-log page keep the same semantics.
+
+```json
+{
+  "region": "ap-guangzhou",
+  "topic_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+  "secret_id": "<AKID...>",
+  "secret_key": "<secret>",
+  "timeout": "10s",
+  "compress_type": "lz4"
+}
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `region` | (required) | CLS region, e.g. `ap-guangzhou`. |
+| `topic_id` | (required) | Log topic ID (not the name). |
+| `secret_id` / `secret_key` | (required) | Permanent AK/SK. |
+| `timeout` | `10s` | SDK request timeout, in whole seconds. |
+| `compress_type` | `""` | `lz4` / `zstd` / `""` (no compression). |
+
+**There is no `retention_days`.** CLS cannot delete by condition; retention is owned by the
+**log topic's lifecycle configuration**. The gateway never prunes (`Retention()` is always
+`0`, no prune loop, `Prune` is a no-op).
+
+**Permissions.** The key needs both **write** on the topic and **`ModifyIndex`** (control
+plane). Provide it via `-request-log-config-file`, not inline, to keep it off the process
+command line.
+
+The implementation uses `tencentcloud-sdk-go` (the generic cloud API SDK, not the
+CLS-only SDK) for `DescribeIndex` / `ModifyIndex` / `SearchLog` / `UploadLog`. The
+`LogGroupList` for `UploadLog` is built by a hand-written protobuf encoder (`cls_pb.go`),
+so no `protoc` toolchain is needed.
+
+**Startup is fail-fast.** `Init` probes the index with `DescribeIndex`: creates it via
+`ModifyIndex` when absent, fills missing fields when present (keeping operator-added rules);
+probe failure, auth failure or a missing topic all refuse startup.
+
+Indexed fields (`clsIndexFields` in `cls.go` is the single source of truth): `id` / `method`
+/ `path` / `model` / `api_key_hash` / `error` are `text`, `status_code` / `latency_ms` /
+`created_at` are `long`, `stream` / `truncated` are `text` (`"true"` / `"false"`; CLS has no
+boolean index). The four body/header fields are **not indexed**.
+
+**Search** uses CQL explicitly (`QuerySyntax=1`). The 13 filters map to CQL: strings as
+`field:"value"`, numeric ranges as `field>=a AND field<=b` (CQL has no `[a TO b]`), `q`
+appended as a bare word.
+
+**Time window**: defaults to the last 7 days (both `Search` and `Get`).
+
+**Total**: `SearchLogResponse` has no direct total, so `Search` issues two calls — one for
+the raw logs, one for `<condition> | select count(*)`. If the count fails, `total` degrades
+to `0` and results are still returned.
+
+**Pagination**: `Limit` is capped at 1000, so the `cls` `page_size` cap is 1000 (the
+existing `MaxPageSize=500` fits inside it).
+
+**5MB batching**: a single LogGroup's values are capped at 5MB, so `Write` splits into
+multiple `UploadLog` calls by byte budget.
+
 ## Read API and all 13 filter parameters
 
 `GET /admin/request-logs` (list) and `GET /admin/request-logs/{id}` (detail) are
@@ -228,10 +290,10 @@ keys.
   under the same algorithm as `model.HashToken`. Whitelisted headers only
   (`Content-Type`, `Accept`, `User-Agent`, `X-Request-Id`, `X-AIGate-*`) are recorded.
 - The **raw plugin config is never logged** and never put into argv display: startup logs
-  only carry the implementation name. ES `password` / `api_key` live inside that config,
-  so **prefer `-request-log-config-file`** (a file with restricted permissions) over the
-  inline `-request-log-config` flag, which would expose secrets in the process command
-  line.
+  only carry the implementation name. ES `password` / `api_key` and CLS `secret_key` live
+  inside that config, so **prefer `-request-log-config-file`** (a file with restricted
+  permissions) over the inline `-request-log-config` flag, which would expose secrets in
+  the process command line.
 - Bodies are the raw bytes the client saw, capped at 1 MiB per side (`truncated` marks a
   cut). They may contain prompts and other user data — set retention to match your
   compliance requirements. Do not put untrusted addresses in `endpoints`.
@@ -244,10 +306,14 @@ prune**; the default is `7` days and the upper bound is `36500` (avoiding
 `Plugin.Prune(ctx, now-retention)`; `none` starts no prune loop. Pruning is best effort —
 a failure is logged, not returned to the caller.
 
+**CLS is the exception**: it has no `retention_days`, `Retention()` is always `0`, no prune
+loop starts, and retention is owned by the CLS log topic lifecycle configuration.
+
 ## Schema ownership
 
 Each implementation **owns its own schema**: sqlite runs `AutoMigrate` on its own
-`request_logs` table in its own file; es creates its own index and mappings. The core
+`request_logs` table in its own file; es creates its own index and mappings; cls probes
+and creates the log topic's index. The core
 `sql/init.sql` is **unchanged**, no `autoMigrateModels` entry is added, and **no MySQL
 migration / incremental script is needed**. Existing MySQL deployments carry no new
 table; enabling the plugin with `sqlite` writes to a local file, and with `es` writes to
@@ -278,3 +344,17 @@ pagination so the admin UI and API contract stay identical.
 - **`created_at` precision.** `es` maps `created_at` as `date_nanos` and writes it in
   RFC3339Nano (nanosecond precision); sqlite keeps full Go `time.Time` precision. Both
   backends sort `created_at DESC, id DESC`, so `id` breaks ties for stable paging.
+- **`cls` has no `retention_days`.** Retention is owned by the CLS topic lifecycle
+  configuration; the gateway never prunes.
+- **`cls` requires a time range.** `Search` / `Get` default to the last 7 days; `Get` has
+  no time parameter, so it **cannot find a single row older than 7 days**.
+- **`cls` writes are not immediately searchable** (seconds of delay).
+- **`cls` `q` semantics differ**: it uses CQL search semantics, matching neither sqlite's
+  `LIKE` nor es's `multi_match`.
+- **`cls` `Search` issues two calls** per request (results + `count(*)`); when the count
+  fails, `total` degrades to 0.
+- **`cls` is tested against a mock; smoke-test your real cluster.** The `cls` tests run
+  only against an in-process mock CLS cloud API. Before production, smoke-test against a
+  real CLS topic and its actual index/credentials (create index, `UploadLog`, `SearchLog`,
+  count).
+- **`cls` needs `ModifyIndex` permission**, because it creates the index at startup.
