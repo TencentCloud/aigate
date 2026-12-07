@@ -55,7 +55,7 @@ func Open(ctx context.Context, name string, raw json.RawMessage) (Plugin, error)
 ```
 
 `Open` 查注册表、创建实例并调用 `Init`；未知名字返回
-`unknown request log implementation %q (available: es, none, sqlite)` 并**拒绝启动**，
+`unknown request log implementation %q (available: cls, es, none, sqlite)` 并**拒绝启动**，
 不静默兜底。`none` 本身也是注册在表里的实现，与其它名字走同一条代码路径。
 
 `Entry` 是完整记录。`Row`（列表行）是 `Entry` 去掉四个大字段 `request_body`、
@@ -176,24 +176,32 @@ MySQL 生产部署要共享、可检索的存储请用 `es`。它不改 `sql/ini
 protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
 
 **启动即快速失败（fail-fast）。** `Init` 会 `DescribeIndex` 探测索引：不存在时自动 `ModifyIndex`
-创建，存在但缺字段时补齐（保留运维已加的规则）；探测失败、鉴权失败、主题不存在都拒绝启动。
+创建，存在时**校验字段类型**并补齐缺失字段（保留运维已加的规则）；探测失败、鉴权失败、主题不存在、
+**已有字段类型不符**（如 `status_code` 被建成 `text`）都拒绝启动——索引类型决定检索语义，类型
+错了筛选会静默失效，比启动失败更难排查。
 
 索引字段（`cls.go` 的 `clsIndexFields` 是单一事实源）：`id` / `method` / `path` / `model` /
-`api_key_hash` / `error` 为 `text`，`status_code` / `latency_ms` / `created_at` 为 `long`，
-`stream` / `truncated` 为 `text`（值 `"true"` / `"false"`，CLS 无布尔索引）。四个正文/头字段
-**不建索引**。
+`api_key_hash` / `error` / `stream` / `truncated` 为 `text`（`stream` / `truncated` 的值为
+`"true"` / `"false"`，CLS 无布尔索引），`status_code` / `latency_ms` 为 `long`。四个正文/头
+字段**不建索引**。`created_at` **也不建索引**：时间范围由 `SearchLog` 的 `From` / `To` 参数
+过滤日志时间戳，不走 CQL；它只作为字段写入，供详情接口还原时间。
 
 **检索**：`SearchLog` 显式使用 CQL（`QuerySyntax=1`）。13 个筛选参数转成 CQL：字符串用
-`field:"value"`，数值范围用 `field>=a AND field<=b`（CQL 不支持 `[a TO b]`），`q` 作为裸词追加。
+`field:"value"`，数值范围用 `field>=a AND field<=b`（CQL 不支持 `[a TO b]`）。`q` 是自由文本，
+其中的 CQL 特殊符号（含 `|`）会被转义后按字面检索——`|` 若不转义会开启 SQL 管道，改变返回列。
+最终检索条件超过 12KB（CLS 上限）时返回错误。
 
 **时间窗口**：缺省查询最近 7 天（`Search` / `Get` 都是）。
 
 **总数**：`SearchLogResponse` 没有直接的总数，`Search` 发两次调用——一次原始日志、一次
 `<条件> | select count(*)`。count 失败时 `total` 降级为 `0`，结果照常返回。
 
-**分页**：`Limit` 上限 1000，`cls` 的 `page_size` 上限为 1000（现有 `MaxPageSize=500` 落在其内）。
+**分页**：`page_size` 上限为 **500**（与 `queryparams.MaxPageSize` 一致）。CLS 的 `Limit`
+可到 1000，但 CLS 无法像 es 的 `_source` 那样在服务端裁剪字段，每条结果都携带完整正文，
+因此这里收紧以免一次列表请求占用过多内存。
 
-**5MB 拆批**：单 LogGroup 的 value 总和上限 5MB，`Write` 按字节预算拆分多次 `UploadLog`。
+**拆批与容错**：单 LogGroup 的字节上限 5MB，`Write` 按字节预算（含每字段编码开销）拆分多次
+`UploadLog`；某批失败不中断其余批次，只返回首个错误供写入器告警。
 
 ## 读接口与全部 13 个筛选参数
 
