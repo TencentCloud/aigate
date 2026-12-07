@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"aigate/internal/admin"
+	"aigate/internal/billing"
 	"aigate/internal/config"
 	"aigate/internal/crypto"
 	"aigate/internal/event"
@@ -34,7 +35,9 @@ import (
 	"aigate/internal/model"
 	"aigate/internal/provider"
 	"aigate/internal/proxy"
+	"aigate/internal/requestlog"
 	"aigate/internal/userapi"
+	"aigate/internal/version"
 	"aigate/internal/webui"
 )
 
@@ -56,6 +59,8 @@ func hasVersionFlag(args []string) bool {
 }
 
 func run() error {
+	version.Start()
+
 	if hasVersionFlag(os.Args[1:]) {
 		printVersion()
 		return nil
@@ -123,7 +128,10 @@ func run() error {
 		return err
 	}
 
-	usage := proxy.NewUsageWriter(store, cfg.UsageBuffer)
+	// 计价数据源：数据面与计费写操作共用同一个实例，管理面写入后经它失效进程内缓存。
+	billingSource := billing.NewStoreSource(store)
+	// 计价只在异步消费侧进行（队列满即丢，绝不阻塞数据面）。
+	usage := proxy.NewUsageWriter(store, cfg.UsageBuffer, billing.NewEngine(billingSource, loc))
 	usage.Start()
 
 	// 事件出口：装配进程内默认投递器（埋点方只调 event.Emit，未装配时为 no-op）。
@@ -133,12 +141,54 @@ func run() error {
 	dispatcher.Start()
 	event.SetDefault(dispatcher)
 
+	// 请求日志插件：装载原始配置（可能含 ES 凭据，绝不打印）、按名选择实现、启动异步写入器。
+	// none 与其它实现走同一条 Open 路径；未知实现名由 Open 附上可用实现清单后拒绝启动。
+	raw, err := requestlog.LoadRawConfig(cfg.RequestLogConfig, cfg.RequestLogConfigFile)
+	if err != nil {
+		return err
+	}
+	plugin, err := requestlog.Open(context.Background(), cfg.RequestLog, raw)
+	if err != nil {
+		return err
+	}
+	writer := requestlog.NewWriter(plugin)
+	// R46：none 不启动 idle 写入器；停机时 Writer.Stop 内部仍会调用 Start 兜底排空，
+	// 且 nonePlugin.Retention()==0 不会启动清理循环。非 none 才显式拉起消费者（R18）。
+	if cfg.RequestLog != "none" {
+		writer.Start()
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	proxy.NewHandler(store, usage, cfg.QuotaExceededStatus).Register(mux)
-	admin.Register(mux, store)
+	// 构建信息：免鉴权公开，供运维脚本与镜像核对；不含配置、依赖或内部端点。
+	mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, version.Get())
+	})
+
+	// Responses 有状态能力：站点级存储开关 + 保留期清理循环（保留期 0 = 永不清理）。
+	proxyHandler := proxy.NewHandler(store, usage, cfg.QuotaExceededStatus)
+	// auto 伪模型路由取价目：与记账共用同一个 billingSource，复用其缓存与失效机制。
+	proxyHandler.SetAutoPriceSource(billingSource)
+	if err := proxyHandler.SetResponseStorage(cfg.AllowResponseStorage); err != nil {
+		return fmt.Errorf("configure response storage: %w", err)
+	}
+	if err := proxyHandler.SetResponseBackgroundTimeout(cfg.ResponseBackgroundTimeout); err != nil {
+		return fmt.Errorf("configure response background timeout: %w", err)
+	}
+	proxyHandler.StartResponseRetention(time.Duration(cfg.ResponseRetentionDays) * 24 * time.Hour)
+	defer proxyHandler.StopResponseRetention()
+	proxyHandler.Register(mux)
+	// 路由策略目录与预览由数据面实现、管理面暴露：在此桥接，避免管理面依赖数据面内部结构。
+	admin.SetRouterStrategies(proxyHandler)
+	admin.SetRouterPreviewer(proxyHandler)
+	// R31：none 时传 nil，两个请求日志读接口不注册（返回 404，语义诚实）。
+	var reader requestlog.Reader
+	if cfg.RequestLog != "none" {
+		reader = plugin
+	}
+	admin.Register(mux, store, billingSource, reader)
 	userapi.Register(mux, store)
 
 	// 管控 WebUI：静态资源挂在 /ui/，根路径跳转过去；其余未匹配路径保持 404。
@@ -151,9 +201,15 @@ func run() error {
 		http.NotFound(w, r)
 	})
 
+	// R2：在构造 http.Server 之前确定 Handler，不在构造后再赋值。
+	var handler http.Handler = mux
+	if cfg.RequestLog != "none" {
+		handler = requestlog.Middleware(mux, writer)
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -172,6 +228,14 @@ func run() error {
 			cfg.Timezone,
 			"allow_private_upstreams",
 			cfg.AllowPrivateUpstreams,
+			"allow_response_storage",
+			cfg.AllowResponseStorage,
+			"response_retention_days",
+			cfg.ResponseRetentionDays,
+			"response_background_timeout",
+			cfg.ResponseBackgroundTimeout.String(),
+			"request_log",
+			cfg.RequestLog,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -184,7 +248,7 @@ func run() error {
 	case <-ctx.Done():
 	}
 
-	// 优雅停机：停新请求 → 卸载事件投递器 → 排空用量与事件队列（各自受停机预算约束）→ 退出。
+	// 优雅停机：停新请求 → 排空请求日志 → 卸载事件投递器 → 排空用量与事件队列（各自受停机预算约束）→ 退出。
 	slog.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -192,10 +256,16 @@ func run() error {
 		// 仍有在途请求（如长流式连接）未结束：超时后放行，由进程退出终止。
 		slog.Warn("http server shutdown incomplete", "error", err)
 	}
+	// 排空请求日志：与其余 Stop 共用同一 10s 停机预算；plugin.Close() 由 writer.Stop 负责。
+	writer.Stop(shutdownCtx)
 	event.SetDefault(nil)
 	usage.Stop(shutdownCtx)
 	dispatcher.Stop(shutdownCtx)
-	slog.Info("stopped", "usage_dropped", usage.Dropped(), "webhook_dropped", dispatcher.Dropped())
+	slog.Info("stopped",
+		"usage_dropped", usage.Dropped(),
+		"webhook_dropped", dispatcher.Dropped(),
+		"request_log_dropped", writer.Dropped(),
+	)
 	return nil
 }
 

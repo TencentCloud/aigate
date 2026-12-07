@@ -16,6 +16,7 @@ All examples below use the base URL `http://127.0.0.1:8080`.
 | Admin plane | `/admin/*` | `Authorization: Bearer <token>` | Access token of a user with `role=admin` (`gk-…`) |
 | User plane | `/api/user/*` | `Authorization: Bearer <token>` | Access token of any enabled user (`gk-…`) |
 | Health check | `/healthz` | none | — |
+| Build info | `/version` | none | — |
 
 The `Authorization` header value must start with `Bearer ` (case-insensitive scheme match on the admin plane; the data plane requires the exact `Bearer ` prefix). The token is trimmed of surrounding whitespace. Tokens are never accepted from query strings or other headers. On `/v1/messages`, an `x-api-key` header takes precedence over `Authorization` when both are present.
 
@@ -36,6 +37,8 @@ Every error response — on all planes — uses a single shape, with `code` equa
 ```
 
 The one exception is the data plane's `/v1/messages`, which uses the Anthropic error envelope (see that endpoint).
+
+Optionally, an error body may carry extra keys next to the mandatory three. Quota rejections add `unit` (`token` or `cost`) and, for cost rules, `currency` — see §3.10.
 
 ### Admin token bootstrap
 
@@ -80,8 +83,8 @@ The body is an OpenAI Chat Completions object. The gateway reads and rewrites on
 |-------|------|----------|-------|
 | `model` | string | no | Target model. If present and non-empty it must match a model bound to this key (see resolution rules). If absent or empty, the key's `primary` binding is used. |
 | `stream` | bool | no | `true` selects SSE streaming. |
-| `max_tokens` | integer | no | Truncated down to the key's `max_tokens` limit when that limit is `> 0`. |
-| `max_completion_tokens` | integer | no | Truncated by the same limit. |
+| `max_tokens` | integer | Truncated down to the key's `max_tokens` limit when that limit is `> 0`. |
+| `max_completion_tokens` | integer | Truncated by the same ceiling. |
 | any other field | — | no | Passed through as-is. |
 
 **Gateway transformations (before forwarding)**
@@ -89,7 +92,7 @@ The body is an OpenAI Chat Completions object. The gateway reads and rewrites on
 | Transformation | Rule |
 |----------------|------|
 | Model substitution | The body's `model` is replaced with the resolved upstream `model_id` (original casing preserved). The client's value is never forwarded verbatim. |
-| `max_tokens` cap | Applies only when the key's `max_tokens > 0`. Both `max_tokens` and `max_completion_tokens` are capped if present. If **neither** is present, `max_tokens` is injected at the limit. If the limit is `<= 0`, the body is left untouched. |
+| `max_tokens` cap | Applies only when the key's `max_tokens > 0`. Both `max_tokens` and `max_completion_tokens` are capped if present. If **neither** is present, `max_tokens` is injected at the limit. If the limit is `<= 0`, the body is left untouched. The model's `max_output_tokens` is a capability declaration and never caps a request. |
 | Parameter normalisation | For OpenAI-type upstreams, GPT-5+ and o-series models receive the parameter under `max_completion_tokens` instead of `max_tokens` (and vice versa for other models). |
 | Streaming | For `stream: true`, an OpenAI-type upstream additionally receives `stream: true` and `stream_options.include_usage: true`. |
 | Custom headers | See "Custom header passthrough" below. |
@@ -167,7 +170,7 @@ The response uses `Content-Type: text/event-stream` with `Cache-Control: no-cach
 | 400 | `invalid json body` | The body is not a JSON object. |
 | 400 | `requested model is not bound to this key` | An explicit `model` did not match any enabled binding. |
 | 400 | `no available model for this key` | No `model` supplied and no enabled `primary` binding exists. |
-| 429 / 403 | `Global token quota exceeded` / `Model daily token quota exceeded` / `User token quota exceeded` / `Key token quota exceeded` | A quota check rejected the request. The status is `-quota-exceeded-status` (default `429`) and a `Retry-After` header is set. |
+| 429 / 403 | `Global token quota exceeded` / `Model daily token quota exceeded` / `User token quota exceeded` / `Key token quota exceeded` | A quota check rejected the request. The status is `-quota-exceeded-status` (default `429`) and a `Retry-After` header is set. The body also names the measurement: `unit` (`token` or `cost`) and, for cost rules, `currency` — see §3.10. |
 | 500 | `internal server error` | Failed to resolve the model (database error). |
 | 500 | `streaming not supported by server` | `stream: true` but the server cannot flush the response. |
 | 502 | `failed to connect to LLM backend` | Non-streaming: DNS/connect/TLS/timeout failure reaching the upstream. Details (including upstream addresses) are logged server-side only. |
@@ -199,7 +202,7 @@ The resolved model's `model_type` selects one of two paths:
 | Upstream | Behaviour |
 |----------|-----------|
 | `anthropic-messages` | **Native passthrough.** The inbound body is forwarded unchanged except that `model` is replaced with the resolved upstream ID and `max_tokens` is capped by the key limit. Anthropic-only fields such as `cache_control` are therefore preserved end to end. Upstream responses (JSON or SSE) are returned verbatim. |
-| `openai-completions` (and any other type) | **Translation.** The Anthropic request is converted to an OpenAI request (`system` → a system message, images → data URIs, `tool_use`/`tool_result` → `tool_calls`/`role=tool`, `tools`/`tool_choice`/`stop_sequences` mapped), and the OpenAI response or SSE stream is translated back into Anthropic format. |
+| `openai-completions` (and any other type, including `openai-responses`) | **Translation.** The Anthropic request is converted to an OpenAI request (`system` → a system message, images → data URIs, `tool_use`/`tool_result` → `tool_calls`/`role=tool`, `tools`/`tool_choice`/`stop_sequences` mapped), and the OpenAI response or SSE stream is translated back into Anthropic format. |
 
 Passthrough request headers: `x-api-key` (resolved upstream key), `anthropic-version` (inbound value, defaulting to `2023-06-01`), `anthropic-beta` (forwarded when present), plus any matched `custom_http_headers`.
 
@@ -271,8 +274,17 @@ List the models available to the presented key, in OpenAI list format.
 | `data[].object` | string | Always `"model"`. |
 | `data[].created` | integer | Unix seconds at request time (not a stored timestamp). |
 | `data[].owned_by` | string | The model's `provider`. |
+| `data[].context_window` | integer \| null | Context window in tokens, so a downstream agent can budget its prompt. `null` when not configured. |
+| `data[].max_output_tokens` | integer \| null | Largest output the model can produce. `null` when not configured. Must never be confused with the key's `max_tokens` limit, which is a gateway-side cap. |
+| `data[].supports_image` | bool | Whether the model accepts image input. `false` when not configured. |
+| `data[].effort_levels` | string[] \| null | Accepted `reasoning_effort` values, ascending (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). `null` when not configured. |
 
 Only **enabled** bound models are returned, de-duplicated by lower-cased `model_id`.
+
+The four capability fields are **declarations only**: they are set on the model in the admin
+plane and passed through verbatim so downstream agents can size their requests. The gateway
+does not enforce them — it does not reject long prompts, image input or an unlisted
+`reasoning_effort`. Output length is still capped solely by the key's `max_tokens`.
 
 ```bash
 curl http://127.0.0.1:8080/v1/models \
@@ -283,7 +295,16 @@ curl http://127.0.0.1:8080/v1/models \
 {
   "object": "list",
   "data": [
-    {"id": "glm-5.1", "object": "model", "created": 1730000000, "owned_by": "zhipu"}
+    {
+      "id": "glm-5.1",
+      "object": "model",
+      "created": 1730000000,
+      "owned_by": "zhipu",
+      "context_window": 200000,
+      "max_output_tokens": 128000,
+      "supports_image": true,
+      "effort_levels": ["low", "medium", "high"]
+    }
   ]
 }
 ```
@@ -294,6 +315,389 @@ curl http://127.0.0.1:8080/v1/models \
 |--------|-----------|
 | 401 | `missing API key` / `invalid API key` |
 | 500 | `internal server error` |
+
+### POST /v1/responses
+
+OpenAI Responses API ingress. Forwards a Responses request to the upstream model bound to the
+presented key: native passthrough for `openai-responses` upstreams, translation through chat
+completions for `openai-completions` / `anthropic-messages` upstreams. Streaming and
+non-streaming, text, images and function tool calls are supported, along with the four stateful
+options `store`, `previous_response_id`, `conversation` and `background`.
+
+**Authentication:** `Authorization: Bearer sk-…`. Errors use this document's `ErrorResponse`
+envelope (**not** the Anthropic envelope), with `code` equal to the HTTP status code.
+
+> ⚠️ **Privacy warning 1: `store` defaults to `true` — omitting it still persists.**
+>
+> Under OpenAI semantics the default value of `store` is `true`. So **when the client sends no
+> `store` field at all, the gateway still writes this turn's conversation content to the database**,
+> retained for 7 days by default (`-response-retention-days`). This is the opposite of the intuition
+> that nothing is saved unless explicitly requested.
+>
+> | Goal | How |
+> |------|-----|
+> | Do not persist this turn | Send `"store": false` **explicitly**. |
+> | Forbid persistence site-wide | Start with `-allow-response-storage=false` (or `AIGATE_ALLOW_RESPONSE_STORAGE=false`): every request is treated as `store:false` and all stateful features are unavailable. |
+> | Shorten retention | `-response-retention-days` (default `7`, `0` = keep forever). |
+>
+> With storage disabled site-wide, an **explicit** `"store": true` returns `400 response storage is
+> disabled on this gateway` — the gateway rejects it outright instead of silently rewriting it to
+> `store:false`, which would leave you believing the data was saved when it was not.
+
+> ⚠️ **Privacy warning 2: `store: false` ≠ "does not read the database".**
+>
+> Whenever a request carries `previous_response_id` or `conversation`, the gateway **still reads**
+> the parent row's history and prepends it to this request's `input` before sending it upstream.
+> `store: false` only means "**this turn's result is not written to storage**". It is **not** a
+> privacy switch: the previous turn's content is still read out and sent to the upstream provider.
+>
+> To touch no history at all, send neither `previous_response_id` nor `conversation`, and pass
+> `"store": false` explicitly.
+
+**Request fields**
+
+The request body is an OpenAI Responses object. The gateway only reads and rewrites the fields
+below; every other field is forwarded verbatim on the passthrough path.
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `model` | string | no | Target model. Resolution rules are identical to `/v1/chat/completions` (including primary fallback and `requested model is not bound to this key`). |
+| `input` | string \| array | **yes** | A string, or an array of input items. On the translation path, producing no chat message at all yields `400 invalid input`. |
+| `instructions` | string | no | System prompt. Mapped to a system message on the translation path; **not** written into the conversation history snapshot (so a later turn does not re-inject it). |
+| `stream` | bool | no | `true` selects SSE streaming. |
+| `max_output_tokens` | integer | no | Capped by the key's `max_tokens` limit when that limit is `> 0`. |
+| `tools` | array | no | Responses flat tool array; a non-array yields `400 invalid tools`. |
+| `tool_choice` / `text` / any other field | — | no | Forwarded verbatim on the passthrough path; forwarded as far as it maps on the translation path. |
+| `store` | bool | no | **Defaults to `true`** (i.e. persisted by default — see warning 1). A non-boolean yields `400 invalid store`. |
+| `previous_response_id` | string | no | Continue from the given turn (see warning 2). |
+| `conversation` | string \| `{"id": "…"}` | no | Continue from the newest completed row in the conversation (see warning 2). |
+| `background` | bool | no | `true` runs the request asynchronously (see "Background execution" below). |
+
+**Stateful rules**
+
+| Case | Behaviour |
+|------|-----------|
+| `previous_response_id` and `conversation` both present | `400 previous_response_id and conversation are mutually exclusive`. |
+| `previous_response_id` names a row that is missing, **owned by another user**, or already pruned | `404 previous response not found`. All three cases share the **same code and wording**, leaving no gap for enumerating another user's response IDs. |
+| `conversation` names a conversation with no usable row | Treated as a new conversation (no error). |
+| The newest row in a conversation is `DELETE`d | That `conversation` falls back to the previous row; with no earlier row it is treated as a new conversation. |
+| The parent row's `items` snapshot is corrupt | Degraded to "no history" (the request does not fail). |
+| Site `-allow-response-storage=false` plus any stateful field | `400`: `previous_response_id`/`conversation` report `response storage is disabled on this gateway, previous_response_id and conversation are unavailable`; `background:true` reports `response storage is disabled on this gateway, background is unavailable`. |
+
+The history used for continuation is a **cumulative snapshot**: each row's snapshot = the previous
+history + this turn's `input` + this turn's output items, **excluding** `instructions`. Another
+data-plane key belonging to the same user may continue that user's rows (ownership is checked per
+user, not per key).
+
+> ⚠️ **All data-plane keys of the same user share one conversation space.**
+> Ownership is checked per **user**, not per key — that way rotating a key does not orphan existing
+> conversations. The trade-off: if you issue several keys for one user to serve **different
+> downstream applications**, application B can read application A's full conversation history if it
+> obtains A's `previous_response_id`. `conversation` deserves extra care: its ID is an arbitrary
+> client-supplied string, so the same name refers to the same history for that user.
+> **To isolate applications, give each one its own user** rather than relying on separate keys.
+
+**Upstream paths**
+
+The resolved model's `model_type` selects the path:
+
+| Upstream | Behaviour |
+|----------|-----------|
+| `openai-responses` | **Passthrough.** The request body is forwarded verbatim (only `model` is replaced with the upstream ID and `store:false` is **forced**) to `<url>/responses`. The upstream response and SSE stream are relayed as-is, rewriting only `id` / `model` in terminal events. |
+| `openai-completions` / `anthropic-messages` | **Translation.** The Responses request is converted to an OpenAI chat request (`instructions`/system → system message, input items → messages, `max_output_tokens` → `max_tokens`, `text.format` → `response_format`, flat `tools` → nested `tools`), and the chat response or SSE deltas are translated back into a Responses response / event sequence. |
+
+Both paths **force the upstream `store: false`** — the gateway never duplicates your data into the
+upstream vendor's storage. Upstream timeouts are the same on both: 5 minutes non-streaming,
+30 minutes streaming.
+
+**Response — non-streaming**
+
+`200` returns a Responses response object. `id` is always a gateway-generated `resp_` + 32 hex
+digits, never a passthrough of the upstream ID; the upstream ID is not recorded or exposed.
+
+```json
+{
+  "id": "resp_0f3a6c1d8b2e4a7c9d5f1b3e6a8c0d2e",
+  "object": "response",
+  "model": "glm-5.1",
+  "status": "completed",
+  "output": [
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [{"type": "output_text", "text": "hi", "annotations": []}]
+    }
+  ],
+  "usage": {
+    "input_tokens": 5,
+    "output_tokens": 2,
+    "total_tokens": 7,
+    "input_tokens_details": {"cached_tokens": 0},
+    "output_tokens_details": {"reasoning_tokens": 0}
+  }
+}
+```
+
+`status` values: `queued`, `in_progress`, `completed`, `incomplete`, `failed`, `cancelled`.
+An upstream `finish_reason=length` yields `incomplete` with
+`incomplete_details: {"reason": "max_output_tokens"}` — truncation is reported explicitly, never
+silently treated as success. `failed` carries `error: {"message": "…", "type": "background_error"}`;
+common `message` values include `failed to connect to LLM backend`,
+`upstream returned status <code>`, `invalid upstream response` and `internal server error`.
+
+**Response — streaming (`stream: true`)**
+
+`Content-Type: text/event-stream` with `Cache-Control: no-cache` and `X-Accel-Buffering: no`. The
+translation path's event order is:
+
+```text
+response.created → response.in_progress
+  → response.output_item.added → response.content_part.added
+  → response.output_text.delta* → response.output_text.done
+  → response.content_part.done → response.output_item.done
+  → response.completed（or response.incomplete / response.failed / error）
+```
+
+When the chat upstream streams tool calls, each one becomes its own `function_call` item:
+
+```text
+response.output_item.added
+  → response.function_call_arguments.delta* → response.function_call_arguments.done
+  → response.output_item.done
+```
+
+`message` and `function_call` items do not share `output_index`. If the upstream fails mid-stream,
+the gateway emits `event: error` followed by a terminal event — a truncated stream is never reported
+as `status: "completed"`.
+
+The passthrough path relays the upstream's own Responses event stream as-is, rewriting only `id` /
+`model` in terminal events. Usage is recorded after the stream ends.
+
+**Background execution (`background: true`)**
+
+1. The gateway first completes authentication, model resolution and quota checks — **a rejected
+   request never leaves a row behind**; it then inserts a row with `status: queued` and **returns
+   that object immediately** (HTTP `200`).
+2. The background task advances the status to `in_progress` and finally settles on `completed` /
+   `failed` (or `cancelled` after a cancel).
+3. The client polls `GET /v1/responses/{id}`. The `POST` reply and the `GET` before the background
+   write-back are **the same row, byte-for-byte identical**.
+4. Total task time is bounded by `-response-background-timeout` (default `30m`).
+
+`background: true` requires persistence (the result needs somewhere to live): `store` is always
+`true`, and an explicit `store: false` returns `400 background requires store to be true` (a
+self-contradiction in the parameters, checked before the site switch).
+
+A process restart can leave in-flight rows nobody will ever advance: after startup the gateway
+marks `queued` / `in_progress` rows older than the background timeout as `failed` every minute,
+with `error.message` set to `interrupted by restart`. In a multi-instance deployment the background
+task runs on **the instance that received the request** and is not migrated; the status lives in the
+database, so polling another instance still observes the correct status.
+
+**Errors**
+
+| Status | `message` | Cause |
+|--------|-----------|-------|
+| 401 | `missing API key` / `invalid API key` | No `Authorization` header vs malformed, unknown or disabled. |
+| 400 | `failed to read request body` | The request body could not be read. |
+| 413 | `request body too large` | Body exceeds 1 MiB; rejected outright, never truncated. |
+| 400 | `invalid json body` | The body is not a JSON object. |
+| 400 | `invalid input` / `invalid tools` | `input` produced no message / `tools` is not an array (translation path). |
+| 400 | `invalid store` / `invalid background` | A field that must be boolean is not. |
+| 400 | `previous_response_id and conversation are mutually exclusive` | Both continuation fields present. |
+| 404 | `previous response not found` | Parent row missing, owned by another user, or pruned. |
+| 400 | `background requires store to be true` | `background:true` conflicts with an explicit `store:false`. |
+| 400 | `response storage is disabled on this gateway` | Storage disabled site-wide but the client explicitly asked for `store:true`. |
+| 400 | `response storage is disabled on this gateway, previous_response_id and conversation are unavailable` | Storage disabled site-wide but a continuation field was sent. |
+| 400 | `response storage is disabled on this gateway, background is unavailable` | Storage disabled site-wide but `background:true` was requested. |
+| 400 | `requested model is not bound to this key` / `no available model for this key` | Model resolution failed (same rules as `/v1/chat/completions`). |
+| 429 / 403 | The same quota messages as `/v1/chat/completions` | Quota check rejected the request; the status comes from `-quota-exceeded-status`, with `Retry-After`. |
+| 500 | `internal server error` | Internal error (including entropy failure while generating a `resp_` ID). |
+| 502 | `failed to connect to LLM backend` / `invalid upstream response` | Cannot reach the upstream / the upstream response cannot be parsed. |
+
+**Unsupported capabilities**
+
+- **Built-in tools** (`web_search`, `file_search`, `code_interpreter`, …): they have no counterpart
+  on the translation path and are **dropped**; only `function`-type tools are mapped.
+- **Responses-only structures**: `reasoning` items, `encrypted_content`, built-in tool outputs and
+  `annotations` are **lossy** (dropped) on the translation path. Use an `openai-responses` upstream
+  when these must survive end to end.
+- **Non-function tools and upstream-side `store`**: the upstream `store` is always forced to
+  `false`; the gateway does not let the upstream persist on your behalf.
+- Unknown request fields are forwarded verbatim on the passthrough path and ignored rather than
+  rejected on the translation path (forward compatibility).
+
+**Request example — stateless (explicitly not persisted)**
+
+```bash
+curl http://127.0.0.1:8080/v1/responses \
+  -H "Authorization: Bearer <SK_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "glm-5.1",
+    "input": "hello",
+    "store": false
+  }'
+```
+
+**Request example — stateful continuation**
+
+```bash
+# Turn 1: store defaults to true, so this turn IS persisted
+curl http://127.0.0.1:8080/v1/responses \
+  -H "Authorization: Bearer <SK_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "glm-5.1", "input": "hello"}'
+# → {"id": "resp_0f3a…", "status": "completed", …}
+
+# Turn 2: continue from the previous turn
+curl http://127.0.0.1:8080/v1/responses \
+  -H "Authorization: Bearer <SK_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "glm-5.1",
+    "input": "say it again",
+    "previous_response_id": "resp_0f3a…"
+  }'
+```
+
+### GET /v1/responses/{id}
+
+Reads one stored response. The returned object has the same shape as the `POST /v1/responses`
+reply.
+
+**Authentication:** `Authorization: Bearer sk-…`
+
+**Response:** `200` returns that row's response object — a `status: queued` object while the
+background task has not written back yet, and the terminal object (`completed` / `incomplete` /
+`failed` / `cancelled`) afterwards.
+
+```bash
+curl http://127.0.0.1:8080/v1/responses/resp_0f3a… \
+  -H "Authorization: Bearer <SK_TOKEN>"
+```
+
+**Errors**
+
+| Status | `message` |
+|--------|-----------|
+| 401 | `missing API key` / `invalid API key` |
+| 404 | `previous response not found` (missing / owned by another user / pruned — same code and wording) |
+| 500 | `internal server error` |
+
+### DELETE /v1/responses/{id}
+
+Deletes a finished response. **Only terminal** rows (`completed` / `failed` / `incomplete` /
+`cancelled`) may be deleted; an in-flight row must be `cancel`led first.
+
+**Authentication:** `Authorization: Bearer sk-…`
+
+**Response:** `200`
+
+```json
+{"id": "resp_0f3a…", "object": "response.deleted", "deleted": true}
+```
+
+Deleting the newest row of a conversation makes that `conversation` fall back to the previous row;
+with no earlier row it is treated as a new conversation. After deletion the ID can no longer be used
+as a `previous_response_id` (it returns 404).
+
+**Errors**
+
+| Status | `message` | Cause |
+|--------|-----------|-------|
+| 401 | `missing API key` / `invalid API key` | — |
+| 404 | `previous response not found` | Missing / owned by another user / pruned. |
+| 400 | `response is still running, cancel it before deleting` | The row is still `queued` / `in_progress`. |
+| 500 | `internal server error` | — |
+
+### POST /v1/responses/{id}/cancel
+
+Cancels an in-flight (`queued` / `in_progress`) response: the status becomes `cancelled` and its
+in-progress **upstream request is interrupted** (so compute and quota are not burned until the
+background timeout).
+
+**Authentication:** `Authorization: Bearer sk-…`
+
+**Response:** `200` returns the cancelled response object (`status: "cancelled"`).
+
+**A terminal row cannot be cancelled** and returns `400`, whose body is the error envelope **plus
+the current response object** — the client gets the result or the failure reason without issuing
+another GET:
+
+```json
+{
+  "error": {
+    "message": "response already finished and cannot be cancelled",
+    "type": "invalid_request_error"
+  },
+  "response": {
+    "id": "resp_0f3a…",
+    "object": "response",
+    "status": "completed",
+    "output": []
+  }
+}
+```
+
+When a cancel races a completion, **whichever arrives first wins**: if the terminal status is
+already written, the cancel simply returns that terminal status.
+
+**Errors**
+
+| Status | `message` | Cause |
+|--------|-----------|-------|
+| 401 | `missing API key` / `invalid API key` | — |
+| 404 | `previous response not found` | Missing / owned by another user / pruned. |
+| 400 | `response already finished and cannot be cancelled` | The row is terminal (the body also carries a `response` field). |
+| 500 | `internal server error` | — |
+
+### POST /v1/decisions and POST /v1/systemone (decision models)
+
+Decision models do not generate text. They answer typed questions and return
+probabilities. The gateway exposes both protocols and lets either ingress reach
+either upstream format (cross-protocol calls are translated by the gateway).
+
+| Ingress | Protocol | Upstream `model_type` |
+|---------|----------|-----------------------|
+| `POST /v1/decisions` (alias `POST /decisions`) | OpenAI Decisions | `openai-decisions` or `systemone` |
+| `POST /v1/systemone` (alias `POST /systemone`) | TypeSafe System One | `systemone` or `openai-decisions` |
+
+Neither ingress streams: `stream: true` is rejected with `400`.
+
+**OpenAI Decisions request** — `model`, `input` (string or message array) and
+`questions` (1..128 items, `type` = `predicate` | `choice` | `score` | `box`;
+`choices` 2..255 unique string/boolean values; `levels` 2..10 labelled levels;
+optional `safety_identifier`).
+
+**System One request** — `model`, `state` (string, object or array) and
+`questions` (1..128 keys; key order is the answer order; `type` = `noul` |
+`choice` | `score` | `box`; `criteria` is a 1..255 key map for `choice` and a
+1..10 string array for `score`; optional `images` / `assets`).
+
+The question-type names are protocol-specific: `noul` on `/v1/decisions` and
+`predicate` on `/v1/systemone` are rejected with a 400 that names the
+equivalent type.
+
+**Response** — always in the ingress protocol: `/v1/decisions` returns an
+`answers` array in request order (each with `name` and `type`), `/v1/systemone`
+returns an `answers` object keyed by question name. Both keep the upstream
+`usage` object. A refusal surfaces as `{"type":"refusal","name":...}` on the
+OpenAI ingress, while a System One upstream `422 decision_refused` is relayed
+verbatim.
+
+**Cross-protocol mapping** — message arrays are joined with `\n\n` into
+`state`; `predicate` <-> `noul`; `choices[{value,description}]` <-> `criteria{key: description}`
+(boolean values become the strings `true`/`false`); `levels[{label,description}]`
+<-> `criteria: [label, ...]`; `box` <-> `box`. Lossy fields are rejected with a
+400 rather than dropped: `assets` (to OpenAI), `safety_identifier` (to System
+One), and `input` messages whose role is neither `user`, `system` nor
+`developer`.
+
+**Billing** — decision models default to `billing_mode: input_only`: usage rows
+record `completion_tokens = 0` and `total_tokens = prompt_tokens`, while the
+response body still carries the upstream usage verbatim. Setting
+`billing_mode: per_token` records the upstream numbers as reported.
 
 ## 3. Admin plane
 
@@ -313,10 +717,19 @@ Model objects returned by the API:
 | `model_name` | string | Display name. |
 | `url` | string | Upstream base URL. |
 | `credential_id` | integer | Credential referenced for the upstream key; `0` means none (use `api_key`). |
-| `model_type` | string | `openai-completions` or `anthropic-messages`. |
+| `model_type` | string | Upstream protocol: `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone` or `gemini-generate-content`. It also determines how `url` is joined (see "Upstream URL joining" in §6). |
+| `billing_mode` | string | Billing basis: `per_token` (default, recorded as reported) or `input_only` (completion recorded as 0). Decision `model_type`s default to `input_only` on creation. |
 | `custom_http_headers` | object \| null | Allowed headers for passthrough (string values). |
 | `quota_day` | integer | Model-level daily token quota; `-1` means unlimited. |
 | `enabled` | bool | Disabled models are immediately unroutable. |
+| `currency` | string | Pricing currency (ISO 4217). `""` = unconfigured, and the model does not participate in cost accounting (see "Cost billing" in §3.10). |
+| `enable_peak_pricing` | bool | Peak/off-peak pricing switch (default `false`). When off, requests are always billed at the **off-peak** columns. |
+| `use_upstream_cost` | bool | Trust the upstream-reported `usage.cost` (default `true`). When on and the upstream reports `cost > 0`, that value is used instead of computing from the price table. |
+| `context_window` | integer | Context window in tokens; `0` = unconfigured. Declared capability, shown to operators only — it does not reject long requests. |
+| `max_output_tokens` | integer | Largest output the model can produce; `0` = unconfigured. Declared capability, surfaced in `GET /v1/models` — it never caps a request (only the key's `max_tokens` does). |
+| `supports_image` | bool | Declares that the model accepts image input. Shown only — image requests are not rejected yet. |
+| `effort_levels` | array of string | Accepted `reasoning_effort` levels, normalised to ascending ladder order (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). `[]` = unconfigured. Declared capability, shown only. |
+| `current_price` | object \| null | The currently effective price snapshot (the newest one whose `effective_at` is not in the future); `null` when the model has no price yet. Same shape as a price row (see §3.10). |
 | `created_at` / `updated_at` | string | RFC 3339 timestamps. |
 
 `api_key` is **never** present in any response.
@@ -331,11 +744,19 @@ Model objects returned by the API:
 | `url` | string | **yes** | — | Must be non-empty after trimming. |
 | `api_key` | string | no | `""` | Upstream credential (used when `credential_id` is `0`). |
 | `credential_id` | integer | no | `0` | Must reference an existing credential, else `400 credential <id> not found`. |
-| `model_type` | string | **yes** | — | Must be `openai-completions` or `anthropic-messages`. |
+| `model_type` | string | **yes** | — | Must be `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone` or `gemini-generate-content`. |
+| `billing_mode` | string | no | derived | `per_token` or `input_only`; decision models default to `input_only`. |
 | `custom_http_headers` | object | no | none | JSON object of string values; `null` stores an empty value. |
 | `quota_day` | integer | no | `-1` | |
 | `enabled` | bool | no | `true` | |
 | `user_key_required` | bool | no | `false` | BYOK mode: the model stores **no** shared key and the per-binding key is used instead. Rejected with `400` when combined with a non-empty `api_key` or a `credential_id > 0`; the flag cannot be changed after creation. |
+| `currency` | string | no | `""` | Pricing currency, ISO 4217 three letters (case-insensitive, normalised to upper case). Anything else yields `400 currency must be a 3-letter ISO 4217 code`. |
+| `enable_peak_pricing` | bool | no | `false` | |
+| `use_upstream_cost` | bool | no | `true` | |
+| `context_window` | integer | no | `0` | Must be `>= 0`, else `400 context_window must not be negative`. |
+| `max_output_tokens` | integer | no | `0` | Must be `>= 0`, else `400 max_output_tokens must not be negative`. |
+| `supports_image` | bool | no | `false` | |
+| `effort_levels` | array of string | no | `[]` | Each entry must be a known level and must not repeat, else `400` (`effort_levels contains an unknown level: ...` / `... a duplicate level: ...`). Case-insensitive; stored in ladder order. |
 
 ```bash
 curl -X POST http://127.0.0.1:8080/admin/models \
@@ -393,6 +814,13 @@ Partial update. Only the fields present in the body are changed (absent fields a
 | `quota_day` | integer | |
 | `enabled` | bool | |
 | `user_key_required` | bool | Immutable: sending a value that differs from the current one is rejected with `400 user_key_required cannot be changed after creation`. For BYOK models, a non-empty `api_key` or `credential_id > 0` is rejected with `400`. |
+| `currency` | string | ISO 4217 three letters; `""` clears the pricing currency. Changing it invalidates the model's price cache immediately and never rewrites rows already accounted. |
+| `enable_peak_pricing` | bool | |
+| `use_upstream_cost` | bool | |
+| `context_window` | integer | `>= 0`. |
+| `max_output_tokens` | integer | `>= 0`; `0` clears the model-level ceiling (the key ceiling still applies). |
+| `supports_image` | bool | |
+| `effort_levels` | array of string | Replaces the whole list; `[]` clears it. Same validation as creation. |
 
 ```bash
 curl -X PUT http://127.0.0.1:8080/admin/models/1 \
@@ -470,7 +898,7 @@ Request body:
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `model_type` | string, required | `openai-completions` or `anthropic-messages`. |
+| `model_type` | string, required | `openai-completions`, `anthropic-messages` or `gemini-generate-content`. |
 | `url` | string, required | Same semantics as `model.url`: `openai-completions` is a base ending in `/v1`, `anthropic-messages` is the host. |
 | `api_key` | string, optional | Used directly — for a key that has not been stored yet. |
 | `credential_id` | number, optional | Resolve the credential's first header secret instead of passing a key. |
@@ -908,13 +1336,28 @@ Aggregated token usage. Query parameters:
       "total_tokens": 160,
       "prompt_cache_read_tokens": 0,
       "prompt_cache_write_tokens": 0,
-      "request_count": 3
+      "request_count": 3,
+      "currency": "",
+      "cost_vendor_micros": 0,
+      "cost_platform_micros": 500000
     }
-  ]
+  ],
+  "total_cost_platform_micros": 500000,
+  "platform_currency": "CNY"
 }
 ```
 
 The `date` field is present only when `group_by=date`. `rows` is `[]` when there is no data.
+
+Money fields (details in §3.10):
+
+| Field | Notes |
+|-------|-------|
+| `cost_platform_micros` | Settlement amount in integer micros of `platform_currency`. Already normalised at accounting time, so it adds up across any grouping. |
+| `cost_vendor_micros` | Model-currency amount in integer micros. **Meaningful only when `group_by=model`** — other groupings may span currencies, so it is always `0` there. |
+| `currency` | Currency of the row's amounts. Only unique for `group_by=model`; otherwise it is `MAX(currency)`. |
+| `mixed_currency` | Present as `true` when the row spans several pricing currencies; treat the amounts per model then. |
+| `total_cost_platform_micros` / `platform_currency` | Envelope-level sum of the returned rows, in the platform settlement currency. |
 
 #### GET /admin/usage/logs
 
@@ -938,6 +1381,9 @@ Per-request usage details, newest first. Accepts the same time-range and id filt
       "prompt_cache_write_tokens": 0,
       "status_code": 200,
       "latency": 512,
+      "currency": "CNY",
+      "cost_vendor_micros": 500000,
+      "cost_platform_micros": 500000,
       "created_at": "2026-09-01T16:00:00Z"
     }
   ],
@@ -958,8 +1404,10 @@ Streams usage details (the same fields as `/admin/usage/logs`) as a downloadable
 | `format` | string | `csv` (default) or `json`. Anything else returns `400 format must be csv or json`. |
 | `start` / `end` / `user_id` / `group_id` / `api_key_id` / `ai_model_id` | — | Same semantics as `/admin/usage/logs`. |
 
-- `format=csv` → `text/csv` attachment with a header row (`id,api_key_id,user_id,group_id,ai_model_id,model,provider,prompt_tokens,completion_tokens,total_tokens,prompt_cache_read_tokens,prompt_cache_write_tokens,status_code,latency,created_at`).
-- `format=json` → `{"logs": [ … ]}` streamed with the same row objects as `logs`.
+- `format=csv` → `text/csv` attachment with a header row (`id,api_key_id,user_id,group_id,ai_model_id,model,provider,prompt_tokens,completion_tokens,total_tokens,prompt_cache_read_tokens,prompt_cache_write_tokens,status_code,latency,cost_vendor_micros,cost_platform_micros,created_at`).
+- `format=json` → `{"logs": [ … ]}` streamed with the same row objects as `logs` (`cost_vendor_micros`, `cost_platform_micros` and `currency` included).
+
+Money amounts are **integer micros** in both formats — see §3.10 for the unit and the meaning of the two columns.
 
 ```bash
 curl -OJ http://127.0.0.1:8080/admin/usage/export?format=csv&start=2026-09-01   -H "Authorization: Bearer <ADMIN_TOKEN>"
@@ -975,17 +1423,19 @@ Global settings, stored as a single row.
 | `global_token_quota_rules` | string | JSON text containing a rule array. The global tier. |
 | `global_quota_scope` | string | `site` or `group`. How global usage is counted. |
 | `user_key_limit` | integer | Maximum self-service keys per user; default `5`; `0` = unlimited (see §4.4). |
+| `platform_currency` | string | Platform settlement currency (ISO 4217, upper case); default `CNY`. Every request's `cost_platform_micros` is converted to this currency at accounting time and frozen there. |
 
 #### GET /admin/settings
 
-Returns the current settings, creating the default row on first access. Defaults are `"[]"`, `"[]"`, `site`, `5`.
+Returns the current settings, creating the default row on first access. Defaults are `"[]"`, `"[]"`, `site`, `5`, `CNY`.
 
 ```json
 {
   "default_token_quota_rules": "[]",
   "global_token_quota_rules": "[]",
   "global_quota_scope": "site",
-  "user_key_limit": 5
+  "user_key_limit": 5,
+  "platform_currency": "CNY"
 }
 ```
 
@@ -999,6 +1449,7 @@ Partial update.
 | `global_token_quota_rules` | string | Must be a valid JSON array. |
 | `global_quota_scope` | string | Must be `site` or `group`. |
 | `user_key_limit` | integer | Must be `>= 0`; `0` means unlimited. |
+| `platform_currency` | string | Must be a 3-letter ISO 4217 code; an empty string is rejected (there is no "unset" settlement currency). Case-insensitive, stored upper case. Changing it only affects requests accounted afterwards. |
 
 ```bash
 curl -X PUT http://127.0.0.1:8080/admin/settings \
@@ -1012,7 +1463,7 @@ Response `200 OK` — the full settings object.
 | Status | Condition |
 |--------|-----------|
 | 200 | Updated. |
-| 400 | Invalid JSON; rules not a JSON array; invalid scope; `user_key_limit < 0`. |
+| 400 | Invalid JSON; rules not a JSON array; invalid scope; `user_key_limit < 0`; invalid `platform_currency`. |
 | 500 | Database error. |
 
 ### 3.8 Webhooks
@@ -1145,7 +1596,7 @@ Import existing data (groups, users, models, keys) in one call.
 | `models[].provider` / `model_id` | string | `model_id` required; `(provider, model_id)` is the key. |
 | `models[].url` | string | Required. |
 | `models[].api_key` | string | Optional. |
-| `models[].model_type` | string | `openai-completions` or `anthropic-messages`. |
+| `models[].model_type` | string | `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone` or `gemini-generate-content`. |
 | `models[].quota_day` / `enabled` | integer / bool | Optional. |
 | `keys[].token` | string | **Plaintext**; required. Hashed on import and never stored or echoed. |
 | `keys[].user` | string | Owner **name**; required and must resolve. |
@@ -1187,6 +1638,310 @@ curl -X POST http://127.0.0.1:8080/admin/import \
   }'
 ```
 
+### 3.10 Cost billing
+
+The gateway can bill by **money** next to tokens: each model carries a price table, every
+request records what it cost, quotas can be limited in money, and the usage reports expose
+the amounts. Nothing here is on by default — a model with no `currency` simply keeps
+recording `0`.
+
+#### Money is integer micros
+
+Every amount in the API is an **integer number of micros**, one micro being `1e-6` of a
+currency unit (`_micros` suffix). One currency unit is `1000000` micros, so four decimal
+places (and two more) are exact: `0.0025` CNY is `2500`. Arithmetic on the server is
+all-integer; clients divide by `1e6` for display.
+
+Price columns are **micros per million tokens**: "1 CNY per million tokens" is `1000000`,
+"0.02 CNY per million" is `20000`.
+
+#### Two money columns, two currencies
+
+Each usage row carries two amounts, both frozen at accounting time:
+
+| Column | Currency | Meaning |
+|--------|----------|---------|
+| `cost_vendor_micros` | `ai_models.currency` of the model at accounting time | What the request cost in the provider's currency. |
+| `cost_platform_micros` | `settings.platform_currency` (default `CNY`) | The same cost converted to the settlement currency, via the FX rate effective at accounting time. |
+
+Both are written once, when the request is accounted. Changing a price, a model currency,
+an FX rate or `platform_currency` later **never rewrites history**: old rows keep the
+amounts they were billed at. Same-currency models need no rate (`platform = vendor`).
+When the model currency differs from the settlement currency and no rate covers the
+accounting instant, the vendor amount is still stored and the platform amount is recorded
+as `0`.
+
+Usage rows do not carry the model currency: join `ai_models.currency` for
+`cost_vendor_micros`. That is why a summary row's `currency` describes only
+`cost_platform_micros` / the `group_by=model` amounts, and why `cost_vendor_micros` is `0`
+outside `group_by=model`.
+
+#### Price snapshots and the six raw columns
+
+Prices live in append-only snapshots, written through the routes below. A snapshot always
+carries six **raw** columns — three peak tiers and three off-peak tiers, never a multiplier:
+
+| Column | Tier |
+|--------|------|
+| `peak_input_hit_micros` / `offpeak_input_hit_micros` | Input, cache hit |
+| `peak_input_miss_micros` / `offpeak_input_miss_micros` | Input, cache miss |
+| `peak_output_micros` / `offpeak_output_micros` | Output |
+
+The cost of a request is `Σ(tokens in tier × that tier's price_micros) / 1000000`, picking
+one tier set per request:
+
+1. **Upstream-reported cost wins.** When `use_upstream_cost` is `true` (the default) and the
+   upstream response carries `usage.cost > 0`, that value (rounded to micros) is stored as
+   `cost_vendor_micros` and no price is consulted.
+2. **Otherwise the gateway computes it**, and `enable_peak_pricing` is the switch:
+   - `enable_peak_pricing = false` (the default) → **always the off-peak columns**, even if
+     `peak_hours` is configured or broken;
+   - `enable_peak_pricing = true` → the peak/off-peak decision below;
+   - when the schedule cannot be evaluated (no `peak_hours`, bad timezone, malformed window,
+     all `days` out of range) the request is billed at **peak** prices — fail closed, never a
+     silent discount. Only models that opted in can take this path.
+
+#### Peak hours and the billing calendar
+
+`peak_hours` is per price snapshot and is passed as a JSON **string**:
+
+```json
+{
+  "timezone": "Asia/Shanghai",
+  "windows": [
+    {"days": [1, 2, 3, 4, 5], "start": "09:00", "end": "12:00"},
+    {"days": [1, 2, 3, 4, 5], "start": "14:00", "end": "18:00"}
+  ]
+}
+```
+
+- `timezone` is an IANA name; `windows` must be non-empty when a timezone is given.
+- `days` uses Go `time.Weekday` numbering (`0` = Sunday … `6` = Saturday) and names the day
+  the window **starts**.
+- `start`/`end` are `HH:MM` (`24:00` is valid). The interval is half-open `[start, end)`;
+  `end <= start` wraps past midnight, and the next day's `[00:00, end)` also counts.
+- `{}` (or an empty string / `null`) means "no schedule".
+- The **billing calendar** overrides the weekday rule: a date registered with
+  `is_workday: false` is never peak (holidays), a date registered `true` stays a working day
+  (make-up working days). Unregistered dates fall back to Monday–Friday = working day.
+- Admin writes reject a `peak_hours` that could not be evaluated (bad timezone, malformed
+  clock, unusable `days`), because such a value would silently bill peak forever.
+
+#### Routes
+
+| Route | Purpose |
+|-------|---------|
+| `GET /admin/models/{id}/prices` | List price snapshots, newest first: `{"prices": [...]}`. |
+| `POST /admin/models/{id}/prices` | Append a snapshot; `201` with the row. `effective_at` (RFC 3339) is required; `currency` defaults to the model's. A duplicate `effective_at` for the same model returns `409`. |
+| `DELETE /admin/model-prices/{id}` | Delete a price row by **price** id: `{"ok": true}`. |
+| `GET /admin/billing-calendar?year=2026[&month=10]` | Registered dates for the year (or month): `{"year": 2026, "days": [...]}`. `year` defaults to the current business-timezone year. |
+| `PUT /admin/billing-calendar` | Upsert by date: `{"days": [{"date": "2026-10-01", "is_workday": false, "note": "国庆"}]}`. Non-empty array, unique dates, `is_workday` required on every entry; responds with the same shape. |
+| `DELETE /admin/billing-calendar/{date}` | Remove the override for a `YYYY-MM-DD` date: `{"ok": true}`. |
+| `GET /admin/currency-rates?from=USD&to=CNY` | Rate snapshots for the pair (both required): `{"from_currency": "USD", "to_currency": "CNY", "rates": [...]}`. |
+| `POST /admin/currency-rates` | Append a rate: `{"from_currency", "to_currency", "effective_at", "rate_micros"}` → `201`. Same currency returns `400`; duplicate `effective_at` returns `409`. |
+| `DELETE /admin/currency-rates/{id}` | Delete a rate row by id: `{"ok": true}`. |
+
+`rate_micros` reads "1 unit of `from_currency` = `rate_micros/1e6` units of `to_currency`"
+(the usual FX quotation, applied as a multiplication). It must be between `1` and
+`1000000000`.
+
+Every successful write invalidates the data plane's in-process cache for that kind of data,
+so the next request already sees the new price, calendar or rate — no restart needed.
+
+```bash
+# Price a model at 1 CNY / 0.3 CNY (cache hit) per million tokens, peak twice the off-peak
+curl -X POST http://127.0.0.1:8080/admin/models/1/prices \
+  -H "Authorization: Bearer <ADMIN_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "effective_at": "2026-11-01T00:00:00Z",
+    "peak_hours": "{\"timezone\":\"Asia/Shanghai\",\"windows\":[{\"days\":[1,2,3,4,5],\"start\":\"09:00\",\"end\":\"12:00\"}]}",
+    "offpeak_input_hit_micros": 150000, "offpeak_input_miss_micros": 4500000, "offpeak_output_micros": 13500000,
+    "peak_input_hit_micros": 300000,    "peak_input_miss_micros": 9000000, "peak_output_micros": 27000000
+  }'
+
+# Bill an upstream that prices in USD against a CNY settlement currency
+curl -X POST http://127.0.0.1:8080/admin/currency-rates \
+  -H "Authorization: Bearer <ADMIN_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"from_currency": "USD", "to_currency": "CNY", "effective_at": "2026-11-01T00:00:00Z", "rate_micros": 7100000}'
+```
+
+#### Quota rules in money
+
+Quota rules gained an optional `unit`:
+
+| `unit` | Window usage compared with `limit` |
+|--------|------------------------------------|
+| `""` / `"token"` (default) | `SUM(total_tokens)` — unchanged behaviour of every pre-existing rule. |
+| `"cost"` | `SUM(cost_platform_micros)` against `limit × 1_000_000`; `limit` is a **whole-unit** amount of the settlement currency, capped at `9000000000000`. |
+
+Anything else in `unit` is rejected on write. `unit=token` (and the empty string) is
+normalised away, so stored rule JSON for existing rules stays byte-identical. See
+`/api/user/quota` (§4.2) for how the unit surfaces in the per-rule view.
+
+#### Quota rejections carry `unit` and `currency`
+
+A quota rejection still logs `… token quota exceeded` and still returns
+`-quota-exceeded-status` (default `429`) with `Retry-After`, but the error body now names
+the measurement:
+
+```json
+{
+  "error": {
+    "message": "User token quota exceeded",
+    "type": "error",
+    "code": 429,
+    "unit": "cost",
+    "currency": "CNY"
+  }
+}
+```
+
+`unit` is always present (`token` or `cost`; a rule without `unit` reports `token`).
+`currency` is present only for `cost` rules and is the platform settlement currency. On
+`/v1/messages` the envelope stays Anthropic-shaped and carries no extra keys.
+
+### 3.11 Model routing
+
+A **model router** is one routing rule: a name, a **strategy**, strategy-private
+`config` JSON, a **scope** plus scope id, a **priority**, and an enabled flag. Only
+requests naming `model: "auto"` are routed; a request naming a real model is never
+touched.
+
+**Which rule applies.** The most specific scope wins — `key` > `user` > `group` >
+`global`; within one scope the lowest `priority` wins and duplicates are rejected at
+write time. An ungrouped key (`group_id = 0`) never matches a `group` rule. If no rule
+applies, `auto` returns `400 model auto is not available`.
+
+**Strategies are pluggable.** `GET /admin/model-routers/strategies` publishes each
+strategy's config field list so a client can render a form without hardcoding any
+strategy. Fields carry `key`, `type` (`string` | `int` | `bool` | `enum` | `model`),
+`title`, `description`, `default`, `enum`, `min`, `max` and `required`.
+
+| Route | Purpose |
+|-------|---------|
+| `GET /admin/model-routers` | List rules in match order: `{"routers": [...]}`. |
+| `GET /admin/model-routers/strategies` | Available strategies and their config fields: `{"strategies": [...]}`. `503` when the data plane is not wired. |
+| `POST /admin/model-routers` | Create: `{"name", "strategy", "config", "scope", "scope_id", "priority", "enabled"}` → `201`. `enabled` defaults to `true`. `config` may be an object or its JSON string. |
+| `GET /admin/model-routers/{id}` | One rule. |
+| `PUT /admin/model-routers/{id}` | Partial update; `null`/absent fields are unchanged. Updating `enabled` alone does not disturb scope or priority. |
+| `DELETE /admin/model-routers/{id}` | Delete: `204`. Requests it routed fall back to their key's primary model. |
+| `POST /admin/model-routers/{id}/preview` | Run this rule's strategy for a real key without sending anything upstream: `{"api_key_id", "request": {...}}` → `{"router_id", "strategy", "ai_model_id", "model_id", "cause", "fallback"}`. |
+
+**Validation.** Structural checks (name and strategy present, legal scope, scope id
+required for non-global scopes, unique `(scope, scope_id, priority)`) happen in the
+admin plane; the strategy's own validator checks the config (required fields, unknown
+fields, ranges). Both run before the row is written, so a misconfigured rule is a `400`
+rather than a runtime surprise. `config` is normalized by the strategy on write, so the
+stored JSON is self-describing.
+
+**Strategies.** `decision` asks a decision-protocol model which bound candidate is the
+cheapest that can still handle the request. Its config: `decision_model_id` (required,
+an `ai_models` id whose `model_type` is a decision protocol), `max_candidates`,
+`max_short_tokens`, `max_context_tokens`, `max_chars`, `timeout_ms`,
+`cooldown_seconds`, `short_circuit_enabled`.
+
+**Billing and observability.** The decision call is recorded in usage detail with
+`count_toward_quota = 0`: its cost is visible but it does not consume the user's quota.
+`llm_usage_logs.router_id` records which rule served a request, and the routed model and
+rule are returned in the `X-AIGate-Routed-Model` and `X-AIGate-Router-Id` response
+headers. The response body still echoes `"auto"` as asked.
+
+### 3.12 Request Logs
+
+Request logs record the raw client-side request/response pair for every inference
+ingress. They are **off by default** (`-request-log=none`): the two routes below are
+registered only when a plugin is enabled and return `404` otherwise. Only admins can
+read them (they hang off the existing `/admin/` auth subtree). Each captured request
+carries an `X-AIGate-Request-Id` response header equal to the log row's `id`. See
+[docs/request-log.md](request-log.md) for the plugin contract, per-implementation
+configuration, retention and the recipe for adding an implementation.
+
+#### GET /admin/request-logs
+
+Paginated request-log rows, newest first. **Rows contain metadata only** — no request or
+response bodies and no headers; fetch `GET /admin/request-logs/{id}` for the full entry.
+All 13 filter parameters are optional and may be combined; `0` / empty means "no filter".
+
+| Parameter | Type | Notes |
+|-----------|------|-------|
+| `start` / `end` | string | Time range. `YYYY-MM-DD` (business timezone, whole day; `end` includes that day) or RFC3339 (`2026-11-25T10:30:00+08:00` / `...Z`). Both bounds are normalised to a half-open UTC interval `[start, end)`: a date `end` becomes exclusive via +1 day, an RFC3339 `end` is exclusive as given. A value containing `T` is parsed as RFC3339. `start > end` → `400 invalid time range`. |
+| `api_key_id` | integer | Filter by key. The admin plane resolves the key's current `proxy_token_hash` and filters on it; an unknown key → `404 api key not found`. When given together with `api_key_hash`, `api_key_id` wins. |
+| `api_key_hash` | string | Filter directly by credential sha256 hex. **After a key rotate, older rows are reachable only via this parameter**, not `api_key_id`. |
+| `model` | string | Exact match on the model name parsed from the request body. |
+| `path` | string | Exact match on the ingress path, e.g. `/v1/messages`. |
+| `status_code` | integer | Exact HTTP status code match. |
+| `stream` | bool | `true` / `false` — only streaming or non-streaming rows. |
+| `min_latency_ms` / `max_latency_ms` | integer | Inclusive latency bounds (ms). `min > max` → `400 invalid latency range`. |
+| `q` | string | Full text, best effort: `LIKE` in sqlite, `multi_match` in ES; no consistent scoring is promised. |
+| `page` / `page_size` | integer | Defaults `1` / `50`; `page_size` capped at `500`. `(page-1)*page_size + page_size` must not exceed the shared `10000` result window, else `400 page out of range`. |
+
+```json
+{
+  "logs": [
+    {
+      "id": "0123456789abcdef0123456789abcdef",
+      "created_at": "2026-11-25T08:12:34.512Z",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "model": "glm-5.1",
+      "api_key_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "status_code": 200,
+      "latency_ms": 512,
+      "stream": false,
+      "error": "",
+      "truncated": false
+    }
+  ],
+  "total": 42,
+  "page": 1,
+  "page_size": 50
+}
+```
+
+`logs` is `[]` (never `null`) when nothing matches. Both implementations return the same
+field set and the same filter/pagination semantics. `created_at` is UTC; `error` is a
+status classification only when `status_code >= 400`; `truncated` marks a body cut at the
+1 MiB capture limit.
+
+Errors: `400` (invalid parameter, time/latency range, or page outside the result
+window), `401` (missing/invalid token), `403` (not an admin), `404` (`api key not found`
+when `api_key_id` refers to a missing key), `500` (storage error).
+
+#### GET /admin/request-logs/{id}
+
+Returns the full entry for one request: the list row plus `request_body`,
+`response_body`, `request_headers` and `response_headers`. `request_body` is the raw
+client request body as sent; `response_body` is the raw response body (the raw SSE bytes
+for streaming responses). Header fields are JSON objects of whitelisted headers.
+Credential headers are never stored.
+
+Path parameter `id` — the 32-character hex request ID from `X-AIGate-Request-Id`.
+
+```json
+{
+  "id": "0123456789abcdef0123456789abcdef",
+  "created_at": "2026-11-25T08:12:34.512Z",
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "model": "glm-5.1",
+  "api_key_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "status_code": 200,
+  "latency_ms": 512,
+  "stream": false,
+  "error": "",
+  "truncated": false,
+  "request_body": "{\"model\":\"glm-5.1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+  "response_body": "{\"id\":\"chatcmpl-1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}",
+  "request_headers": "{\"Content-Type\":[\"application/json\"],\"User-Agent\":[\"openai-python/1.0\"]}",
+  "response_headers": "{\"Content-Type\":[\"application/json\"],\"X-AIGate-Request-Id\":[\"0123456789abcdef0123456789abcdef\"]}"
+}
+```
+
+Errors: `400` (empty id), `401` (missing/invalid token), `403` (not an admin),
+`404` (`request log not found`), `500` (storage error).
+
 ## 4. User plane
 
 Prefix `/api/user/*`. Any enabled user token (`user` or `admin`) may authenticate. A `user`-role token is forced to act on its own data (its `user_id` is ignored); an `admin`-role token may target another user with `?user_id=`.
@@ -1209,8 +1964,9 @@ Per-rule view of the target user's effective quota rules (resolved through the g
 | `usages[]` | array | One entry per effective rule. |
 | `usages[].rule_index` | integer | Rule index within the resolved set. |
 | `usages[].mode` | string | `day`, `month`, `year`, or `custom`. |
-| `usages[].limit` | integer | `-1` means the window is computed but usage is unlimited. |
-| `usages[].used` | integer | Tokens used in the current window. |
+| `usages[].limit` | integer | `-1` means the window is computed but usage is unlimited. With `unit=cost` it is a whole-unit amount of the settlement currency (see §3.10). |
+| `usages[].unit` | string | `token` or `cost`. Always a literal, so a rule written without `unit` reports `token`. |
+| `usages[].used` | integer | Usage in the current window: tokens when `unit=token`, settlement-currency **micros** when `unit=cost`. |
 | `usages[].active` | bool | Whether the rule currently applies. |
 | `usages[].period_start` / `period_end` | integer \| null | Window bounds as Unix seconds; `null` end means open-ended. |
 
@@ -1218,7 +1974,7 @@ Per-rule view of the target user's effective quota rules (resolved through the g
 {
   "user_id": 2,
   "usages": [
-    {"rule_index": 0, "mode": "day", "limit": 1000000, "used": 25310,
+    {"rule_index": 0, "mode": "day", "limit": 1000000, "unit": "token", "used": 25310,
      "active": true, "period_start": 1758038400, "period_end": 1758124800}
   ]
 }
@@ -1340,7 +2096,37 @@ Response `200 OK`:
 {"status": "ok"}
 ```
 
-## 6. Appendix
+## 6. Build info
+
+### GET /version
+
+No authentication. Returns the build and startup identity of the running binary, so an
+operator can confirm which code and commit a deployment actually serves. It carries no
+configuration, dependency or endpoint information.
+
+Response `200 OK`:
+
+```json
+{
+  "version": "v0.1.0",
+  "commit": "b5744933e2f316b6d50f780ed7f7c7fb1cb87dcc",
+  "build_time": "2026-11-23T03:49:23Z",
+  "dirty": true,
+  "go_version": "go1.24.12",
+  "started_at": "2026-11-23T05:56:29Z"
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `version` | Build-time string: the injected value (`-ldflags`), falling back to the compiled-in default. `make build` injects `git describe --tags --always --dirty` (e.g. `v0.1.0-59-g6d75021-dirty`), so it is **not** strict SemVer — do not parse it as one. |
+| `commit` | Full git commit; injected value first, otherwise the Go toolchain's VCS stamp. `unknown` when neither is available. |
+| `build_time` | RFC3339 UTC build (commit) time; `unknown` when unavailable. |
+| `dirty` | `true` when the tree had uncommitted changes at build time, i.e. the binary matches no commit exactly. Only meaningful for builds made directly from a working tree: Docker and CI builds copy a clean tree, so it is always `false` there. |
+| `go_version` | Go toolchain that compiled the binary. |
+| `started_at` | RFC3339 UTC process start time; `unknown` if the process did not record it. |
+
+## 7. Appendix
 
 ### Status code summary
 
@@ -1352,8 +2138,8 @@ Response `200 OK`:
 | 401 | all planes | Credential missing, malformed, unknown, or disabled. |
 | 403 | admin plane | Credential is valid but the user's role is not `admin`. |
 | 404 | admin / user planes | Target resource does not exist (or is not owned). |
-| 409 | admin plane | Credential is still referenced by a model and cannot be deleted. |
-| 429 / 403 | data plane | Quota exceeded; the exact status is `-quota-exceeded-status` (default `429`) and a `Retry-After` header is set. |
+| 409 | admin plane | Credential is still referenced by a model and cannot be deleted; a price or currency rate already exists at that `effective_at`. |
+| 429 / 403 | data plane | Quota exceeded; the exact status is `-quota-exceeded-status` (default `429`) and a `Retry-After` header is set. The body carries `unit` (`token` / `cost`) and, for cost rules, `currency` (§3.10). |
 | 500 | all planes | Internal error. |
 | 502 | data plane | Upstream connection failure or an untranslatable upstream response. |
 
@@ -1432,9 +2218,69 @@ See [docs/deploy.md](deploy.md) for the full runbook, including the warning to b
 
 | Topic | Detail |
 |-------|--------|
-| Upstream URL joining | `openai-completions` forwards to `<url>/chat/completions`; `anthropic-messages` forwards to `<url>/v1/messages`. Trailing slashes on `url` are trimmed. |
+| Upstream URL joining | See "Upstream URL joining" below. Trailing slashes on `url` are trimmed. |
 | SSRF policy | Outbound requests (upstreams and webhook receivers) are validated by default, which **rejects private/loopback addresses**. Local endpoints require `-allow-private-upstreams` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`). |
 | Body size | 1 MiB per request; larger bodies are rejected (`413` on the data plane, `400` on the admin/user planes) — never truncated. |
 | Business timezone | Affects quota windows and usage/date bookkeeping only; it does not change API responses. |
 | Usage write path | Usage is written asynchronously; under extreme load a small number of entries can be dropped and the gateway is not the billing source of truth. |
 | Delivery retention | `webhook_deliveries` rows are kept indefinitely — there is no TTL, pruning, or table cap. |
+
+#### Upstream URL joining
+
+`ai_models.model_type` has three values, and their `url` semantics **differ from each other** —
+check them one by one when configuring a model:
+
+| `model_type` | `url` should be | The gateway actually requests |
+|--------------|-----------------|-------------------------------|
+| `openai-completions` | `<host>/v1` | `<url>/chat/completions` |
+| `openai-responses` | `<host>/v1` | `<url>/responses` |
+| `anthropic-messages` | `<host>` (**without** `/v1`) | `<url>/v1/messages` |
+| `openai-decisions` | `<host>/v1` | `<url>/decisions` |
+| `systemone` | `<host>/v1` | `<url>/systemone` |
+| `gemini-generate-content` | `https://generativelanguage.googleapis.com/v1beta` | `<url>/models/{model}:generateContent` (streaming: `<url>/models/{model}:streamGenerateContent?alt=sse`) |
+
+Trailing slashes on `url` are trimmed. Hence `https://api.openai.com/v1` with `openai-responses`
+becomes `https://api.openai.com/v1/responses`, while the same `url` with `anthropic-messages`
+becomes `https://api.openai.com/v1/v1/messages` (wrong).
+
+An empty or unknown `model_type` is treated as `openai-completions` (for compatibility with
+historical data); set it explicitly when creating a model.
+
+#### Gemini upstream (`gemini-generate-content`) limits
+
+- **Single candidate only**: `n > 1` returns 400.
+- **Images**: `image_url` must be an `https://` URL with a file extension
+  (`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.heic`/`.heif`) or a base64 data URI. The gateway
+  never downloads the image; an `https` URL is fetched by Google. A missing extension or
+  an `http://` URL returns 400.
+- **Thought signature**: multi-turn tool calling on Gemini 3.x / 2.5 depends on
+  `thoughtSignature`. The gateway encodes it into the returned `tool_calls[].id`
+  (as `call_xxx_ts_<signature>`); clients must echo that `id` back unchanged. Through the
+  `/v1/responses` ingress the signature degrades to Gemini's skip sentinel, because that
+  ingress does not carry reasoning items.
+- **Not supported**: audio, video and PDF input; Google-side tools (`googleSearch`,
+  `codeExecution`); Vertex AI endpoints; explicit `cachedContents` management.
+
+#### Responses stateful options and retention
+
+| Topic | Detail |
+|-------|--------|
+| Storage switch | `-allow-response-storage` (`AIGATE_ALLOW_RESPONSE_STORAGE`, default `true`). Once `false`, every request is treated as `store:false` and `store:true` / `previous_response_id` / `conversation` / `background` all return `400`. |
+| Retention | `-response-retention-days` (`AIGATE_RESPONSE_RETENTION_DAYS`, default `7`): days to retain `response_states` rows; `0` = keep forever; must be between `0` and `36500`. The gateway prunes once at startup and then hourly. |
+| Background timeout | `-response-background-timeout` (`AIGATE_RESPONSE_BACKGROUND_TIMEOUT`, default `30m`): total run time of a `background:true` job; must be positive. |
+| What is stored | Each row keeps the rewritten cumulative `items` snapshot (excluding `instructions`) and the response body. **Conversation content is user data** — configure the switch and retention to match your compliance requirements. |
+| Expiry | Once a row is pruned its ID can no longer be used as `previous_response_id` (`404`); a `conversation` whose newest row it was falls back to the previous row. |
+
+### Request log configuration
+
+Request logging is a pluggable capability, **off by default**. The core only carries the
+three "how to hand config to the plugin" settings below; the JSON content belongs to the
+implementation (see [docs/request-log.md](request-log.md)).
+
+| Flag | Environment variable | Default | Notes |
+|------|----------------------|---------|-------|
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Implementation name: `none` / `sqlite` / `es`. Unknown names are rejected at startup. |
+| `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON object passed verbatim to the implementation; a non-empty value must be a valid JSON object. |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-request-log-config`. Use it for ES credentials so they stay out of argv. |
+
+The core storage schema is unchanged — **no SQL migration is needed**.

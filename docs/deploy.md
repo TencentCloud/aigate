@@ -28,8 +28,8 @@ bin/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token
 
 On SQLite the gateway creates its tables automatically at startup, so there is
 no schema step. `make build` produces the binary on its own, and `make test`
-runs the unit tests. Run `bin/aigate -version` to print `Tencent Cloud AIGate 0.1.0`
-without touching the database.
+runs the unit tests. Run `bin/aigate -version` to print the version, commit, build
+time and Go version, without touching the database.
 
 ## Production: MySQL
 
@@ -76,9 +76,10 @@ Every option is available as both a command-line flag and a `AIGATE_*`
 environment variable. Precedence is: **flag > environment variable > default**.
 Configuration is validated at startup; an invalid value (unknown `db-type`,
 bad `timezone`, `usage-buffer < 1`, `webhook-buffer < 1`, a negative
-`webhook-delivery-retention-days`, a `quota-exceeded-status` other than 429 or
-403, empty `addr`/`db-dsn`, or a malformed master key) makes the process exit
-rather than fall back silently.
+`webhook-delivery-retention-days`, a negative `response-retention-days` or one
+above 36500, a non-positive `response-background-timeout`, a
+`quota-exceeded-status` other than 429 or 403, empty `addr`/`db-dsn`, or a
+malformed master key) makes the process exit rather than fall back silently.
 
 | Flag | Environment variable | Default | Validation / notes |
 |------|----------------------|---------|--------------------|
@@ -89,18 +90,47 @@ rather than fall back silently.
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | Capacity of the async usage-write queue. Must be >= 1. |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | Capacity of the webhook event queue. Must be >= 1; an invalid value is rejected at startup rather than silently clamped. |
 | `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | Days to retain `webhook_deliveries` rows before they are pruned (`0` = keep forever). The dispatcher prunes at startup and then hourly; must be >= 0. |
+| `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | Site-level Responses storage switch. When `false` every request is treated as `store:false`, and `store` / `previous_response_id` / `conversation` / `background` all return `400` (an explicit `store:true` is rejected rather than silently rewritten). |
+| `-response-retention-days` | `AIGATE_RESPONSE_RETENTION_DAYS` | `7` | Days to retain `response_states` rows (`0` = keep forever). The gateway prunes at startup and then hourly; must be >= 0 and <= 36500. |
+| `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | Maximum run time of a `background:true` Responses job; rows that time out or are left behind by a restart are marked `failed`. Must be positive. |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | `429` or `403` only. Status code used when a quota check rejects a request. |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | (empty) | Bootstrap admin token. Empty means "generate and print once". |
 | `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false` | When true, relaxes SSRF strict mode to allow private/loopback upstreams. |
 | `-master-key` | `AIGATE_MASTER_KEY` | (empty) | AES-256-GCM master key: 64 hex characters or base64 decoding to 32 bytes. Empty disables encryption (plaintext storage plus a startup warning). See "Secret encryption". |
 | `-migrate-encrypt` | — | `false` | One-off start-up switch: encrypt existing plaintext secret rows and exit without serving. Requires `-master-key`. See "Secret encryption". |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite` or `es`. An unknown name is rejected at startup. Enabling it registers `GET /admin/request-logs` and `GET /admin/request-logs/{id}`. |
+| `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON object handed verbatim to the request-log plugin; a non-empty value must be a valid JSON object. |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-request-log-config`. **Put ES credentials here**, not in the inline flag or argv. |
+
+The request-log plugin is **off by default**; the core storage schema is unchanged, so
+enabling it needs **no SQL migration**. Implementation-specific configuration (and ES
+credentials) belongs in the JSON supplied via `-request-log-config-file`, which keeps
+secrets out of the process command line — see [docs/request-log.md](request-log.md).
+
+With `-request-log=es`, ES must be reachable and the index creatable **before the gateway
+starts**: `Init` probes/creates the index at startup (bounded by `timeout`, default `5s`)
+and a failure makes the gateway refuse to start. Runtime ES outages, by contrast, only
+produce warnings and never block the data plane.
 
 `-init-admin-token` is consulted only when no admin exists yet. If an admin is
 already present the flag is ignored and a log line records that. The token is
 stored as a hash; the plaintext is never persisted.
 
-`-version` (or `--version`) prints `Tencent Cloud AIGate 0.1.0` and exits before any
-configuration or database work; it takes no other flags.
+`-version` (or `--version`) prints the multi-line build info (`Tencent Cloud AIGate
+<version>`, `commit`, `dirty`, `build time`, `go version`) and exits before any
+configuration or database work; it takes no other flags. The same data is served
+at runtime by `GET /version` (see `API.md`), where `started_at` is also included.
+
+How the fields are filled:
+
+- `version` is injected at build time. `make build` uses `git describe --tags
+  --always --dirty`, so a local build may read `v0.1.0-59-g6d75021-dirty` rather
+  than a bare `v0.1.0`. The Docker image takes `--build-arg VERSION=...` (CI passes
+  the tag name). Neither form is strict SemVer — do not parse `version` as one;
+  use the separate `dirty` field to detect an uncommitted tree.
+- `commit` / `build_time` come from the Go toolchain's VCS stamp unless injected.
+- `dirty` is only meaningful for builds made directly from a working tree. Docker
+  and CI builds copy a clean tree, so it is always `false` there.
 
 ## Secret encryption
 
@@ -317,3 +347,17 @@ make test-e2e   # end-to-end smoke test (requires a local MySQL)
 `make test-e2e` resets a dedicated test database, imports `sql/init.sql`,
 builds the binary, and drives it with a mock upstream. See `test/e2e/README.md`
 for its prerequisites and environment overrides.
+
+## Upgrading to a build with decision-model support (v0.2.0)
+
+This release adds the `ai_models.billing_mode` column. SQLite deployments get it
+from AutoMigrate at startup; MySQL deployments do **not** auto-migrate, so run the
+statement below before starting the new binary:
+
+```sql
+ALTER TABLE ai_models ADD COLUMN billing_mode VARCHAR(32) NOT NULL DEFAULT 'per_token' AFTER model_type;
+```
+
+The statement only adds a column and rewrites no rows, so it can run online without
+downtime; existing rows keep `per_token` and behave exactly as before. Decision models
+(`model_type` = `openai-decisions` / `systemone`) are created with `input_only`.

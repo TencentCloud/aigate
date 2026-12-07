@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"aigate/internal/billing"
 	"aigate/internal/httpx"
 	"aigate/internal/model"
 )
@@ -33,16 +34,34 @@ type modelResponse struct {
 	URL               string            `json:"url"`
 	CredentialID      uint              `json:"credential_id"`
 	ModelType         string            `json:"model_type"`
+	BillingMode       string            `json:"billing_mode"`
 	CustomHTTPHeaders map[string]string `json:"custom_http_headers"`
 	QuotaDay          int               `json:"quota_day"`
 	Enabled           bool              `json:"enabled"`
 	// UserKeyRequired 用户自备 Key 模式：不保存共享密钥，转发密钥只取密钥绑定行；创建后不可变更。
-	UserKeyRequired bool      `json:"user_key_required"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	UserKeyRequired bool `json:"user_key_required"`
+	// Currency 模型计价币种（ISO 4217）；空串表示未配置，不参与金额记账。
+	Currency string `json:"currency"`
+	// EnablePeakPricing 是否启用峰谷定价（时段配置在价目快照里）。
+	EnablePeakPricing bool `json:"enable_peak_pricing"`
+	// UseUpstreamCost 是否优先采信上游自报的 usage.cost。
+	UseUpstreamCost bool `json:"use_upstream_cost"`
+	// ContextWindow 上下文窗口 token 数；0 表示未配置（仅展示）。
+	ContextWindow int `json:"context_window"`
+	// MaxOutputTokens 模型级输出上限；0 表示未配置。
+	MaxOutputTokens int `json:"max_output_tokens"`
+	// SupportsImage 是否支持图片输入（能力声明，当前不拦截）。
+	SupportsImage bool `json:"supports_image"`
+	// EffortLevels 支持的 reasoning_effort 等级（升序）；未配置时为空数组。
+	EffortLevels []string `json:"effort_levels"`
+	// CurrentPrice 当前生效的价目快照；无价目时为 null。
+	CurrentPrice *priceResponse `json:"current_price"`
+	CreatedAt    time.Time      `json:"created_at"`
+	UpdatedAt    time.Time      `json:"updated_at"`
 }
 
 // modelCreateRequest 是创建请求；quota_day / enabled 缺省时分别取 -1 / true。
+// use_upstream_cost 缺省为 true（与列默认值一致），enable_peak_pricing 缺省为 false。
 type modelCreateRequest struct {
 	Provider          string           `json:"provider"`
 	ModelID           string           `json:"model_id"`
@@ -51,10 +70,18 @@ type modelCreateRequest struct {
 	APIKey            string           `json:"api_key"`
 	CredentialID      *uint            `json:"credential_id"`
 	ModelType         string           `json:"model_type"`
+	BillingMode       string           `json:"billing_mode"`
 	CustomHTTPHeaders *json.RawMessage `json:"custom_http_headers"`
 	QuotaDay          *int             `json:"quota_day"`
 	Enabled           *bool            `json:"enabled"`
 	UserKeyRequired   *bool            `json:"user_key_required"`
+	Currency          string           `json:"currency"`
+	EnablePeakPricing *bool            `json:"enable_peak_pricing"`
+	UseUpstreamCost   *bool            `json:"use_upstream_cost"`
+	ContextWindow     *int             `json:"context_window"`
+	MaxOutputTokens   *int             `json:"max_output_tokens"`
+	SupportsImage     *bool            `json:"supports_image"`
+	EffortLevels      *[]string        `json:"effort_levels"`
 }
 
 // modelUpdateRequest 是局部更新请求：指针字段用于区分「未传」与「零值」。
@@ -66,13 +93,22 @@ type modelUpdateRequest struct {
 	APIKey            *string          `json:"api_key"`
 	CredentialID      *uint            `json:"credential_id"`
 	ModelType         *string          `json:"model_type"`
+	BillingMode       *string          `json:"billing_mode"`
 	CustomHTTPHeaders *json.RawMessage `json:"custom_http_headers"`
 	QuotaDay          *int             `json:"quota_day"`
 	Enabled           *bool            `json:"enabled"`
 	UserKeyRequired   *bool            `json:"user_key_required"`
+	Currency          *string          `json:"currency"`
+	EnablePeakPricing *bool            `json:"enable_peak_pricing"`
+	UseUpstreamCost   *bool            `json:"use_upstream_cost"`
+	ContextWindow     *int             `json:"context_window"`
+	MaxOutputTokens   *int             `json:"max_output_tokens"`
+	SupportsImage     *bool            `json:"supports_image"`
+	EffortLevels      *[]string        `json:"effort_levels"`
 }
 
-func handleCreateModel(store *model.Store) http.HandlerFunc {
+// handleCreateModel 创建模型；成功后失效该模型的计价缓存（币种/开关即刻对数据面生效）。
+func handleCreateModel(store *model.Store, src *billing.StoreSource) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req modelCreateRequest
 		if err := httpx.DecodeJSON(r, &req); err != nil {
@@ -102,6 +138,17 @@ func handleCreateModel(store *model.Store) http.HandlerFunc {
 		// 自备 Key 模式标记（入参校验见 validateModelCreate）。
 		userKeyRequired := req.UserKeyRequired != nil && *req.UserKeyRequired
 
+		currency, ok := normalizeCurrency(req.Currency)
+		if !ok {
+			httpx.WriteError(w, http.StatusBadRequest, "currency must be a 3-letter ISO 4217 code")
+			return
+		}
+
+		billingMode, msg := resolveBillingMode(req.ModelType, req.BillingMode)
+		if msg != "" {
+			httpx.WriteError(w, http.StatusBadRequest, msg)
+			return
+		}
 		m := &model.AIModel{
 			Provider:          req.Provider,
 			ModelID:           req.ModelID,
@@ -109,9 +156,14 @@ func handleCreateModel(store *model.Store) http.HandlerFunc {
 			URL:               req.URL,
 			APIKey:            req.APIKey,
 			ModelType:         req.ModelType,
+			BillingMode:       billingMode,
 			CustomHTTPHeaders: headers,
 			QuotaDay:          -1,
 			Enabled:           true,
+			Currency:          currency,
+			// 缺省与列默认值一致：采信上游自报成本，不启用峰谷定价。
+			UseUpstreamCost:   req.UseUpstreamCost == nil || *req.UseUpstreamCost,
+			EnablePeakPricing: req.EnablePeakPricing != nil && *req.EnablePeakPricing,
 		}
 		if req.CredentialID != nil {
 			m.CredentialID = *req.CredentialID
@@ -123,12 +175,24 @@ func handleCreateModel(store *model.Store) http.HandlerFunc {
 			m.Enabled = *req.Enabled
 		}
 		m.UserKeyRequired = userKeyRequired
+		if req.ContextWindow != nil {
+			m.ContextWindow = *req.ContextWindow
+		}
+		if req.MaxOutputTokens != nil {
+			m.MaxOutputTokens = *req.MaxOutputTokens
+		}
+		if req.SupportsImage != nil {
+			m.SupportsImage = *req.SupportsImage
+		}
+		if req.EffortLevels != nil {
+			m.EffortLevels = model.JoinEffortLevels(*req.EffortLevels)
+		}
 		if err := store.CreateAIModel(r.Context(), m); err != nil {
 			writeInternalError(w, err)
 			return
 		}
-		// 带 default 标签的零值字段在 INSERT 时会被 GORM 跳过（enabled=false / quota_day=0），
-		// 请求显式给出这些零值时补一次定向更新，避免落成库默认值。
+		// 带 default 标签的零值字段在 INSERT 时会被 GORM 跳过（enabled=false / quota_day=0）：
+		// 显式给出这些零值的请求补一次定向更新，避免落成库默认值（use_upstream_cost=false 同理）。
 		if patch := modelZeroValuePatch(req); len(patch) > 0 {
 			updated, err := store.UpdateAIModel(r.Context(), m.ID, patch)
 			if err != nil {
@@ -137,6 +201,8 @@ func handleCreateModel(store *model.Store) http.HandlerFunc {
 			}
 			m = updated
 		}
+		// 新模型的计价配置即刻对数据面生效（没有自动失效钩子）。
+		invalidateModel(src, m.ID)
 		httpx.WriteJSON(w, http.StatusCreated, toModelResponse(m))
 	}
 }
@@ -168,11 +234,17 @@ func handleGetModel(store *model.Store) http.HandlerFunc {
 			writeLookupError(w, err, "model")
 			return
 		}
-		httpx.WriteJSON(w, http.StatusOK, toModelResponse(m))
+		resp, err := toModelResponseWithPrice(r, store, m)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, resp)
 	}
 }
 
-func handleUpdateModel(store *model.Store) http.HandlerFunc {
+// handleUpdateModel 局部更新模型；改动计价相关字段（currency / 两个开关）后失效该模型的计价缓存。
+func handleUpdateModel(store *model.Store, src *billing.StoreSource) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, ok := httpx.ParseUintID(r, "id")
 		if !ok {
@@ -192,6 +264,19 @@ func handleUpdateModel(store *model.Store) http.HandlerFunc {
 		if msg := validateModelUpdate(&req, before); msg != "" {
 			httpx.WriteError(w, http.StatusBadRequest, msg)
 			return
+		}
+		// 跨族变更（chat ↔ 决策）且模型仍被密钥绑定时拒绝：改动会让线上已绑定的调用立刻 400。
+		if req.ModelType != nil && IsDecisionModelType(*req.ModelType) != IsDecisionModelType(before.ModelType) {
+			bound, err := store.CountAIModelBindings(r.Context(), id)
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			if bound > 0 {
+				httpx.WriteError(w, http.StatusBadRequest,
+					fmt.Sprintf("model is bound to %d key(s); unbind them before changing model_type family", bound))
+				return
+			}
 		}
 
 		fields, msg := modelUpdateFields(&req)
@@ -228,7 +313,14 @@ func handleUpdateModel(store *model.Store) http.HandlerFunc {
 			writeLookupError(w, err, "model")
 			return
 		}
-		httpx.WriteJSON(w, http.StatusOK, toModelResponse(m))
+		// 任何字段变更都失效该模型的计价缓存（幂等：未改计价字段时只是多读一次库）。
+		invalidateModel(src, id)
+		resp, err := toModelResponseWithPrice(r, store, m)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, resp)
 	}
 }
 
@@ -261,13 +353,32 @@ func toModelResponse(m *model.AIModel) modelResponse {
 		URL:               m.URL,
 		CredentialID:      m.CredentialID,
 		ModelType:         m.ModelType,
+		BillingMode:       billingModeOrDefault(m.BillingMode),
 		CustomHTTPHeaders: m.GetCustomHTTPHeaders(),
 		QuotaDay:          m.QuotaDay,
 		Enabled:           m.Enabled,
 		UserKeyRequired:   m.UserKeyRequired,
+		Currency:          m.Currency,
+		EnablePeakPricing: m.EnablePeakPricing,
+		UseUpstreamCost:   m.UseUpstreamCost,
+		ContextWindow:     m.ContextWindow,
+		MaxOutputTokens:   m.MaxOutputTokens,
+		SupportsImage:     m.SupportsImage,
+		EffortLevels:      model.SplitEffortLevels(m.EffortLevels),
 		CreatedAt:         m.CreatedAt,
 		UpdatedAt:         m.UpdatedAt,
 	}
+}
+
+// toModelResponseWithPrice 在模型对外表示上附带当前生效价目（无价目为 null）。
+func toModelResponseWithPrice(r *http.Request, store *model.Store, m *model.AIModel) (modelResponse, error) {
+	resp := toModelResponse(m)
+	price, err := currentPrice(r, store, m.ID)
+	if err != nil {
+		return modelResponse{}, err
+	}
+	resp.CurrentPrice = price
+	return resp, nil
 }
 
 // validateModelCreate 校验模型创建请求的纯字段约束，返回错误消息（空串表示通过）。
@@ -280,7 +391,7 @@ func validateModelCreate(req *modelCreateRequest) string {
 		return "url is required"
 	}
 	if !validModelType(req.ModelType) {
-		return "model_type must be openai-completions or anthropic-messages"
+		return "model_type must be one of: " + modelTypeList()
 	}
 	// 自备 Key 模式：不保存共享密钥（照搬 hatchery：UserKeyRequired=true 时 api_key 必须为空）。
 	if req.UserKeyRequired != nil && *req.UserKeyRequired {
@@ -289,6 +400,17 @@ func validateModelCreate(req *modelCreateRequest) string {
 		}
 		if req.CredentialID != nil && *req.CredentialID > 0 {
 			return "user_key_required models must not reference a credential"
+		}
+	}
+	if req.ContextWindow != nil && *req.ContextWindow < 0 {
+		return "context_window must not be negative"
+	}
+	if req.MaxOutputTokens != nil && *req.MaxOutputTokens < 0 {
+		return "max_output_tokens must not be negative"
+	}
+	if req.EffortLevels != nil {
+		if msg := model.ValidateEffortLevels(*req.EffortLevels); msg != "" {
+			return msg
 		}
 	}
 	return ""
@@ -307,6 +429,17 @@ func validateModelUpdate(req *modelUpdateRequest, before *model.AIModel) string 
 		}
 		if req.CredentialID != nil && *req.CredentialID > 0 {
 			return "user_key_required models must not reference a credential"
+		}
+	}
+	if req.ContextWindow != nil && *req.ContextWindow < 0 {
+		return "context_window must not be negative"
+	}
+	if req.MaxOutputTokens != nil && *req.MaxOutputTokens < 0 {
+		return "max_output_tokens must not be negative"
+	}
+	if req.EffortLevels != nil {
+		if msg := model.ValidateEffortLevels(*req.EffortLevels); msg != "" {
+			return msg
 		}
 	}
 	return ""
@@ -335,9 +468,15 @@ func modelUpdateFields(req *modelUpdateRequest) (map[string]any, string) {
 	}
 	if req.ModelType != nil {
 		if !validModelType(*req.ModelType) {
-			return nil, "model_type must be openai-completions or anthropic-messages"
+			return nil, "model_type must be one of: " + modelTypeList()
 		}
 		fields["model_type"] = *req.ModelType
+	}
+	if req.BillingMode != nil {
+		if !model.ValidBillingMode(*req.BillingMode) {
+			return nil, "billing_mode must be per_token or input_only"
+		}
+		fields["billing_mode"] = *req.BillingMode
 	}
 	if req.APIKey != nil && *req.APIKey != "" {
 		fields["api_key"] = *req.APIKey
@@ -351,12 +490,79 @@ func modelUpdateFields(req *modelUpdateRequest) (map[string]any, string) {
 	if req.Enabled != nil {
 		fields["enabled"] = *req.Enabled
 	}
+	if req.Currency != nil {
+		currency, ok := normalizeCurrency(*req.Currency)
+		if !ok {
+			return nil, "currency must be a 3-letter ISO 4217 code"
+		}
+		fields["currency"] = currency
+	}
+	if req.EnablePeakPricing != nil {
+		fields["enable_peak_pricing"] = *req.EnablePeakPricing
+	}
+	if req.UseUpstreamCost != nil {
+		fields["use_upstream_cost"] = *req.UseUpstreamCost
+	}
+	if req.ContextWindow != nil {
+		fields["context_window"] = *req.ContextWindow
+	}
+	if req.MaxOutputTokens != nil {
+		fields["max_output_tokens"] = *req.MaxOutputTokens
+	}
+	if req.SupportsImage != nil {
+		fields["supports_image"] = *req.SupportsImage
+	}
+	if req.EffortLevels != nil {
+		fields["effort_levels"] = model.JoinEffortLevels(*req.EffortLevels)
+	}
 	return fields, ""
 }
 
 // validModelType 校验模型接口类型取值。
 func validModelType(t string) bool {
-	return t == model.ModelTypeOpenAI || t == model.ModelTypeAnthropic
+	switch t {
+	case model.ModelTypeOpenAI, model.ModelTypeAnthropic, model.ModelTypeResponses,
+		model.ModelTypeDecisions, model.ModelTypeSystemOne, model.ModelTypeGemini:
+		return true
+	default:
+		return false
+	}
+}
+
+// modelTypeList 是 model_type 合法取值的文案（四处错误消息共用）。
+func modelTypeList() string {
+	return model.ModelTypeOpenAI + ", " + model.ModelTypeAnthropic + ", " + model.ModelTypeResponses +
+		", " + model.ModelTypeDecisions + ", " + model.ModelTypeSystemOne + " or " + model.ModelTypeGemini
+}
+
+// billingModeOrDefault 把空值按 per_token 回显（加列前的存量行没有该字段）。
+func billingModeOrDefault(m string) string {
+	if m == "" {
+		return model.BillingModePerToken
+	}
+	return m
+}
+
+// IsDecisionModelType 报告 model_type 是否是决策协议；与 provider 侧白名单同口径，
+// admin 包不 import provider，故在此重复一次（取值仍来自 internal/model）。
+func IsDecisionModelType(t string) bool {
+	return t == model.ModelTypeDecisions || t == model.ModelTypeSystemOne
+}
+
+// resolveBillingMode 决定创建模型时的计费口径：
+//   - 显式给出：必须是合法值；
+//   - 未给出：决策模型默认 input_only（决策的输出通常免费），其余默认 per_token。
+func resolveBillingMode(modelType, requested string) (string, string) {
+	if requested == "" {
+		if IsDecisionModelType(modelType) {
+			return model.BillingModeInputOnly, ""
+		}
+		return model.BillingModePerToken, ""
+	}
+	if !model.ValidBillingMode(requested) {
+		return "", "billing_mode must be per_token or input_only"
+	}
+	return requested, ""
 }
 
 // modelZeroValuePatch 返回创建后需要补写的零值字段（见 handleCreateModel 中说明）。
@@ -367,6 +573,10 @@ func modelZeroValuePatch(req modelCreateRequest) map[string]any {
 	}
 	if req.QuotaDay != nil && *req.QuotaDay == 0 {
 		patch["quota_day"] = 0
+	}
+	// use_upstream_cost 列默认 true：显式传 false 时 Create 会跳过零值，需补写。
+	if req.UseUpstreamCost != nil && !*req.UseUpstreamCost {
+		patch["use_upstream_cost"] = false
 	}
 	return patch
 }

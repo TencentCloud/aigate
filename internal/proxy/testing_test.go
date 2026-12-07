@@ -39,6 +39,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"aigate/internal/billing"
 	"aigate/internal/model"
 	"aigate/internal/provider"
 	"aigate/internal/proxy"
@@ -283,11 +284,14 @@ func newEnv(t *testing.T, respond func(w http.ResponseWriter, r *http.Request)) 
 	store, dsn := newTestStore(t)
 	upstream, rec := startUpstream(t, respond)
 
-	usage := proxy.NewUsageWriter(store, 0)
+	usage := proxy.NewUsageWriter(store, 0, nil)
 	usage.Start()
 
 	mux := http.NewServeMux()
-	proxy.NewHandler(store, usage, 429).Register(mux)
+	// 与生产装配一致：auto 路由与记账共用同一个价目来源。
+	handler := proxy.NewHandler(store, usage, 429)
+	handler.SetAutoPriceSource(billing.NewStoreSource(store))
+	handler.Register(mux)
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
@@ -388,4 +392,18 @@ func bodyNumber(t *testing.T, body map[string]any, key string) (float64, bool) {
 // reqWithModel 构造一个最小 chat 请求体（显式指定 model）。
 func reqWithModel(modelID string) string {
 	return `{"model":"` + modelID + `","messages":[{"role":"user","content":"hi"}]}`
+}
+
+// RawBody 返回上游最近一次收到的原始请求体字节。
+func (u *upstreamRequest) RawBody() []byte {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]byte(nil), u.rawBody...)
+}
+
+// Path 返回上游最近一次收到的请求路径。
+func (u *upstreamRequest) Path() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.path
 }

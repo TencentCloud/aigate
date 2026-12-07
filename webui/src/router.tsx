@@ -13,6 +13,9 @@ const DashboardPage = lazy(() =>
 const UsagePage = lazy(() =>
   import("./pages/usage").then((m) => ({ default: m.UsagePage })),
 );
+const RequestLogsPage = lazy(() =>
+  import("./pages/request-logs").then((m) => ({ default: m.RequestLogsPage })),
+);
 const ProvidersPage = lazy(() =>
   import("./pages/providers").then((m) => ({ default: m.ProvidersPage })),
 );
@@ -30,6 +33,15 @@ const SettingsPage = lazy(() =>
 );
 const WebhooksPage = lazy(() =>
   import("./pages/webhooks").then((m) => ({ default: m.WebhooksPage })),
+);
+const ModelRouterPage = lazy(() =>
+  import("./pages/routers").then((m) => ({ default: m.ModelRouterPage })),
+);
+const BillingCalendarPage = lazy(() =>
+  import("./pages/billing/calendar").then((m) => ({ default: m.BillingCalendarPage })),
+);
+const CurrencyRatePage = lazy(() =>
+  import("./pages/billing/rates").then((m) => ({ default: m.CurrencyRatePage })),
 );
 const ImportPage = lazy(() =>
   import("./pages/import").then((m) => ({ default: m.ImportPage })),
@@ -56,7 +68,11 @@ export const router = createBrowserRouter(
           children: [
             { index: true, element: page(DashboardPage) },
             { path: "usage", element: page(UsagePage) },
+            { path: "request-logs", element: page(RequestLogsPage) },
             { path: "providers", element: page(ProvidersPage) },
+            { path: "model-routers", element: page(ModelRouterPage) },
+            { path: "billing-calendar", element: page(BillingCalendarPage) },
+            { path: "currency-rates", element: page(CurrencyRatePage) },
             { path: "models", element: <Navigate to="/providers" replace /> },
             { path: "keys", element: page(KeysPage) },
             { path: "users", element: page(UsersPage) },
