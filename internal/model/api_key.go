@@ -114,7 +114,7 @@ var (
 	// ErrModelNotBound 表示请求显式指定了模型，但该模型未绑定到此密钥。
 	ErrModelNotBound = errors.New("requested model is not bound to this key")
 	// ErrBindingKeyMissing 表示命中的绑定属于 user_key_required 模型，但绑定行未配置上游密钥
-	//（照搬 hatchery 语义：不回退模型共享密钥，视为不可解析）。
+	//（对齐上游平台 语义：不回退模型共享密钥，视为不可解析）。
 	ErrBindingKeyMissing = errors.New("binding has no user-provided key")
 )
 
@@ -277,7 +277,7 @@ func (s *Store) ListKeyModels(ctx context.Context, keyID uint, onlyEnabled bool)
 	if onlyEnabled {
 		q = q.Where("ai_models.enabled = ?", true).
 			// 数据面列表（/v1/models）：跳过 user_key_required 且缺绑定密钥的模型
-			//（不可解析，照搬 hatchery「缺 Key 的绑定被跳过」语义）。
+			//（不可解析，对齐上游平台「缺 Key 的绑定被跳过」语义）。
 			Where("ai_models.user_key_required = ? OR api_key_models.api_key <> ?", false, "")
 	}
 	var infos []BindingInfo
@@ -376,7 +376,7 @@ func (s *Store) ResolveModelForKey(ctx context.Context, key *APIKey, requested s
 		}
 		// 第二轮：provider/model_id 前缀匹配（OpenRouter 风格），用于区分"不同来源的同名模型"。
 		// 前缀接受模型的 provider 名（如 qcloudlkeap/deepseek-v3.2），或保存绑定时生成的拼接形态
-		// {provider}-{model_id}（如 hatchery-glm-4-plus/glm-4-plus，与 hatchery ref 格式一致）。
+		// {provider}-{model_id}（如 example-glm-4-plus/glm-4-plus，与上游平台 ref 格式一致）。
 		// 显式指定了来源而前缀未命中时不做回退：避免路由到与调用方指定不符的来源。
 		if prefix, rest, ok := splitModelRef(req); ok {
 			restLower := strings.ToLower(rest)
@@ -408,9 +408,9 @@ func splitModelRef(ref string) (prefix, rest string, ok bool) {
 	return ref[:i], ref[i+1:], true
 }
 
-// slugifyModelRef 按上游（openclaw/hatchery providerKey）的 slug 规则归一化：
+// slugifyModelRef 按上游（上游平台 providerKey）的 slug 规则归一化：
 // 小写、保留 [a-z0-9._-]、其余字符替换为 "-"、合并连续 "-"、去除首尾 "-"。
-// 与 hatchery SlugifyModelID 规则保持一致，用于 providerKey 形态的前缀匹配。
+// 与 上游平台 SlugifyModelID 规则保持一致，用于 providerKey 形态的前缀匹配。
 func slugifyModelRef(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	var buf strings.Builder
@@ -430,7 +430,7 @@ var dashesRE = regexp.MustCompile(`-+`)
 
 // modelRefMatchesProvider 判断请求前缀是否指向该模型的来源：
 // 接受模型的 provider 名（如 qcloudlkeap），或保存绑定时生成的拼接形态
-// （provider 与 model_id 的 slug 拼接，如 hatchery-glm-4-plus）。
+// （provider 与 model_id 的 slug 拼接，如 example-glm-4-plus）。
 func modelRefMatchesProvider(m AIModel, prefix string) bool {
 	p := slugifyModelRef(prefix)
 	if p == "" {
@@ -444,7 +444,7 @@ func modelRefMatchesProvider(m AIModel, prefix string) bool {
 
 // resolvedFromAIModel 把命中的模型装配为转发目标，并实时解析上游鉴权密钥。
 //
-// 密钥来源严格由 AIModel.UserKeyRequired 决定（照搬 hatchery builtinResolvedWithKey 语义）：
+// 密钥来源严格由 AIModel.UserKeyRequired 决定（对齐上游平台 builtinResolvedWithKey 语义）：
 //   - true：只取绑定行密钥（实时解密）；绑定缺密钥 → ErrBindingKeyMissing（不回退共享密钥）；
 //   - false：只取模型共享密钥（凭据引用或 ai_models.api_key），绑定行密钥被忽略。
 func (s *Store) resolvedFromAIModel(ctx context.Context, m AIModel, bindingKey string) (*Resolved, error) {

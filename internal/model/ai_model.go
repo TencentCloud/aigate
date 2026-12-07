@@ -66,7 +66,7 @@ type AIModel struct {
 	CustomHTTPHeaders string `gorm:"type:text;not null"` // JSON 对象字符串
 	QuotaDay          int    `gorm:"not null;default:-1"`
 	Enabled           bool   `gorm:"not null;default:true"`
-	// UserKeyRequired 标记「用户自备 Key」模式（照搬 hatchery AIModel.UserKeyRequired）：
+	// UserKeyRequired 标记「用户自备 Key」模式（对齐上游平台 AIModel.UserKeyRequired）：
 	//   - false：使用模型共享密钥（credential 引用或 api_key），绑定行密钥被忽略；
 	//   - true：不保存共享密钥，转发密钥只取密钥绑定行（api_key_models.api_key），缺则不可解析。
 	// 创建时确定，不允许变更。

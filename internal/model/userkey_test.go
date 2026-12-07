@@ -39,7 +39,7 @@ func bindingWithKey(aiModelID uint, role string, sortOrder int, key string) mode
 	return b
 }
 
-// TestResolveModelForKey_UserKey_PerBindingIsolation 照搬 hatchery UT-22：
+// TestResolveModelForKey_UserKey_PerBindingIsolation 对齐上游平台 UT-22：
 // 两个密钥绑定同一自备模型，各自持不同绑定密钥，解析结果按绑定隔离、互不串用。
 func TestResolveModelForKey_UserKey_PerBindingIsolation(t *testing.T) {
 	store := newTestStore(t)
@@ -66,7 +66,7 @@ func TestResolveModelForKey_UserKey_PerBindingIsolation(t *testing.T) {
 	}
 }
 
-// TestResolveModelForKey_SharedKeyModel_IgnoresBindingKey 照搬 hatchery UT-23：
+// TestResolveModelForKey_SharedKeyModel_IgnoresBindingKey 对齐上游平台 UT-23：
 // 普通模型的绑定行意外携带密钥时，仍只使用模型共享密钥（防用户覆盖）。
 func TestResolveModelForKey_SharedKeyModel_IgnoresBindingKey(t *testing.T) {
 	store := newTestStore(t)
@@ -85,7 +85,7 @@ func TestResolveModelForKey_SharedKeyModel_IgnoresBindingKey(t *testing.T) {
 	}
 }
 
-// TestResolveModelForKey_UserKey_MissingBindingKey 照搬 hatchery UT-24：
+// TestResolveModelForKey_UserKey_MissingBindingKey 对齐上游平台 UT-24：
 // 自备模型绑定缺密钥时不可解析（不回退共享密钥），未指定模型与指定模型名两条路径都成立。
 func TestResolveModelForKey_UserKey_MissingBindingKey(t *testing.T) {
 	store := newTestStore(t)
@@ -158,7 +158,7 @@ func TestBindingKey_SealedAtRest(t *testing.T) {
 	}
 }
 
-// TestListKeyModels_SkipsUnresolvableUserKeyBindings 照搬 hatchery UT-26：
+// TestListKeyModels_SkipsUnresolvableUserKeyBindings 对齐上游平台 UT-26：
 // 数据面列表（onlyEnabled）跳过缺密钥的自备绑定；管理视图保留并以 has_key 暴露状态。
 func TestListKeyModels_SkipsUnresolvableUserKeyBindings(t *testing.T) {
 	store := newTestStore(t)

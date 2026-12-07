@@ -2,7 +2,7 @@
 
 [English](API.md) | [简体中文](API.zh-CN.md)
 
-Tencent Cloud AIGate 是自托管的 LLM API 网关：**纯 API 服务**（无前端界面）。对外提供四个层面——数据面、管理面、用户面，以及一个免鉴权的健康检查。
+Tencent Cloud AIGate 是自托管的 LLM API 网关。对外提供四个层面——数据面、管理面、用户面，以及一个免鉴权的健康检查；同一个二进制内还内置了 `/ui/` 管理控制台。
 
 下文所有示例使用基础地址 `http://127.0.0.1:8080`。
 
@@ -103,7 +103,7 @@ Tencent Cloud AIGate 是自托管的 LLM API 网关：**纯 API 服务**（无�
 
 | 客户端 `model` | 密钥绑定 | 结果 |
 |----------------|----------|------|
-| 存在，命中绑定的**启用**模型 | — | 用该模型的上游 `model_id` 转发。匹配大小写不敏感，且 `/`、`:` 与 `-` 等价；`provider/model_id` 前缀（如 `qcloudlkeap/deepseek-v3.2`）可精确指定不同来源的同名模型；前缀同样接受保存绑定时生成的拼接形态 `{provider}-{model_id}`（如 `hatchery-glm-4-plus/glm-4-plus`），按相同规则匹配。 |
+| 存在，命中绑定的**启用**模型 | — | 用该模型的上游 `model_id` 转发。匹配大小写不敏感，且 `/`、`:` 与 `-` 等价；`provider/model_id` 前缀（如 `qcloudlkeap/deepseek-v3.2`）可精确指定不同来源的同名模型；前缀同样接受保存绑定时生成的拼接形态 `{provider}-{model_id}`（如 `example-glm-4-plus/glm-4-plus`），按相同规则匹配。 |
 | 存在但未命中 | — | `400 requested model is not bound to this key`，**不回退** primary。 |
 | 缺失或空串 | 有 `role=primary` 绑定 | 使用 primary 模型转发。 |
 | 缺失或空串 | 无 `primary`（或无启用绑定） | `400 no available model for this key`。 |

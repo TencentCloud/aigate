@@ -2,9 +2,9 @@ openapi: 3.0.3
 
 info:
   title: Tencent Cloud AIGate
-  version: 0.1.0
+  version: 0.2.0
   description: |
-    Tencent Cloud AIGate 是自托管的 LLM API 网关，纯 API 服务（无 Web UI）。三个平面：
+    Tencent Cloud AIGate 是自托管的 LLM API 网关，同一二进制内置 `/ui/` 管理控制台。三个平面：
 
     - **数据面** `/v1/*`：以数据面密钥（`sk-…`）经 `Authorization: Bearer` 鉴权；
       `/v1/messages` 额外接受 `x-api-key` 头（二者并存时 `x-api-key` 优先）。
@@ -78,7 +78,7 @@ paths:
         模型解析：请求显式给出 `model` 时按大小写不敏感匹配（`/`、`:` 与 `-` 等价）命中的启用绑定；
         同名模型存在多个来源时，可用 `provider/model_id` 前缀精确指定来源——前缀既可为 provider 名
         （如 `qcloudlkeap/deepseek-v3.2`），也可为保存绑定时生成的拼接形态 `{provider}-{model_id}`
-        （如 `hatchery-glm-4-plus/glm-4-plus`）。显式给出 `model`（含前缀）而未命中时返回 400 且
+        （如 `example-glm-4-plus/glm-4-plus`）。显式给出 `model`（含前缀）而未命中时返回 400 且
         **不回退** primary；未给出 `model` 时使用绑定的 `primary`。
 
         成功的非流式响应与上游状态码、响应体**原样透传**；`stream: true` 时以
@@ -2784,7 +2784,7 @@ components:
       properties:
         model:
           type: string
-          description: 目标模型；须匹配密钥绑定的启用模型，缺省用 `primary` 绑定。支持 `provider/model_id` 前缀（如 `qcloudlkeap/deepseek-v3.2`），前缀也可为保存绑定时生成的拼接形态 `{provider}-{model_id}`（如 `hatchery-glm-4-plus/glm-4-plus`）
+          description: 目标模型；须匹配密钥绑定的启用模型，缺省用 `primary` 绑定。支持 `provider/model_id` 前缀（如 `qcloudlkeap/deepseek-v3.2`），前缀也可为保存绑定时生成的拼接形态 `{provider}-{model_id}`（如 `example-glm-4-plus/glm-4-plus`）
         messages:
           type: array
           items:

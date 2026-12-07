@@ -5,7 +5,7 @@
 本文档说明如何运行 Tencent Cloud AIGate、完整的配置项参考、密钥加密、Docker 镜像、上游
 SSRF 策略以及日常运维要点。项目概览见 [README](../README.zh-CN.md)。
 
-网关是单二进制、无前端。它需要一个数据库（本地用 SQLite，生产用 MySQL），以及到
+网关是单二进制（内置 `/ui/` 管理台）。它需要一个数据库（本地用 SQLite，生产用 MySQL），以及到
 其转发目标模型端点的网络连通性（如配置了 webhook，还需要到投递接收端的连通性）。
 
 ## 本地：SQLite
@@ -301,15 +301,21 @@ make test-e2e   # 端到端冒烟（需要本地 MySQL）
 `make test-e2e` 会重置专用测试库、导入 `sql/init.sql`、构建二进制，并用 mock 上游
 驱动它。前置条件与环境变量覆盖见 `test/e2e/README.md`。
 
-### 升级到包含决策模型支持的版本（v0.2.0）
+### 从 0.1.0 升级到 0.2.0
 
-新增了 `ai_models.billing_mode` 列。SQLite 部署由 AutoMigrate 在启动时自动加列；MySQL 部署
-**不会**自动迁移，需要在启动新版本之前手工执行：
+MySQL 部署**不会**自动迁移；SQLite 部署由 AutoMigrate 在启动时补齐。MySQL 请在启动新版本前
+按下面顺序执行四个增量脚本。全新安装只导入 `sql/init.sql` 就够了；这些脚本不可重复执行，
+第二次会以 `Duplicate column name` 报错，这是刻意为之，避免静默漏建。
 
-```sql
-ALTER TABLE ai_models ADD COLUMN billing_mode VARCHAR(32) NOT NULL DEFAULT 'per_token' AFTER model_type;
+```bash
+mysql -u... -p dbname < sql/20261123-cost-billing.sql         # billing_mode 与价格/汇率表
+mysql -u... -p dbname < sql/20261124-auto-routing.sql         # 路由规则与 auto 伪模型
+mysql -u... -p dbname < sql/20261124-model-capabilities.sql   # context_window、max_output_tokens、supports_image、effort_levels
+mysql -u... -p dbname < sql/20261130-model-compat-options.sql # compat_options（存量行回填为 '{}'）
 ```
 
-该语句只加列、不重写数据，可以在线执行、无需停机；存量行按 `per_token` 处理，行为与升级前一致。
-决策类模型（`model_type` 为 `openai-decisions` / `systemone`）在管理面创建时缺省落
-`input_only`。
+四个脚本都只加列/建表、不重写已有数据，可以在线执行、无需停机；存量模型行为与升级前一致，
+直到有人在管理面配置新字段。Responses 有状态调用所需的 `response_states` 表在 SQLite 由
+AutoMigrate 创建，MySQL 侧已包含在 `sql/init.sql` 中——比它更早的实例请先补导入该脚本。
+
+数据面请求体上限是启动参数而非表结构：`-max-request-body-mb` 默认 32，只作用于 `/v1/*`。

@@ -426,7 +426,7 @@ func isThinkingSignatureError(body []byte) bool {
 	return strings.Contains(lower, "signature") && strings.Contains(lower, "thinking")
 }
 
-// isContextLengthError 识别上下文超限错误（含 HaiHub 多层包裹的形态）。
+// isContextLengthError 识别上下文超限错误（含上游网关多层包裹的形态）。
 func isContextLengthError(body []byte) bool {
 	lower := strings.ToLower(innermostErrorMessage(body) + " " + string(body))
 	return strings.Contains(lower, "prompt is too long") ||

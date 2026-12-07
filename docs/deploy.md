@@ -6,7 +6,7 @@ This document covers how to run Tencent Cloud AIGate, the full configuration
 reference, secret encryption, the Docker image, the upstream SSRF policy, and
 day-to-day operations. For a project overview see the [README](../README.md).
 
-The gateway is a single binary with no frontend. It needs a database
+The gateway is a single binary with an embedded `/ui/` console. It needs a database
 (SQLite for local use, MySQL for production) and network access to the upstream
 model endpoints it forwards to (and, if webhooks are configured, to the
 receivers it delivers to).
@@ -349,16 +349,26 @@ make test-e2e   # end-to-end smoke test (requires a local MySQL)
 builds the binary, and drives it with a mock upstream. See `test/e2e/README.md`
 for its prerequisites and environment overrides.
 
-## Upgrading to a build with decision-model support (v0.2.0)
+## Upgrading from 0.1.0 to 0.2.0
 
-This release adds the `ai_models.billing_mode` column. SQLite deployments get it
-from AutoMigrate at startup; MySQL deployments do **not** auto-migrate, so run the
-statement below before starting the new binary:
+MySQL deployments do **not** auto-migrate; SQLite deployments pick everything up from
+AutoMigrate at startup. On MySQL, run the scripts below **in this order** before
+starting the new binary. Each one is also a no-op for a fresh install that imported
+`sql/init.sql`, but they are not idempotent — a second run fails with
+`Duplicate column name`, which is deliberate.
 
-```sql
-ALTER TABLE ai_models ADD COLUMN billing_mode VARCHAR(32) NOT NULL DEFAULT 'per_token' AFTER model_type;
+```bash
+mysql -u... -p dbname < sql/20261123-cost-billing.sql         # billing_mode + prices/rates
+mysql -u... -p dbname < sql/20261124-auto-routing.sql         # model routers + auto routing
+mysql -u... -p dbname < sql/20261124-model-capabilities.sql   # context_window, max_output_tokens, supports_image, effort_levels
+mysql -u... -p dbname < sql/20261130-model-compat-options.sql # compat_options (backfilled to '{}')
 ```
 
-The statement only adds a column and rewrites no rows, so it can run online without
-downtime; existing rows keep `per_token` and behave exactly as before. Decision models
-(`model_type` = `openai-decisions` / `systemone`) are created with `input_only`.
+All four only add columns/tables and rewrite no existing rows, so they can run online
+without downtime; existing models keep their previous behaviour until someone sets the
+new fields. The `response_states` table for stateful Responses calls is created by
+AutoMigrate on SQLite and is part of `sql/init.sql` for MySQL — run that script first if
+the instance predates it.
+
+The data-plane body limit is a flag rather than a schema change: `-max-request-body-mb`
+defaults to 32 and applies to `/v1/*` only.

@@ -36,7 +36,7 @@ type Group struct {
 	UpdatedAt             time.Time `gorm:"not null"`
 }
 
-// TableName 对齐上游数据接入命名（hatchery user_groups）。
+// TableName 对齐上游数据接入命名（上游平台 user_groups）。
 func (Group) TableName() string { return "user_groups" }
 
 // Setting 全局设置（单行，id=1）。

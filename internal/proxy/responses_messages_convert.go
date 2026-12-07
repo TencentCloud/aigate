@@ -24,7 +24,7 @@ package proxy
 //   - 修补 Messages 的结构约束：tool_use 必须在下一条 user 消息里被应答、首条必须是 user、
 //     不能以 assistant 结尾（不支持 prefill）、tool_result 必须排在同条消息其他块之前。
 //
-// 行为口径参照 clawpro codex-gateway（Rust）在 HaiHub 上的实测结论。
+// 行为口径参照 上游 codex 网关（Rust）的实测结论。
 
 import (
 	"encoding/base64"
