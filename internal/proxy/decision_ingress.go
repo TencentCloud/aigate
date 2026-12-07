@@ -81,7 +81,7 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 	}
 
 	// 2. 读 body 并按入口协议解码。
-	body, err := httpx.ReadBody(r)
+	body, err := h.readRequestBody(r)
 	if err != nil {
 		if errors.Is(err, httpx.ErrBodyTooLarge) {
 			httpx.WriteError(w, http.StatusRequestEntityTooLarge, msgBodyTooLarge)
@@ -120,7 +120,7 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 		resolved.URL,
 		resolved.ModelID,
 		ir,
-		extractCustomHeaders(r, resolved.CustomHTTPHeaders),
+		upstreamHeaders(r, resolved),
 	)
 	if err != nil {
 		slog.Error("decision upstream error", "error", err, "model", resolved.ModelID)

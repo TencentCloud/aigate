@@ -3159,6 +3159,8 @@ components:
           nullable: true
           additionalProperties:
             type: string
+        compat_options:
+          $ref: '#/components/schemas/ModelCompatOptions'
         quota_day:
           type: integer
           description: 模型日配额上限；`-1` 表示不限
@@ -3221,6 +3223,54 @@ components:
           format: date-time
       required: [id, provider, model_id, model_name, url, model_type, quota_day, enabled, user_key_required, credential_id, currency, enable_peak_pricing, use_upstream_cost, context_window, max_output_tokens, supports_image, effort_levels, created_at, updated_at]
 
+    ModelCompatOptions:
+      type: object
+      additionalProperties: false
+      description: |
+        模型级兼容选项（仅影响 `/v1/responses`）；空对象表示不做适配。未知字段或越界取值返回 400。
+        更新时对象整体替换，`null` 或 `{}` 清空。详见 API 文档「模型兼容选项」。
+      properties:
+        default_max_output_tokens:
+          type: integer
+          minimum: 0
+          description: 客户端未给 `max_output_tokens` 时补上的默认值
+        max_output_tokens_limit:
+          type: integer
+          minimum: 0
+          description: '`max_output_tokens` 的模型级封顶（与密钥上限取更严）'
+        default_reasoning_effort:
+          type: string
+          enum: [none, minimal, low, medium, high, xhigh, max]
+        upstream_headers:
+          type: object
+          maxProperties: 32
+          additionalProperties:
+            type: string
+          description: 每次上游调用都附带的固定头；不得设置鉴权与传输层头
+        responses_route:
+          type: string
+          enum: [chat, messages]
+          description: 仅 anthropic-messages 模型；`messages` 直接做 Responses ⇄ Messages 转换
+        anthropic_thinking:
+          type: object
+          additionalProperties: true
+          description: messages 路线原样下发的 `thinking` 对象（须含 `type`）
+        reasoning_history:
+          type: string
+          enum: [keep, openai_only, drop]
+        strip_images:
+          type: boolean
+        repair_history:
+          type: boolean
+          description: openai-responses 直通前修复历史（非法 id、工具参数、重复 call_id、占位调用、序列化文本）
+        max_retries:
+          type: integer
+          minimum: 0
+          maximum: 5
+        stream_idle_timeout_seconds:
+          type: integer
+          minimum: 0
+          maximum: 3600
     ModelList:
       type: object
       properties:
@@ -3252,6 +3302,8 @@ components:
           nullable: true
           additionalProperties:
             type: string
+        compat_options:
+          $ref: '#/components/schemas/ModelCompatOptions'
         quota_day:
           type: integer
           default: -1
@@ -3314,6 +3366,8 @@ components:
         custom_http_headers:
           type: object
           nullable: true
+        compat_options:
+          $ref: '#/components/schemas/ModelCompatOptions'
         quota_day:
           type: integer
         enabled:

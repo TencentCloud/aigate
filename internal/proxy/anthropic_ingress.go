@@ -212,8 +212,8 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 2. 读取请求体（上限 httpx.MaxBodyBytes）。
-	rawBody, err := httpx.ReadBody(r)
+	// 2. 读取请求体（上限 -max-request-body-mb，见 readRequestBody）。
+	rawBody, err := h.readRequestBody(r)
 	if err != nil {
 		if errors.Is(err, httpx.ErrBodyTooLarge) {
 			writeAnthropicError(w, http.StatusRequestEntityTooLarge, kindInvalidRequestError, msgBodyTooLarge)
@@ -296,7 +296,7 @@ func (h *Handler) forwardAnthropicPassthrough(
 	if beta := strings.TrimSpace(r.Header.Get("anthropic-beta")); beta != "" {
 		req.Header.Set("anthropic-beta", beta)
 	}
-	for k, v := range extractCustomHeaders(r, resolved.CustomHTTPHeaders) {
+	for k, v := range upstreamHeaders(r, resolved) {
 		if req.Header.Get(k) == "" {
 			req.Header.Set(k, v)
 		}
@@ -404,7 +404,7 @@ func (h *Handler) forwardViaOpenAIConversion(
 	start time.Time,
 ) {
 	p := provider.GetProvider(resolved.ModelType)
-	customHeaders := extractCustomHeaders(r, resolved.CustomHTTPHeaders)
+	customHeaders := upstreamHeaders(r, resolved)
 	ctx := r.Context()
 
 	if isStream {

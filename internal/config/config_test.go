@@ -41,6 +41,8 @@ func TestLoad_InvalidValues(t *testing.T) {
 			"webhook-delivery-retention-days must be >= 0",
 		},
 		{"bad quota status", []string{"-quota-exceeded-status", "500"}, "quota-exceeded-status must be 429 or 403"},
+		{"zero max request body", []string{"-max-request-body-mb", "0"}, "max-request-body-mb must be between 1 and"},
+		{"huge max request body", []string{"-max-request-body-mb", "4096"}, "max-request-body-mb must be between 1 and"},
 		{
 			"bad response retention",
 			[]string{"-response-retention-days", "-1"},
@@ -124,6 +126,24 @@ func TestLoad_InvalidEnv(t *testing.T) {
 	_, err := config.Load(nil)
 	if err == nil || !strings.Contains(err.Error(), "invalid integer in environment variable AIGATE_USAGE_BUFFER") {
 		t.Fatalf("Load() err = %v, want invalid integer error", err)
+	}
+}
+
+// TestLoad_MaxRequestBodyMB：默认 1 MiB；环境变量与 flag 都能调大，flag 优先。
+func TestLoad_MaxRequestBodyMB(t *testing.T) {
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load() err = %v", err)
+	}
+	if cfg.MaxRequestBodyMB != 1 {
+		t.Fatalf("default MaxRequestBodyMB = %d, want 1", cfg.MaxRequestBodyMB)
+	}
+	t.Setenv("AIGATE_MAX_REQUEST_BODY_MB", "200")
+	if cfg, err = config.Load(nil); err != nil || cfg.MaxRequestBodyMB != 200 {
+		t.Fatalf("env MaxRequestBodyMB = %d (err=%v), want 200", cfg.MaxRequestBodyMB, err)
+	}
+	if cfg, err = config.Load([]string{"-max-request-body-mb", "64"}); err != nil || cfg.MaxRequestBodyMB != 64 {
+		t.Fatalf("flag MaxRequestBodyMB = %d (err=%v), want 64", cfg.MaxRequestBodyMB, err)
 	}
 }
 

@@ -70,7 +70,7 @@ func Middleware(next http.Handler, sink Sink) http.Handler {
 		requestHeaders := filterHeaders(r.Header)
 
 		// 读请求体前缀后必须还原完整 body：prefix + 未读的 r.Body 拼回原始字节流，
-		// 这样超过 1 MiB 的请求仍会被 httpx.ReadBody 判为 413，语义不变。
+		// 这样超过上限的请求仍会被数据面的请求体读取判为 413，语义不变。
 		original := r.Body
 		prefix, err := io.ReadAll(io.LimitReader(original, MaxCapturedBodyBytes+1))
 		if err != nil {

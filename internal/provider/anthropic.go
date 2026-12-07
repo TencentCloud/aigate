@@ -756,6 +756,28 @@ func (p *AnthropicProvider) postAnthropicMessages(
 	return doUpstream(httpReq, 5*time.Minute)
 }
 
+// anthropicMessagesStreamTimeout 是 OpenAnthropicMessagesStream 的整体上限：流式响应的
+// 总时长由调用方的空闲超时与请求 ctx 控制，这里只兜住异常长连接（与 responses 流式一致）。
+const anthropicMessagesStreamTimeout = 30 * time.Minute
+
+// OpenAnthropicMessagesStream 向 Anthropic Messages 端点发送调用方已构造好的请求体并返回原始响应
+// （调用方负责关闭响应体、解析 SSE）。供 Responses 入口的 messages 路线使用：它自行完成
+// Responses ⇄ Messages 的转换，不经过 chat 中间形态。出站同样经 SSRF 校验与鉴权头注入。
+func OpenAnthropicMessagesStream(
+	ctx context.Context,
+	apiKey, apiBase string,
+	body []byte,
+	customHeaders map[string]string,
+) (*http.Response, error) {
+	p := &AnthropicProvider{}
+	httpReq, err := newUpstreamRequest(ctx, p.baseURL(apiBase)+"/v1/messages", body, anthropicAuthHeaders(apiKey), customHeaders)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Accept", "text/event-stream")
+	return doUpstream(httpReq, anthropicMessagesStreamTimeout)
+}
+
 // anthropicAuthHeaders 注入 Anthropic 上游所需的鉴权与版本头。
 func anthropicAuthHeaders(apiKey string) func(http.Header) {
 	return func(h http.Header) {
