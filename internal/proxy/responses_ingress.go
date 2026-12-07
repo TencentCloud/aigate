@@ -154,6 +154,10 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 			cleanPassthroughHistory(reqBody, resolved.Compat)
 		}
 	}
+	// 模型声明的输出/上下文上限是转发约束，不只是展示字段：客户端按「能力表」自报的
+	// max_output_tokens 常常大于上游真实上限（管理端把最大输出配成 1024000 时尤其如此），
+	// 原样下发会被上游 400。这里按模型声明再收敛一次，只收紧、不放大。
+	capOutputBudgetByModel(reqBody, resolved)
 
 	// 7. background:true：落 queued 行 → 立即返回 → goroutine 后台执行（design §5.6）。
 	//    必须排在 §5.4.1 第 4/5 步**之后**：模型解析与配额拒绝属于「请求未被受理」，
@@ -336,7 +340,13 @@ func (h *Handler) forwardViaChatConversion(
 		// 2xx 但零增量时 Finish() 仍会写出 created/in_progress/completed。
 		if statusCode >= http.StatusBadRequest && !tw.Wrote() {
 			h.logUsage(key, resolved, streamResultUsage(result), statusCode, start)
-			httpx.WriteError(w, statusCode, upstreamStatusMessage(statusCode))
+			// 上游已经写出了状态码与错误体（provider 会把 4xx 的 body 原样透传到 w），只是翻译器
+			// 尚未产出任何 Responses 事件。此时若再用本地拼的 "upstream returned status N" 覆盖，
+			// 调用方就永远看不到真实原因（配额耗尽 / max_tokens 超限 / 参数非法）。
+			// 已经落盘过 body 直接返回；上游没给 body 时才兜底合成一个 JSON 错误体。
+			if !tw.BaseWrote() {
+				httpx.WriteError(w, statusCode, upstreamStatusMessage(statusCode))
+			}
 			return
 		}
 		tw.Finish()
@@ -487,13 +497,35 @@ func responsesConversionMessage(err error) string {
 
 // responsesTranslationWriter 让流式翻译器可作为 http.ResponseWriter 传给 provider
 // （Header/WriteHeader 透传底层，Write 交给翻译器）。
+//
+// 特例：上游返回 4xx/5xx 时，provider 会先 WriteHeader(status) 再把上游错误体写进来。
+// 那一段不是 SSE，交给翻译器只会被当作残行缓冲、最终丢弃，调用方就只能看到网关自拼的
+// "upstream returned status N"。所以状态码 >= 400 之后一律原样透传到底层 ResponseWriter。
 type responsesTranslationWriter struct {
 	*responsesStreamTranslator
 	w http.ResponseWriter
+	// status 记录透传下来的上游状态码（0 表示尚未 WriteHeader）。
+	status int
+	// baseWrote 表示已经原样写出过上游错误体。
+	baseWrote bool
 }
 
 func (tw *responsesTranslationWriter) Header() http.Header  { return tw.w.Header() }
-func (tw *responsesTranslationWriter) WriteHeader(code int) { tw.w.WriteHeader(code) }
+func (tw *responsesTranslationWriter) WriteHeader(code int) {
+	tw.status = code
+	tw.w.WriteHeader(code)
+}
+
+func (tw *responsesTranslationWriter) Write(p []byte) (int, error) {
+	if tw.status >= http.StatusBadRequest {
+		tw.baseWrote = true
+		return tw.w.Write(p)
+	}
+	return tw.responsesStreamTranslator.Write(p)
+}
+
+// BaseWrote 报告上游错误体是否已经原样写出（用于判断还需不需要网关兜底错误体）。
+func (tw *responsesTranslationWriter) BaseWrote() bool { return tw.baseWrote }
 
 // --- 直通路径：openai-responses 上游（格 7） ---
 

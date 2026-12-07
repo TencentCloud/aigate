@@ -104,6 +104,11 @@ type Resolved struct {
 	APIKey            string
 	QuotaDay          int
 	CustomHTTPHeaders map[string]string
+	// ContextWindow 模型上下文窗口（token，0 表示未配置）：用于把 max_output_tokens
+	// 压到「输入估算 + 输出 ≤ 窗口」的安全范围内。
+	ContextWindow int
+	// MaxOutputTokens 模型单次输出上限（0 表示未配置）。
+	MaxOutputTokens int
 	// Compat 模型级兼容选项（零值表示不做适配）。
 	Compat CompatOptions
 }
@@ -476,6 +481,8 @@ func (s *Store) resolvedFromAIModel(ctx context.Context, m AIModel, bindingKey s
 		APIKey:            apiKey,
 		QuotaDay:          m.QuotaDay,
 		CustomHTTPHeaders: m.GetCustomHTTPHeaders(),
+		ContextWindow:     m.ContextWindow,
+		MaxOutputTokens:   m.MaxOutputTokens,
 		Compat:            m.GetCompatOptions(),
 	}, nil
 }
