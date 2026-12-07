@@ -145,6 +145,13 @@ func responsesRequestToChat(body []byte) (map[string]any, error) {
 //   - 其余 Responses 专有 item（reasoning、内置工具输出等）丢弃。
 func responsesItemsToMessages(items []any) []any {
 	var out []any
+	// awaitingOutput 表示上一条发出的消息是带 tool_calls 的 assistant，且它的结果消息还没出现。
+	// Responses 允许在 function_call 与其输出之间插入 assistant 文本；chat 协议
+	// （openai-completions 上游同样按此校验）要求 assistant.tool_calls 后必须紧跟
+	// 一一对应的 tool 消息，中间再插一条 assistant 消息会被判 400
+	// 「every tool_call_id in an assistant message must be answered by a following tool message」。
+	// 因此这段文本必须并入携带 tool_calls 的那条 assistant 消息的 content。
+	awaitingOutput := false
 	for _, raw := range items {
 		item, ok := raw.(map[string]any)
 		if !ok {
@@ -166,6 +173,7 @@ func responsesItemsToMessages(items []any) []any {
 				if prev, ok := out[n-1].(map[string]any); ok && prev["role"] == "assistant" {
 					if calls, ok := prev["tool_calls"].([]any); ok {
 						prev["tool_calls"] = append(calls, call)
+						awaitingOutput = true
 						continue
 					}
 				}
@@ -175,21 +183,36 @@ func responsesItemsToMessages(items []any) []any {
 				"content":    nil,
 				"tool_calls": []any{call},
 			})
+			awaitingOutput = true
 		case itemType == "function_call_output":
 			out = append(out, map[string]any{
 				"role":         "tool",
 				"tool_call_id": item["call_id"],
 				"content":      responsesToolOutput(item["output"]),
 			})
+			awaitingOutput = false
 		case itemType == "" || itemType == "message":
 			role, _ := item["role"].(string)
 			if role == "" {
 				continue
 			}
+			if role == "assistant" && awaitingOutput {
+				if n := len(out); n > 0 {
+					if prev, ok := out[n-1].(map[string]any); ok && prev["role"] == "assistant" {
+						mergeAssistantContent(prev, responsesContentToChat(item["content"]))
+						if calls, ok := responsesToolCallsOf(item); ok {
+							existing, _ := prev["tool_calls"].([]any)
+							prev["tool_calls"] = append(existing, calls...)
+						}
+						continue
+					}
+				}
+			}
 			message := map[string]any{"role": role, "content": responsesContentToChat(item["content"])}
 			// Responses 允许把工具调用挂在 message item 上（content 为 null）；不搬过去就等于丢字段。
 			if calls, ok := responsesToolCallsOf(item); ok {
 				message["tool_calls"] = calls
+				awaitingOutput = true
 			}
 			if message["content"] == nil && message["tool_calls"] == nil {
 				// 既无内容也无工具调用：按丢弃处理，避免产生空消息。
@@ -199,6 +222,44 @@ func responsesItemsToMessages(items []any) []any {
 		}
 	}
 	return out
+}
+
+// mergeAssistantContent 把一段 assistant 文本并入已有 assistant 消息的 content。
+// 已有多段时按行拼接，保持 OpenAI chat 期望的单一文本内容。
+func mergeAssistantContent(msg map[string]any, content any) {
+	text := chatContentText(content)
+	if text == "" {
+		return
+	}
+	if existing := chatContentText(msg["content"]); existing != "" {
+		text = existing + "\n\n" + text
+	}
+	msg["content"] = text
+}
+
+// chatContentText 把 chat content（字符串或 part 数组）拍平成纯文本。
+func chatContentText(content any) string {
+	switch c := content.(type) {
+	case nil:
+		return ""
+	case string:
+		return c
+	case []any:
+		var b strings.Builder
+		for _, raw := range c {
+			part, _ := raw.(map[string]any)
+			text, _ := part["text"].(string)
+			if text == "" {
+				continue
+			}
+			if b.Len() > 0 {
+				b.WriteString("\n\n")
+			}
+			b.WriteString(text)
+		}
+		return b.String()
+	}
+	return ""
 }
 
 // responsesToolCallsOf 把 Responses message item 上的 tool_calls 转成 chat 形态。
