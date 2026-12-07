@@ -61,6 +61,27 @@ func normalizeMaxTokensParam(req map[string]interface{}, model string) {
 	}
 }
 
+// normalizeDeveloperRole 把 chat messages 里的 developer 角色改写为 system。
+// Responses 协议允许 developer，但多数 OpenAI 兼容上游（如 tokenhub 的
+// chat/completions）只认 system/user/assistant/tool，收到 developer 会直接 400
+// 「request parameters are malformed」。语义上 developer 等价于高优先级 system
+// 指令，改写不改变提示的优先级。
+func normalizeDeveloperRole(req map[string]interface{}) {
+	messages, ok := req["messages"].([]interface{})
+	if !ok {
+		return
+	}
+	for _, raw := range messages {
+		msg, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if role, _ := msg["role"].(string); role == "developer" {
+			msg["role"] = "system"
+		}
+	}
+}
+
 // sanitizeUsage finds the "usage" object in a response JSON body and replaces
 // any null token counts with 0. Returns the original body unchanged if parsing
 // fails or no usage field is present.
@@ -158,6 +179,7 @@ func buildOpenAIRequest(model string, reqBody []byte, stream bool) ([]byte, erro
 		req["stream_options"] = map[string]interface{}{"include_usage": true}
 	}
 	normalizeMaxTokensParam(req, model)
+	normalizeDeveloperRole(req)
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, richErrorf(err, "failed to encode request body")
