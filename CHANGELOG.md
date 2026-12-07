@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-07
+
+### Fixed
+
+- **Model `context_window` / `max_output_tokens` now constrain forwarding, not just the
+  console** — before, a client (Codex) that sized `max_output_tokens` from the capability
+  table could send an output budget above what the upstream model accepts, and the upstream
+  answered `400` while the gateway only reported a generic error. `/v1/responses` and
+  `/v1/chat/completions` now cap the requested output to `min(model max_output_tokens,
+  context_window − estimated input − 4096)`, with a floor of 1024 tokens. The cap only
+  tightens; a stricter key-level limit still wins, and models without the two fields behave
+  exactly as before.
+- **Upstream 4xx/5xx bodies are passed through on the Responses stream path** — when a
+  translated (`/v1/responses` ⇄ chat completions) request failed before any response event
+  was produced, the gateway replaced the upstream error body with its own
+  `upstream returned status N`. Callers now see the real cause (quota exhausted, invalid
+  API key, `max_tokens` over limit, malformed parameters) instead of a status code.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

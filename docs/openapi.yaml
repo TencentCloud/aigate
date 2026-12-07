@@ -2,7 +2,7 @@ openapi: 3.0.3
 
 info:
   title: Tencent Cloud AIGate
-  version: 0.2.0
+  version: 0.2.1
   description: |
     Tencent Cloud AIGate 是自托管的 LLM API 网关，同一二进制内置 `/ui/` 管理控制台。三个平面：
 
