@@ -22,11 +22,14 @@ package proxy
 //          把父行 items 前置于本轮 input（background 仍 400，属 Task 9）；
 //       4. prepareResponsesTokens：**在转 chat 之前**对 Responses 形态 body 压 max_output_tokens
 //          （enforceMaxTokens 靠请求体形态判定协议，转成 chat 后再压就压不到了）；
-//       5. resolveAndCheckQuota：模型解析 + 配额（**每条路径恰好一次**）；
-//       6. 按 resolved.ModelType 二选一：
+//       5. resolveAndCheckQuota：模型解析 + 配额（**每条路径恰好一次**）；随后按命中模型的
+//          compat_options 补默认值 / 模型级封顶并复压密钥上限，直通路径再修补历史；
+//       6. 按 resolved.ModelType 三选一：
 //            openai-responses → forwardResponsesPassthrough（格 7，用原始 Responses body，
 //                               仅替换 model、强制 store:false、改写终态 id）；
 //                               上限完全由第 4 步施加。
+//            anthropic-messages 且 compat_options.responses_route=messages
+//                             → forwardViaMessages（Responses ⇄ Messages 直译，见 responses_messages_forward.go）；
 //            其余             → forwardViaChatConversion（格 8/9，先 responsesRequestToChat
 //                               转 chat，再由 GetProvider 处理上游差异）；转出的 chat 形态
 //                               再做一次**兜底压制**（正常流下幂等无操作，用于兜住转换器
@@ -36,6 +39,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -97,7 +101,7 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. 读取并解析 Responses 原始 body（未知字段保留在 map 中）。
-	respBody, err := httpx.ReadBody(r)
+	respBody, err := h.readRequestBody(r)
 	if err != nil {
 		if errors.Is(err, httpx.ErrBodyTooLarge) {
 			httpx.WriteError(w, http.StatusRequestEntityTooLarge, msgBodyTooLarge)
@@ -141,6 +145,15 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 		h.writeIngressError(w, r, http.StatusBadRequest, fmt.Sprintf(msgDecisionOnChatRoute, resolved.ModelType))
 		return
 	}
+	// 模型级兼容选项（compat_options）：补默认值 / 模型级封顶后再按密钥上限复压（取更严）。
+	// 必须在模型解析之后：兼容选项随命中的模型而定。
+	if !resolved.Compat.IsZero() {
+		applyResponsesCompatDefaults(reqBody, resolved.Compat)
+		prepareResponsesTokens(key, reqBody)
+		if resolved.ModelType == model.ModelTypeResponses {
+			cleanPassthroughHistory(reqBody, resolved.Compat)
+		}
+	}
 
 	// 7. background:true：落 queued 行 → 立即返回 → goroutine 后台执行（design §5.6）。
 	//    必须排在 §5.4.1 第 4/5 步**之后**：模型解析与配额拒绝属于「请求未被受理」，
@@ -152,11 +165,20 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. 按上游协议二选一。
-	if resolved.ModelType == model.ModelTypeResponses {
+	switch {
+	case resolved.ModelType == model.ModelTypeResponses:
 		h.forwardResponsesPassthrough(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
+		return
+	case usesMessagesRoute(resolved):
+		h.forwardViaMessages(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
 		return
 	}
 	h.forwardViaChatConversion(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
+}
+
+// usesMessagesRoute 报告该模型是否走 Responses ⇄ Messages 直译路线（而不是 chat 转换）。
+func usesMessagesRoute(resolved *model.Resolved) bool {
+	return resolved.ModelType == model.ModelTypeAnthropic && resolved.Compat.MessagesRoute()
 }
 
 // startResponsesBackground 处理 background:true：建 queued 行、立即回包、启动后台 goroutine。
@@ -185,7 +207,7 @@ func (h *Handler) startResponsesBackground(
 		requestedModel: requestedModel,
 		reqBody:        reqBody,
 		passthrough:    resolved.ModelType == model.ModelTypeResponses,
-		customHeaders:  extractCustomHeaders(r, resolved.CustomHTTPHeaders),
+		customHeaders:  upstreamHeaders(r, resolved),
 	}
 	if err := h.startResponseBackground(bg); err != nil {
 		slog.Error("create background response state failed", "error", err, "model", resolved.ModelID)
@@ -268,7 +290,7 @@ func (h *Handler) forwardViaChatConversion(
 	}
 
 	p := provider.GetProvider(resolved.ModelType)
-	customHeaders := extractCustomHeaders(r, resolved.CustomHTTPHeaders)
+	customHeaders := upstreamHeaders(r, resolved)
 	ctx := r.Context()
 
 	if isStream {
@@ -502,26 +524,11 @@ func (h *Handler) forwardResponsesPassthrough(
 		return
 	}
 
-	url := strings.TrimRight(resolved.URL, "/") + "/responses"
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, url, bytes.NewReader(outBody))
-	if err != nil {
-		slog.Error("build responses passthrough request failed", "error", err, "model", resolved.ModelID)
-		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+resolved.APIKey)
-	for k, v := range extractCustomHeaders(r, resolved.CustomHTTPHeaders) {
-		if req.Header.Get(k) == "" {
-			req.Header.Set(k, v)
-		}
-	}
-
 	timeout := responsesIngressTimeout
 	if isStream {
 		timeout = responsesIngressStreamTimeout
 	}
-	resp, err := provider.DoSSRFProtectedRequest(req, timeout)
+	resp, err := h.openResponsesPassthrough(r.Context(), resolved, outBody, upstreamHeaders(r, resolved), timeout)
 	if err != nil {
 		slog.Error("responses upstream request error", "error", err, "model", resolved.ModelID)
 		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
@@ -583,6 +590,49 @@ func (h *Handler) forwardResponsesPassthrough(
 	h.logUsage(key, resolved, sink.usage, resp.StatusCode, start)
 }
 
+// openResponsesPassthrough 发起直通请求；向客户端写出任何字节之前，按 compat.max_retries
+// 对连接失败、429、5xx 重试（退避同 messages 路线）。返回的响应由调用方关闭。
+func (h *Handler) openResponsesPassthrough(
+	ctx context.Context,
+	resolved *model.Resolved,
+	body []byte,
+	headers map[string]string,
+	timeout time.Duration,
+) (*http.Response, error) {
+	url := strings.TrimRight(resolved.URL, "/") + "/responses"
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+resolved.APIKey)
+		for k, v := range headers {
+			if req.Header.Get(k) == "" {
+				req.Header.Set(k, v)
+			}
+		}
+		resp, err := provider.DoSSRFProtectedRequest(req, timeout)
+		retry := err != nil || retryableStatus(resp.StatusCode)
+		if !retry || attempt >= resolved.Compat.MaxRetries || ctx.Err() != nil {
+			return resp, err
+		}
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, messagesErrorBodyLimit))
+			_ = resp.Body.Close()
+		}
+		if !sleepCtx(ctx, retryBackoff(attempt)) {
+			return nil, ctx.Err()
+		}
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		slog.Warn("responses upstream failed before first byte, retrying", "error", err, "status", status,
+			"attempt", attempt+1, "model", resolved.ModelID)
+	}
+}
+
 // marshalJSONOrEmpty 序列化落库用的响应体；失败返回空字节（persistResponsesState 会按 {} 处理）。
 func marshalJSONOrEmpty(v map[string]any) []byte {
 	raw, err := json.Marshal(v)
@@ -642,12 +692,13 @@ func (s *responsesPassthroughStream) takeTerminal() map[string]any {
 
 // Write 实现 io.Writer：按行切分后逐行处理。
 func (s *responsesPassthroughStream) Write(p []byte) (int, error) {
+	n := len(p)
 	for len(p) > 0 {
 		if idx := bytes.IndexByte(p, '\n'); idx >= 0 {
 			line := append(s.pending, p[:idx+1]...)
 			s.pending = nil
 			if _, err := s.writeLine(line); err != nil {
-				return len(p), err
+				return n - len(p), err
 			}
 			p = p[idx+1:]
 			continue
@@ -658,7 +709,7 @@ func (s *responsesPassthroughStream) Write(p []byte) (int, error) {
 		break
 	}
 	s.flusher.Flush()
-	return len(p), nil
+	return n, nil
 }
 
 // close 写出残留的最后一行片段（上游末行不带换行时）。

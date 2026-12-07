@@ -68,6 +68,24 @@ type Handler struct {
 
 	// routerBreakers 是按 router 隔离的进程内熔断器（自带锁，并发安全）。
 	routerBreakers breakerStates
+
+	// maxBodyBytes 是数据面请求体上限（-max-request-body-mb）；0 表示沿用 httpx.MaxBodyBytes。
+	// 装配阶段由 SetMaxRequestBodyBytes 设置，运行期只读，故不需要加锁。
+	maxBodyBytes int64
+}
+
+// SetMaxRequestBodyBytes 设置数据面请求体上限（字节）；n <= 0 时恢复默认 httpx.MaxBodyBytes。
+// 只影响 /v1/* 数据面入口，管理面与用户面仍使用 1 MiB 上限。
+func (h *Handler) SetMaxRequestBodyBytes(n int64) {
+	if n <= 0 {
+		n = 0
+	}
+	h.maxBodyBytes = n
+}
+
+// readRequestBody 按数据面上限读取请求体；超限返回 httpx.ErrBodyTooLarge。
+func (h *Handler) readRequestBody(r *http.Request) ([]byte, error) {
+	return httpx.ReadBodyLimit(r, h.maxBodyBytes)
 }
 
 // NewHandler 创建数据面处理器。quotaExceededStatus 非 429/403 时回退 429。
@@ -117,7 +135,7 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// 2. 读取请求体并解析目标模型。
-	body, err := httpx.ReadBody(r)
+	body, err := h.readRequestBody(r)
 	if err != nil {
 		if errors.Is(err, httpx.ErrBodyTooLarge) {
 			httpx.WriteError(w, http.StatusRequestEntityTooLarge, msgBodyTooLarge)
@@ -141,7 +159,7 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 
 	// 4. 按模型类型分派到上游 provider。
 	p := provider.GetProvider(resolved.ModelType)
-	customHeaders := extractCustomHeaders(r, resolved.CustomHTTPHeaders)
+	customHeaders := upstreamHeaders(r, resolved)
 	ctx := r.Context()
 
 	if isStreaming {
@@ -704,6 +722,27 @@ func enforceMaxTokens(reqBody map[string]any, limit int) {
 		return
 	}
 	reqBody["max_tokens"] = float64(limit)
+}
+
+// upstreamHeaders 合成一次转发要附带的额外上游头：
+//   - compat_options.upstream_headers：网关无条件注入的固定头（如 anthropic-beta）；
+//   - custom_http_headers：仅当客户端带了同值时透传（extractCustomHeaders 的既有语义）。
+//
+// 两者键冲突时以固定头为准：固定头是管理员对上游的显式声明，不应被客户端侧的值改变。
+func upstreamHeaders(r *http.Request, resolved *model.Resolved) map[string]string {
+	passthrough := extractCustomHeaders(r, resolved.CustomHTTPHeaders)
+	fixed := resolved.Compat.UpstreamHeaders
+	if len(fixed) == 0 {
+		return passthrough
+	}
+	out := make(map[string]string, len(fixed)+len(passthrough))
+	for k, v := range passthrough {
+		out[k] = v
+	}
+	for k, v := range fixed {
+		out[http.CanonicalHeaderKey(k)] = v
+	}
+	return out
 }
 
 // extractCustomHeaders 从入站请求提取需透传给上游的自定义头。
