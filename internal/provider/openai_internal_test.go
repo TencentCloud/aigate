@@ -75,6 +75,32 @@ func TestNeedsMaxCompletionTokens(t *testing.T) {
 	}
 }
 
+func TestNormalizeDeveloperRole(t *testing.T) {
+	req := map[string]interface{}{
+		"model": "some-model",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "developer", "content": "be strict"},
+			map[string]interface{}{"role": "user", "content": "hi"},
+			map[string]interface{}{"role": "assistant", "content": "hello"},
+		},
+	}
+	normalizeDeveloperRole(req)
+	msgs, _ := req["messages"].([]interface{})
+	for i, raw := range msgs {
+		msg := raw.(map[string]interface{})
+		got, _ := msg["role"].(string)
+		want := []string{"system", "user", "assistant"}[i]
+		if got != want {
+			t.Errorf("messages[%d].role = %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestNormalizeDeveloperRole_NoMessages(t *testing.T) {
+	req := map[string]interface{}{"model": "m", "input": "hi"}
+	normalizeDeveloperRole(req) // must not panic
+}
+
 func TestNormalizeMaxTokensParam_NewModel(t *testing.T) {
 	req := map[string]interface{}{
 		"max_tokens":  float64(2000),
