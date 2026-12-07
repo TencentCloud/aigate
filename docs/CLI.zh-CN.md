@@ -3,9 +3,9 @@
 [English](CLI.md) | [简体中文](CLI.zh-CN.md)
 
 `aigatectl` 是 AIGate 的管控命令行工具。它把管理面 `/admin/*`、用户面 `/api/user/*`
-与 `GET /healthz`、`GET /version` 共 **62 个端点** 变成 62 条稳定命令：命令与端点 1:1，不做工作流编排，
+与 `GET /healthz`、`GET /version` 共 **69 个端点** 变成 62 条稳定命令：命令与端点 1:1，不做工作流编排，
 也不封装数据面 `/v1/*` 推理入口。响应体原样写到 stdout，诊断信息只写 stderr，退出码固定，
-便于 shell 脚本、`make` 与 CI 直接调用。服务端一行未改：AIGate 仍是纯 API 服务。
+便于 shell 脚本、`make` 与 CI 直接调用。每条命令都对应一个已有 HTTP 端点，服务端不多开接口。
 
 ## 1. 构建与安装
 
@@ -70,10 +70,10 @@ aigatectl self keys --help             # 子组：list/get/create/update/delete/
 `--help` 可写为 `-h`。`self` 的两个子组 `usage`、`keys` 需要再取一级动作，因此命令名是
 三个 token（如 `self usage summary`、`self keys list`）。
 
-## 3. 命令总表（62 条）
+## 3. 命令总表（69 条）
 
 每行给出两种等价写法：反引号包裹的 `METHOD /path` 端点标记，以及箭头后「方法 +
-反引号路径」的请求行写法；命令表与 `docs/openapi.yaml` 的 62 个端点（不含 `/v1/*`）保持一致。
+反引号路径」的请求行写法；命令表与 `docs/openapi.yaml` 的端点（不含 `/v1/*`）保持一致。
 管理面没有 `GET /admin/users/{id}`，因此不提供 `users get`。
 
 | # | 命令 | 方法 · 路径 | 示例 |
@@ -150,7 +150,7 @@ aigatectl self keys --help             # 子组：list/get/create/update/delete/
 
 `health` 是单 token 命令（`aigatectl health`），不需要任何凭据；其余命令为
 `<resource> <command>` 两级（`self` 子组为三级）。本地命令 `version` 与 `--help`
-不计入这 62 条 HTTP 命令。
+不计入这 69 条 HTTP 命令。
 
 ## 4. 查询参数（query flag）
 

@@ -327,7 +327,7 @@ func TestResolveGlobalScope(t *testing.T) {
 		}
 	})
 
-	// 组级显式规则覆盖（照搬 hatchery「组策略优先 → 站点默认」链）。
+	// 组级显式规则覆盖（对齐上游平台「组策略优先 → 站点默认」链）。
 	t.Run("group explicit rules override site rules with forced group scope", func(t *testing.T) {
 		mustSetSettings(t, store, "[]", globalRules, "site")
 		g := mustCreateGroupWithGlobal(t, store, "g-override", "", `[{"mode":"day","limit":5}]`)
@@ -646,7 +646,7 @@ func TestCheckRequest_KeyLevel(t *testing.T) {
 		t.Fatalf("after clearing key rules = %+v, want not exceeded", st)
 	}
 
-	// malformed JSON 视为不限制（照搬 hatchery：空/非法 = 每日无限制）。
+	// malformed JSON 视为不限制（对齐上游平台语义：空/非法 = 每日无限制）。
 	if _, err := store.UpdateAPIKey(testCtx(), key.ID, map[string]any{"token_quota_rules": "not-json"}); err != nil {
 		t.Fatalf("set malformed rules: %v", err)
 	}

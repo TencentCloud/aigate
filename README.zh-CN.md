@@ -85,7 +85,7 @@ make run
 | 协议面 | OpenAI + Anthropic，入站与上游 | 广泛的厂商适配 | OpenAI 兼容 | 取决于插件 |
 | 配额 | 四级内置 | 预算 / 限流 | 用户 / 渠道配额 | 插件或配置 |
 | BYOK | 按 Key 绑定，加密落库 | 厂商 Key | 渠道 Key | 插件 |
-| UI | 无，纯 API | 管理 UI | Web UI | 独立 |
+| UI | 内置 `/ui/` 管理台 | 管理 UI | Web UI | 独立 |
 | 适合 | 想自带治理、但不想养平台的团队 | Python 技术栈 | 多渠道 Key 分发 | 已有网关栈 |
 
 > 方向性对比，选型前请以各项目最新文档为准。AIGate 刻意做得更少：它是网关，
@@ -146,7 +146,7 @@ AIGate 由 [ClawPro](https://cloud.tencent.com/document/product/213/129156)
   `key.expired` 异步投递，带 HMAC-SHA256 签名与失败重投，投递记录可查（超过
   `-webhook-delivery-retention-days` 的记录会被自动清理，默认 7 天）。
 - **管理面 API** —— `/admin/*` 下提供模型、凭据、密钥、用户、分组、设置、webhook、
-  导入与用量查询；仅 Bearer 鉴权，无前端。
+  导入与用量查询；仅 Bearer 鉴权，界面在 `/ui/` 管理台。
 - **加固的出站链路** —— 所有上游请求（以及每次 webhook 投递）都经过 SSRF 防护：
   URL 校验、拨号时二次解析、重定向校验。
 - **单二进制与容器** —— 静态编译；多阶段 `Dockerfile` 以非 root 用户运行并带健康检查。
@@ -221,7 +221,7 @@ curl -sS "$BASE/v1/messages" \
 
 请求体的 `model` 会与该密钥绑定的 `model_id` 做大小写不敏感匹配；同名模型存在多个
 来源时，用 `provider/model_id` 前缀指定来源（如 `qcloudlkeap/deepseek-v3.2`）——前缀
-也可用保存绑定时生成的拼接形态 `{provider}-{model_id}`（如 `hatchery-glm-4-plus/glm-4-plus`）。
+也可用保存绑定时生成的拼接形态 `{provider}-{model_id}`（如 `example-glm-4-plus/glm-4-plus`）。
 完全不带 `model` 则回退到绑定的 primary 模型。请求体加入 `"stream": true` 即走 SSE。`GET /v1/models`
 列出该密钥已启用的模型，`GET /healthz` 是免鉴权的存活探针。
 

@@ -412,7 +412,7 @@ func validateModelCreate(req *modelCreateRequest) string {
 	if !validModelType(req.ModelType) {
 		return "model_type must be one of: " + modelTypeList()
 	}
-	// 自备 Key 模式：不保存共享密钥（照搬 hatchery：UserKeyRequired=true 时 api_key 必须为空）。
+	// 自备 Key 模式：不保存共享密钥（对齐上游平台语义：UserKeyRequired=true 时 api_key 必须为空）。
 	if req.UserKeyRequired != nil && *req.UserKeyRequired {
 		if strings.TrimSpace(req.APIKey) != "" {
 			return "user_key_required models must not carry a shared api_key"
@@ -437,7 +437,7 @@ func validateModelCreate(req *modelCreateRequest) string {
 
 // validateModelUpdate 校验模型更新请求中与既有状态相关的纯约束，返回错误消息（空串表示通过）。
 func validateModelUpdate(req *modelUpdateRequest, before *model.AIModel) string {
-	// 自备 Key 模式创建后不可变更（照搬 hatchery「创建时确定，编辑时不可转换」）。
+	// 自备 Key 模式创建后不可变更（对齐上游平台「创建时确定，编辑时不可转换」）。
 	if req.UserKeyRequired != nil && *req.UserKeyRequired != before.UserKeyRequired {
 		return "user_key_required cannot be changed after creation"
 	}

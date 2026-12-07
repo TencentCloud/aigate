@@ -390,7 +390,7 @@ func TestResolveModelForKey(t *testing.T) {
 		)
 
 		// provider/model_id 前缀精确命中（含 providerKey 形态与大小写/归一化变体）。
-		// providerKey 形态与 hatchery SlugifyModelID 规则对齐：点号保留（glm-5.1）。
+		// providerKey 形态与 上游平台 SlugifyModelID 规则对齐：点号保留（glm-5.1）。
 		cases := []struct {
 			requested string
 			want      uint
@@ -426,16 +426,16 @@ func TestResolveModelForKey(t *testing.T) {
 		}
 	})
 
-	t.Run("hatchery-saved-ref-format", func(t *testing.T) {
-		// hatchery 保存/下发的模型引用（binding_id / openclaw ref）形如 "{providerKey}/{modelId}"，
-		// providerKey = "{provider}-{slug(model_id)}"：预置模型 provider="hatchery"，
+	t.Run("upstream-saved-ref-format", func(t *testing.T) {
+		// 上游平台保存/下发的模型引用（binding_id / openclaw ref）形如 "{providerKey}/{modelId}"，
+		// providerKey = "{provider}-{slug(model_id)}"：预置模型 provider="example"，
 		// 自配模型如 "qcloudlkeap"。请求直接携带该拼接形态时须精确命中。
 		store := newTestStore(t)
 		ctx := testCtx()
 		owner := mustCreateUser(t, store, "owner")
 
 		preset := newTestAIModel("GLM-4-plus")
-		preset.Provider = "hatchery"
+		preset.Provider = "example"
 		if err := store.CreateAIModel(ctx, preset); err != nil {
 			t.Fatalf("create preset model: %v", err)
 		}
@@ -445,7 +445,7 @@ func TestResolveModelForKey(t *testing.T) {
 			t.Fatalf("create lkeap model: %v", err)
 		}
 		slashed := newTestAIModel("ZhiJia/GLM-5.1-Plus")
-		slashed.Provider = "hatchery"
+		slashed.Provider = "example"
 		if err := store.CreateAIModel(ctx, slashed); err != nil {
 			t.Fatalf("create slashed model: %v", err)
 		}
@@ -460,11 +460,11 @@ func TestResolveModelForKey(t *testing.T) {
 			requested string
 			want      uint
 		}{
-			{"hatchery-glm-4-plus/glm-4-plus", preset.ID},
-			{"hatchery/glm-4-plus", preset.ID},
+			{"example-glm-4-plus/glm-4-plus", preset.ID},
+			{"example/glm-4-plus", preset.ID},
 			{"qcloudlkeap-deepseek-v3.2/deepseek-v3.2", lkeap.ID},
 			{"qcloudlkeap/DeepSeek-V3.2", lkeap.ID},
-			{"hatchery-zhijia-glm-5.1-plus/zhijia-glm-5.1-plus", slashed.ID},
+			{"example-zhijia-glm-5.1-plus/zhijia-glm-5.1-plus", slashed.ID},
 		}
 		for _, tc := range cases {
 			got, err := store.ResolveModelForKey(ctx, key, tc.requested)

@@ -45,7 +45,7 @@ resilient and the gateway easier to extend:
 
 ## Not planned (for now)
 
-- Web UI — AIGate is a pure API service by design.
+- Server-side rendering — the admin console is a client-side SPA under `/ui/`.
 - MCP proxying and session management — those belong to adjacent layers.
 
 ## How we plan

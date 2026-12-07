@@ -2,12 +2,12 @@
 
 [English](CLI.md) | [简体中文](CLI.zh-CN.md)
 
-`aigatectl` is the AIGate management CLI. It turns the **62 endpoints** of the admin
-plane (`/admin/*`), the user plane (`/api/user/*`), `GET /healthz` and `GET /version` into 62 stable
+`aigatectl` is the AIGate management CLI. It turns the **69 endpoints** of the admin
+plane (`/admin/*`), the user plane (`/api/user/*`), `GET /healthz` and `GET /version` into 69 stable
 commands: one command per endpoint, no workflow orchestration, and no wrapping of the
 data-plane `/v1/*` inference endpoints. Response bodies are written to stdout verbatim,
 diagnostics go only to stderr, and exit codes are fixed so shell scripts, `make`, and CI
-can consume the tool directly. The server is unchanged: AIGate remains a pure API service.
+can consume the tool directly. Each command maps to one existing HTTP endpoint, so the server keeps its single API surface.
 
 ## 1. Build and install
 
@@ -75,7 +75,7 @@ aigatectl self keys --help             # subgroup: list/get/create/update/delete
 more action token, so those command names have three tokens (e.g. `self usage summary`,
 `self keys list`).
 
-## 3. Command reference (62 commands)
+## 3. Command reference (69 commands)
 
 Each row gives two equivalent notations: a backticked `METHOD /path` endpoint token, and —
 after the arrow — the equivalent request-line form with the method plus a backticked path.

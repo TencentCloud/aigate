@@ -92,7 +92,7 @@ For the `aigatectl` management CLI, see [docs/CLI.md](docs/CLI.md).
 | Protocol surface | OpenAI + Anthropic, ingress and upstream | broad provider adapters | OpenAI-compatible | plugin-dependent |
 | Quotas | four-tier built in | budgets / rate limits | user / channel quotas | plugin or config |
 | BYOK | per-key binding, encrypted at rest | provider keys | channel keys | plugin |
-| UI | none, API only | admin UI | web UI | separate |
+| UI | embedded `/ui/` console | admin UI | web UI | separate |
 | Best fit | teams that want governance without a platform | Python-centric stacks | multi-channel key distribution | an existing gateway stack |
 
 > Directional comparison; check each project's current documentation before
@@ -250,7 +250,7 @@ The request `model` is matched case-insensitively against the key's bound
 `model_id`; when several sources share the same model name, pin the source
 with a `provider/model_id` prefix (e.g. `qcloudlkeap/deepseek-v3.2`) — the
 provider segment may also be the concatenated form written when a binding is
-saved (`{provider}-{model_id}`, e.g. `hatchery-glm-4-plus/glm-4-plus`). Omit
+saved (`{provider}-{model_id}`, e.g. `example-glm-4-plus/glm-4-plus`). Omit
 `model` entirely to fall back to the bound primary model. Drop
 `"stream": true` into the body to get an SSE response. `GET /v1/models` lists
 the key's enabled models, and `GET /healthz` is an unauthenticated liveness

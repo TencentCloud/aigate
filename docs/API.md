@@ -2,7 +2,7 @@
 
 [English](API.md) | [简体中文](API.zh-CN.md)
 
-Tencent Cloud AIGate is a self-hosted LLM API gateway: a **pure API service** (no web UI). It answers four surfaces — the data plane, the admin plane, the user plane, and an unauthenticated health check.
+Tencent Cloud AIGate is a self-hosted LLM API gateway. It answers four surfaces — the data plane, the admin plane, the user plane, and an unauthenticated health check — and ships an embedded admin console at `/ui/` in the same binary.
 
 All examples below use the base URL `http://127.0.0.1:8080`.
 
@@ -101,7 +101,7 @@ The body is an OpenAI Chat Completions object. The gateway reads and rewrites on
 
 | Client `model` | Key bindings | Result |
 |----------------|--------------|--------|
-| present, matches a bound **enabled** model | — | Forward using that model's upstream `model_id`. Matching is case-insensitive, and `/` and `:` are treated as equivalent to `-`. A `provider/model_id` prefix (e.g. `qcloudlkeap/deepseek-v3.2`) disambiguates models with the same `model_id` from different providers; the prefix may also be the concatenated form written when a binding is saved (`{provider}-{model_id}`, e.g. `hatchery-glm-4-plus/glm-4-plus`), matched the same way. |
+| present, matches a bound **enabled** model | — | Forward using that model's upstream `model_id`. Matching is case-insensitive, and `/` and `:` are treated as equivalent to `-`. A `provider/model_id` prefix (e.g. `qcloudlkeap/deepseek-v3.2`) disambiguates models with the same `model_id` from different providers; the prefix may also be the concatenated form written when a binding is saved (`{provider}-{model_id}`, e.g. `example-glm-4-plus/glm-4-plus`), matched the same way. |
 | present, no match | — | `400 requested model is not bound to this key`. There is **no fallback** to primary. |
 | absent or empty string | a binding has `role=primary` | Forward using the primary model. |
 | absent or empty string | no `primary` (or no enabled binding) | `400 no available model for this key`. |

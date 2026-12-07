@@ -232,7 +232,7 @@ func CheckUser(ctx context.Context, store *model.Store, userID, groupID uint, ru
 	return checkRules(ctx, rules, now, kindUser, sum, sumCost, warn)
 }
 
-// CheckKey 检查密钥级周期配额（照搬 hatchery CheckAgentTokenQuota 语义）。
+// CheckKey 检查密钥级周期配额（对齐上游平台 CheckAgentTokenQuota 语义）。
 // rules 为空（含空串/非法 JSON 解析结果）表示不限制；limit<0 跳过；
 // 窗口不生效 → fail-closed；用量读取故障 → fail-open（记警告并放行）。
 func CheckKey(ctx context.Context, store *model.Store, apiKeyID uint, rules []Rule, now time.Time) Status {
@@ -290,7 +290,7 @@ func CheckRequest(
 		return fillCurrency(ctx, store, st)
 	}
 
-	// 密钥级周期配额（照搬 hatchery 单 Agent 配额语义）：空串/非法 JSON/[] 一律视为不限制。
+	// 密钥级周期配额（对齐上游平台 单 Agent 配额语义）：空串/非法 JSON/[] 一律视为不限制。
 	keyRules, _ := ParseRules(key.TokenQuotaRules)
 	if st := CheckKey(ctx, store, key.ID, keyRules, now); st.Exceeded {
 		return fillCurrency(ctx, store, st)
@@ -351,7 +351,7 @@ func ResolveUserRules(ctx context.Context, store *model.Store, groupID uint) ([]
 	return defaultUserRules(ctx, store)
 }
 
-// ResolveGlobalScope 解析全局配额规则与作用域（照搬 hatchery
+// ResolveGlobalScope 解析全局配额规则与作用域（对齐上游平台
 // resolveEffectiveGlobalTokenQuotaScope 的「组策略优先 → 站点默认」链）：
 //
 //   - groupID>0 且该组配置了显式全局规则（含 "[]" 显式不限）→ 用组规则，

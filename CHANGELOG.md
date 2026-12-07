@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-07
 
 ### Added
 
@@ -281,6 +281,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Responses passthrough stream truncation** — the passthrough SSE writer now reports the
   full byte count to its caller, so long streams are no longer cut short.
+- **Tool-call history when text follows a call** — assistant text emitted between a
+  `function_call` and its output is merged into the same tool-calls message instead of
+  being emitted as a separate assistant turn, so OpenAI-compatible upstreams no longer
+  reject the replayed history.
+- **Model capability declarations rendered in the console** — the model picker shows the
+  declared context window and effort ladder instead of an unlabeled list.
 
 ### Added
 
