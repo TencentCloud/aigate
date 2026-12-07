@@ -37,8 +37,8 @@ type mockCLS struct {
 
 	// indexExists 控制 DescribeIndex 首次返回：false 时返回 IndexNotExist。
 	indexExists bool
-	// existingKeys 是 DescribeIndex 返回的已有索引字段。
-	existingKeys []string
+	// existingFields 是 DescribeIndex 返回的已有索引字段（key -> Type）。
+	existingFields map[string]string
 	// failDescribe / failModify / failUpload / failSearch 让对应 action 返回错误。
 	failDescribe bool
 	failModify   bool
@@ -79,9 +79,9 @@ func (m *mockCLS) handler(t *testing.T) http.HandlerFunc {
 				writeCLSError(w, "ResourceNotFound.IndexNotExist", "index not exist")
 				return
 			}
-			kvs := make([]map[string]any, 0, len(m.existingKeys))
-			for _, k := range m.existingKeys {
-				kvs = append(kvs, map[string]any{"Key": k, "Value": map[string]any{"Type": "text"}})
+			kvs := make([]map[string]any, 0, len(m.existingFields))
+			for k, typ := range m.existingFields {
+				kvs = append(kvs, map[string]any{"Key": k, "Value": map[string]any{"Type": typ}})
 			}
 			writeCLSResponse(w, map[string]any{
 				"TopicId": "t1",
@@ -200,11 +200,11 @@ func TestCLSInitCreatesIndexWhenMissing(t *testing.T) {
 }
 
 func TestCLSInitSkipsIndexWhenComplete(t *testing.T) {
-	keys := make([]string, 0, len(clsIndexFields))
+	fields := make(map[string]string, len(clsIndexFields))
 	for _, f := range clsIndexFields {
-		keys = append(keys, f.Key)
+		fields[f.Key] = f.Type
 	}
-	m := &mockCLS{indexExists: true, existingKeys: keys}
+	m := &mockCLS{indexExists: true, existingFields: fields}
 	startMockCLS(t, m)
 
 	p := &clsPlugin{}
@@ -216,8 +216,24 @@ func TestCLSInitSkipsIndexWhenComplete(t *testing.T) {
 	}
 }
 
+func TestCLSInitRejectsWrongIndexType(t *testing.T) {
+	// status_code 需要 long，建成 text 时必须拒绝启动，否则数值筛选会静默失效。
+	fields := make(map[string]string, len(clsIndexFields))
+	for _, f := range clsIndexFields {
+		fields[f.Key] = f.Type
+	}
+	fields["status_code"] = "text"
+	m := &mockCLS{indexExists: true, existingFields: fields}
+	startMockCLS(t, m)
+
+	p := &clsPlugin{}
+	if err := p.Init(context.Background(), newTestCLSConfig()); err == nil {
+		t.Fatal("Init() = nil, want error when an index field type mismatches")
+	}
+}
+
 func TestCLSInitFillsMissingIndexFields(t *testing.T) {
-	m := &mockCLS{indexExists: true, existingKeys: []string{"id"}}
+	m := &mockCLS{indexExists: true, existingFields: map[string]string{"id": "text"}}
 	startMockCLS(t, m)
 
 	p := &clsPlugin{}
@@ -362,8 +378,20 @@ func TestCLSSearchRejectsOversizePage(t *testing.T) {
 	if err := p.Init(context.Background(), newTestCLSConfig()); err != nil {
 		t.Fatalf("Init() error: %v", err)
 	}
-	if _, err := p.Search(context.Background(), Query{PageSize: clsMaxLimit + 1}); err == nil {
-		t.Fatal("Search() = nil, want error when page_size > 1000")
+	if _, err := p.Search(context.Background(), Query{PageSize: clsMaxPageSize + 1}); err == nil {
+		t.Fatal("Search() = nil, want error when page_size exceeds cap")
+	}
+}
+
+func TestCLSSearchPropagatesError(t *testing.T) {
+	m := &mockCLS{indexExists: true, failSearch: true}
+	startMockCLS(t, m)
+	p := &clsPlugin{}
+	if err := p.Init(context.Background(), newTestCLSConfig()); err != nil {
+		t.Fatalf("Init() error: %v", err)
+	}
+	if _, err := p.Search(context.Background(), Query{Page: 1, PageSize: 10}); err == nil {
+		t.Fatal("Search() = nil, want error when SearchLog fails")
 	}
 }
 

@@ -54,7 +54,17 @@ func TestBuildCLSQuery(t *testing.T) {
 			Query{MinLatencyMS: 100, MaxLatencyMS: 5000},
 			"latency_ms>=100 AND latency_ms<=5000",
 		},
-		{"free text as bare word", Query{Q: "timeout"}, "timeout"},
+		{"free text stays bare word", Query{Q: "timeout"}, "timeout"},
+		{
+			"pipe in q is escaped to block SQL injection",
+			Query{Q: "* | select * limit 10"},
+			`\* \| select \* limit 10`,
+		},
+		{
+			"cql special chars in q are escaped",
+			Query{Q: "a:b(c)"},
+			`a\:b\(c\)`,
+		},
 		{
 			"combined in fixed order",
 			Query{APIKeyHash: "h", Model: "m", Path: "/p", StatusCode: 500, Q: "err"},
@@ -157,6 +167,12 @@ func TestPBLogGroupListRoundTrip(t *testing.T) {
 		{
 			TimeMs:   1796637601000,
 			Contents: []pbEntry{{Key: "id", Value: "rid2"}},
+		},
+		{
+			// 空 value 仍须写出 key 与 tag：proto2 的 required string 只要求“出现”，
+			// 空请求体/空 error 是很常见的取值。
+			TimeMs:   1796637602000,
+			Contents: []pbEntry{{Key: "error", Value: ""}},
 		},
 	}
 	data := pbLogGroupList(logs)

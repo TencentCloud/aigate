@@ -46,8 +46,12 @@ const (
 	defaultCLSWindow = 7 * 24 * time.Hour
 	// clsQuerySyntaxCQL 是 SearchLog 的检索语法取值：1 表示 CQL（CLS 专用语法）。
 	clsQuerySyntaxCQL = 1
-	// clsMaxLimit 是 SearchLog 单次返回原始日志条数的上限。
-	clsMaxLimit = 1000
+	// clsMaxPageSize 是允许的 page_size 上限。CLS 的 Limit 可到 1000，但反序列化后的
+	// 每条记录都携带完整正文（CLS 无法像 es 的 _source 那样在服务端裁剪字段），
+	// 因此这里收紧到与 queryparams.MaxPageSize 一致，避免一次列表请求占用过多内存。
+	clsMaxPageSize = 500
+	// clsMaxQueryBytes 是 SearchLog QueryString 的长度上限（服务端限制 12KB）。
+	clsMaxQueryBytes = 12 * 1024
 	// clsMaxValueBytes 是单个 LogGroup 全部 value 之和的服务端上限（5MB）。
 	clsMaxValueBytes = 5 * 1024 * 1024
 	// clsDefaultPageSize 与 queryparams.DefaultPageSize 一致，供零值 Query 兜底。
@@ -93,8 +97,10 @@ var clsIndexFields = []clsIndexField{
 	{Key: "latency_ms", Type: "long"},
 	{Key: "stream", Type: "text"},
 	{Key: "truncated", Type: "text"},
-	{Key: "created_at", Type: "long"},
 }
+
+// 说明：时间范围由 SearchLog 的 From/To 参数过滤（日志时间戳），不走 CQL，
+// 因此 created_at 不需要建索引；它只作为字段写入，供详情接口还原时间。
 
 // 落库字段名；与 esDoc 的 snake_case 视图保持一致。
 const (
@@ -226,7 +232,9 @@ func isCLSIndexMissing(err error) bool {
 	return strings.HasSuffix(clsErrorCode(err), ".IndexNotExist")
 }
 
-// ensureCLSIndex 探测索引：不存在时创建；存在但缺字段时补齐（保留已有规则）。
+// ensureCLSIndex 探测索引：不存在时创建；存在时校验字段类型并补齐缺失字段
+// （保留已有规则）。字段类型不符直接报错——索引类型决定检索语义（long 必须是数字、
+// text 走分词），类型错了筛选会静默失效，这比启动失败更难排查。
 func ensureCLSIndex(ctx context.Context, c *clsConn) error {
 	req := cls.NewDescribeIndexRequest()
 	req.TopicId = common.StringPtr(c.topicID)
@@ -237,19 +245,24 @@ func ensureCLSIndex(ctx context.Context, c *clsConn) error {
 		}
 		return modifyCLSIndex(ctx, c, nil)
 	}
-	existing := map[string]bool{}
+	existingType := map[string]string{}
 	if resp.Response != nil && resp.Response.Rule != nil && resp.Response.Rule.KeyValue != nil {
 		for _, kv := range resp.Response.Rule.KeyValue.KeyValues {
-			if kv.Key != nil {
-				existing[*kv.Key] = true
+			if kv.Key == nil || kv.Value == nil || kv.Value.Type == nil {
+				continue
 			}
+			existingType[*kv.Key] = *kv.Value.Type
 		}
 	}
 	missing := false
 	for _, f := range clsIndexFields {
-		if !existing[f.Key] {
+		got, ok := existingType[f.Key]
+		if !ok {
 			missing = true
-			break
+			continue
+		}
+		if got != f.Type {
+			return fmt.Errorf("cls index field %q has type %q, require %q", f.Key, got, f.Type)
 		}
 	}
 	if !missing {
@@ -259,6 +272,7 @@ func ensureCLSIndex(ctx context.Context, c *clsConn) error {
 }
 
 // modifyCLSIndex 在现有规则上补齐缺失字段后整体写回。rule 为 nil 表示索引尚不存在。
+// 这里只追加缺失字段：字段类型已在 ensureCLSIndex 校验过，不符会在调用前失败。
 func modifyCLSIndex(ctx context.Context, c *clsConn, rule *cls.RuleInfo) error {
 	keyValues := make([]*cls.KeyValueInfo, 0, len(clsIndexFields))
 	present := map[string]bool{}
@@ -325,7 +339,7 @@ func (p *clsPlugin) acquire() (*clsConn, error) {
 func (*clsPlugin) Retention() time.Duration { return 0 }
 
 // Prune 是空操作：CLS 无按条件删除能力，保留期由主题生命周期配置负责。
-func (*clsPlugin) Prune(context.Context, time.Time) (int64, error) { return 0, nil }
+func (*clsPlugin) Prune(_ context.Context, _ time.Time) (int64, error) { return 0, nil }
 
 // Close 幂等、并发安全：Init 失败后调用也安全。SDK 无显式 Close，这里只置位。
 func (p *clsPlugin) Close() error {
@@ -360,17 +374,24 @@ func clsEntryFields(e Entry) []pbEntry {
 	}
 }
 
-// clsEntryBytes 估算一条 Entry 落库后的字节数（key + value 之和），用于 5MB 拆批。
+// clsPBFieldOverhead 是每个字段在 protobuf 编码里除 key/value 之外的固定开销：
+// key tag、key 长度、value tag、value 长度各自最多约 1~5 字节，取保守的 10 字节。
+// 服务端限制的是解码后 LogGroup 的 value 总和，但为了不贴着上限，这里把编码开销
+// 一并算进预算，属于安全方向的偏保守估算。
+const clsPBFieldOverhead = 10
+
+// clsEntryBytes 估算一条 Entry 落库后占用的字节数（key + value + 每字段编码开销），
+// 用于 5MB 拆批。
 func clsEntryBytes(e Entry) int {
 	n := 0
 	for _, f := range clsEntryFields(e) {
-		n += len(f.Key) + len(f.Value)
+		n += len(f.Key) + len(f.Value) + clsPBFieldOverhead
 	}
 	return n
 }
 
-// clsSplitBatches 按单 LogGroup 的 value 字节上限切分 entries，保证每批不超过上限。
-// 单条自身就超限时仍单独成批（服务端会拒绝，但不会拖累其它条目）。
+// clsSplitBatches 按单 LogGroup 的字节上限切分 entries，保证每批不超过上限。
+// 单条自身就超限时仍单独成批：它会被服务端拒绝，但不会拖累其它条目。
 func clsSplitBatches(entries []Entry) [][]Entry {
 	var batches [][]Entry
 	cur := make([]Entry, 0, len(entries))
@@ -414,7 +435,8 @@ func clsUpload(ctx context.Context, c *clsConn, entries []Entry) error {
 	return nil
 }
 
-// Write 按 5MB 字节预算拆批，逐批调用 UploadLog；任一批失败即返回错误（由写入器告警丢弃）。
+// Write 按字节预算拆批，逐批调用 UploadLog。某批失败不中断后续批次——一条超大条目
+// 被服务端拒绝时，不应连坐同批其它条目；返回首个错误供写入器告警。
 func (p *clsPlugin) Write(ctx context.Context, entries []Entry) error {
 	if len(entries) == 0 {
 		return nil
@@ -423,12 +445,13 @@ func (p *clsPlugin) Write(ctx context.Context, entries []Entry) error {
 	if err != nil {
 		return err
 	}
+	var firstErr error
 	for _, batch := range clsSplitBatches(entries) {
-		if err := clsUpload(ctx, c, batch); err != nil {
-			return err
+		if err := clsUpload(ctx, c, batch); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
 }
 
 // clsQuote 用双引号包裹检索值并转义内部的双引号与反斜杠，避免检索语句注入。
@@ -436,6 +459,22 @@ func clsQuote(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
 	return `"` + s + `"`
+}
+
+// clsEscapeTerm 转义 CQL 查询串里的特殊符号，使自由文本按字面检索而不被解析为
+// 检索语法。`|` 尤其危险：它会开启 SQL 管道。这里用反斜杠转义 CQL 文档列出的
+// 特殊字符（+ - && || ! ( ) { } [ ] ^ " ~ * ? : \ 以及管道符），空白字符保持原样。
+func clsEscapeTerm(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for _, r := range s {
+		switch r {
+		case '\\', '+', '-', '!', '(', ')', '{', '}', '[', ']', '^', '"', '~', '*', '?', ':', '|', '&':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // buildCLSQuery 把 Query 映射为 CQL 检索条件（不含时间范围，时间走 From/To）。
@@ -464,7 +503,9 @@ func buildCLSQuery(q Query) string {
 		parts = append(parts, clsFieldLatencyMS+"<="+strconv.Itoa(q.MaxLatencyMS))
 	}
 	if q.Q != "" {
-		parts = append(parts, q.Q)
+		// q 是自由文本，原样拼接会被 CLS 当作 CQL 解析：`|` 会开启 SQL 管道，
+		// 改变返回列甚至切到统计模式。这里转义 CQL 的特殊符号，让整段按字面检索。
+		parts = append(parts, clsEscapeTerm(q.Q))
 	}
 	if len(parts) == 0 {
 		return "*"
@@ -508,11 +549,14 @@ func (p *clsPlugin) Search(ctx context.Context, q Query) (Page, error) {
 	if pageSize < 1 {
 		pageSize = clsDefaultPageSize
 	}
-	if pageSize > clsMaxLimit {
-		return empty, fmt.Errorf("cls page_size must not exceed %d", clsMaxLimit)
+	if pageSize > clsMaxPageSize {
+		return empty, fmt.Errorf("cls page_size must not exceed %d", clsMaxPageSize)
 	}
 	fromMs, toMs := clsWindow(q)
 	condition := buildCLSQuery(q)
+	if len(condition) > clsMaxQueryBytes {
+		return empty, fmt.Errorf("cls search condition exceeds %d bytes", clsMaxQueryBytes)
+	}
 
 	resp, err := p.searchOnce(ctx, c, condition, fromMs, toMs, pageSize, (page-1)*pageSize)
 	if err != nil {
@@ -524,6 +568,8 @@ func (p *clsPlugin) Search(ctx context.Context, q Query) (Page, error) {
 			if r.LogJson == nil {
 				continue
 			}
+			// CLS 返回的是全字段 JSON，无法在服务端裁剪；解码后立刻投影成 Row，
+			// 让四个正文/头字段尽快脱离 scope，符合 Row「列表不回带正文」的契约。
 			out.Rows = append(out.Rows, decodeCLSDoc(*r.LogJson).toRow())
 		}
 	}

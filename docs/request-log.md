@@ -61,7 +61,7 @@ func Open(ctx context.Context, name string, raw json.RawMessage) (Plugin, error)
 ```
 
 `Open` looks the name up in the registry, constructs an instance and calls `Init`; an
-unknown name returns `unknown request log implementation %q (available: es, none, sqlite)`
+unknown name returns `unknown request log implementation %q (available: cls, es, none, sqlite)`
 and **refuses to start** rather than silently falling back. `none` is itself a registered
 implementation, so it goes through the same code path.
 
@@ -198,17 +198,24 @@ CLS-only SDK) for `DescribeIndex` / `ModifyIndex` / `SearchLog` / `UploadLog`. T
 so no `protoc` toolchain is needed.
 
 **Startup is fail-fast.** `Init` probes the index with `DescribeIndex`: creates it via
-`ModifyIndex` when absent, fills missing fields when present (keeping operator-added rules);
-probe failure, auth failure or a missing topic all refuse startup.
+`ModifyIndex` when absent, **validates field types** and fills missing fields when present
+(keeping operator-added rules); probe failure, auth failure, a missing topic, or a
+**type mismatch on an existing field** (e.g. `status_code` built as `text`) all refuse
+startup — index type decides search semantics, and a wrong type silently breaks filtering,
+which is harder to diagnose than a startup failure.
 
 Indexed fields (`clsIndexFields` in `cls.go` is the single source of truth): `id` / `method`
-/ `path` / `model` / `api_key_hash` / `error` are `text`, `status_code` / `latency_ms` /
-`created_at` are `long`, `stream` / `truncated` are `text` (`"true"` / `"false"`; CLS has no
-boolean index). The four body/header fields are **not indexed**.
+/ `path` / `model` / `api_key_hash` / `error` / `stream` / `truncated` are `text` (`stream` /
+`truncated` hold `"true"` / `"false"`; CLS has no boolean index), `status_code` /
+`latency_ms` are `long`. The four body/header fields are **not indexed**. `created_at` is
+**also not indexed**: the time range is filtered by `SearchLog`'s `From` / `To` parameters
+(log timestamps), not CQL; it is written only as a field to restore the time for detail.
 
 **Search** uses CQL explicitly (`QuerySyntax=1`). The 13 filters map to CQL: strings as
-`field:"value"`, numeric ranges as `field>=a AND field<=b` (CQL has no `[a TO b]`), `q`
-appended as a bare word.
+`field:"value"`, numeric ranges as `field>=a AND field<=b` (CQL has no `[a TO b]`). `q` is
+free text; its CQL special characters (including `|`) are escaped and searched literally —
+an unescaped `|` opens a SQL pipe and changes the returned columns. A final condition over
+12KB (the CLS limit) returns an error.
 
 **Time window**: defaults to the last 7 days (both `Search` and `Get`).
 
@@ -216,11 +223,14 @@ appended as a bare word.
 the raw logs, one for `<condition> | select count(*)`. If the count fails, `total` degrades
 to `0` and results are still returned.
 
-**Pagination**: `Limit` is capped at 1000, so the `cls` `page_size` cap is 1000 (the
-existing `MaxPageSize=500` fits inside it).
+**Pagination**: `page_size` is capped at **500** (= `queryparams.MaxPageSize`). CLS `Limit`
+can reach 1000, but CLS cannot project fields server-side like es's `_source`, so every
+result carries the full bodies; the cap keeps a single list request from allocating too
+much memory.
 
-**5MB batching**: a single LogGroup's values are capped at 5MB, so `Write` splits into
-multiple `UploadLog` calls by byte budget.
+**Batching and fault tolerance**: a single LogGroup is capped at 5MB, so `Write` splits into
+multiple `UploadLog` calls by byte budget (including per-field encoding overhead); a failing
+batch does not abort the rest, and the first error is returned for the writer to log.
 
 ## Read API and all 13 filter parameters
 
