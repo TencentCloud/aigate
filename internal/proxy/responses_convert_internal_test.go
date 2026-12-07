@@ -214,6 +214,76 @@ func TestResponsesRequestToChat_FunctionCallOutput(t *testing.T) {
 	}
 }
 
+// TestResponsesRequestToChat_TextBetweenCallAndOutput 断言夹在 function_call 与其输出之间的
+// assistant 文本并入携带 tool_calls 的那条 assistant 消息，而不是单独成一条。
+// chat 协议（含 openai-completions 上游）要求 assistant.tool_calls 后紧跟对应 tool 消息，
+// 中间插一条 assistant 消息会被判 400。
+func TestResponsesRequestToChat_TextBetweenCallAndOutput(t *testing.T) {
+	out := respConvRequest(t, `{
+		"model":"m",
+		"input":[
+			{"role":"user","content":[{"type":"input_text","text":"weather?"}]},
+			{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{}"},
+			{"role":"assistant","content":[{"type":"output_text","text":"我来查一下"}]},
+			{"type":"function_call_output","call_id":"call_1","output":"sunny"}
+		]
+	}`)
+
+	msgs := respConvMessages(t, out)
+	// user / assistant(text+tool_calls) / tool：中间不得再出现独立 assistant 文本消息。
+	if len(msgs) != 3 {
+		t.Fatalf("messages = %#v, want 3 entries", msgs)
+	}
+	asst := respConvMessageAt(t, msgs, 1)
+	if asst["role"] != "assistant" {
+		t.Fatalf("messages[1].role = %#v, want \"assistant\"", asst["role"])
+	}
+	if text, _ := asst["content"].(string); text != "我来查一下" {
+		t.Fatalf("messages[1].content = %#v, want the interleaved text merged in", asst["content"])
+	}
+	calls, ok := asst["tool_calls"].([]any)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("messages[1].tool_calls = %#v, want one call", asst["tool_calls"])
+	}
+	tool := respConvMessageAt(t, msgs, 2)
+	if tool["role"] != "tool" || tool["tool_call_id"] != "call_1" {
+		t.Fatalf("messages[2] = %#v, want tool message for call_1", tool)
+	}
+}
+
+// TestResponsesRequestToChat_ReasoningBetweenCallAndOutput 覆盖真实历史形态：
+// function_call → reasoning → assistant 文本 → function_call_output。
+// reasoning 被丢弃后，文本仍必须并入 tool_calls 消息，而不能夹在 assistant 与 tool 之间。
+func TestResponsesRequestToChat_ReasoningBetweenCallAndOutput(t *testing.T) {
+	out := respConvRequest(t, `{
+		"model":"m",
+		"input":[
+			{"role":"user","content":[{"type":"input_text","text":"go"}]},
+			{"type":"function_call","call_id":"call_a","name":"exec","arguments":"{}"},
+			{"type":"reasoning","summary":[]},
+			{"role":"assistant","content":[{"type":"output_text","text":"先看配置"}]},
+			{"type":"function_call_output","call_id":"call_a","output":"ok"},
+			{"type":"function_call","call_id":"call_b","name":"exec","arguments":"{}"},
+			{"role":"assistant","content":[{"type":"output_text","text":"再看目录"}]},
+			{"type":"function_call_output","call_id":"call_b","output":"ok"}
+		]
+	}`)
+
+	msgs := respConvMessages(t, out)
+	if len(msgs) != 5 {
+		t.Fatalf("messages = %#v, want 5 entries", msgs)
+	}
+	for i, raw := range msgs {
+		msg, _ := raw.(map[string]any)
+		if msg["role"] != "assistant" {
+			continue
+		}
+		if next, _ := respConvMessageAt(t, msgs, i+1)["role"].(string); next != "tool" {
+			t.Fatalf("messages[%d] is assistant but followed by %q, want tool", i, next)
+		}
+	}
+}
+
 // TestResponsesRequestToChat_ContentParts 断言 input_image / input_file 的 part 类型映射。
 func TestResponsesRequestToChat_ContentParts(t *testing.T) {
 	out := respConvRequest(t, `{
