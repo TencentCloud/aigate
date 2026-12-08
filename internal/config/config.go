@@ -59,7 +59,7 @@ type Config struct {
 	AllowResponseStorage         bool          // Responses 站点级存储开关（默认 true；false 时有状态能力整体不可用）
 	ResponseRetentionDays        int           // Responses 会话状态保留天数（0 = 不清理）
 	ResponseBackgroundTimeout    time.Duration // Responses background:true 的后台执行超时（默认 30 分钟）
-	MaxRequestBodyMB             int           // 数据面请求体上限（MiB，默认 1；Codex 等带完整历史与截图的客户端需调大）
+	MaxRequestBodyMB             int           // 数据面请求体上限（MiB，默认 200；Codex 等带完整历史与截图的客户端需调大）
 	QuotaExceededStatus          int           // 配额超限状态码（M2 使用；默认 429）
 	InitAdminToken               string        // 初始管理员 token（为空时首次启动自动生成并打印一次）
 	AllowPrivateUpstreams        bool          // 是否放行私网/回环上游地址（SSRF 严格模式开关，默认 false）
@@ -105,7 +105,7 @@ func Load(args []string) (*Config, error) {
 		return nil, err
 	}
 
-	maxRequestBodyDefault, err := envInt("AIGATE_MAX_REQUEST_BODY_MB", 1)
+	maxRequestBodyDefault, err := envInt("AIGATE_MAX_REQUEST_BODY_MB", 200)
 	if err != nil {
 		return nil, err
 	}

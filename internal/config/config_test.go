@@ -129,18 +129,18 @@ func TestLoad_InvalidEnv(t *testing.T) {
 	}
 }
 
-// TestLoad_MaxRequestBodyMB：默认 1 MiB；环境变量与 flag 都能调大，flag 优先。
+// TestLoad_MaxRequestBodyMB：默认 200 MiB；环境变量与 flag 都能调整，flag 优先。
 func TestLoad_MaxRequestBodyMB(t *testing.T) {
 	cfg, err := config.Load(nil)
 	if err != nil {
 		t.Fatalf("Load() err = %v", err)
 	}
-	if cfg.MaxRequestBodyMB != 1 {
-		t.Fatalf("default MaxRequestBodyMB = %d, want 1", cfg.MaxRequestBodyMB)
+	if cfg.MaxRequestBodyMB != 200 {
+		t.Fatalf("default MaxRequestBodyMB = %d, want 200", cfg.MaxRequestBodyMB)
 	}
-	t.Setenv("AIGATE_MAX_REQUEST_BODY_MB", "200")
-	if cfg, err = config.Load(nil); err != nil || cfg.MaxRequestBodyMB != 200 {
-		t.Fatalf("env MaxRequestBodyMB = %d (err=%v), want 200", cfg.MaxRequestBodyMB, err)
+	t.Setenv("AIGATE_MAX_REQUEST_BODY_MB", "512")
+	if cfg, err = config.Load(nil); err != nil || cfg.MaxRequestBodyMB != 512 {
+		t.Fatalf("env MaxRequestBodyMB = %d (err=%v), want 512", cfg.MaxRequestBodyMB, err)
 	}
 	if cfg, err = config.Load([]string{"-max-request-body-mb", "64"}); err != nil || cfg.MaxRequestBodyMB != 64 {
 		t.Fatalf("flag MaxRequestBodyMB = %d (err=%v), want 64", cfg.MaxRequestBodyMB, err)

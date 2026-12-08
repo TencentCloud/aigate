@@ -65,7 +65,7 @@ Tencent Cloud AIGate 是自托管的 LLM API 网关。对外提供四个层面�
 
 ### 请求体限制
 
-- 所有 JSON 请求体默认上限为 **1 MiB**；数据面（`/v1/*`）上限可用 `-max-request-body-mb`（`AIGATE_MAX_REQUEST_BODY_MB`，1–1024）调整。超限**直接拒绝、不做截断**：数据面返回 `413`，管理面与用户面返回 `400`，文案均为 `request body too large`。
+- 数据面（`/v1/*`）请求体默认上限为 **200 MiB**，可用 `-max-request-body-mb`（`AIGATE_MAX_REQUEST_BODY_MB`，1–1024）调整；管理面与用户面仍为 1 MiB。超限**直接拒绝、不做截断**：数据面返回 `413`，管理面与用户面返回 `400`，文案均为 `request body too large`。
 - 写接口要求 JSON 对象请求体；空请求体返回 `400`：数据面文案为 `invalid json body`，管理面与用户面附带解析器原因（如 `invalid json body: EOF`）。
 
 ## 2. 数据面
@@ -171,7 +171,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 |--------|-----------|------|
 | 401 | `missing API key` / `invalid API key` | 无 `Authorization` 头（missing）vs 格式错误、未知或已禁用（invalid）。 |
 | 400 | `failed to read request body` | 请求体读取失败。 |
-| 413 | `request body too large` | 请求体超过数据面上限（默认 1 MiB，`-max-request-body-mb`）；直接拒绝，不截断。 |
+| 413 | `request body too large` | 请求体超过数据面上限（默认 200 MiB，`-max-request-body-mb`）；直接拒绝，不截断。 |
 | 400 | `invalid json body` | 请求体不是 JSON 对象。 |
 | 400 | `requested model is not bound to this key` | 显式 `model` 未命中任何启用绑定。 |
 | 400 | `no available model for this key` | 未提供 `model` 且无启用 `primary` 绑定。 |
@@ -248,7 +248,7 @@ message_start → content_block_start → content_block_delta* → content_block
 |--------|--------------|------|
 | 401 | `authentication_error` | 密钥缺失或无效/已禁用。 |
 | 400 | `invalid_request_error` | 请求体不可读、JSON 非法、`model` 缺失，或 `max_tokens` 缺失/为 0；也包括转换失败。 |
-| 413 | `invalid_request_error` | 请求体超过数据面上限（默认 1 MiB，`-max-request-body-mb`）；直接拒绝，不截断。 |
+| 413 | `invalid_request_error` | 请求体超过数据面上限（默认 200 MiB，`-max-request-body-mb`）；直接拒绝，不截断。 |
 | 429 / 403 | `rate_limit_error` | 配额超限（状态码同 `-quota-exceeded-status` 配置）；带 `Retry-After` 头。 |
 | 500 | `api_error` | 内部错误，或服务端不支持流式。 |
 | 502 | `api_error` | 无法连接上游，或上游响应无法转换。 |
@@ -503,7 +503,7 @@ response.created → response.in_progress
 |--------|-----------|------|
 | 401 | `missing API key` / `invalid API key` | 无 `Authorization` 头 vs 格式错误、未知或已禁用。 |
 | 400 | `failed to read request body` | 请求体读取失败。 |
-| 413 | `request body too large` | 请求体超过数据面上限（默认 1 MiB，`-max-request-body-mb`）；直接拒绝，不截断。 |
+| 413 | `request body too large` | 请求体超过数据面上限（默认 200 MiB，`-max-request-body-mb`）；直接拒绝，不截断。 |
 | 400 | `invalid json body` | 请求体不是 JSON 对象。 |
 | 400 | `invalid input` / `invalid tools` | `input` 无法产出任何消息 / `tools` 不是数组（转换路径）。 |
 | 400 | `invalid store` / `invalid background` | 字段不是布尔值。 |
@@ -2259,7 +2259,7 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
 |------|------|
 | 上游 URL 拼接 | 见下方「上游 URL 拼接规则」。`url` 末尾的斜杠会被去除。 |
 | SSRF 策略 | 出站请求（上游与 webhook 接收端）默认校验，会**拒绝私网/回环地址**。本地端点需以 `-allow-private-upstreams`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`）启动。 |
-| 请求体大小 | 默认每请求 1 MiB（数据面可用 `-max-request-body-mb` 调整）；超限直接拒绝（数据面 413、管理面/用户面 400），不截断。 |
+| 请求体大小 | 数据面默认每请求 200 MiB（可用 `-max-request-body-mb` 调整）、管理面与用户面 1 MiB；超限直接拒绝（数据面 413、管理面/用户面 400），不截断。 |
 | 业务时区 | 仅影响配额窗口与用量/日期记账口径，不改变 API 响应。 |
 | 用量写入 | 用量异步写入；极端负载下可能丢失少量条目，网关不承担计费真源职责。 |
 | 投递保留 | `webhook_deliveries` 记录无限保留——没有 TTL、裁剪或表容量上限。 |

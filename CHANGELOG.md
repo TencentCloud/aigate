@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-08
+
+### Changed
+
+- **The data-plane request body limit now defaults to 200 MiB** (was 1 MiB) —
+  `-max-request-body-mb` / `AIGATE_MAX_REQUEST_BODY_MB` still accepts 1–1024, and the
+  admin and user planes stay at 1 MiB. Codex-style clients resend the whole history plus
+  screenshots on every turn, so the old default turned ordinary long conversations into
+  `413 request body too large`, and context compaction (which also uploads the full
+  history) failed for the same reason. Deployments that set the variable explicitly are
+  unaffected.
+
 ## [0.2.4] - 2026-12-07
 
 ### Fixed
