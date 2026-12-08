@@ -9,7 +9,9 @@ FROM node:22-alpine AS webui
 
 WORKDIR /src/webui
 
-RUN corepack enable
+# Pin pnpm: Node 22's corepack may resolve a much newer pnpm that rejects
+# ignored lifecycle builds (ERR_PNPM_IGNORED_BUILDS) during release builds.
+RUN corepack enable && corepack prepare pnpm@10.4.1 --activate
 
 COPY webui/package.json webui/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
