@@ -510,7 +510,7 @@ type responsesTranslationWriter struct {
 	baseWrote bool
 }
 
-func (tw *responsesTranslationWriter) Header() http.Header  { return tw.w.Header() }
+func (tw *responsesTranslationWriter) Header() http.Header { return tw.w.Header() }
 func (tw *responsesTranslationWriter) WriteHeader(code int) {
 	tw.status = code
 	tw.w.WriteHeader(code)
