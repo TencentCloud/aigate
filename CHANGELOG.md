@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.7] - 2026-12-08
+
+### Fixed
+
+- **Codex MCP and `apply_patch` tools reach chat-completions upstreams** — when `/v1/responses`
+  was translated to chat completions (e.g. Kimi, DeepSeek or any `openai-completions` model),
+  only `function` tools were declared. Codex sends MCP servers as `namespace` tools and
+  `apply_patch` as a `custom` tool, so the model saw none of them: it typically replied with one
+  sentence about what it was going to do and the turn ended a few seconds later. The chat route
+  now uses the same tool mapping as the Anthropic `messages` route: `namespace` tools are
+  flattened to `namespace__name`, `custom` tools are projected to a single `input` string
+  parameter, `additional_tools` input items are declared, and `tool_choice` naming a tool is
+  rewritten to the flattened name. Calls come back as `function_call` with `namespace` or as
+  `custom_tool_call` (streaming emits `response.custom_tool_call_input.done`), and history
+  `custom_tool_call` / `custom_tool_call_output` items are replayed instead of dropped.
+- **Completed chat streams are no longer billed as 502** — after `data: [DONE]` the gateway kept
+  reading until the upstream closed the connection. Codex disconnects as soon as it receives
+  `response.completed`, so the read failed with `context canceled` and a successful request was
+  logged as `502` with zero tokens. The OpenAI-compatible stream now returns on `[DONE]`, and a
+  read error after the upstream already finished is recorded as `200` with its usage (and the
+  round is persisted when `store` is on).
+
 ## [0.2.6] - 2026-12-08
 
 ### Fixed

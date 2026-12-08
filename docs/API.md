@@ -539,7 +539,12 @@ database, so polling another instance still observes the correct status.
 **Unsupported capabilities**
 
 - **Built-in tools** (`web_search`, `file_search`, `code_interpreter`, …): they have no counterpart
-  on the translation path and are **dropped**; only `function`-type tools are mapped.
+  on the translation path and are **dropped**. `function` tools are mapped as-is; `namespace`
+  tools (e.g. Codex MCP servers) are flattened to `namespace__name`; `custom` tools (e.g. Codex
+  `apply_patch`) are projected to a function with a single `input` string parameter. Tool calls
+  come back as `function_call` (with `namespace` when the tool had one) or `custom_tool_call`,
+  and history calls of either kind are replayed under the same flattened names. Tools added
+  mid-session through `additional_tools` input items are declared as well.
 - **Responses-only structures**: `reasoning` items, `encrypted_content`, built-in tool outputs and
   `annotations` are **lossy** (dropped) on the translation path. Use an `openai-responses` upstream
   when these must survive end to end.

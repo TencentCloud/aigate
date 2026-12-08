@@ -272,7 +272,7 @@ func (h *Handler) forwardViaChatConversion(
 		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}
-	chatBody, err := marshalResponsesChatBody(reqBody)
+	chatBody, tools, err := marshalResponsesChatBody(reqBody)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, responsesConversionMessage(err))
 		return
@@ -304,7 +304,7 @@ func (h *Handler) forwardViaChatConversion(
 			return
 		}
 		tw := &responsesTranslationWriter{
-			responsesStreamTranslator: newResponsesStreamTranslator(w, flusher, requestedModel, respID),
+			responsesStreamTranslator: newResponsesStreamTranslatorWithTools(w, flusher, requestedModel, respID, tools),
 			w:                         w,
 		}
 		result, statusCode, err := p.ChatCompletionStream(
@@ -317,6 +317,16 @@ func (h *Handler) forwardViaChatConversion(
 			flusher,
 			customHeaders,
 		)
+		if err != nil && tw.UpstreamCompleted() {
+			// 上游已给出终态（[DONE] 驱动的 response.completed 已写给客户端）之后才读出错：
+			// 典型是客户端收到终态后立即断开导致 context canceled。这一轮是完整成功的，
+			// 按 200 记账并落库，不能记成 502、更不能丢掉 usage。
+			slog.Debug("upstream stream ended after terminal event", "error", err, "model", resolved.ModelID)
+			h.persistResponsesStream(r, key, state, respID, requestedModel, reqBody,
+				tw.responsesStreamTranslator)
+			h.logUsage(key, resolved, streamResultUsage(result), http.StatusOK, start)
+			return
+		}
 		if err != nil {
 			// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
 			slog.Error("upstream stream error", "error", err, "model", resolved.ModelID)
@@ -388,7 +398,7 @@ func (h *Handler) forwardViaChatConversion(
 		h.logUsage(key, resolved, completionResultUsage(result), statusCode, start)
 		return
 	}
-	out, err := chatResponseToResponses(result.Body, requestedModel, respID)
+	out, err := chatResponseToResponsesWithTools(result.Body, requestedModel, respID, tools)
 	if err != nil {
 		h.logUsage(key, resolved, completionResultUsage(result), http.StatusBadGateway, start)
 		slog.Error("chat to responses conversion failed", "error", err, "model", resolved.ModelID)
@@ -471,12 +481,13 @@ func openAIErrorBody(message string, statusCode int) map[string]any {
 
 // marshalResponsesChatBody 把（已压制的）Responses 请求体转成 chat 请求体。
 // 转换器返回的英文错误原样作为 400 文案（invalid input / invalid tools / missing model）。
-func marshalResponsesChatBody(reqBody map[string]any) (map[string]any, error) {
+// 同时返回工具映射，供响应方向还原 namespace / custom 工具调用。
+func marshalResponsesChatBody(reqBody map[string]any) (map[string]any, *messagesToolContext, error) {
 	raw, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, errResponsesInvalidBody
+		return nil, nil, errResponsesInvalidBody
 	}
-	return responsesRequestToChat(raw)
+	return responsesRequestToChatWithTools(raw)
 }
 
 // responsesConversionMessage 把转换器错误映射为对外 400 文案。

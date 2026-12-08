@@ -521,7 +521,10 @@ response.created → response.in_progress
 **不支持的能力**
 
 - **内置工具**（`web_search`、`file_search`、`code_interpreter` 等）：转换路径没有对应物，
-  **被丢弃**；只有 `function` 类型工具会被映射。
+  **被丢弃**。`function` 工具原样映射；`namespace` 工具（如 Codex 的 MCP server）展平为
+  `namespace__name`；`custom` 工具（如 Codex 的 `apply_patch`）投影为只有一个 `input` 字符串参数的函数。
+  工具调用以 `function_call`（原工具有 namespace 时带 `namespace` 字段）或 `custom_tool_call` 返回，
+  历史中两类调用都按同样的展平名回放。会话中途通过 `additional_tools` 输入项追加的工具同样会声明。
 - **Responses 专有结构**：`reasoning` item、`encrypted_content`、内置工具输出、`annotations`
   等在转换路径上**有损**（被丢弃）。需要端到端保留这些结构时请使用 `openai-responses` 上游。
 - **非函数工具、上游侧 `store`**：上游 `store` 恒被强制为 `false`，网关不接受让上游代存。
