@@ -219,14 +219,21 @@ func (p *OpenAIProvider) ChatCompletionStream(
 
 		if strings.HasPrefix(line, "data: ") {
 			data := strings.TrimPrefix(line, "data: ")
-			if data != "[DONE]" {
-				usage = extractOpenAIUsage(data, usage)
+			if data == "[DONE]" {
+				// [DONE] 即流结束：补上事件分隔空行后立刻返回，不再等上游关连接。
+				// 客户端（如 Codex）收到终态后会马上断开，若继续阻塞读上游，
+				// 随后的 context canceled 会把一次正常完成的请求记成 502、usage 丢失。
+				fmt.Fprint(w, "\n")
+				flusher.Flush()
+				return &StreamResult{Usage: usage}, http.StatusOK, nil
 			}
+			usage = extractOpenAIUsage(data, usage)
 		}
 	}
 	// 读取中断（连接重置、单行超限等）必须显式报错：否则调用方会把截断当作正常结束。
+	// 已解析到的 usage 一并返回，供调用方按实际消耗记账。
 	if err := scanner.Err(); err != nil {
-		return nil, 0, richErrorf(err, "failed to read upstream stream")
+		return &StreamResult{Usage: usage}, 0, richErrorf(err, "failed to read upstream stream")
 	}
 	return &StreamResult{Usage: usage}, http.StatusOK, nil
 }
