@@ -93,7 +93,7 @@ malformed master key) makes the process exit rather than fall back silently.
 | `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | Site-level Responses storage switch. When `false` every request is treated as `store:false`, and `store` / `previous_response_id` / `conversation` / `background` all return `400` (an explicit `store:true` is rejected rather than silently rewritten). |
 | `-response-retention-days` | `AIGATE_RESPONSE_RETENTION_DAYS` | `7` | Days to retain `response_states` rows (`0` = keep forever). The gateway prunes at startup and then hourly; must be >= 0 and <= 36500. |
 | `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | Maximum run time of a `background:true` Responses job; rows that time out or are left behind by a restart are marked `failed`. Must be positive. |
-| `-max-request-body-mb` | `AIGATE_MAX_REQUEST_BODY_MB` | `1` | Data-plane (`/v1/*`) request body limit in MiB (1–1024). Agent clients such as Codex send the full history plus screenshots on every turn and need a larger value (e.g. `200`). Admin and user planes stay at 1 MiB. |
+| `-max-request-body-mb` | `AIGATE_MAX_REQUEST_BODY_MB` | `200` | Data-plane (`/v1/*`) request body limit in MiB (1–1024). The 200 MiB default covers agent clients such as Codex, which resend the full history plus screenshots on every turn. Admin and user planes stay at 1 MiB. |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | `429` or `403` only. Status code used when a quota check rejects a request. |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | (empty) | Bootstrap admin token. Empty means "generate and print once". |
 | `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false` | When true, relaxes SSRF strict mode to allow private/loopback upstreams. |
@@ -371,4 +371,4 @@ AutoMigrate on SQLite and is part of `sql/init.sql` for MySQL — run that scrip
 the instance predates it.
 
 The data-plane body limit is a flag rather than a schema change: `-max-request-body-mb`
-defaults to 32 and applies to `/v1/*` only.
+defaults to 200 and applies to `/v1/*` only.

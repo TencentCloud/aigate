@@ -64,7 +64,7 @@ On startup the gateway ensures that at least one `role=admin` user exists:
 
 ### Request body limits
 
-- All JSON request bodies are capped at **1 MiB** by default; the data plane (`/v1/*`) limit is configurable with `-max-request-body-mb` (`AIGATE_MAX_REQUEST_BODY_MB`, 1–1024). Larger bodies are rejected outright — never truncated: the data plane returns `413`, the admin and user planes return `400`, all with `request body too large`.
+- The data plane (`/v1/*`) caps request bodies at **200 MiB** by default, configurable with `-max-request-body-mb` (`AIGATE_MAX_REQUEST_BODY_MB`, 1–1024); the admin and user planes stay at 1 MiB. Larger bodies are rejected outright — never truncated: the data plane returns `413`, the admin and user planes return `400`, all with `request body too large`.
 - Write endpoints require a JSON object body. An empty body yields `400`: the data plane reports `invalid json body`; the admin and user planes append the parser cause, e.g. `invalid json body: EOF`.
 
 ## 2. Data plane
@@ -166,7 +166,7 @@ The response uses `Content-Type: text/event-stream` with `Cache-Control: no-cach
 |--------|-----------|-------|
 | 401 | `missing API key` / `invalid API key` | No `Authorization` header (`missing`) vs malformed, unknown, or disabled key (`invalid`). |
 | 400 | `failed to read request body` | The request body could not be read. |
-| 413 | `request body too large` | The request body exceeds the data-plane limit (default 1 MiB, `-max-request-body-mb`); rejected outright, never truncated. |
+| 413 | `request body too large` | The request body exceeds the data-plane limit (default 200 MiB, `-max-request-body-mb`); rejected outright, never truncated. |
 | 400 | `invalid json body` | The body is not a JSON object. |
 | 400 | `requested model is not bound to this key` | An explicit `model` did not match any enabled binding. |
 | 400 | `no available model for this key` | No `model` supplied and no enabled `primary` binding exists. |
@@ -238,7 +238,7 @@ All errors use the Anthropic envelope:
 |--------|--------------|-------|
 | 401 | `authentication_error` | Missing or invalid/disabled key. |
 | 400 | `invalid_request_error` | Unreadable body, invalid JSON, missing `model`, or missing/zero `max_tokens`; also a translation failure. |
-| 413 | `invalid_request_error` | The request body exceeds the data-plane limit (default 1 MiB, `-max-request-body-mb`); rejected outright, never truncated. |
+| 413 | `invalid_request_error` | The request body exceeds the data-plane limit (default 200 MiB, `-max-request-body-mb`); rejected outright, never truncated. |
 | 429 / 403 | `rate_limit_error` | Quota exceeded (same status as configured by `-quota-exceeded-status`); a `Retry-After` header is set. |
 | 500 | `api_error` | Internal error, or streaming not supported by the server. |
 | 502 | `api_error` | Could not connect to the upstream, or the upstream response could not be translated. |
@@ -521,7 +521,7 @@ database, so polling another instance still observes the correct status.
 |--------|-----------|-------|
 | 401 | `missing API key` / `invalid API key` | No `Authorization` header vs malformed, unknown or disabled. |
 | 400 | `failed to read request body` | The request body could not be read. |
-| 413 | `request body too large` | Body exceeds the data-plane limit (default 1 MiB, `-max-request-body-mb`); rejected outright, never truncated. |
+| 413 | `request body too large` | Body exceeds the data-plane limit (default 200 MiB, `-max-request-body-mb`); rejected outright, never truncated. |
 | 400 | `invalid json body` | The body is not a JSON object. |
 | 400 | `invalid input` / `invalid tools` | `input` produced no message / `tools` is not an array (translation path). |
 | 400 | `invalid store` / `invalid background` | A field that must be boolean is not. |
@@ -2244,7 +2244,7 @@ See [docs/deploy.md](deploy.md) for the full runbook, including the warning to b
 |-------|--------|
 | Upstream URL joining | See "Upstream URL joining" below. Trailing slashes on `url` are trimmed. |
 | SSRF policy | Outbound requests (upstreams and webhook receivers) are validated by default, which **rejects private/loopback addresses**. Local endpoints require `-allow-private-upstreams` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`). |
-| Body size | 1 MiB per request by default (data plane: `-max-request-body-mb`); larger bodies are rejected (`413` on the data plane, `400` on the admin/user planes) — never truncated. |
+| Body size | 200 MiB per request on the data plane by default (`-max-request-body-mb`), 1 MiB on the admin/user planes; larger bodies are rejected (`413` on the data plane, `400` on the admin/user planes) — never truncated. |
 | Business timezone | Affects quota windows and usage/date bookkeeping only; it does not change API responses. |
 | Usage write path | Usage is written asynchronously; under extreme load a small number of entries can be dropped and the gateway is not the billing source of truth. |
 | Delivery retention | `webhook_deliveries` rows are kept indefinitely — there is no TTL, pruning, or table cap. |
