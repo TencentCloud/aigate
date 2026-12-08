@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-07
+
+### Fixed
+
+- **`developer` messages no longer break OpenAI-compatible chat upstreams** — Codex sends
+  its instructions as `role: developer`. When a `/v1/responses` request was translated to
+  `/v1/chat/completions`, that role was forwarded as is, and upstreams that only accept
+  `system` / `user` / `assistant` / `tool` (for example Tencent Cloud TokenHub) rejected
+  every turn with `400001 request parameters are malformed`. The gateway now rewrites
+  `developer` to `system` before calling a chat-completions upstream; `developer` already
+  has system-level priority, so the prompt meaning is unchanged.
+
 ## [0.2.1] - 2026-12-07
 
 ### Fixed
