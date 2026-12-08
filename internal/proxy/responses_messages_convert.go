@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"strings"
 
+	"aigate/internal/imagex"
 	"aigate/internal/model"
 )
 
@@ -931,13 +932,15 @@ func anthropicImageBlock(part map[string]any) (map[string]any, bool) {
 		if err != nil {
 			return nil, false
 		}
-		mediaType := sniffImageType(raw)
+		mediaType := imagex.SniffType(raw)
 		if mediaType == "" {
 			return nil, false
 		}
+		// WebP 转 PNG、超限图片缩小：上游对部分 WebP 会 400 "Could not process image"。
+		img := imagex.NormalizeBase64(mediaType, data)
 		return map[string]any{
 			"type":   "image",
-			"source": map[string]any{"type": "base64", "media_type": mediaType, "data": data},
+			"source": map[string]any{"type": "base64", "media_type": img.MediaType, "data": img.Data},
 		}, true
 	}
 	if strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
@@ -969,19 +972,4 @@ func anthropicDocumentBlock(part map[string]any) (map[string]any, bool) {
 		block["title"] = name
 	}
 	return block, true
-}
-
-// sniffImageType 按文件头识别图片类型；不支持的格式返回空串。
-func sniffImageType(b []byte) string {
-	switch {
-	case len(b) >= 8 && string(b[:8]) == "\x89PNG\r\n\x1a\n":
-		return "image/png"
-	case len(b) >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF:
-		return "image/jpeg"
-	case len(b) >= 6 && (string(b[:6]) == "GIF87a" || string(b[:6]) == "GIF89a"):
-		return "image/gif"
-	case len(b) > 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP":
-		return "image/webp"
-	}
-	return ""
 }

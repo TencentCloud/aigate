@@ -14,8 +14,11 @@
 package provider
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -944,5 +947,20 @@ func TestBuildOpenAIStreamChunkWithUsage(t *testing.T) {
 	}
 	if got["cache_read_input_tokens"] != 2 || got["cache_creation_input_tokens"] != 3 {
 		t.Fatalf("anthropic cache fields = %+v", got)
+	}
+}
+
+func TestBuildAnthropicRequest_WebPImageBecomesPNG(t *testing.T) {
+	raw, err := os.ReadFile("../imagex/testdata/blue-purple-pink.lossless.webp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ar := mustBuildAnthropicRequest(t, "claude-3", `{"messages":[{"role":"user","content":[
+		{"type":"image_url","image_url":{"url":"data:image/webp;base64,`+base64.StdEncoding.EncodeToString(raw)+`"}}
+	]}]}`)
+	src, _ := asBlocks(t, ar.Messages[0].Content)[0]["source"].(map[string]interface{})
+	data, _ := base64.StdEncoding.DecodeString(src["data"].(string))
+	if src["media_type"] != "image/png" || !bytes.HasPrefix(data, []byte("\x89PNG")) {
+		t.Fatalf("media_type = %v, want PNG bytes", src["media_type"])
 	}
 }

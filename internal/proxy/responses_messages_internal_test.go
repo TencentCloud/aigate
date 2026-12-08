@@ -14,7 +14,10 @@
 package proxy
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -495,5 +498,25 @@ func TestRepairHistory_Passthrough(t *testing.T) {
 	cleanPassthroughHistory(req, model.CompatOptions{})
 	if req["input"].([]any)[0].(map[string]any)["id"] != "uuid-1" {
 		t.Fatal("ids must stay untouched without repair_history")
+	}
+}
+
+// TestAnthropicImageBlock_WebPBecomesPNG：WebP 在发往 Anthropic 前转成 PNG（上游对部分 WebP 会
+// 400 "Could not process image"，并因图片留在历史里导致后续每轮都失败）。
+func TestAnthropicImageBlock_WebPBecomesPNG(t *testing.T) {
+	raw, err := os.ReadFile("../imagex/testdata/yellow_rose.lossy-with-alpha.webp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, ok := anthropicImageBlock(map[string]any{
+		"type": "input_image", "image_url": "data:image/webp;base64," + base64.StdEncoding.EncodeToString(raw),
+	})
+	if !ok {
+		t.Fatal("webp image dropped")
+	}
+	src := block["source"].(map[string]any)
+	data, _ := base64.StdEncoding.DecodeString(src["data"].(string))
+	if src["media_type"] != "image/png" || !bytes.HasPrefix(data, []byte("\x89PNG")) {
+		t.Fatalf("media_type = %v, want PNG bytes", src["media_type"])
 	}
 }
