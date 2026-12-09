@@ -123,6 +123,7 @@ func responsesRequestToChatWithTools(body []byte) (map[string]any, *messagesTool
 	if len(messages) == 0 {
 		return nil, nil, errResponsesInvalidInput
 	}
+	messages = closeDanglingToolCalls(messages)
 	messages = ensureLeadingUserMessage(messages)
 	out["messages"] = messages
 
@@ -1427,3 +1428,69 @@ func ensureLeadingUserMessage(messages []any) []any {
 // leadingUserPlaceholder 是补上的前置 user 消息内容：只用于满足上游对首条消息角色的校验，
 // 不携带任何指令，避免干扰模型对后续历史的理解。
 const leadingUserPlaceholder = "继续。"
+
+// closeDanglingToolCalls 给序列末尾「有 tool_calls 却没有对应 tool 结果」的 assistant 消息
+// 补上合成的 tool 结果。
+//
+// 背景：会话历史被压缩、裁剪或中途续跑时，末尾可能停在一次工具调用上（调用已发出、结果还没写回）。
+// 多数 chat-completions 上游要求 assistant.tool_calls 必须被紧随其后的 tool 消息逐一应答，
+// 否则直接回 400（腾讯云 TokenPlan 的 MiniMax、Kimi 报 400001「the request was rejected by an
+// internal MaaS component」）。客户端每轮重放整段历史，于是整个会话永久卡死。
+//
+// 补上的结果内容是显式的占位说明而不是伪造的成功输出，模型不会把它当成工具真实执行过。
+// 已经配平的序列原样返回。
+func closeDanglingToolCalls(messages []any) []any {
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg, ok := messages[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		calls, ok := msg["tool_calls"].([]any)
+		if !ok || len(calls) == 0 {
+			continue
+		}
+		if msg["role"] != "assistant" {
+			continue
+		}
+		// 统计其后已经应答的 call_id，缺的逐个补上。
+		answered := make(map[string]bool, len(calls))
+		for _, raw := range messages[i+1:] {
+			follow, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if id, ok := follow["tool_call_id"].(string); ok {
+				answered[id] = true
+			}
+		}
+		var missing []any
+		for _, raw := range calls {
+			call, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := call["id"].(string)
+			if id == "" || answered[id] {
+				continue
+			}
+			missing = append(missing, map[string]any{
+				"role":         "tool",
+				"tool_call_id": id,
+				"content":      danglingToolCallPlaceholder,
+			})
+		}
+		if len(missing) == 0 {
+			return messages
+		}
+		out := make([]any, 0, len(messages)+len(missing))
+		out = append(out, messages[:i+1]...)
+		out = append(out, missing...)
+		out = append(out, messages[i+1:]...)
+		return out
+	}
+	return messages
+}
+
+// danglingToolCallPlaceholder 是为悬空工具调用补上的结果内容：
+// 明确说明没有记录到结果，避免模型把它当成工具真实执行成功。
+const danglingToolCallPlaceholder = "(no result recorded)"

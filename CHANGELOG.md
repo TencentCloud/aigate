@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   permanently. The chat route now prepends a short, instruction-free `user` message when the
   sequence would otherwise start with `assistant` or `tool`; requests that already start with a
   `system` / `developer` / `user` message are left untouched.
+- **Truncated histories ending on a tool call no longer fail on TokenPlan upstreams** — a history
+  that stops right after a `function_call` / `custom_tool_call` (the call was issued but its result
+  was never written back, e.g. after compaction, trimming, or resuming mid-conversation) translated
+  to a chat `messages` array ending with an `assistant` message whose `tool_calls` are unanswered.
+  The same upstreams reject that shape with the same `400001`, wedging the conversation for the
+  same reason. The chat route now appends a placeholder `tool` result for every unanswered call;
+  the placeholder says explicitly that no result was recorded, so the model does not mistake it for
+  a real tool run. Already balanced sequences are left untouched.
 
 ## [0.2.7] - 2026-12-08
 
