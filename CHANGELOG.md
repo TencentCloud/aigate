@@ -23,7 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     down. One success resets the counter, so a single blip never accumulates into a trip.
   - **L3 fallback** — `fallback: "on"` switches to the next `role=fallback` model bound to the key
     (by `sort_order`) once retries are exhausted. The model actually used is reported in the
-    `X-AIGate-Fallback-Model` response header.
+    `X-AIGate-Fallback-Model` response header, on every ingress (`/v1/chat/completions`,
+    `/v1/messages`, `/v1/responses`) and on both streaming and non-streaming requests; the header
+    is set before the attempt starts, because response headers are only mutable before the first
+    byte is written. Its absence means no fallback happened.
 - **Three hard rules keep fallback from corrupting a response or hiding a bug**:
   - it only happens **before the first byte is written** — falling back mid-stream would emit a
     second `response.created` and break the client's SSE state machine;
