@@ -523,3 +523,88 @@ func TestResilience_CompatOptionsValidation(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// X-AIGate-Fallback-Model 响应头必须覆盖每一个入口与每一条路线
+// ---------------------------------------------------------------------------
+
+// TestResilience_FallbackHeaderOnStreamingChat 断言流式 chat 换模型后也回写响应头。
+//
+// 响应头只能在首字节写出之前设置，因此实现必须在**尝试之前**就写，而不是等成功收尾时补——
+// 流式路线一旦开始写 SSE 就没有机会再改 header 了。
+func TestResilience_FallbackHeaderOnStreamingChat(t *testing.T) {
+	e, upA, upB := newResilienceEnv(t,
+		func(w http.ResponseWriter, _ *http.Request, _ int) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"primary down"}}`)
+		},
+		func(w http.ResponseWriter, _ *http.Request, _ int) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","+
+				"\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		})
+	pm := mustCreateAIModel(t, e.store, withCompat(newAIModel("mock-a", upA.URL()),
+		compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn})))
+	bm := mustCreateAIModel(t, e.store, newAIModel("mock-b", upB.URL()))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(pm.ID, 0), fallback(bm.ID, 1))
+
+	body := `{"model":"mock-a","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	resp := e.postChat(t, token, body, nil)
+	assertStatus(t, resp, http.StatusOK)
+	if got := resp.Header.Get("X-AIGate-Fallback-Model"); got != "mock-b" {
+		t.Fatalf("X-AIGate-Fallback-Model = %q, want mock-b (streaming fallback must report the model used)", got)
+	}
+	_ = readBody(t, resp)
+}
+
+// TestResilience_FallbackHeaderOnResponsesIngress 断言 /v1/responses 入口换模型后也回写响应头。
+func TestResilience_FallbackHeaderOnResponsesIngress(t *testing.T) {
+	e, upA, upB := newResilienceEnv(t,
+		func(w http.ResponseWriter, _ *http.Request, _ int) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"primary down"}}`)
+		},
+		failThenSucceed(0, 0))
+	pm := mustCreateAIModel(t, e.store, withCompat(newAIModel("mock-a", upA.URL()),
+		compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn})))
+	bm := mustCreateAIModel(t, e.store, newAIModel("mock-b", upB.URL()))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(pm.ID, 0), fallback(bm.ID, 1))
+
+	resp := e.postResponses(t, token, `{"model":"mock-a","input":"hi"}`)
+	assertStatus(t, resp, http.StatusOK)
+	if got := resp.Header.Get("X-AIGate-Fallback-Model"); got != "mock-b" {
+		t.Fatalf("X-AIGate-Fallback-Model = %q, want mock-b (responses ingress fallback must report the model used)", got)
+	}
+	_ = readBody(t, resp)
+	if upB.CallsFor("mock-b") != 1 {
+		t.Fatalf("backup calls = %d, want 1", upB.CallsFor("mock-b"))
+	}
+}
+
+// TestResilience_FallbackHeaderOnAnthropicIngress 断言 /v1/messages 入口换模型后也回写响应头。
+func TestResilience_FallbackHeaderOnAnthropicIngress(t *testing.T) {
+	e, upA, upB := newResilienceEnv(t,
+		func(w http.ResponseWriter, _ *http.Request, _ int) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"primary down"}}`)
+		},
+		failThenSucceed(0, 0))
+	pm := mustCreateAIModel(t, e.store, withCompat(newAIModel("mock-a", upA.URL()),
+		compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn})))
+	bm := mustCreateAIModel(t, e.store, newAIModel("mock-b", upB.URL()))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(pm.ID, 0), fallback(bm.ID, 1))
+
+	resp := e.postMessagesBearer(t, token, anthropicReq("mock-a", 64))
+	assertStatus(t, resp, http.StatusOK)
+	if got := resp.Header.Get("X-AIGate-Fallback-Model"); got != "mock-b" {
+		t.Fatalf("X-AIGate-Fallback-Model = %q, want mock-b (anthropic ingress fallback must report the model used)", got)
+	}
+	_ = readBody(t, resp)
+	if upB.CallsFor("mock-b") != 1 {
+		t.Fatalf("backup calls = %d, want 1", upB.CallsFor("mock-b"))
+	}
+}

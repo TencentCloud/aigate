@@ -300,6 +300,8 @@ func (h *Handler) forwardAnthropicWithFallback(
 			return
 		}
 		tried[target.AIModelID] = true
+		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
+		setFallbackHeader(w, target, attempt)
 
 		attemptCtx := provider.WithRetryBudget(ctx, target.Compat.MaxRetries)
 		if fallbackEnabled(target) || breakerEnabled(target) {

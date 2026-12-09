@@ -192,6 +192,8 @@ func (h *Handler) forwardChatWithFallback(
 			return
 		}
 		tried[target.AIModelID] = true
+		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
+		setFallbackHeader(w, target, attempt)
 
 		// 换模型必须重新按目标模型收敛输出预算与 body：不同模型的窗口与上限不同，
 		// 沿用上一个模型的 body 会让上游直接 400。
@@ -244,7 +246,6 @@ func (h *Handler) forwardChatWithFallback(
 			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
 			return
 		}
-		setFallbackHeader(w, target, attempt)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(result.Body)

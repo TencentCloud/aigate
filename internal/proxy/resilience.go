@@ -300,8 +300,11 @@ func (h *Handler) observeAttempt(resolved *model.Resolved, outcome attemptOutcom
 const fallbackHeader = "X-AIGate-Fallback-Model"
 
 // setFallbackHeader 记录本次实际使用的模型。
+//
+// 必须在**尝试这个目标之前**调用：响应头只在首字节写出之前可改，流式路线一旦开始写
+// SSE 就没有机会再补了。attempted == 0（primary）时不写，客户端据此知道「没换过模型」。
 func setFallbackHeader(w http.ResponseWriter, resolved *model.Resolved, attempted int) {
-	if attempted == 0 {
+	if attempted == 0 || resolved == nil {
 		return
 	}
 	w.Header().Set(fallbackHeader, resolved.ModelID)

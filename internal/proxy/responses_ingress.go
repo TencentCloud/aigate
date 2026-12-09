@@ -200,6 +200,8 @@ func (h *Handler) forwardResponsesWithFallback(
 			return
 		}
 		tried[target.AIModelID] = true
+		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
+		setFallbackHeader(w, target, attempt)
 
 		if attempt > 0 {
 			// 换模型必须按新目标重新施加它自己的兼容选项与输出预算：
