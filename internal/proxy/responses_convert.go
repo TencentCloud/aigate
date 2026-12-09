@@ -188,12 +188,23 @@ func responsesItemsToMessagesWithTools(items []any, tools *messagesToolContext) 
 	// 「every tool_call_id in an assistant message must be answered by a following tool message」。
 	// 因此这段文本必须并入携带 tool_calls 的那条 assistant 消息的 content。
 	awaitingOutput := false
+	// pendingToolImages 暂存本批 tool 结果产出的图片消息，等这批 tool 结果收齐后统一发出。
+	var pendingToolImages []any
+	flushToolImages := func() {
+		if len(pendingToolImages) > 0 {
+			out = append(out, pendingToolImages...)
+			pendingToolImages = nil
+		}
+	}
 	for _, raw := range items {
 		item, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
 		itemType, _ := item["type"].(string)
+		if itemType != "function_call_output" && itemType != "custom_tool_call_output" {
+			flushToolImages()
+		}
 		switch {
 		case itemType == "function_call" || itemType == "custom_tool_call":
 			name, _ := item["name"].(string)
@@ -233,11 +244,20 @@ func responsesItemsToMessagesWithTools(items []any, tools *messagesToolContext) 
 			})
 			awaitingOutput = true
 		case itemType == "function_call_output" || itemType == "custom_tool_call_output":
+			content, images := responsesToolOutputParts(item["output"])
 			out = append(out, map[string]any{
 				"role":         "tool",
 				"tool_call_id": item["call_id"],
-				"content":      responsesToolOutput(item["output"]),
+				"content":      content,
 			})
+			// 工具结果里的图片必须作为真正的 image_url part 发送：内联在 tool 消息文本里
+			// 会被上游当成普通文本 tokenize，一张截图就能把整段历史顶出上下文窗口。
+			// 先攒着，等这批 tool 结果全部到齐再发——assistant 的并行 tool_calls 必须被
+			// 紧随其后的 tool 消息逐一应答，中间插一条 user 消息会被严格上游判 400。
+			if len(images) > 0 {
+				callID, _ := item["call_id"].(string)
+				pendingToolImages = append(pendingToolImages, toolImagesMessage(callID, images))
+			}
 			awaitingOutput = false
 		case itemType == "" || itemType == "message":
 			role, _ := item["role"].(string)
@@ -269,6 +289,8 @@ func responsesItemsToMessagesWithTools(items []any, tools *messagesToolContext) 
 			out = append(out, message)
 		}
 	}
+	// 末尾就是 tool 结果时没有下一项来触发 flush，这里补上，否则图片会被丢掉。
+	flushToolImages()
 	return out
 }
 
@@ -418,32 +440,92 @@ func responsesArguments(v any) string {
 	}
 }
 
-// responsesToolOutput 把 function_call_output 的 output 字符串化：
+// responsesToolOutput 把 function_call_output 的 output 字符串化（不处理图片）：
 // 字符串原样；part 数组拼接 text 块；其余形态 JSON 序列化。
 func responsesToolOutput(v any) string {
+	content, _ := responsesToolOutputParts(v)
+	return content
+}
+
+// responsesToolOutputParts 把 function_call_output 的 output 转成 tool 消息文本，
+// 并把其中的图片单独提取出来。
+//
+// 背景：view_image 之类的工具会返回 [{"type":"input_image","image_url":"data:image/png;base64,..."}]。
+// 过去这里只认 part["text"]，没有 text 字段就整段 JSON 序列化，于是 base64 图片被当成
+// 普通文本塞进 tool 消息。一张 1.6 MB 的截图按 ~1.6 字符/token 折算约 113 万 token，
+// 直接顶穿 minimax-m4 的 1,024,000 上下文窗口，上游回笼统的 400001
+// 「the request was rejected by an internal MaaS component」；客户端每轮重放整段历史，
+// 会话就此永久卡死。messages 路线早就是对的（toolResultContent 把图片提取成图片块），
+// 这里让 chat 路线对齐：图片走真正的 image_url part，文本里只留一句说明。
+func responsesToolOutputParts(v any) (string, []any) {
 	switch output := v.(type) {
 	case nil:
-		return ""
+		return "", nil
 	case string:
-		return output
+		return output, nil
 	case []any:
-		var parts []string
+		var texts []string
+		var images []any
 		for _, raw := range output {
 			part, ok := raw.(map[string]any)
 			if !ok {
 				continue
 			}
+			if url := responsesPartImageURL(part); url != "" {
+				images = append(images, map[string]any{
+					"type":      "image_url",
+					"image_url": map[string]any{"url": url},
+				})
+				continue
+			}
 			if text, ok := part["text"].(string); ok {
-				parts = append(parts, text)
+				texts = append(texts, text)
 			}
 		}
-		if len(parts) > 0 {
-			return strings.Join(parts, "\n")
+		if len(images) > 0 {
+			texts = append(texts, chatToolImageMarker)
 		}
-		return responsesJSONString(output)
+		if len(texts) > 0 {
+			return strings.Join(texts, "\n"), images
+		}
+		return responsesJSONString(output), images
 	default:
-		return responsesJSONString(output)
+		return responsesJSONString(output), nil
 	}
+}
+
+// responsesPartImageURL 取 part 里的图片 URL（data URL 或 http(s) 链接）；没有图片返回空串。
+func responsesPartImageURL(part map[string]any) string {
+	switch part["type"] {
+	case "input_image", "image_url":
+	default:
+		return ""
+	}
+	switch v := part["image_url"].(type) {
+	case string:
+		return v
+	case map[string]any:
+		url, _ := v["url"].(string)
+		return url
+	}
+	return ""
+}
+
+// toolImagesMessage 构造承载工具结果图片的 user 消息。
+//
+// 图片必须挂在 user 消息上：多数 chat-completions 上游会丢弃 tool 消息里的图片，
+// 部分严格上游见到 tool 消息带图片 part 直接 400。相邻的多个工具结果各自产出的图片
+// 合并成一条消息，避免历史里出现大量只有图片的空壳消息。
+func toolImagesMessage(callID string, images []any) map[string]any {
+	content := make([]any, 0, len(images)+1)
+	if callID != "" {
+		content = append(content, map[string]any{
+			"type": "text",
+			"text": "Image from tool call " + callID + ":",
+		})
+	}
+	content = append(content, images...)
+	return map[string]any{"role": "user", "content": content}
 }
 
 // chatToolsFromContext 把工具映射里的扁平工具定义转成 chat 嵌套形态
@@ -1428,6 +1510,9 @@ func ensureLeadingUserMessage(messages []any) []any {
 // leadingUserPlaceholder 是补上的前置 user 消息内容：只用于满足上游对首条消息角色的校验，
 // 不携带任何指令，避免干扰模型对后续历史的理解。
 const leadingUserPlaceholder = "继续。"
+
+// chatToolImageMarker 放在 tool 消息文本末尾，提示模型图片在紧随其后的 user 消息里。
+const chatToolImageMarker = "[image attached in the next message]"
 
 // closeDanglingToolCalls 给序列末尾「有 tool_calls 却没有对应 tool 结果」的 assistant 消息
 // 补上合成的 tool 结果。

@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.9] - 2026-12-09
+
+### Fixed
+
+- **Tool results containing images no longer blow past the upstream context window** — tools such
+  as `view_image` return `[{"type":"input_image","image_url":"data:image/png;base64,..."}]`. The
+  chat route only looked for a `text` field in those parts and, finding none, JSON-serialised the
+  whole array into the `tool` message, so the base64 payload was tokenised as ordinary text. A
+  single 1.6 MB screenshot costs about 1.13 M tokens that way — past minimax-m4's 1,024,000-token
+  window — and the upstream answered with a blanket
+  `400001 the request was rejected by an internal MaaS component`. Because clients resend the
+  whole history every turn, one screenshot wedged the conversation permanently. The chat route now
+  extracts images from tool results and sends them as real `image_url` parts on a `user` message
+  following the tool results, matching what the Anthropic `messages` route has always done; the
+  tool message keeps only its text parts plus a short marker. Measured on the failing conversation,
+  the same 2 MB request drops from about 1.13 M prompt tokens to 110,299 and returns `200`.
+  Images are flushed only after the whole run of tool results, so an assistant message's parallel
+  `tool_calls` stay answered by contiguous `tool` messages.
+
 ## [0.2.8] - 2026-12-09
 
 ### Fixed
