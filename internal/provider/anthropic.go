@@ -23,6 +23,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"aigate/internal/imagex"
 )
 
 const (
@@ -252,12 +254,14 @@ func convertImageURLToAnthropic(imageURLValue interface{}) map[string]interface{
 		if mediaType == "" || data == "" {
 			return nil
 		}
+		// WebP 转 PNG、超限图片缩小：上游对部分 WebP 会 400 "Could not process image"。
+		img := imagex.NormalizeBase64(mediaType, data)
 		return map[string]interface{}{
 			"type": "image",
 			"source": map[string]interface{}{
 				"type":       "base64",
-				"media_type": mediaType,
-				"data":       data,
+				"media_type": img.MediaType,
+				"data":       img.Data,
 			},
 		}
 	}

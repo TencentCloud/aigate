@@ -53,6 +53,9 @@ type messagesToolSpec struct {
 	kind      messagesToolKind
 	name      string
 	namespace string
+	// strict 是 function 工具原始的 strict 取值（chat 路线透传用；Anthropic 路线不使用）。
+	strict    any
+	hasStrict bool
 }
 
 // messagesToolKey 是 (namespace, name) 组合键。
@@ -119,7 +122,9 @@ func (c *messagesToolContext) addTool(raw any, namespace string) {
 		}
 		flat := c.flatName(namespace, name)
 		desc, _ := tool["description"].(string)
-		c.push(flat, messagesToolSpec{kind: messagesToolFunction, name: name, namespace: namespace}, map[string]any{
+		spec := messagesToolSpec{kind: messagesToolFunction, name: name, namespace: namespace}
+		spec.strict, spec.hasStrict = tool["strict"]
+		c.push(flat, spec, map[string]any{
 			"name":         flat,
 			"description":  desc,
 			"input_schema": normalizeToolSchema(tool["parameters"]),

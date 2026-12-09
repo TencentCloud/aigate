@@ -566,3 +566,49 @@ func TestOpenAIChatCompletionStream_UpstreamErrorPassthrough(t *testing.T) {
 		t.Fatalf("client body = %q, want 上游错误体原样透传 %q", got, upstreamBody)
 	}
 }
+
+// TestOpenAIChatCompletionStream_ReturnsOnDone 验证收到 [DONE] 即返回，不再等上游关连接：
+// 客户端收到终态后会立即断开，继续阻塞读上游会把正常完成的请求记成 502、usage 丢失。
+func TestOpenAIChatCompletionStream_ReturnsOnDone(t *testing.T) {
+	allowPrivateForTest(t)
+
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		w.(http.Flusher).Flush()
+		<-release // 上游迟迟不关连接
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	rec := httptest.NewRecorder()
+	p := &provider.OpenAIProvider{}
+	done := make(chan struct{})
+	var (
+		result *provider.StreamResult
+		status int
+		err    error
+	)
+	go func() {
+		defer close(done)
+		result, status, err = p.ChatCompletionStream(context.Background(), "sk", srv.URL, "m",
+			[]byte(`{"messages":[{"role":"user","content":"hi"}]}`), rec, rec, nil)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ChatCompletionStream kept reading after [DONE]")
+	}
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("status=%d err=%v, want 200/nil", status, err)
+	}
+	if result == nil || result.Usage == nil || result.Usage.TotalTokens != 5 {
+		t.Fatalf("result = %#v, want usage.total=5", result)
+	}
+	if !strings.HasSuffix(rec.Body.String(), "data: [DONE]\n\n") {
+		t.Fatalf("client body should end with a complete [DONE] event, got %q", rec.Body.String())
+	}
+}

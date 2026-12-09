@@ -5,6 +5,86 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.9] - 2026-12-09
+
+### Fixed
+
+- **Tool results containing images no longer blow past the upstream context window** — tools such
+  as `view_image` return `[{"type":"input_image","image_url":"data:image/png;base64,..."}]`. The
+  chat route only looked for a `text` field in those parts and, finding none, JSON-serialised the
+  whole array into the `tool` message, so the base64 payload was tokenised as ordinary text. A
+  single 1.6 MB screenshot costs about 1.13 M tokens that way — past minimax-m4's 1,024,000-token
+  window — and the upstream answered with a blanket
+  `400001 the request was rejected by an internal MaaS component`. Because clients resend the
+  whole history every turn, one screenshot wedged the conversation permanently. The chat route now
+  extracts images from tool results and sends them as real `image_url` parts on a `user` message
+  following the tool results, matching what the Anthropic `messages` route has always done; the
+  tool message keeps only its text parts plus a short marker. Measured on the failing conversation,
+  the same 2 MB request drops from about 1.13 M prompt tokens to 110,299 and returns `200`.
+  Images are flushed only after the whole run of tool results, so an assistant message's parallel
+  `tool_calls` stay answered by contiguous `tool` messages.
+
+## [0.2.8] - 2026-12-09
+
+### Fixed
+
+- **Histories that start with a tool call no longer fail on TokenPlan upstreams** — a Responses
+  `input` whose first item is a `function_call` / `custom_tool_call` (common after compaction,
+  trimming, or resuming mid-conversation) translated to a chat `messages` array that begins with
+  an `assistant` message carrying `tool_calls`. Some chat-completions upstreams (Tencent Cloud
+  TokenPlan's MiniMax and Kimi) require the first non-system message to be `user` and otherwise
+  reject the request with `400001 the request was rejected by an internal MaaS component`.
+  Because clients resend the whole history every turn, one such turn wedged the conversation
+  permanently. The chat route now prepends a short, instruction-free `user` message when the
+  sequence would otherwise start with `assistant` or `tool`; requests that already start with a
+  `system` / `developer` / `user` message are left untouched.
+- **Truncated histories ending on a tool call no longer fail on TokenPlan upstreams** — a history
+  that stops right after a `function_call` / `custom_tool_call` (the call was issued but its result
+  was never written back, e.g. after compaction, trimming, or resuming mid-conversation) translated
+  to a chat `messages` array ending with an `assistant` message whose `tool_calls` are unanswered.
+  The same upstreams reject that shape with the same `400001`, wedging the conversation for the
+  same reason. The chat route now appends a placeholder `tool` result for every unanswered call;
+  the placeholder says explicitly that no result was recorded, so the model does not mistake it for
+  a real tool run. Already balanced sequences are left untouched.
+
+## [0.2.7] - 2026-12-08
+
+### Fixed
+
+- **Codex MCP and `apply_patch` tools reach chat-completions upstreams** — when `/v1/responses`
+  was translated to chat completions (e.g. Kimi, DeepSeek or any `openai-completions` model),
+  only `function` tools were declared. Codex sends MCP servers as `namespace` tools and
+  `apply_patch` as a `custom` tool, so the model saw none of them: it typically replied with one
+  sentence about what it was going to do and the turn ended a few seconds later. The chat route
+  now uses the same tool mapping as the Anthropic `messages` route: `namespace` tools are
+  flattened to `namespace__name`, `custom` tools are projected to a single `input` string
+  parameter, `additional_tools` input items are declared, and `tool_choice` naming a tool is
+  rewritten to the flattened name. Calls come back as `function_call` with `namespace` or as
+  `custom_tool_call` (streaming emits `response.custom_tool_call_input.done`), and history
+  `custom_tool_call` / `custom_tool_call_output` items are replayed instead of dropped.
+- **Completed chat streams are no longer billed as 502** — after `data: [DONE]` the gateway kept
+  reading until the upstream closed the connection. Codex disconnects as soon as it receives
+  `response.completed`, so the read failed with `context canceled` and a successful request was
+  logged as `502` with zero tokens. The OpenAI-compatible stream now returns on `[DONE]`, and a
+  read error after the upstream already finished is recorded as `200` with its usage (and the
+  round is persisted when `store` is on).
+
+## [0.2.6] - 2026-12-08
+
+### Fixed
+
+- **WebP screenshots no longer break Anthropic conversations** — Anthropic intermittently
+  rejects some WebP images (large, lossless, ICC-tagged — the kind screenshot tools export)
+  with `400 Could not process image`. Because Codex-style clients resend the whole history
+  every turn, one such image made every following turn fail until the history was
+  compacted. Inline images bound for an Anthropic upstream (the `/v1/responses` `messages`
+  route and chat-to-Anthropic translation) are now normalized: WebP is re-encoded as PNG at
+  its original size, and images over 8000 px or 5 MB are scaled down (PNG, falling back to
+  JPEG q85). This includes extended WebP files that set the alpha flag on a lossless
+  payload, which Go's decoder rejects on its own. Images that cannot be decoded, and GIFs,
+  are forwarded unchanged, and conversions are cached so a repeated history image is
+  decoded once.
+
 ## [0.2.5] - 2026-12-08
 
 ### Changed

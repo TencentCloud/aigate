@@ -268,7 +268,7 @@ func (h *Handler) runResponseBackgroundConversion(
 	bg *responsesBackgroundRequest,
 	start time.Time,
 ) {
-	chatBody, err := marshalResponsesChatBody(bg.reqBody)
+	chatBody, tools, err := marshalResponsesChatBody(bg.reqBody)
 	if err != nil {
 		reason := responsesConversionMessage(err)
 		h.finishResponseBackground(persist, bg.respID, model.ResponseStateStatusFailed, reason,
@@ -287,7 +287,7 @@ func (h *Handler) runResponseBackgroundConversion(
 
 	p := provider.GetProvider(bg.resolved.ModelType)
 	if isStream, _ := bg.reqBody["stream"].(bool); isStream {
-		h.runResponseBackgroundStream(ctx, persist, bg, p, body, start)
+		h.runResponseBackgroundStream(ctx, persist, bg, p, body, tools, start)
 		return
 	}
 
@@ -309,7 +309,7 @@ func (h *Handler) runResponseBackgroundConversion(
 			nil, failedResponseBody(bg.respID, reason))
 		return
 	}
-	out, err := chatResponseToResponses(result.Body, bg.requestedModel, bg.respID)
+	out, err := chatResponseToResponsesWithTools(result.Body, bg.requestedModel, bg.respID, tools)
 	if err != nil {
 		slog.Error("background chat to responses conversion failed", "error", err,
 			"model", bg.resolved.ModelID, "response_id", bg.respID)
@@ -341,11 +341,12 @@ func (h *Handler) runResponseBackgroundStream(
 	bg *responsesBackgroundRequest,
 	p provider.Provider,
 	body []byte,
+	tools *messagesToolContext,
 	start time.Time,
 ) {
 	sink := &responsesBufferWriter{}
 	tw := &responsesTranslationWriter{
-		responsesStreamTranslator: newResponsesStreamTranslator(sink, sink, bg.requestedModel, bg.respID),
+		responsesStreamTranslator: newResponsesStreamTranslatorWithTools(sink, sink, bg.requestedModel, bg.respID, tools),
 		w:                         sink,
 	}
 	result, statusCode, err := p.ChatCompletionStream(

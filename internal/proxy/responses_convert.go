@@ -71,17 +71,39 @@ var (
 //     的上游请求——那属于 §2 反目标「转换丢字段却不报错」。
 //     注意空字符串 input 是合法的：它产生一条空的 user 消息。
 func responsesRequestToChat(body []byte) (map[string]any, error) {
+	out, _, err := responsesRequestToChatWithTools(body)
+	return out, err
+}
+
+// responsesRequestToChatWithTools 与 responsesRequestToChat 相同，额外返回本次请求的工具映射。
+//
+// Codex 声明的工具不止 function：MCP server、multi_agent 等是 namespace（内含子工具），
+// apply_patch 等 freeform 工具是 custom。chat 上游只认扁平的 function 工具，因此与
+// Anthropic 路线共用同一套映射（messagesToolContext）：namespace 子工具展平为
+// "namespace__name"，custom 投影为只有一个字符串参数 input 的函数。响应方向据此把
+// tool_calls 还原成带 namespace 的 function_call 或 custom_tool_call。
+// 丢掉这些工具会让上游模型看不到任何 MCP 工具，只能回一句话就结束本轮。
+func responsesRequestToChatWithTools(body []byte) (map[string]any, *messagesToolContext, error) {
 	var req map[string]any
 	if err := json.Unmarshal(body, &req); err != nil {
-		return nil, errResponsesInvalidBody
+		return nil, nil, errResponsesInvalidBody
 	}
 	if req == nil {
-		return nil, errResponsesInvalidBody
+		return nil, nil, errResponsesInvalidBody
 	}
 	model, _ := req["model"].(string)
 	if strings.TrimSpace(model) == "" {
-		return nil, errResponsesMissingModel
+		return nil, nil, errResponsesMissingModel
 	}
+	// tools 存在但非数组（对象/字符串/数字等）是客户端错误：静默丢弃会造出
+	// 「tool_choice 有值、tools 缺失」的组合，因此与 invalid input 一样直接拒绝。
+	rawTools, hasTools := req["tools"]
+	if hasTools && rawTools != nil {
+		if _, ok := rawTools.([]any); !ok {
+			return nil, nil, errResponsesInvalidTools
+		}
+	}
+	tools := newMessagesToolContext(req, false)
 
 	out := map[string]any{"model": model}
 
@@ -95,19 +117,24 @@ func responsesRequestToChat(body []byte) (map[string]any, error) {
 	case string:
 		messages = append(messages, map[string]any{"role": "user", "content": input})
 	case []any:
-		messages = append(messages, responsesItemsToMessages(input)...)
+		messages = append(messages, responsesItemsToMessagesWithTools(input, tools)...)
 	}
 	// input 无法产出任何 message 时直接拒绝，绝不向上游发一条没有 messages 的请求。
 	if len(messages) == 0 {
-		return nil, errResponsesInvalidInput
+		return nil, nil, errResponsesInvalidInput
 	}
+	messages = closeDanglingToolCalls(messages)
+	messages = ensureLeadingUserMessage(messages)
 	out["messages"] = messages
 
 	// 标量字段透传（存在才写，避免改变无关字段语义）。
-	for _, key := range []string{"temperature", "top_p", "parallel_tool_calls", "metadata", "tool_choice"} {
+	for _, key := range []string{"temperature", "top_p", "parallel_tool_calls", "metadata"} {
 		if v, exists := req[key]; exists {
 			out[key] = v
 		}
+	}
+	if v, exists := req["tool_choice"]; exists {
+		out["tool_choice"] = responsesToolChoiceToChat(v, tools)
 	}
 	// max_output_tokens → max_tokens。
 	if v, exists := req["max_output_tokens"]; exists {
@@ -119,31 +146,40 @@ func responsesRequestToChat(body []byte) (map[string]any, error) {
 			out["response_format"] = format
 		}
 	}
-	// 扁平 tool → 嵌套 {type:function, function:{...}}。
-	// tools：显式传入的数组（含空数组）原样保留——部分上游见到 tool_choice 却没有 tools 会 400。
-	// 存在但非数组（对象/字符串/数字等）是客户端错误：静默丢弃同样会造出
-	// 「tool_choice 有值、tools 缺失」的组合，因此与 invalid input 一样直接拒绝。
-	if rawTools, exists := req["tools"]; exists && rawTools != nil {
-		if _, ok := rawTools.([]any); !ok {
-			return nil, errResponsesInvalidTools
-		}
-		out["tools"] = responsesToolsToChat(rawTools)
+	// 扁平 tool → 嵌套 {type:function, function:{...}}（namespace 展平、custom 投影，见上）。
+	// 显式传入的 tools 数组（含空数组）一律保留——部分上游见到 tool_choice 却没有 tools 会 400。
+	// Codex 也可能只在 input 的 additional_tools 里追加工具，此时同样要声明。
+	if (hasTools && rawTools != nil) || !tools.empty() {
+		out["tools"] = chatToolsFromContext(tools)
+	}
+	if len(tools.droppedHosted) > 0 {
+		slog.Debug("responses to chat: dropped hosted tools without a chat equivalent",
+			"model", model, "types", tools.droppedHosted)
 	}
 	// 流式：让上游在末片带上 usage，供记账与终态事件使用。
 	if stream, _ := req["stream"].(bool); stream {
 		out["stream"] = true
 		out["stream_options"] = map[string]any{"include_usage": true}
 	}
-	return out, nil
+	return out, tools, nil
 }
 
 // responsesItemsToMessages 把 Responses input item 数组转换为 chat messages。
 //
 //   - item 带 role（user/system/developer/assistant）→ 同 role 的 message；
-//   - function_call → assistant 消息的 tool_calls（连续的相邻调用合并进同一条消息）；
-//   - function_call_output → 独立 role=tool 消息；
+//   - function_call / custom_tool_call → assistant 消息的 tool_calls（连续的相邻调用合并进同一条消息）；
+//   - function_call_output / custom_tool_call_output → 独立 role=tool 消息；
 //   - 其余 Responses 专有 item（reasoning、内置工具输出等）丢弃。
 func responsesItemsToMessages(items []any) []any {
+	return responsesItemsToMessagesWithTools(items, nil)
+}
+
+// responsesItemsToMessagesWithTools 同 responsesItemsToMessages；tools 用于把历史调用的
+// (namespace, name) 换算成本轮声明给上游的扁平名（nil 时按同一规则推导）。
+func responsesItemsToMessagesWithTools(items []any, tools *messagesToolContext) []any {
+	if tools == nil {
+		tools = newMessagesToolContext(nil, true)
+	}
 	var out []any
 	// awaitingOutput 表示上一条发出的消息是带 tool_calls 的 assistant，且它的结果消息还没出现。
 	// Responses 允许在 function_call 与其输出之间插入 assistant 文本；chat 协议
@@ -152,20 +188,43 @@ func responsesItemsToMessages(items []any) []any {
 	// 「every tool_call_id in an assistant message must be answered by a following tool message」。
 	// 因此这段文本必须并入携带 tool_calls 的那条 assistant 消息的 content。
 	awaitingOutput := false
+	// pendingToolImages 暂存本批 tool 结果产出的图片消息，等这批 tool 结果收齐后统一发出。
+	var pendingToolImages []any
+	flushToolImages := func() {
+		if len(pendingToolImages) > 0 {
+			out = append(out, pendingToolImages...)
+			pendingToolImages = nil
+		}
+	}
 	for _, raw := range items {
 		item, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
 		itemType, _ := item["type"].(string)
+		if itemType != "function_call_output" && itemType != "custom_tool_call_output" {
+			flushToolImages()
+		}
 		switch {
-		case itemType == "function_call":
+		case itemType == "function_call" || itemType == "custom_tool_call":
+			name, _ := item["name"].(string)
+			namespace, _ := item["namespace"].(string)
+			arguments := responsesArguments(item["arguments"])
+			if itemType == "custom_tool_call" {
+				// custom 工具在上游是「只有一个字符串参数 input 的函数」，历史调用也要按这个形态回放。
+				input, _ := item["input"].(string)
+				encoded, err := json.Marshal(map[string]any{customToolInputField: input})
+				if err != nil {
+					continue
+				}
+				arguments = string(encoded)
+			}
 			call := map[string]any{
 				"id":   item["call_id"],
 				"type": "function",
 				"function": map[string]any{
-					"name":      item["name"],
-					"arguments": responsesArguments(item["arguments"]),
+					"name":      tools.upstreamName(name, namespace),
+					"arguments": arguments,
 				},
 			}
 			// 连续调用合并进前一条 assistant tool_calls 消息，与 OpenAI 形态一致。
@@ -184,12 +243,21 @@ func responsesItemsToMessages(items []any) []any {
 				"tool_calls": []any{call},
 			})
 			awaitingOutput = true
-		case itemType == "function_call_output":
+		case itemType == "function_call_output" || itemType == "custom_tool_call_output":
+			content, images := responsesToolOutputParts(item["output"])
 			out = append(out, map[string]any{
 				"role":         "tool",
 				"tool_call_id": item["call_id"],
-				"content":      responsesToolOutput(item["output"]),
+				"content":      content,
 			})
+			// 工具结果里的图片必须作为真正的 image_url part 发送：内联在 tool 消息文本里
+			// 会被上游当成普通文本 tokenize，一张截图就能把整段历史顶出上下文窗口。
+			// 先攒着，等这批 tool 结果全部到齐再发——assistant 的并行 tool_calls 必须被
+			// 紧随其后的 tool 消息逐一应答，中间插一条 user 消息会被严格上游判 400。
+			if len(images) > 0 {
+				callID, _ := item["call_id"].(string)
+				pendingToolImages = append(pendingToolImages, toolImagesMessage(callID, images))
+			}
 			awaitingOutput = false
 		case itemType == "" || itemType == "message":
 			role, _ := item["role"].(string)
@@ -221,6 +289,8 @@ func responsesItemsToMessages(items []any) []any {
 			out = append(out, message)
 		}
 	}
+	// 末尾就是 tool 结果时没有下一项来触发 flush，这里补上，否则图片会被丢掉。
+	flushToolImages()
 	return out
 }
 
@@ -370,67 +440,138 @@ func responsesArguments(v any) string {
 	}
 }
 
-// responsesToolOutput 把 function_call_output 的 output 字符串化：
+// responsesToolOutput 把 function_call_output 的 output 字符串化（不处理图片）：
 // 字符串原样；part 数组拼接 text 块；其余形态 JSON 序列化。
 func responsesToolOutput(v any) string {
+	content, _ := responsesToolOutputParts(v)
+	return content
+}
+
+// responsesToolOutputParts 把 function_call_output 的 output 转成 tool 消息文本，
+// 并把其中的图片单独提取出来。
+//
+// 背景：view_image 之类的工具会返回 [{"type":"input_image","image_url":"data:image/png;base64,..."}]。
+// 过去这里只认 part["text"]，没有 text 字段就整段 JSON 序列化，于是 base64 图片被当成
+// 普通文本塞进 tool 消息。一张 1.6 MB 的截图按 ~1.6 字符/token 折算约 113 万 token，
+// 直接顶穿 minimax-m4 的 1,024,000 上下文窗口，上游回笼统的 400001
+// 「the request was rejected by an internal MaaS component」；客户端每轮重放整段历史，
+// 会话就此永久卡死。messages 路线早就是对的（toolResultContent 把图片提取成图片块），
+// 这里让 chat 路线对齐：图片走真正的 image_url part，文本里只留一句说明。
+func responsesToolOutputParts(v any) (string, []any) {
 	switch output := v.(type) {
 	case nil:
-		return ""
+		return "", nil
 	case string:
-		return output
+		return output, nil
 	case []any:
-		var parts []string
+		var texts []string
+		var images []any
 		for _, raw := range output {
 			part, ok := raw.(map[string]any)
 			if !ok {
 				continue
 			}
+			if url := responsesPartImageURL(part); url != "" {
+				images = append(images, map[string]any{
+					"type":      "image_url",
+					"image_url": map[string]any{"url": url},
+				})
+				continue
+			}
 			if text, ok := part["text"].(string); ok {
-				parts = append(parts, text)
+				texts = append(texts, text)
 			}
 		}
-		if len(parts) > 0 {
-			return strings.Join(parts, "\n")
+		if len(images) > 0 {
+			texts = append(texts, chatToolImageMarker)
 		}
-		return responsesJSONString(output)
+		if len(texts) > 0 {
+			return strings.Join(texts, "\n"), images
+		}
+		return responsesJSONString(output), images
 	default:
-		return responsesJSONString(output)
+		return responsesJSONString(output), nil
 	}
 }
 
-// responsesToolsToChat 把扁平的 Responses function 工具转为 chat 嵌套形态。
-// 非 function 类型（内置工具）在 chat 上游没有对应物，丢弃。
-// 调用方保证入参是数组（非数组已在 responsesRequestToChat 里拒绝为 "invalid tools"）。
-func responsesToolsToChat(v any) []any {
-	items, _ := v.([]any)
-	out := make([]any, 0, len(items))
-	for _, raw := range items {
-		tool, ok := raw.(map[string]any)
+// responsesPartImageURL 取 part 里的图片 URL（data URL 或 http(s) 链接）；没有图片返回空串。
+func responsesPartImageURL(part map[string]any) string {
+	switch part["type"] {
+	case "input_image", "image_url":
+	default:
+		return ""
+	}
+	switch v := part["image_url"].(type) {
+	case string:
+		return v
+	case map[string]any:
+		url, _ := v["url"].(string)
+		return url
+	}
+	return ""
+}
+
+// toolImagesMessage 构造承载工具结果图片的 user 消息。
+//
+// 图片必须挂在 user 消息上：多数 chat-completions 上游会丢弃 tool 消息里的图片，
+// 部分严格上游见到 tool 消息带图片 part 直接 400。相邻的多个工具结果各自产出的图片
+// 合并成一条消息，避免历史里出现大量只有图片的空壳消息。
+func toolImagesMessage(callID string, images []any) map[string]any {
+	content := make([]any, 0, len(images)+1)
+	if callID != "" {
+		content = append(content, map[string]any{
+			"type": "text",
+			"text": "Image from tool call " + callID + ":",
+		})
+	}
+	content = append(content, images...)
+	return map[string]any{"role": "user", "content": content}
+}
+
+// chatToolsFromContext 把工具映射里的扁平工具定义转成 chat 嵌套形态
+// {type:function, function:{name, description?, parameters, strict?}}。
+// 托管工具（web_search 等）在 chat 上游没有对应物，已在建表时丢弃。
+func chatToolsFromContext(tools *messagesToolContext) []any {
+	out := make([]any, 0, len(tools.anthropicTools))
+	for _, raw := range tools.anthropicTools {
+		def, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
-		if toolType, _ := tool["type"].(string); toolType != "function" {
-			continue
-		}
-		name, _ := tool["name"].(string)
-		if name == "" {
-			continue
-		}
-		fn := map[string]any{"name": name}
-		if desc, ok := tool["description"].(string); ok && desc != "" {
+		name, _ := def["name"].(string)
+		fn := map[string]any{"name": name, "parameters": def["input_schema"]}
+		if desc, _ := def["description"].(string); desc != "" {
 			fn["description"] = desc
 		}
-		if schema, exists := tool["parameters"]; exists && schema != nil {
-			fn["parameters"] = schema
-		} else {
-			fn["parameters"] = map[string]any{"type": "object"}
-		}
-		if strict, ok := tool["strict"]; ok {
-			fn["strict"] = strict
+		if spec, ok := tools.lookup(name); ok && spec.hasStrict {
+			fn["strict"] = spec.strict
 		}
 		out = append(out, map[string]any{"type": "function", "function": fn})
 	}
 	return out
+}
+
+// responsesToolChoiceToChat 转换 tool_choice：字符串（auto/none/required）原样；
+// 指定工具的对象（Responses 扁平形态 {type, name, namespace?}）换成 chat 嵌套形态并使用扁平名。
+// 已是 chat 形态或无法识别的对象原样透传，交给上游判断。
+func responsesToolChoiceToChat(v any, tools *messagesToolContext) any {
+	choice, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	if _, nested := choice["function"]; nested {
+		return v
+	}
+	choiceType, _ := choice["type"].(string)
+	name, _ := choice["name"].(string)
+	if name == "" || (choiceType != "function" && choiceType != "custom") {
+		return v
+	}
+	namespace, _ := choice["namespace"].(string)
+	return map[string]any{
+		"type":     "function",
+		"function": map[string]any{"name": tools.upstreamName(name, namespace)},
+	}
 }
 
 // --- 响应方向：chat → responses ---
@@ -438,6 +579,15 @@ func responsesToolsToChat(v any) []any {
 // chatResponseToResponses 把 chat completion 响应体转换为 Responses 响应体。
 // requestedModel 是客户端请求的模型名（回显）；respID 是网关生成的 resp_... ID。
 func chatResponseToResponses(chatBody []byte, requestedModel, respID string) ([]byte, error) {
+	return chatResponseToResponsesWithTools(chatBody, requestedModel, respID, nil)
+}
+
+// chatResponseToResponsesWithTools 同 chatResponseToResponses；tools 是请求转换时建立的工具映射，
+// 用于把上游 tool_calls 的扁平名还原成带 namespace 的 function_call 或 custom_tool_call（nil 时按名字原样输出 function_call）。
+func chatResponseToResponsesWithTools(chatBody []byte, requestedModel, respID string, tools *messagesToolContext) ([]byte, error) {
+	if tools == nil {
+		tools = newMessagesToolContext(nil, true)
+	}
 	choice, usage, err := responsesChatChoice(chatBody)
 	if err != nil {
 		return nil, err
@@ -469,12 +619,17 @@ func chatResponseToResponses(chatBody []byte, requestedModel, respID string) ([]
 			if !ok {
 				continue
 			}
-			item := map[string]any{"type": "function_call", "call_id": call["id"]}
+			callID, _ := call["id"].(string)
+			name, arguments := "", "{}"
 			if fn, ok := call["function"].(map[string]any); ok {
-				item["name"] = fn["name"]
-				item["arguments"] = responsesArguments(fn["arguments"])
+				name, _ = fn["name"].(string)
+				arguments = responsesArguments(fn["arguments"])
 			}
-			output = append(output, item)
+			prefix := "fc_"
+			if tools.isCustom(name) {
+				prefix = "ctc_"
+			}
+			output = append(output, tools.responseToolCallItem(prefix+randomHex(), callID, name, arguments))
 		}
 		out["output"] = output
 	}
@@ -591,6 +746,9 @@ type responsesStreamTranslator struct {
 	flusher http.Flusher
 	model   string
 	respID  string
+	// tools 是请求转换时建立的工具映射，用于把 tool_calls 的扁平名还原成
+	// 带 namespace 的 function_call 或 custom_tool_call（永不为 nil）。
+	tools *messagesToolContext
 
 	// buf 缓存尚未构成完整事件（未遇到空行边界）的字节。
 	buf []byte
@@ -653,7 +811,7 @@ type responsesStreamTranslator struct {
 // responsesStreamItem 是一个流式 output item 的累积状态。
 type responsesStreamItem struct {
 	index int
-	// kind 为 "message" 或 "function_call"。
+	// kind 为 "message"、"function_call" 或 "custom_tool_call"。
 	kind string
 	id   string
 
@@ -678,11 +836,25 @@ func newResponsesStreamTranslator(
 	flusher http.Flusher,
 	model, respID string,
 ) *responsesStreamTranslator {
+	return newResponsesStreamTranslatorWithTools(w, flusher, model, respID, nil)
+}
+
+// newResponsesStreamTranslatorWithTools 同 newResponsesStreamTranslator，附带请求的工具映射（可为 nil）。
+func newResponsesStreamTranslatorWithTools(
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	model, respID string,
+	tools *messagesToolContext,
+) *responsesStreamTranslator {
+	if tools == nil {
+		tools = newMessagesToolContext(nil, true)
+	}
 	return &responsesStreamTranslator{
 		w:         w,
 		flusher:   flusher,
 		model:     model,
 		respID:    respID,
+		tools:     tools,
 		callItems: map[int]*responsesStreamItem{},
 	}
 }
@@ -767,6 +939,11 @@ func (t *responsesStreamTranslator) Abort(reason string) {
 	}
 	t.finishSynthesized = true
 	t.fail(reason)
+}
+
+// UpstreamCompleted 报告上游是否已自行收尾（终态由 [DONE] 驱动发出，而非 Finish/Abort 合成）。
+func (t *responsesStreamTranslator) UpstreamCompleted() bool {
+	return t.terminalSent && !t.finishSynthesized && !t.failed
 }
 
 // TakeTerminal 取走并清空终态 JSON 原文（消费即清，避免落库失败/重入后复用旧快照）。
@@ -884,22 +1061,25 @@ func (t *responsesStreamTranslator) handleToolCallDelta(call map[string]any) {
 		if id == "" {
 			id = t.respID + "_call_" + strconv.Itoa(len(t.items))
 		}
-		item = t.newItem("function_call", id)
+		kind := "function_call"
+		if t.tools.isCustom(name) {
+			kind = "custom_tool_call"
+		}
+		item = t.newItem(kind, id)
 		item.callID = id
 		item.name = name
 		t.callItems[index] = item
 		t.openCalls = append(t.openCalls, item)
-		t.emit("response.output_item.added", map[string]any{
-			"output_index": item.index,
-			"item": map[string]any{
-				"id":        item.id,
-				"type":      "function_call",
-				"call_id":   item.callID,
-				"name":      item.name,
-				"arguments": "",
-				"status":    "in_progress",
-			},
-		})
+		// custom 工具的上游参数是 {"input": "..."} 的 JSON 片段，无法逐片还原成 freeform 文本：
+		// 与 Anthropic 路线一致，等参数完整后在 closeCallItem 里一次性发出 added/input.done/done。
+		if kind == "function_call" {
+			added := t.callItemFull(item, "")
+			added["status"] = respStatusInProgress
+			t.emit("response.output_item.added", map[string]any{
+				"output_index": item.index,
+				"item":         added,
+			})
+		}
 	} else if item.name == "" && name != "" {
 		// 迟到的 name（首片只带 id 的少见形态）：补记，供终态 item 使用。
 		item.name = name
@@ -908,6 +1088,9 @@ func (t *responsesStreamTranslator) handleToolCallDelta(call map[string]any) {
 		return
 	}
 	item.arguments.WriteString(args)
+	if item.kind != "function_call" {
+		return
+	}
 	t.emit("response.function_call_arguments.delta", map[string]any{
 		"item_id":      item.id,
 		"output_index": item.index,
@@ -1120,7 +1303,7 @@ func (t *responsesStreamTranslator) fail(reason string) {
 // hasFunctionCallItem 报告是否有任何已合成的 function_call item。
 func (t *responsesStreamTranslator) hasFunctionCallItem() bool {
 	for _, item := range t.items {
-		if item.kind == "function_call" {
+		if item.kind == "function_call" || item.kind == "custom_tool_call" {
 			return true
 		}
 	}
@@ -1134,16 +1317,43 @@ func (t *responsesStreamTranslator) closeCallItem(item *responsesStreamItem) {
 	}
 	item.closed = true
 	args := item.arguments.String()
-	t.emit("response.function_call_arguments.done", map[string]any{
-		"item_id":      item.id,
-		"output_index": item.index,
-		"name":         item.name,
-		"arguments":    args,
-	})
+	full := t.callItemFull(item, args)
+	if item.kind == "custom_tool_call" {
+		added := t.callItemFull(item, "")
+		added["status"] = respStatusInProgress
+		t.emit("response.output_item.added", map[string]any{
+			"output_index": item.index,
+			"item":         added,
+		})
+		t.emit("response.custom_tool_call_input.done", map[string]any{
+			"item_id":      item.id,
+			"output_index": item.index,
+			"input":        full["input"],
+		})
+	} else {
+		t.emit("response.function_call_arguments.done", map[string]any{
+			"item_id":      item.id,
+			"output_index": item.index,
+			"name":         full["name"],
+			"arguments":    args,
+		})
+	}
 	t.emit("response.output_item.done", map[string]any{
 		"output_index": item.index,
-		"item":         responsesFunctionCallItemFull(item.id, item.callID, item.name, args),
+		"item":         full,
 	})
+}
+
+// callItemFull 构造工具调用 item：按工具映射还原 namespace / custom 形态（status=completed）。
+// added 事件复用它时传空参数，再由调用方把 status 改成 in_progress。
+func (t *responsesStreamTranslator) callItemFull(item *responsesStreamItem, args string) map[string]any {
+	if item.kind == "custom_tool_call" && args == "" {
+		// added 事件：input 尚未就绪。
+		full := t.tools.responseToolCallItem(item.id, item.callID, item.name, "{}")
+		full["input"] = ""
+		return full
+	}
+	return t.tools.responseToolCallItem(item.id, item.callID, item.name, args)
 }
 
 // finalStatus 返回终态：finish_reason="length" → incomplete，其余（含 tool_calls）→ completed。
@@ -1161,8 +1371,8 @@ func (t *responsesStreamTranslator) finalOutput() []any {
 		switch item.kind {
 		case "message":
 			output = append(output, responsesMessageItemFull(item.id, item.text.String(), t.finalStatus()))
-		case "function_call":
-			output = append(output, responsesFunctionCallItemFull(item.id, item.callID, item.name, item.arguments.String()))
+		case "function_call", "custom_tool_call":
+			output = append(output, t.callItemFull(item, item.arguments.String()))
 		}
 	}
 	return output
@@ -1176,18 +1386,6 @@ func responsesMessageItemFull(id, text, status string) map[string]any {
 		"role":    "assistant",
 		"status":  status,
 		"content": responsesMessageItemContent(text),
-	}
-}
-
-// responsesFunctionCallItemFull 构造终态 function_call item。
-func responsesFunctionCallItemFull(id, callID, name, args string) map[string]any {
-	return map[string]any{
-		"id":        id,
-		"type":      "function_call",
-		"call_id":   callID,
-		"name":      name,
-		"arguments": args,
-		"status":    respStatusCompleted,
 	}
 }
 
@@ -1275,3 +1473,109 @@ func responsesJSONString(v any) string {
 	}
 	return string(b)
 }
+
+// ensureLeadingUserMessage 保证消息序列以 user（或 system）消息开头。
+//
+// 背景：Responses 允许 input 的第一项就是 function_call（会话被压缩、裁剪或从中途续跑时
+// 并不罕见），转换后首条消息会变成只带 tool_calls 的 assistant。部分 chat-completions 上游
+// （如腾讯云 TokenPlan 的 MiniMax、Kimi）要求首条非 system 消息必须是 user，否则直接回
+// 400001「the request was rejected by an internal MaaS component」，整轮失败；而图片一旦进入
+// 历史就会每轮重放，于是整个会话彻底卡死。
+//
+// 这里补一条极短的前置 user 消息把序列拉回合规形态。首条已经是 system/user 时原样返回，
+// 不改动本来就合法的请求。
+func ensureLeadingUserMessage(messages []any) []any {
+	if len(messages) == 0 {
+		return messages
+	}
+	for _, raw := range messages {
+		msg, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch msg["role"] {
+		case "system", "developer", "user":
+			return messages
+		}
+		// 首条是 assistant / tool：需要补前置 user 消息。
+		break
+	}
+	lead := map[string]any{"role": "user", "content": leadingUserPlaceholder}
+	out := make([]any, 0, len(messages)+1)
+	out = append(out, lead)
+	out = append(out, messages...)
+	return out
+}
+
+// leadingUserPlaceholder 是补上的前置 user 消息内容：只用于满足上游对首条消息角色的校验，
+// 不携带任何指令，避免干扰模型对后续历史的理解。
+const leadingUserPlaceholder = "继续。"
+
+// chatToolImageMarker 放在 tool 消息文本末尾，提示模型图片在紧随其后的 user 消息里。
+const chatToolImageMarker = "[image attached in the next message]"
+
+// closeDanglingToolCalls 给序列末尾「有 tool_calls 却没有对应 tool 结果」的 assistant 消息
+// 补上合成的 tool 结果。
+//
+// 背景：会话历史被压缩、裁剪或中途续跑时，末尾可能停在一次工具调用上（调用已发出、结果还没写回）。
+// 多数 chat-completions 上游要求 assistant.tool_calls 必须被紧随其后的 tool 消息逐一应答，
+// 否则直接回 400（腾讯云 TokenPlan 的 MiniMax、Kimi 报 400001「the request was rejected by an
+// internal MaaS component」）。客户端每轮重放整段历史，于是整个会话永久卡死。
+//
+// 补上的结果内容是显式的占位说明而不是伪造的成功输出，模型不会把它当成工具真实执行过。
+// 已经配平的序列原样返回。
+func closeDanglingToolCalls(messages []any) []any {
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg, ok := messages[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		calls, ok := msg["tool_calls"].([]any)
+		if !ok || len(calls) == 0 {
+			continue
+		}
+		if msg["role"] != "assistant" {
+			continue
+		}
+		// 统计其后已经应答的 call_id，缺的逐个补上。
+		answered := make(map[string]bool, len(calls))
+		for _, raw := range messages[i+1:] {
+			follow, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if id, ok := follow["tool_call_id"].(string); ok {
+				answered[id] = true
+			}
+		}
+		var missing []any
+		for _, raw := range calls {
+			call, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := call["id"].(string)
+			if id == "" || answered[id] {
+				continue
+			}
+			missing = append(missing, map[string]any{
+				"role":         "tool",
+				"tool_call_id": id,
+				"content":      danglingToolCallPlaceholder,
+			})
+		}
+		if len(missing) == 0 {
+			return messages
+		}
+		out := make([]any, 0, len(messages)+len(missing))
+		out = append(out, messages[:i+1]...)
+		out = append(out, missing...)
+		out = append(out, messages[i+1:]...)
+		return out
+	}
+	return messages
+}
+
+// danglingToolCallPlaceholder 是为悬空工具调用补上的结果内容：
+// 明确说明没有记录到结果，避免模型把它当成工具真实执行成功。
+const danglingToolCallPlaceholder = "(no result recorded)"

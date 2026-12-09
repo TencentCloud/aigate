@@ -491,7 +491,7 @@ A model's `compat_options` (see §4 `POST /admin/models`) adapts `/v1/responses`
 | `max_retries` | integer | `messages` route and `openai-responses` passthrough: retries (0–5, backoff 1 s then 3 s) on connection errors, `429`, `5xx` and `529` **before any byte reaches the client**. |
 | `stream_idle_timeout_seconds` | integer | `messages` route: longest silence between upstream SSE events (0–3600, `0` = unlimited); on timeout the stream ends with `response.failed`. |
 
-The `messages` route keeps what the chat translation loses: `instructions` and leading `system` / `developer` messages become `system`; thinking blocks are returned as `reasoning` items whose `encrypted_content` (prefix `aigate-anthropic-thinking-v1:`) replays the signed block on the next turn; `custom` tools (e.g. Codex `apply_patch`) are projected to a single `input` string parameter and returned as `custom_tool_call`; `namespace` tools are flattened; hosted tools are dropped; images inside tool results move to their own user message. History is repaired before conversion (non-object arguments, duplicate `call_id`s and unpaired calls/results). If the upstream rejects a replayed thinking signature with `400`, the request is retried once without history thinking. A context-length `400` on a streaming request ends as `response.failed` with `code: context_length_exceeded`, so Codex compacts the history and retries. On every route, reasoning items produced by the `messages` route are dropped before an `openai-responses` passthrough.
+The `messages` route keeps what the chat translation loses: `instructions` and leading `system` / `developer` messages become `system`; thinking blocks are returned as `reasoning` items whose `encrypted_content` (prefix `aigate-anthropic-thinking-v1:`) replays the signed block on the next turn; `custom` tools (e.g. Codex `apply_patch`) are projected to a single `input` string parameter and returned as `custom_tool_call`; `namespace` tools are flattened; hosted tools are dropped; images inside tool results move to their own user message. Inline (base64) images bound for an Anthropic upstream are normalized first: WebP is re-encoded as PNG (Anthropic intermittently rejects some WebP files — large, lossless or ICC-tagged — with `400 Could not process image`, and an image left in history then fails every later turn), and images over 8000 px or 5 MB are scaled down. Images that cannot be decoded, and GIFs, are forwarded unchanged. History is repaired before conversion (non-object arguments, duplicate `call_id`s and unpaired calls/results). If the upstream rejects a replayed thinking signature with `400`, the request is retried once without history thinking. A context-length `400` on a streaming request ends as `response.failed` with `code: context_length_exceeded`, so Codex compacts the history and retries. On every route, reasoning items produced by the `messages` route are dropped before an `openai-responses` passthrough.
 
 
 **Background execution (`background: true`)**
@@ -539,7 +539,12 @@ database, so polling another instance still observes the correct status.
 **Unsupported capabilities**
 
 - **Built-in tools** (`web_search`, `file_search`, `code_interpreter`, …): they have no counterpart
-  on the translation path and are **dropped**; only `function`-type tools are mapped.
+  on the translation path and are **dropped**. `function` tools are mapped as-is; `namespace`
+  tools (e.g. Codex MCP servers) are flattened to `namespace__name`; `custom` tools (e.g. Codex
+  `apply_patch`) are projected to a function with a single `input` string parameter. Tool calls
+  come back as `function_call` (with `namespace` when the tool had one) or `custom_tool_call`,
+  and history calls of either kind are replayed under the same flattened names. Tools added
+  mid-session through `additional_tools` input items are declared as well.
 - **Responses-only structures**: `reasoning` items, `encrypted_content`, built-in tool outputs and
   `annotations` are **lossy** (dropped) on the translation path. Use an `openai-responses` upstream
   when these must survive end to end.
