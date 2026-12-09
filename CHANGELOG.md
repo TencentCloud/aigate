@@ -5,6 +5,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- **Upstream failures no longer surface as user-visible errors** — three layers, all opt-in per
+  model through `compat_options`, all defaulting to the previous behaviour:
+  - **L1 retry** — `max_retries` now applies to **every** data-plane route (`/v1/chat/completions`,
+    `/v1/messages`, the `chat` conversion route, the `messages` route and the
+    `openai-responses` passthrough), not just the last two. Retries happen before any byte
+    reaches the client, on connection failures, `429`, `5xx` and `529`, with the same 1 s / 3 s
+    backoff. Request bodies are replayed through `GetBody`, and every abandoned response body is
+    drained and closed so a retry cannot leak a connection.
+  - **L2 circuit breaker** — `breaker_threshold` / `breaker_cooldown_seconds` open a per-model
+    breaker after N consecutive availability failures. While open, the model is skipped entirely
+    (including as a fallback target), so a request is not sent into an upstream that is already
+    down. One success resets the counter, so a single blip never accumulates into a trip.
+  - **L3 fallback** — `fallback: "on"` switches to the next `role=fallback` model bound to the key
+    (by `sort_order`) once retries are exhausted. The model actually used is reported in the
+    `X-AIGate-Fallback-Model` response header.
+- **Three hard rules keep fallback from corrupting a response or hiding a bug**:
+  - it only happens **before the first byte is written** — falling back mid-stream would emit a
+    second `response.created` and break the client's SSE state machine;
+  - a fallback target whose `context_window` cannot hold the same history is skipped, so the
+    switch cannot immediately fail with a context-length error;
+  - `4xx` responses never trigger a retry or a fallback — the request itself is at fault, and
+    switching models would only mask the defect.
+
 ## [0.2.9] - 2026-12-09
 
 ### Fixed

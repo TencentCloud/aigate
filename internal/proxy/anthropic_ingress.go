@@ -22,6 +22,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -256,11 +257,277 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	isStream, _ := reqBody["stream"].(bool)
 
 	// 7. 按上游类型分派：Anthropic 上游直通用入站原始 body（保真 cache_control 等）。
-	if resolved.ModelType == model.ModelTypeAnthropic {
-		h.forwardAnthropicPassthrough(w, r, key, resolved, rawBody, isStream, start)
+	//    两条路径都经 fallback 循环：首字节写出之前，上游不可用时换下一个候选模型。
+	h.forwardAnthropicWithFallback(w, r, key, resolved, rawBody, rewrittenBody,
+		openAIBody, requestedModel, isStream, start, anthropicInboundHeaders(r))
+}
+
+// anthropicInboundHeaders 取出必须原样透传给 Anthropic 上游的入站协议头。
+//
+// 直通路径的保真契约包含这两个头：anthropic-version 决定上游按哪版协议解释请求体，
+// anthropic-beta 决定 cache_control 等 beta 能力是否生效，丢任何一个都会让行为偏离客户端预期。
+func anthropicInboundHeaders(r *http.Request) map[string]string {
+	out := map[string]string{"anthropic-version": anthropicVersionOrDefault(r)}
+	if beta := strings.TrimSpace(r.Header.Get("anthropic-beta")); beta != "" {
+		out["anthropic-beta"] = beta
+	}
+	return out
+}
+
+// forwardAnthropicWithFallback 在 Anthropic 入口按 L1 重试 → L3 fallback 的顺序尝试候选模型。
+//
+// 不变式：只要已经向客户端写出过字节，就绝不换模型（流式换模型会产生两个起始事件）。
+func (h *Handler) forwardAnthropicWithFallback(
+	w http.ResponseWriter,
+	r *http.Request,
+	key *model.APIKey,
+	primary *model.Resolved,
+	rawBody, rewrittenBody []byte,
+	openAIBody map[string]any,
+	requestedModel string,
+	isStream bool,
+	start time.Time,
+	inboundHeaders map[string]string,
+) {
+	ctx := r.Context()
+	chain := h.fallbackChainFor(ctx, key, primary, openAIBody)
+	tried := map[uint]bool{}
+
+	for attempt := 0; ; attempt++ {
+		target := h.nextFallbackTarget(chain, tried)
+		if target == nil {
+			writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgUpstreamConnect)
+			return
+		}
+		tried[target.AIModelID] = true
+
+		attemptCtx := provider.WithRetryBudget(ctx, target.Compat.MaxRetries)
+		if fallbackEnabled(target) || breakerEnabled(target) {
+			attemptCtx = provider.WithDeferredUpstreamError(attemptCtx)
+		}
+
+		var outcome attemptOutcome
+		if target.ModelType == model.ModelTypeAnthropic {
+			outcome = h.anthropicPassthroughAttempt(w, attemptCtx, key, target, rawBody,
+				isStream, start, inboundHeaders)
+		} else {
+			// 换模型时按目标模型重新收敛输出预算：不同模型的窗口与上限不同。
+			body := rewrittenBody
+			if attempt > 0 {
+				body = h.rewriteBodyForTarget(openAIBody, key, target)
+			}
+			outcome = h.openAIConversionAttempt(w, attemptCtx, key, target, body, requestedModel, isStream, start)
+		}
+
+		h.observeAttempt(target, outcome)
+		if outcome.shouldFallback() && h.nextFallbackTarget(chain, tried) != nil {
+			slog.Warn("anthropic upstream unavailable, falling back",
+				"model", target.ModelID, "status", outcome.failure.status,
+				"error", outcome.failure.err, "attempt", attempt)
+			continue
+		}
+		if outcome.err != nil && !outcome.committed {
+			// 链已用尽（或该失败不可 fallback）且尚未写出任何字节：回写 502。
+			// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
+			writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgUpstreamConnect)
+		}
 		return
 	}
-	h.forwardViaOpenAIConversion(w, r, key, resolved, rewrittenBody, requestedModel, isStream, start)
+}
+
+// anthropicPassthroughAttempt 发起一次 Anthropic 直通尝试（失败时已按需写出错误响应）。
+func (h *Handler) anthropicPassthroughAttempt(
+	w http.ResponseWriter,
+	ctx context.Context,
+	key *model.APIKey,
+	target *model.Resolved,
+	inboundBody []byte,
+	isStream bool,
+	start time.Time,
+	inboundHeaders map[string]string,
+) attemptOutcome {
+	outBody, err := buildAnthropicPassthroughBody(inboundBody, target.ModelID, key.MaxTokens)
+	if err != nil {
+		slog.Error("anthropic passthrough body rewrite failed", "error", err, "model", target.ModelID)
+		writeAnthropicError(w, http.StatusInternalServerError, kindAPIError, msgInternalError)
+		return attemptOutcome{committed: true}
+	}
+	url := strings.TrimRight(target.URL, "/") + anthropicMessagesPath
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(outBody))
+	if err != nil {
+		slog.Error("build anthropic passthrough request failed", "error", err, "model", target.ModelID)
+		writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgUpstreamConnect)
+		return attemptOutcome{committed: true}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", target.APIKey)
+	for k, v := range inboundHeaders {
+		req.Header.Set(k, v)
+	}
+	timeout := anthropicUpstreamTimeout
+	if isStream {
+		timeout = anthropicStreamTimeout
+	}
+	resp, err := provider.DoSSRFProtectedRequest(req, timeout)
+	if err != nil {
+		// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
+		slog.Error("anthropic upstream request error", "error", err, "model", target.ModelID)
+		failure := classifyUpstreamError(ctx, 0, err)
+		return attemptOutcome{failure: &failure, err: err}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= http.StatusBadRequest && provider.IsRetryableStatus(resp.StatusCode) {
+		// 可用性问题（429/5xx）：把 body 读出来，交给调用方决定是否换模型。
+		body, _ := provider.ReadUpstreamBody(resp.Body)
+		failure := upstreamFailure{retryable: true, status: resp.StatusCode}
+		if h.nextFallbackWritable(target) {
+			return attemptOutcome{failure: &failure}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
+		h.logUsage(key, target, anthropicUsageFromBody(body), resp.StatusCode, start)
+		return attemptOutcome{committed: true}
+	}
+
+	// 非流式（或流式请求遇到上游错误）：原样回传响应体与状态码。
+	if !isStream || resp.StatusCode >= http.StatusBadRequest {
+		respBody, readErr := provider.ReadUpstreamBody(resp.Body)
+		if readErr != nil {
+			slog.Error("read anthropic upstream response failed", "error", readErr, "model", target.ModelID)
+			writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgInvalidUpstreamResponse)
+			return attemptOutcome{committed: true}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(respBody)
+		h.logUsage(key, target, anthropicUsageFromBody(respBody), resp.StatusCode, start)
+		return attemptOutcome{committed: true}
+	}
+
+	// 流式：SSE 头就绪后逐块转发，同时轻量扫描事件累积 usage。
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeAnthropicError(w, http.StatusInternalServerError, kindAPIError, msgStreamNotSupported)
+		return attemptOutcome{committed: true}
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(resp.StatusCode)
+
+	usage := &anthropicStreamUsage{}
+	buf := make([]byte, anthropicStreamCopyBuffer)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if _, writeErr := w.Write(chunk); writeErr != nil {
+				break
+			}
+			flusher.Flush()
+			usage.observe(chunk)
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	h.logUsage(key, target, usage.usage(), resp.StatusCode, start)
+	return attemptOutcome{committed: true}
+}
+
+// nextFallbackWritable 报告该模型是否可能换到下一个候选（用于决定错误是回写还是留给循环）。
+func (h *Handler) nextFallbackWritable(target *model.Resolved) bool {
+	return fallbackEnabled(target)
+}
+
+// openAIConversionAttempt 发起一次「Anthropic 入口 × OpenAI 兼容上游」的尝试。
+func (h *Handler) openAIConversionAttempt(
+	w http.ResponseWriter,
+	ctx context.Context,
+	key *model.APIKey,
+	target *model.Resolved,
+	openAIBody []byte,
+	requestedModel string,
+	isStream bool,
+	start time.Time,
+) attemptOutcome {
+	p := provider.GetProvider(target.ModelType)
+	customHeaders := target.Compat.UpstreamHeaders
+
+	if isStream {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeAnthropicError(w, http.StatusInternalServerError, kindAPIError, msgStreamNotSupported)
+			return attemptOutcome{committed: true}
+		}
+		tw := &translationWriter{
+			anthropicStreamTranslator: newAnthropicStreamTranslator(w, flusher, requestedModel),
+			w:                         w,
+		}
+		result, statusCode, err := p.ChatCompletionStream(
+			ctx, target.APIKey, target.URL, target.ModelID, openAIBody, tw, flusher, customHeaders,
+		)
+		if err != nil {
+			failure := classifyUpstreamError(ctx, statusCode, err)
+			if tw.Wrote() {
+				// 已写出部分事件后中断：不补发收尾事件，让客户端感知到流不完整。
+				slog.Error("upstream stream error after output", "error", err, "model", target.ModelID)
+				h.logUsage(key, target, streamResultUsage(result), http.StatusBadGateway, start)
+				return attemptOutcome{committed: true}
+			}
+			// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
+			slog.Error("upstream stream error", "error", err, "model", target.ModelID)
+			return attemptOutcome{failure: &failure, err: err}
+		}
+		if statusCode >= http.StatusBadRequest && !tw.Wrote() {
+			failure := upstreamFailure{retryable: provider.IsRetryableStatus(statusCode), status: statusCode}
+			if failure.retryable && fallbackEnabled(target) {
+				return attemptOutcome{failure: &failure}
+			}
+			h.logUsage(key, target, streamResultUsage(result), statusCode, start)
+			writeAnthropicError(w, statusCode, anthropicErrorKindForStatus(statusCode),
+				upstreamStatusMessage(statusCode))
+			return attemptOutcome{committed: true}
+		}
+		tw.Finish()
+		h.logUsage(key, target, streamResultUsage(result), statusCode, start)
+		return attemptOutcome{committed: true}
+	}
+
+	result, statusCode, err := p.ChatCompletion(
+		ctx, target.APIKey, target.URL, target.ModelID, openAIBody, customHeaders,
+	)
+	if err != nil {
+		failure := classifyUpstreamError(ctx, statusCode, err)
+		// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
+		slog.Error("upstream request error", "error", err, "model", target.ModelID)
+		return attemptOutcome{failure: &failure, err: err}
+	}
+	if statusCode != http.StatusOK {
+		failure := upstreamFailure{retryable: provider.IsRetryableStatus(statusCode), status: statusCode}
+		if failure.retryable && fallbackEnabled(target) {
+			return attemptOutcome{failure: &failure}
+		}
+		h.logUsage(key, target, completionResultUsage(result), statusCode, start)
+		writeAnthropicError(w, statusCode, anthropicErrorKindForStatus(statusCode),
+			upstreamStatusMessage(statusCode))
+		return attemptOutcome{committed: true}
+	}
+	body, convErr := openAIResponseToAnthropic(result.Body, requestedModel)
+	if convErr != nil {
+		h.logUsage(key, target, completionResultUsage(result), http.StatusBadGateway, start)
+		writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgInvalidUpstreamResponse)
+		return attemptOutcome{committed: true}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+	h.logUsage(key, target, completionResultUsage(result), http.StatusOK, start)
+	return attemptOutcome{committed: true}
 }
 
 // --- 直通路径：anthropic-messages 上游 ---
