@@ -107,10 +107,27 @@ func classifyUpstreamError(ctx context.Context, status int, err error) upstreamF
 
 // --- L2：按模型的进程内熔断器 ---
 
+// 熔断计数的窗口语义。
+//
+// 熔断要表达的是「短时间内连续频繁失败」，不是「任意长时间内累计失败」：
+//   - 计数窗口：距上一次失败超过 defaultBreakerFailureWindow 的失败不计入，从头算起。
+//     否则一个每天失败两次的模型会在第二天被熔断，把偶发抖动当成了故障。
+//   - 冷却归零：熔断打开后过了冷却期，失败计数必须清零。
+//     否则冷却后的第一次探测只要失败就立刻重新熔断，一个持续挂掉的上游会被永久跳过、
+//     再也得不到探测机会。
+const (
+	// defaultBreakerFailureWindow 是失败计数的有效期：距上次失败超过它，计数从头算起。
+	defaultBreakerFailureWindow = 60 * time.Second
+)
+
 // modelBreaker 是单个模型的熔断状态。
 type modelBreaker struct {
+	// consecutiveFailures 是窗口内的连续失败次数（窗口外或冷却后归零）。
 	consecutiveFailures int
-	openTill            time.Time
+	// lastFailureAt 是最近一次失败的时刻，用于判断计数是否已过期。
+	lastFailureAt time.Time
+	// openTill 是熔断打开的截止时刻；零值表示未打开。
+	openTill time.Time
 }
 
 // modelBreakers 是按模型 ID 索引的熔断表（由 Handler 持有，自带锁）。
@@ -142,7 +159,11 @@ func (b *modelBreakers) RecordSuccess(modelID uint) {
 	}
 }
 
-// RecordFailure 记一次失败；连续失败达到 threshold 时打开熔断 cooldown 秒。
+// RecordFailure 记一次失败；**窗口内**连续失败达到 threshold 时打开熔断 cooldown 秒。
+//
+// 两条归零规则（缺一条都会把偶发抖动放大成不可用）：
+//   - 距上一次失败超过窗口：上一次不计入，计数从 1 重新开始；
+//   - 熔断已过冷却期：计数归零，冷却后的第一次探测失败不会立刻重新熔断。
 //
 // 返回熔断是否因此打开（仅用于日志）。
 func (b *modelBreakers) RecordFailure(modelID uint, threshold int, cooldown time.Duration) bool {
@@ -152,6 +173,7 @@ func (b *modelBreakers) RecordFailure(modelID uint, threshold int, cooldown time
 	if cooldown <= 0 {
 		cooldown = defaultBreakerCooldown
 	}
+	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.states == nil {
@@ -162,12 +184,36 @@ func (b *modelBreakers) RecordFailure(modelID uint, threshold int, cooldown time
 		st = &modelBreaker{}
 		b.states[modelID] = st
 	}
+	// 冷却已过：这是一个新的探测周期，计数必须归零。
+	if !st.openTill.IsZero() && now.After(st.openTill) {
+		st.consecutiveFailures = 0
+		st.openTill = time.Time{}
+	}
+	// 上一次失败已超出窗口：不构成「连续频繁失败」，从头算起。
+	if st.consecutiveFailures > 0 && now.Sub(st.lastFailureAt) > defaultBreakerFailureWindow {
+		st.consecutiveFailures = 0
+	}
 	st.consecutiveFailures++
+	st.lastFailureAt = now
 	if st.consecutiveFailures < threshold {
 		return false
 	}
-	st.openTill = time.Now().Add(cooldown)
+	st.openTill = now.Add(cooldown)
 	return true
+}
+
+// expireForTest 把该模型的上一次失败与熔断截止时刻一起往回拨 age（仅供包内测试使用）：
+// 相当于「距上次失败已经过去 age」，冷却期也一并视为已过。
+func (b *modelBreakers) expireForTest(modelID uint, age time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if st, ok := b.states[modelID]; ok {
+		past := time.Now().Add(-age)
+		st.lastFailureAt = past
+		if !st.openTill.IsZero() {
+			st.openTill = past
+		}
+	}
 }
 
 // --- L3：fallback 候选链 ---

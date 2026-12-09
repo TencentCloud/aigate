@@ -18,9 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     backoff. Request bodies are replayed through `GetBody`, and every abandoned response body is
     drained and closed so a retry cannot leak a connection.
   - **L2 circuit breaker** — `breaker_threshold` / `breaker_cooldown_seconds` open a per-model
-    breaker after N consecutive availability failures. While open, the model is skipped entirely
-    (including as a fallback target), so a request is not sent into an upstream that is already
-    down. One success resets the counter, so a single blip never accumulates into a trip.
+    breaker after N consecutive availability failures **within a 60 s window**. While open, the model
+    is skipped entirely (including as a fallback target), so a request is not sent into an upstream
+    that is already down. The counter is cleared by a success, by a failure more than the window
+    after the previous one, and by the cooldown elapsing — so a single blip never accumulates into a
+    trip, a model that fails twice a day is never tripped, and an upstream that stays down still
+    gets a probe after its cooldown instead of being skipped forever.
   - **L3 fallback** — `fallback: "on"` switches to the next `role=fallback` model bound to the key
     (by `sort_order`) once retries are exhausted. The model actually used is reported in the
     `X-AIGate-Fallback-Model` response header, on every ingress (`/v1/chat/completions`,
