@@ -1308,13 +1308,22 @@ func TestResponsesRequestToChat_ToolCallOnlyAssistant(t *testing.T) {
 		t.Fatalf("tool_calls-only assistant item: unexpected error: %v", err)
 	}
 	msgs, ok := out["messages"].([]any)
-	if !ok || len(msgs) != 1 {
-		t.Fatalf("messages = %#v, want one assistant message", out["messages"])
+	if !ok || len(msgs) != 2 {
+		t.Fatalf("messages = %#v, want a leading user message plus the assistant message", out["messages"])
 	}
-	msg, _ := msgs[0].(map[string]any)
+	// 首条非 system 消息必须是 user：部分上游（如 TokenPlan 的 MiniMax/Kimi）见到首条是
+	// 带 tool_calls 的 assistant 会回 400001，网关负责补一条前置 user 消息。
+	lead, _ := msgs[0].(map[string]any)
+	if lead["role"] != "user" {
+		t.Fatalf("messages[0] = %#v, want a leading user message", lead)
+	}
+	msg, _ := msgs[1].(map[string]any)
+	if msg["role"] != "assistant" {
+		t.Fatalf("messages[1] = %#v, want the assistant message", msg)
+	}
 	calls, ok := msg["tool_calls"].([]any)
 	if !ok || len(calls) != 1 {
-		t.Fatalf("messages[0].tool_calls = %#v, want the incoming tool_calls preserved", msg["tool_calls"])
+		t.Fatalf("messages[1].tool_calls = %#v, want the incoming tool_calls preserved", msg["tool_calls"])
 	}
 }
 

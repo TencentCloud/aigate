@@ -123,6 +123,7 @@ func responsesRequestToChatWithTools(body []byte) (map[string]any, *messagesTool
 	if len(messages) == 0 {
 		return nil, nil, errResponsesInvalidInput
 	}
+	messages = ensureLeadingUserMessage(messages)
 	out["messages"] = messages
 
 	// 标量字段透传（存在才写，避免改变无关字段语义）。
@@ -1389,3 +1390,40 @@ func responsesJSONString(v any) string {
 	}
 	return string(b)
 }
+
+// ensureLeadingUserMessage 保证消息序列以 user（或 system）消息开头。
+//
+// 背景：Responses 允许 input 的第一项就是 function_call（会话被压缩、裁剪或从中途续跑时
+// 并不罕见），转换后首条消息会变成只带 tool_calls 的 assistant。部分 chat-completions 上游
+// （如腾讯云 TokenPlan 的 MiniMax、Kimi）要求首条非 system 消息必须是 user，否则直接回
+// 400001「the request was rejected by an internal MaaS component」，整轮失败；而图片一旦进入
+// 历史就会每轮重放，于是整个会话彻底卡死。
+//
+// 这里补一条极短的前置 user 消息把序列拉回合规形态。首条已经是 system/user 时原样返回，
+// 不改动本来就合法的请求。
+func ensureLeadingUserMessage(messages []any) []any {
+	if len(messages) == 0 {
+		return messages
+	}
+	for _, raw := range messages {
+		msg, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch msg["role"] {
+		case "system", "developer", "user":
+			return messages
+		}
+		// 首条是 assistant / tool：需要补前置 user 消息。
+		break
+	}
+	lead := map[string]any{"role": "user", "content": leadingUserPlaceholder}
+	out := make([]any, 0, len(messages)+1)
+	out = append(out, lead)
+	out = append(out, messages...)
+	return out
+}
+
+// leadingUserPlaceholder 是补上的前置 user 消息内容：只用于满足上游对首条消息角色的校验，
+// 不携带任何指令，避免干扰模型对后续历史的理解。
+const leadingUserPlaceholder = "继续。"

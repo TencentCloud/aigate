@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.8] - 2026-12-09
+
+### Fixed
+
+- **Histories that start with a tool call no longer fail on TokenPlan upstreams** — a Responses
+  `input` whose first item is a `function_call` / `custom_tool_call` (common after compaction,
+  trimming, or resuming mid-conversation) translated to a chat `messages` array that begins with
+  an `assistant` message carrying `tool_calls`. Some chat-completions upstreams (Tencent Cloud
+  TokenPlan's MiniMax and Kimi) require the first non-system message to be `user` and otherwise
+  reject the request with `400001 the request was rejected by an internal MaaS component`.
+  Because clients resend the whole history every turn, one such turn wedged the conversation
+  permanently. The chat route now prepends a short, instruction-free `user` message when the
+  sequence would otherwise start with `assistant` or `tool`; requests that already start with a
+  `system` / `developer` / `user` message are left untouched.
+
 ## [0.2.7] - 2026-12-08
 
 ### Fixed
