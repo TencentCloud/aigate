@@ -105,7 +105,7 @@ func (c *Client) Do(ctx context.Context, r Request) (*Result, error) {
 	if r.Body != nil {
 		body = bytes.NewReader(r.Body)
 	}
-
+	// NOCA:server_side_request_forgery(仅供 cmd/aigatectl 使用，URL 由操作者命令行指定，不存在不可信输入，无 SSRF 风险)
 	req, err := http.NewRequestWithContext(ctx, r.Method, fullURL, body)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
