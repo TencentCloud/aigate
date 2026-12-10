@@ -201,11 +201,12 @@ func (h *Handler) forwardResponsesWithFallback(
 		}
 		tried[target.AIModelID] = true
 		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
-		setFallbackHeader(w, target, attempt)
+		setFallbackHeader(w, primary, target)
 
-		if attempt > 0 {
+		if isFallbackTarget(primary, target) {
 			// 换模型必须按新目标重新施加它自己的兼容选项与输出预算：
 			// 沿用上一个模型的收敛结果，会让新上游直接 400（正是要避免的「切过去立刻失败」）。
+			// 主模型被熔断跳过时第一次尝试就是兜底模型，所以判据是「是不是主模型」而不是循环次数。
 			h.prepareBodyForTarget(key, target, reqBody)
 		}
 

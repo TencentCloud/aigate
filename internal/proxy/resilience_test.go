@@ -468,6 +468,52 @@ func TestResilience_L2_BreakerSkipsOpenModel(t *testing.T) {
 	if upB.CallsFor("mock-b") != 3 {
 		t.Fatalf("backup calls = %d, want 3", upB.CallsFor("mock-b"))
 	}
+	// 第三次的主模型一次都没被打：这次请求实际跑的是兜底模型，响应头必须如实写出它。
+	// 判据是「是不是主模型」而不是循环次数——熔断跳过主模型时循环次数仍为 0，
+	// 按次数判会把这次切换记成「没换过模型」，调用方与排障都看不到换过。
+	if got := resp.Header.Get("X-AIGate-Fallback-Model"); got != "mock-b" {
+		t.Fatalf("X-AIGate-Fallback-Model = %q, want mock-b (a model skipped by an open breaker is still a switch)", got)
+	}
+}
+
+// TestResilience_L2_BreakerSkippedModelReportsFallbackOnEveryIngress 断言主模型被熔断跳过时，
+// 三条入口都如实回写 X-AIGate-Fallback-Model：chat / responses / messages 各发一次，
+// 主模型一次都不被打，兜底模型接手。
+func TestResilience_L2_BreakerSkippedModelReportsFallbackOnEveryIngress(t *testing.T) {
+	e, upA, upB := newResilienceEnv(t,
+		func(w http.ResponseWriter, _ *http.Request, _ int) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"primary down"}}`)
+		},
+		failThenSucceed(0, 0))
+	pm := mustCreateAIModel(t, e.store, withCompat(newAIModel("mock-a", upA.URL()),
+		compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn, BreakerThreshold: 1})))
+	bm := mustCreateAIModel(t, e.store, newAIModel("mock-b", upB.URL()))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(pm.ID, 0), fallback(bm.ID, 1))
+
+	// 第一次：主模型失败一次即打开熔断（阈值 1），随后切到兜底模型成功。
+	resp := e.postChat(t, token, reqWithModel("mock-a"), nil)
+	assertStatus(t, resp, http.StatusOK)
+	_ = readBody(t, resp)
+
+	// 之后主模型不再被打；三条入口的第一次尝试都是兜底模型，头必须写出来。
+	before := upA.Calls()
+	for name, call := range map[string]func() *http.Response{
+		"chat":      func() *http.Response { return e.postChat(t, token, reqWithModel("mock-a"), nil) },
+		"responses": func() *http.Response { return e.postResponses(t, token, `{"model":"mock-a","input":"hi"}`) },
+		"messages":  func() *http.Response { return e.postMessagesBearer(t, token, anthropicReq("mock-a", 64)) },
+	} {
+		resp := call()
+		assertStatus(t, resp, http.StatusOK)
+		if got := resp.Header.Get("X-AIGate-Fallback-Model"); got != "mock-b" {
+			t.Fatalf("%s ingress: X-AIGate-Fallback-Model = %q, want mock-b (a skipped primary is still a switch)", name, got)
+		}
+		_ = readBody(t, resp)
+	}
+	if upA.Calls() != before {
+		t.Fatalf("primary calls grew from %d to %d, want no call while the breaker is open", before, upA.Calls())
+	}
 }
 
 // TestResilience_L2_SuccessResetsBreaker 断言一次成功会清空失败计数

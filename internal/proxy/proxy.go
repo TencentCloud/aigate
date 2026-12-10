@@ -193,12 +193,13 @@ func (h *Handler) forwardChatWithFallback(
 		}
 		tried[target.AIModelID] = true
 		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
-		setFallbackHeader(w, target, attempt)
+		setFallbackHeader(w, primary, target)
 
 		// 换模型必须重新按目标模型收敛输出预算与 body：不同模型的窗口与上限不同，
-		// 沿用上一个模型的 body 会让上游直接 400。
+		// 沿用上一个模型的 body 会让上游直接 400。主模型被熔断跳过时，第一次尝试就是兜底模型，
+		// 判据是「是不是主模型」而不是循环次数，否则 body 仍按主模型收敛，切过去立刻 400。
 		body := modifiedBody
-		if attempt > 0 {
+		if isFallbackTarget(primary, target) {
 			body = h.rewriteBodyForTarget(reqBody, key, target)
 		}
 		p := provider.GetProvider(target.ModelType)

@@ -301,7 +301,7 @@ func (h *Handler) forwardAnthropicWithFallback(
 		}
 		tried[target.AIModelID] = true
 		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
-		setFallbackHeader(w, target, attempt)
+		setFallbackHeader(w, primary, target)
 
 		attemptCtx := provider.WithRetryBudget(ctx, target.Compat.MaxRetries)
 		if fallbackEnabled(target) || breakerEnabled(target) {
@@ -314,8 +314,9 @@ func (h *Handler) forwardAnthropicWithFallback(
 				isStream, start, inboundHeaders)
 		} else {
 			// 换模型时按目标模型重新收敛输出预算：不同模型的窗口与上限不同。
+			// 主模型被熔断跳过时第一次尝试就是兜底模型，所以判据是「是不是主模型」而不是循环次数。
 			body := rewrittenBody
-			if attempt > 0 {
+			if isFallbackTarget(primary, target) {
 				body = h.rewriteBodyForTarget(openAIBody, key, target)
 			}
 			outcome = h.openAIConversionAttempt(w, attemptCtx, key, target, body, requestedModel, isStream, start)

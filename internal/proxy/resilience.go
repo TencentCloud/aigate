@@ -348,12 +348,24 @@ const fallbackHeader = "X-AIGate-Fallback-Model"
 // setFallbackHeader 记录本次实际使用的模型。
 //
 // 必须在**尝试这个目标之前**调用：响应头只在首字节写出之前可改，流式路线一旦开始写
-// SSE 就没有机会再补了。attempted == 0（primary）时不写，客户端据此知道「没换过模型」。
-func setFallbackHeader(w http.ResponseWriter, resolved *model.Resolved, attempted int) {
-	if attempted == 0 || resolved == nil {
+// SSE 就没有机会再补了。
+//
+// 判据是「这个目标是不是本次请求的主模型」，而不是循环次数：主模型熔断打开时它会被
+// nextFallbackTarget 跳过，此时第一次真正发出去的请求已经是兜底模型（attempt 仍为 0）。
+// 按 attempt 判会把这个最需要留痕的切换记成「没换过模型」，调用方与排障都看不到换过。
+func setFallbackHeader(w http.ResponseWriter, primary, target *model.Resolved) {
+	if primary == nil || target == nil || target.AIModelID == primary.AIModelID {
 		return
 	}
-	w.Header().Set(fallbackHeader, resolved.ModelID)
+	w.Header().Set(fallbackHeader, target.ModelID)
+}
+
+// isFallbackTarget 报告 target 是否本次请求的兜底模型（不是主模型）。
+//
+// 三条入口的「换模型」动作（写响应头、按目标重新收敛 body）都以它为判据，与 setFallbackHeader
+// 保持同一口径：主模型被熔断跳过时，第一次尝试也要按兜底模型处理。
+func isFallbackTarget(primary, target *model.Resolved) bool {
+	return primary != nil && target != nil && target.AIModelID != primary.AIModelID
 }
 
 // upstreamStatusMessageForFallback 合成 fallback 全部用尽时的错误文案。
