@@ -246,6 +246,9 @@ func (h *Handler) runResponseBackground(bg *responsesBackgroundRequest) {
 // finishResponseBackground）。返回时终态已写回（或行已被取消/清理，无需写回）。
 func (h *Handler) executeResponseBackground(ctx, persist context.Context, bg *responsesBackgroundRequest) {
 	start := time.Now()
+	// L1 首字节前重试：后台任务没有客户端字节要保护，但重试预算仍按模型配置生效
+	// （与同步路径同口径，避免同一条请求在同步/后台下韧性不同）。
+	ctx = provider.WithRetryBudget(ctx, bg.resolved.Compat.MaxRetries)
 	if bg.passthrough {
 		h.runResponseBackgroundPassthrough(ctx, persist, bg, start)
 		return

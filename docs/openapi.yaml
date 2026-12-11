@@ -3267,10 +3267,25 @@ components:
           type: integer
           minimum: 0
           maximum: 5
+          description: 全部数据面路线首字节写出之前的重试次数（连接失败/429/5xx/529）；4xx 不重试
         stream_idle_timeout_seconds:
           type: integer
           minimum: 0
           maximum: 3600
+        fallback:
+          type: string
+          enum: [off, on]
+          description: 重试用尽后是否切到下一个 role=fallback 模型；只在首字节写出之前生效，4xx 永不换模型
+        breaker_threshold:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: 连续多少次可用性失败后打开该模型的熔断；0 表示不熔断
+        breaker_cooldown_seconds:
+          type: integer
+          minimum: 0
+          maximum: 3600
+          description: 熔断冷却时长（秒）；需与 breaker_threshold 同时配置
     ModelList:
       type: object
       properties:
