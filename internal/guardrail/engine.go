@@ -46,6 +46,10 @@ const (
 	guardrailMaxConcurrency = 8
 	// defaultGuardrailTimeout 是 timeout_ms 未配置时的兜底超时（列默认值 5000）。
 	defaultGuardrailTimeout = 5 * time.Second
+	// guardrailDetailReasonMaxRunes 是 detail.reason 的字符上限（1 KiB）。
+	// 远程护栏的 blocked_reason 可能回显远端 body（甚至会话原文），写入前必须截断
+	// （设计 §安全要求 3：日志与运行记录都不得成为原文泄漏通道）。
+	guardrailDetailReasonMaxRunes = 1024
 )
 
 // 护栏失败策略取值（设计 §失败策略优先级）。
@@ -102,9 +106,13 @@ type Engine struct {
 	runs runSink
 
 	startOnce sync.Once
-	stopOnce  sync.Once
-	cancel    context.CancelFunc
-	done      chan struct{}
+	// startErr 保存首次 Start 的结果。放在字段而不是 Do 闭包局部变量里：
+	// 否则第二次 Start 会返回 nil，调用方会以为引擎起来了（实际既没有 TTL 刷新
+	// 也没有运行记录写入器），是最难排查的一类「看起来在跑」故障。
+	startErr error
+	stopOnce sync.Once
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 // NewEngine 创建引擎；Start 之前 Before/After/Observe 视快照为空（不执行任何护栏）。
@@ -128,10 +136,9 @@ func (e *Engine) setRunSink(sink runSink) {
 // Start 做首次加载并启动后台 TTL 刷新（重复调用为空操作）。
 // 首次加载失败直接返回错误：启动期配置问题应暴露，而不是让引擎带着空快照静默运行。
 func (e *Engine) Start(ctx context.Context) error {
-	var startErr error
 	e.startOnce.Do(func() {
 		if err := e.Reload(ctx); err != nil {
-			startErr = err
+			e.startErr = err
 			return
 		}
 		if w, ok := e.runs.(*GuardrailRunWriter); ok {
@@ -141,7 +148,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		e.cancel = cancel
 		go e.refreshLoop(refreshCtx)
 	})
-	return startErr
+	return e.startErr
 }
 
 // Stop 停止后台刷新并排空运行记录写入器；重复调用为空操作。
@@ -284,6 +291,11 @@ func (e *Engine) Test(ctx context.Context, id uint, texts []string, m Meta) (*De
 	}
 
 	outcome := e.evaluate(ctx, entry, in, layerNamed, false /* submit */, false /* dropRewrite */)
+	if outcome.hardFail {
+		// 契约违约在测试接口上也应显式失败，否则管理员会以为配置能跑。
+		return nil, fmt.Errorf("%w: guardrail %q: %s",
+			ErrInvalidConfig, entry.name, outcome.result.Reason)
+	}
 	dec := &Decision{Results: []Result{outcome.result}, Action: outcome.result.Action}
 	if outcome.decision != nil {
 		dec.View = outcome.decision.View
@@ -355,36 +367,63 @@ func (e *Engine) run(ctx context.Context, s Surface, m Meta, dropRewrite bool) (
 		in.Texts[i] = in.Units[i].Text
 	}
 
-	return e.evaluateAll(ctx, refs, in, dropRewrite), nil
+	return e.evaluateAll(ctx, refs, in, dropRewrite)
 }
 
 // evalOutcome 是单条护栏的执行结果：Result 进 Decision，decision 携带改写通道。
+//
+// hardFail 标记「护栏实现违反契约」（改写长度不匹配、声称 mask 却无改写、未知动作、
+// 返回 nil verdict）。这类失败是**实现缺陷**，必须硬失败 503，不受该护栏
+// failure_mode 削弱——fail_open 只用于「护栏跑不动」（超时、上游故障），
+// 不能用来放过一个语义上说不通的结果（设计 §内置护栏规格 4、§安全要求 5）。
 type evalOutcome struct {
 	result   Result
 	decision *Decision
+	hardFail bool
+}
+
+// maskChain 是一次请求里 mask 串行链的最终结果。
+// texts 与 rows 各自独立：同一条护栏只改写其中一条通道，因此两者可能都有值，
+// 由 aggregate 的「结构化胜出」规则挑一个回写，另一个丢弃并 Warn。
+type maskChain struct {
+	texts []string
+	rows  []Message
 }
 
 // evaluateAll 先串行跑 mask 类护栏（后者看到前者已脱敏的文本），其余并发跑。
 //
 // 顺序与设计一致：mask 串行按「站点 → 模型 → 密钥 → 点名」、同层 ID 升序；
 // 非 mask 并发上限 guardrailMaxConcurrency。Results 按 refs 顺序归位，顺序稳定可断言。
-func (e *Engine) evaluateAll(ctx context.Context, refs []bindingRef, in *EvalInput, dropRewrite bool) *Decision {
+func (e *Engine) evaluateAll(ctx context.Context, refs []bindingRef, in *EvalInput, dropRewrite bool) (*Decision, error) {
 	outcomes := make([]evalOutcome, len(refs))
 
-	// mask 串行：每轮的输入文本是上一轮 mask 回写后的结果。
+	// mask 串行链：每轮的输入是上一轮的回写结果，**链尾**才是最终要回写给客户端的内容。
+	// texts/units 与 messages 是两条独立推进的链（同一条护栏只改写其中一条），
+	// 由 aggregate 的「结构化胜出」规则二选一，绝不在这里合并。
+	//
+	// 聚合取值必须用这里的链尾，不能在 aggregate 里从 outcomes 挑「第一条」——
+	// 那会让后序护栏的脱敏被静默丢弃（站点 PII + 模型词表叠绑会漏脱敏）。
 	texts, units := in.Texts, in.Units
+	messages := in.Messages
+	chain := maskChain{}
 	for i, ref := range refs {
 		if ref.entry.impl == nil || !ref.entry.impl.SupportsMask() {
 			continue
 		}
 		round := *in
-		round.Texts, round.Units = texts, units
+		round.Texts, round.Units, round.Messages = texts, units, messages
 		outcomes[i] = e.evaluate(ctx, ref.entry, &round, ref.layer, true /* submit */, dropRewrite)
-		if outcomes[i].result.Action == ActionMask && outcomes[i].decision != nil {
-			if outcomes[i].decision.View == MaskedUnits {
-				texts = outcomes[i].decision.MaskedTexts
-				units = maskedUnits(units, texts)
-			}
+		if outcomes[i].result.Action != ActionMask || outcomes[i].decision == nil {
+			continue
+		}
+		switch outcomes[i].decision.View {
+		case MaskedUnits:
+			texts = outcomes[i].decision.MaskedTexts
+			units = maskedUnits(units, texts)
+			chain.texts = texts
+		case MaskedMessages:
+			messages = outcomes[i].decision.MaskedRows
+			chain.rows = messages
 		}
 	}
 
@@ -405,7 +444,25 @@ func (e *Engine) evaluateAll(ctx context.Context, refs []bindingRef, in *EvalInp
 	}
 	wg.Wait()
 
-	return aggregate(refs, outcomes, in)
+	// 契约违约（实现缺陷）必须硬失败：不受 failure_mode 削弱，也不允许静默放行。
+	// 两个例外都在「改写已经不可能生效」的路径上，此时阻断只会把可用性问题
+	// 变成更大故障，因此只记录：
+	//   - logging_only：审计事件，设计明令永不改变流量（§5.5）；
+	//   - dropRewrite（流式 observe）：响应已经流完，拦不住任何内容（§5.4）。
+	if !hardFailAllowed(in.Event, dropRewrite) {
+		for _, o := range outcomes {
+			if o.hardFail {
+				return nil, fmt.Errorf("%w: guardrail %q: %s",
+					ErrGuardrailUnavailable, o.result.GuardrailName, o.result.Reason)
+			}
+		}
+	}
+	return aggregate(refs, outcomes, chain, in), nil
+}
+
+// hardFailAllowed 报告契约违约在本次执行里是否可以只记录、不阻断请求。
+func hardFailAllowed(ev Event, dropRewrite bool) bool {
+	return ev == EventLoggingOnly || dropRewrite
 }
 
 // aggregate 汇总单条结果并裁决回写通道（设计 §核心类型「引擎聚合规则」）。
@@ -415,42 +472,27 @@ func (e *Engine) evaluateAll(ctx context.Context, refs []bindingRef, in *EvalInp
 //  2. 结构化（MaskedMessages）胜出时丢弃同批次的 MaskedTexts 并记 Warn：
 //     两条视图不可同时回写。
 //  3. logging_only 永不阻断：命中降级为 flag、失败也不升级为 error（§5.5）。
-func aggregate(refs []bindingRef, outcomes []evalOutcome, in *EvalInput) *Decision {
+func aggregate(refs []bindingRef, outcomes []evalOutcome, chain maskChain, in *EvalInput) *Decision {
 	dec := &Decision{Results: make([]Result, 0, len(outcomes))}
 	failClosed := make(map[uint]bool, len(refs))
 	for _, ref := range refs {
 		failClosed[ref.entry.id] = ref.entry.failClosed
 	}
 
+	// 取值一律用串行链尾（chain）；这里只统计动作优先级与哪条通道胜出。
 	var sawBlock, sawError, sawMask, sawFlag bool
-	var maskedTexts []string
-	var maskedRows []Message
-	structured := false
 	for _, o := range outcomes {
 		dec.Results = append(dec.Results, o.result)
 		switch o.result.Action {
 		case ActionBlock:
 			sawBlock = true
 		case ActionError:
-			if failClosed[o.result.GuardrailID] {
+			// 契约违约（实现缺陷）不受 failure_mode 削弱，必须算作阻断。
+			if o.hardFail || failClosed[o.result.GuardrailID] {
 				sawError = true
 			}
 		case ActionMask:
 			sawMask = true
-			if o.decision == nil {
-				continue
-			}
-			switch o.decision.View {
-			case MaskedMessages:
-				if !structured {
-					structured = true
-					maskedRows = o.decision.MaskedRows
-				}
-			case MaskedUnits:
-				if len(maskedTexts) == 0 {
-					maskedTexts = o.decision.MaskedTexts
-				}
-			}
 		case ActionFlag:
 			sawFlag = true
 		}
@@ -478,16 +520,17 @@ func aggregate(refs []bindingRef, outcomes []evalOutcome, in *EvalInput) *Decisi
 	}
 
 	switch {
-	case structured:
+	case len(chain.rows) > 0:
 		dec.View = MaskedMessages
-		dec.MaskedRows = maskedRows
-		if len(maskedTexts) > 0 {
+		dec.MaskedRows = chain.rows
+		// 结构化胜出：同批次的 texts 链必须丢弃，两条视图不能同时回写。
+		if len(chain.texts) > 0 {
 			slog.Warn("guardrail produced masked texts alongside masked messages, dropping texts",
 				"request_id", in.RequestID, "route", in.Route, "event", in.Event)
 		}
-	case len(maskedTexts) > 0:
+	case len(chain.texts) > 0:
 		dec.View = MaskedUnits
-		dec.MaskedTexts = maskedTexts
+		dec.MaskedTexts = chain.texts
 	}
 	return dec
 }
@@ -522,9 +565,11 @@ func (e *Engine) evaluate(
 	var detail map[string]any
 	var decision *Decision
 
+	hardFail := false
 	switch {
 	case err != nil:
 		// 超时与取消归到独立类型，便于运维区分「上游慢」与「配置错」。
+		// 运行期失败由该护栏的 failure_mode 裁决（fail_open 可放行）。
 		errType = "evaluate_error"
 		if ctxErr == context.DeadlineExceeded {
 			errType = "timeout"
@@ -537,6 +582,8 @@ func (e *Engine) evaluate(
 			"input_type", in.InputType, "stream", in.Stream,
 			"request_id", in.RequestID, "model", in.Model, "error_type", errType, "error", err)
 	case verdict == nil:
+		// 返回 nil verdict 是实现缺陷，不是运行期故障 → 硬失败。
+		hardFail = true
 		errType = "nil_verdict"
 		reason = "guardrail returned a nil verdict"
 		slog.Error("guardrail returned nil verdict",
@@ -545,6 +592,7 @@ func (e *Engine) evaluate(
 	default:
 		action, err = normalizeVerdict(entry, in, verdict)
 		if err != nil {
+			hardFail = true
 			errType, reason = "invalid_verdict", err.Error()
 			slog.Error("guardrail returned an unusable verdict",
 				"guardrail", entry.name, "kind", entry.kind, "stage", in.Event,
@@ -593,7 +641,7 @@ func (e *Engine) evaluate(
 			"guardrail", entry.name, "kind", entry.kind, "stage", in.Event,
 			"request_id", in.RequestID, "model", in.Model, "dropped_rewrite", true)
 	}
-	return evalOutcome{result: result, decision: decision}
+	return evalOutcome{result: result, decision: decision, hardFail: hardFail}
 }
 
 // normalizeVerdict 把 Verdict 折成聚合用的 Action，并校验改写通道的自洽性。
@@ -687,7 +735,8 @@ func buildDetail(
 	detail["latency_ms"] = r.LatencyMS
 	detail["binding"] = layer.String()
 	if r.Reason != "" {
-		detail["reason"] = r.Reason
+		// 不可信外部文本：截断后再入库（见 guardrailDetailReasonMaxRunes）。
+		detail["reason"] = truncateRunes(r.Reason, guardrailDetailReasonMaxRunes)
 	}
 	if len(r.Categories) > 0 {
 		detail["categories"] = r.Categories
@@ -738,6 +787,18 @@ func (e *Engine) submitRun(entry *snapshotEntry, in *EvalInput, r Result, detail
 		Score:         r.Score,
 		Detail:        detail,
 	})
+}
+
+// truncateRunes 按字符（而非字节）截断字符串，避免把多字节 UTF-8 切成乱码。
+func truncateRunes(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= limit {
+		return s
+	}
+	return string(r[:limit])
 }
 
 // maskedUnits 用脱敏后的文本重建 units 视图（保留 Path/Role，只换 Text）。
@@ -861,7 +922,9 @@ func parseEventHooks(raw string) (map[Event]struct{}, string) {
 		case EventPreCall, EventPostCall, EventLoggingOnly:
 			hooks[ev] = struct{}{}
 		default:
-			return nil, fmt.Sprintf("event_hooks contains unsupported event %q", name)
+			// 保留已解析出的合法 hooks：不认识的是这一个取值，不是整条配置。
+			// 全部非法时 hooks 为空，filterEvent 会用「阶段未知」的宽松规则兜住。
+			return hooks, fmt.Sprintf("event_hooks contains unsupported event %q", name)
 		}
 	}
 	return hooks, ""

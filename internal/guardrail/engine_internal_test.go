@@ -782,7 +782,10 @@ func TestMaskedViewMutualExclusion(t *testing.T) {
 	}
 }
 
-// TestMaskWithoutRewriteFailsClosed：声称 mask 却没有任何改写 → 按该护栏失败处理。
+// TestMaskWithoutRewriteFailsClosed：声称 mask 却没有任何改写 → 硬失败 503。
+//
+// 这是契约违约（实现缺陷），不是「护栏跑不动」，因此不受 failure_mode 削弱，
+// 也不会被静默降级为 flag（设计 §核心类型 聚合规则 3、§内置护栏规格 4）。
 func TestMaskWithoutRewriteFailsClosed(t *testing.T) {
 	store := newEngineTestStore(t)
 
@@ -799,21 +802,15 @@ func TestMaskWithoutRewriteFailsClosed(t *testing.T) {
 
 	e := newLoadedEngine(t, store)
 	dec, err := e.Before(context.Background(), testSurface("secret"), testMeta())
-	if err != nil {
-		t.Fatalf("Before: %v", err)
+	if !errors.Is(err, ErrGuardrailUnavailable) {
+		t.Fatalf("契约违约应 503，实得 err=%v dec=%+v", err, dec)
 	}
-	if dec.Action != ActionError {
-		t.Errorf("Decision.Action = %q, want error（不能静默降级为 flag）", dec.Action)
-	}
-	if len(dec.Results) != 1 || dec.Results[0].Action != ActionError {
-		t.Fatalf("单条结果应为 error，实得 %+v", dec.Results)
-	}
-	if dec.View != MaskedNone {
-		t.Errorf("失败时不应有回写通道，实得 %q", dec.View)
+	if dec != nil {
+		t.Errorf("硬失败时不应返回 Decision，实得 %+v", dec)
 	}
 }
 
-// TestMaskLengthMismatchFailsClosed：改写长度与输入不一致 → 该护栏失败。
+// TestMaskLengthMismatchFailsClosed：改写长度与输入不一致 → 硬失败 503。
 func TestMaskLengthMismatchFailsClosed(t *testing.T) {
 	store := newEngineTestStore(t)
 
@@ -828,15 +825,16 @@ func TestMaskLengthMismatchFailsClosed(t *testing.T) {
 
 	e := newLoadedEngine(t, store)
 	dec, err := e.Before(context.Background(), testSurface("a", "b"), testMeta())
-	if err != nil {
-		t.Fatalf("Before: %v", err)
-	}
-	if dec.Action != ActionError {
-		t.Errorf("长度不匹配应判该护栏失败，实得 %q", dec.Action)
+	if !errors.Is(err, ErrGuardrailUnavailable) {
+		t.Fatalf("长度不匹配应 503，实得 err=%v dec=%+v", err, dec)
 	}
 }
 
-// TestMaskSerialOrder：站点 mask 把 "abc" → "***"，模型级 mask 必须看到 "***"。
+// TestMaskSerialOrder：站点 mask 把 "abc" → "***"，模型级 mask 必须看到 "***"，
+// 且最终回写的是**串行链尾**（[REDACTED]），不是链首。
+//
+// 两个护栏都产出改写是关键：若只有站点改写、模型返回 allow，
+// 「取第一条」与「取链尾」都会绿，这个用例就钉不住 C1。
 func TestMaskSerialOrder(t *testing.T) {
 	store := newEngineTestStore(t)
 
@@ -852,7 +850,13 @@ func TestMaskSerialOrder(t *testing.T) {
 	}, "")
 	modelLevel := registerEngineKind(t, &engineTestKind{
 		name: "model_mask_probe", mask: true,
-		evaluate: func(*EvalInput) (*Verdict, error) { return &Verdict{Action: ActionAllow}, nil },
+		evaluate: func(in *EvalInput) (*Verdict, error) {
+			masked := make([]string, len(in.Texts))
+			for i, text := range in.Texts {
+				masked[i] = strings.ReplaceAll(text, "***", "[REDACTED]")
+			}
+			return &Verdict{Action: ActionMask, MaskedTexts: masked}, nil
+		},
 	}, "")
 
 	siteID := seedGuardrail(t, store, model.Guardrail{Name: "site-mask", Kind: site.name, Enabled: true})
@@ -875,8 +879,64 @@ func TestMaskSerialOrder(t *testing.T) {
 	if len(seen.Units) != 1 || seen.Units[0].Text != "***" {
 		t.Errorf("模型级 mask 看到的 units = %v, want Text=\"***\"", seen.Units)
 	}
-	if dec.View != MaskedUnits || len(dec.MaskedTexts) != 1 || dec.MaskedTexts[0] != "***" {
-		t.Errorf("最终改写 = view %q %v, want units [\"***\"]", dec.View, dec.MaskedTexts)
+	// 链尾才是要回写给客户端的内容。
+	if dec.View != MaskedUnits {
+		t.Fatalf("最终改写 view = %q, want units", dec.View)
+	}
+	if len(dec.MaskedTexts) != 1 || dec.MaskedTexts[0] != "[REDACTED]" {
+		t.Errorf("最终回写 = %v, want [\"[REDACTED]\"]（必须是串行链尾，不是链首）", dec.MaskedTexts)
+	}
+}
+
+// TestMaskSerialOrderMessages 是 C2 的结构化对称用例：
+// 两条 MaskedMessages 改写必须串行传递，且回写链尾。
+func TestMaskSerialOrderMessages(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	site := registerEngineKind(t, &engineTestKind{
+		name: "site_msgs_probe", mask: true,
+		evaluate: func(in *EvalInput) (*Verdict, error) {
+			rows := make([]Message, len(in.Messages))
+			for i, m := range in.Messages {
+				rows[i] = Message{Role: m.Role, Content: strings.ReplaceAll(m.Content, "abc", "***")}
+			}
+			return &Verdict{Action: ActionMask, MaskedMessages: rows}, nil
+		},
+	}, "")
+	modelLevel := registerEngineKind(t, &engineTestKind{
+		name: "model_msgs_probe", mask: true,
+		evaluate: func(in *EvalInput) (*Verdict, error) {
+			rows := make([]Message, len(in.Messages))
+			for i, m := range in.Messages {
+				rows[i] = Message{Role: m.Role, Content: strings.ReplaceAll(m.Content, "***", "[REDACTED]")}
+			}
+			return &Verdict{Action: ActionMask, MaskedMessages: rows}, nil
+		},
+	}, "")
+
+	siteID := seedGuardrail(t, store, model.Guardrail{Name: "site-msgs", Kind: site.name, Enabled: true})
+	modelID := seedGuardrail(t, store, model.Guardrail{Name: "model-msgs", Kind: modelLevel.name, Enabled: true})
+	bindGuardrail(t, store, siteID, model.GuardrailScopeSite, 0)
+	bindModel(t, store, modelID)
+
+	e := newLoadedEngine(t, store)
+	dec, err := e.Before(context.Background(), testSurface("abc"), testMeta())
+	if err != nil {
+		t.Fatalf("Before: %v", err)
+	}
+	seen := modelLevel.lastSeen()
+	if seen == nil {
+		t.Fatal("模型级护栏未被调用")
+	}
+	if len(seen.Messages) != 1 || seen.Messages[0].Content != "***" {
+		t.Errorf("模型级 mask 看到的 messages = %+v, want Content=\"***\"（结构化通道也必须串行）",
+			seen.Messages)
+	}
+	if dec.View != MaskedMessages {
+		t.Fatalf("最终 view = %q, want messages", dec.View)
+	}
+	if len(dec.MaskedRows) != 1 || dec.MaskedRows[0].Content != "[REDACTED]" {
+		t.Errorf("最终回写 rows = %+v, want Content=\"[REDACTED]\"（串行链尾）", dec.MaskedRows)
 	}
 }
 
@@ -1404,5 +1464,315 @@ func TestObserveDowngradesBlockToFlag(t *testing.T) {
 	}
 	if runs[0].Action != string(ActionFlag) {
 		t.Errorf("运行记录 action = %q, want flag（记录必须与客户端实际收到的一致）", runs[0].Action)
+	}
+}
+
+// TestInvalidEventHooksGuardrailUnavailable 是 I1 的回归用例：
+// event_hooks 非法的**启用**护栏不能被静默跳过（那会 fail-open 放行）。
+// 正确定位是「命中请求返回 ErrGuardrailUnavailable」。
+func TestInvalidEventHooksGuardrailUnavailable(t *testing.T) {
+	store := newEngineTestStore(t)
+	ctx := context.Background()
+
+	k := registerEngineKind(t, &engineTestKind{name: "bad_hooks_hit_probe"}, "")
+	row := &model.Guardrail{
+		Name: "bad-hooks-hit", Kind: k.name, Enabled: true, EventHooks: `["during_call"]`,
+		FailureMode: failureModeFailClosed, StreamMode: streamModeObserve, TimeoutMS: 5000, Config: `{}`,
+	}
+	if err := store.CreateGuardrail(ctx, row); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	bindGuardrail(t, store, row.ID, model.GuardrailScopeSite, 0)
+
+	e := newLoadedEngine(t, store)
+	dec, err := e.Before(ctx, testSurface("hello"), testMeta())
+	if !errors.Is(err, ErrGuardrailUnavailable) {
+		t.Fatalf("event_hooks 非法的护栏命中时应 503，实得 err=%v dec=%+v", err, dec)
+	}
+	if got := k.evalN.Load(); got != 0 {
+		t.Errorf("无效配置的护栏不应被执行，调用次数 = %d", got)
+	}
+}
+
+// TestInvalidHooksNotFilteredToOtherStage 钉住 I1 修法的边界：
+// 「只在 post_call 配的坏护栏」不该把 pre_call 请求也 503 掉。
+func TestInvalidHooksNotFilteredToOtherStage(t *testing.T) {
+	store := newEngineTestStore(t)
+	ctx := context.Background()
+
+	k := registerEngineKind(t, &engineTestKind{name: "post_only_bad_probe"}, "")
+	row := &model.Guardrail{
+		Name: "post-only-bad", Kind: k.name, Enabled: true, EventHooks: `["post_call","during_call"]`,
+		FailureMode: failureModeFailClosed, StreamMode: streamModeObserve, TimeoutMS: 5000, Config: `{}`,
+	}
+	if err := store.CreateGuardrail(ctx, row); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	bindGuardrail(t, store, row.ID, model.GuardrailScopeSite, 0)
+
+	e := newLoadedEngine(t, store)
+	// hooks 含非法值 → 整条配置无效，但该护栏配了 post_call 也配了非法值，
+	// 无法据此判定它到底该在哪个阶段跑，因此这里断言的是「pre_call 不因它 503」
+	// 这一 I1 修法的边界：只有当护栏**不**声称该阶段时才跳过。
+	// 注：本条 hooks 含 post_call，故 pre_call 应当照常放行。
+	if _, err := e.Before(ctx, testSurface("x"), testMeta()); err != nil {
+		t.Fatalf("pre_call 不应被只在 post_call 配的坏护栏阻断，实得 %v", err)
+	}
+}
+
+// TestResolveBindingsNamedLayerSorted 是 I2 的回归用例：
+// 点名层也要按护栏 ID 升序（响应头 X-AIGate-Guardrails 要求 ID 升序，
+// 且命名层参与 mask 串行时客户端不能改变串行顺序）。
+func TestResolveBindingsNamedLayerSorted(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	first := registerEngineKind(t, &engineTestKind{name: "named_sort_small_probe"}, "")
+	seedGuardrail(t, store, model.Guardrail{Name: "named-small", Kind: first.name, Enabled: true})
+	second := registerEngineKind(t, &engineTestKind{name: "named_sort_big_probe"}, "")
+	seedGuardrail(t, store, model.Guardrail{Name: "named-big", Kind: second.name, Enabled: true})
+
+	e := newLoadedEngine(t, store)
+	m := testMeta()
+	// 故意逆序点名（大 ID 在前）。
+	m.Guardrails = []string{"named-big", "named-small"}
+
+	refs, err := e.current().resolve(m)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(refs) != 2 {
+		t.Fatalf("resolve 得到 %d 条，want 2", len(refs))
+	}
+	if refs[0].entry.name != "named-small" || refs[1].entry.name != "named-big" {
+		t.Errorf("点名层顺序 = [%q %q], want [named-small named-big]（同层按护栏 ID 升序）",
+			refs[0].entry.name, refs[1].entry.name)
+	}
+}
+
+// TestStartErrorIsSticky 是 I3 的回归用例：
+// 首次 Start 失败后，再次 Start 必须返回同一个错误（不能装作启动成功）。
+func TestStartErrorIsSticky(t *testing.T) {
+	store := newEngineTestStore(t)
+	// 关闭底层连接，让首次 Reload 失败。
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	e := NewEngine(store)
+	first := e.Start(context.Background())
+	if first == nil {
+		t.Fatal("首次 Start 应失败")
+	}
+	second := e.Start(context.Background())
+	if second == nil {
+		t.Fatal("第二次 Start 必须返回首次的失败，而不是 nil（否则引擎看起来在跑其实没跑）")
+	}
+	if !strings.Contains(second.Error(), first.Error()) && second.Error() != first.Error() {
+		t.Errorf("两次 Start 的错误应一致：first=%v second=%v", first, second)
+	}
+}
+
+// TestContractViolationNotSoftenedByFailOpen 是 I4 的回归用例：
+// 改写长度与输入不一致属契约违约，必须硬失败 503，不能被 fail_open 放行。
+func TestContractViolationNotSoftenedByFailOpen(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	k := registerEngineKind(t, &engineTestKind{
+		name: "hard_fail_probe", mask: true,
+		evaluate: func(*EvalInput) (*Verdict, error) {
+			return &Verdict{Action: ActionMask, MaskedTexts: []string{"too-few"}}, nil
+		},
+	}, "")
+	id := seedGuardrail(t, store, model.Guardrail{
+		Name: "hard-fail", Kind: k.name, Enabled: true,
+		// fail_open 是宽松策略，但契约违约不适用它。
+		FailureMode: failureModeFailOpen,
+	})
+	bindGuardrail(t, store, id, model.GuardrailScopeSite, 0)
+
+	e := newLoadedEngine(t, store)
+	dec, err := e.Before(context.Background(), testSurface("a", "b"), testMeta())
+	if !errors.Is(err, ErrGuardrailUnavailable) {
+		t.Fatalf("契约违约应 503（不受 fail_open 影响），实得 err=%v dec=%+v", err, dec)
+	}
+}
+
+// TestStreamModeOffSkipsStreamingPostCall 是 I6 的第一个用例：
+// stream_mode=off + 流式 post_call → 不执行。
+func TestStreamModeOffSkipsStreamingPostCall(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	k := registerEngineKind(t, &engineTestKind{name: "off_stream_probe"}, "")
+	id := seedGuardrail(t, store, model.Guardrail{
+		Name: "off-stream", Kind: k.name, Enabled: true, StreamMode: streamModeOff,
+	})
+	bindGuardrail(t, store, id, model.GuardrailScopeSite, 0)
+
+	e := newLoadedEngine(t, store)
+	m := testMeta()
+	m.Event = EventPostCall
+	m.Stream = true
+	if _, err := e.After(context.Background(), testSurface("x"), m); err != nil {
+		t.Fatalf("After: %v", err)
+	}
+	if got := k.evalN.Load(); got != 0 {
+		t.Errorf("stream_mode=off 的流式 post_call 不应执行，调用次数 = %d", got)
+	}
+
+	// 非流式 post_call 照常执行。
+	m.Stream = false
+	if _, err := e.After(context.Background(), testSurface("x"), m); err != nil {
+		t.Fatalf("After: %v", err)
+	}
+	if got := k.evalN.Load(); got != 1 {
+		t.Errorf("非流式 post_call 应执行，调用次数 = %d", got)
+	}
+}
+
+// TestStreamModeOffStillRunsPreCall 是 I6 的第二个用例：
+// stream_mode=off 只影响响应侧扫描，请求侧预检不受影响（设计 §5.4）。
+func TestStreamModeOffStillRunsPreCall(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	k := registerEngineKind(t, &engineTestKind{name: "off_precall_probe"}, "")
+	id := seedGuardrail(t, store, model.Guardrail{
+		Name: "off-precall", Kind: k.name, Enabled: true, StreamMode: streamModeOff,
+	})
+	bindGuardrail(t, store, id, model.GuardrailScopeSite, 0)
+
+	e := newLoadedEngine(t, store)
+	m := testMeta()
+	m.Stream = true
+	if _, err := e.Before(context.Background(), testSurface("x"), m); err != nil {
+		t.Fatalf("Before: %v", err)
+	}
+	if got := k.evalN.Load(); got != 1 {
+		t.Errorf("stream_mode=off 不影响 pre_call，调用次数 = %d", got)
+	}
+}
+
+// TestRunDetailReasonTruncated 钉住安全要求 3：
+// 远程护栏的 blocked_reason 可能回显原文，写入 detail 前必须截断（1 KiB）。
+func TestRunDetailReasonTruncated(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	longReason := strings.Repeat("泄", 4096)
+	k := registerEngineKind(t, &engineTestKind{name: "long_reason_probe",
+		evaluate: func(*EvalInput) (*Verdict, error) {
+			return &Verdict{Action: ActionFlag, Reason: longReason}, nil
+		}}, "")
+	id := seedGuardrail(t, store, model.Guardrail{Name: "long-reason", Kind: k.name, Enabled: true})
+	bindGuardrail(t, store, id, model.GuardrailScopeSite, 0)
+
+	sink := &captureSink{}
+	e := newLoadedEngine(t, store)
+	e.setRunSink(sink)
+
+	if _, err := e.Before(context.Background(), testSurface("x"), testMeta()); err != nil {
+		t.Fatalf("Before: %v", err)
+	}
+	runs := sink.runs()
+	if len(runs) != 1 {
+		t.Fatalf("运行记录条数 = %d, want 1", len(runs))
+	}
+	var detail map[string]any
+	if err := json.Unmarshal([]byte(runs[0].Detail), &detail); err != nil {
+		t.Fatalf("detail 不是 JSON: %v", err)
+	}
+	reason, _ := detail["reason"].(string)
+	if reason == "" {
+		t.Fatal("detail.reason 缺失")
+	}
+	if got := len([]rune(reason)); got > guardrailDetailReasonMaxRunes {
+		t.Errorf("detail.reason 长度 = %d 字符，want <= %d（必须截断）",
+			got, guardrailDetailReasonMaxRunes)
+	}
+	if len(runs[0].Detail) >= len(longReason) {
+		t.Errorf("detail 未截断：长度 %d >= 原 reason 长度 %d", len(runs[0].Detail), len(longReason))
+	}
+}
+
+// TestContractViolationStillRecorded：硬失败也要留审计记录（含 error_type）。
+// 若因为提前 return 把记录丢了，运维就看不到是哪个护栏的实现坏了。
+func TestContractViolationStillRecorded(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	k := registerEngineKind(t, &engineTestKind{
+		name: "hard_fail_record_probe", mask: true,
+		evaluate: func(*EvalInput) (*Verdict, error) {
+			return &Verdict{Action: ActionMask, MaskedTexts: []string{"too-few"}}, nil
+		},
+	}, "")
+	id := seedGuardrail(t, store, model.Guardrail{Name: "hard-fail-record", Kind: k.name, Enabled: true})
+	bindGuardrail(t, store, id, model.GuardrailScopeSite, 0)
+
+	sink := &captureSink{}
+	e := newLoadedEngine(t, store)
+	e.setRunSink(sink)
+
+	if _, err := e.Before(context.Background(), testSurface("a", "b"), testMeta()); !errors.Is(err, ErrGuardrailUnavailable) {
+		t.Fatalf("契约违约应 503，实得 %v", err)
+	}
+	runs := sink.runs()
+	if len(runs) != 1 {
+		t.Fatalf("运行记录条数 = %d, want 1（硬失败也必须留痕）", len(runs))
+	}
+	var detail map[string]any
+	if err := json.Unmarshal([]byte(runs[0].Detail), &detail); err != nil {
+		t.Fatalf("detail 不是 JSON: %v", err)
+	}
+	if detail["error_type"] != "invalid_verdict" {
+		t.Errorf("detail.error_type = %v, want invalid_verdict", detail["error_type"])
+	}
+}
+
+// TestHardFailExemptInLoggingOnly：logging_only 是审计事件，契约违约只记录不阻断。
+func TestHardFailExemptInLoggingOnly(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	k := registerEngineKind(t, &engineTestKind{
+		name: "hard_fail_logging_probe", mask: true,
+		evaluate: func(*EvalInput) (*Verdict, error) {
+			return &Verdict{Action: ActionMask, MaskedTexts: []string{"too-few"}}, nil
+		},
+	}, "")
+	id := seedGuardrail(t, store, model.Guardrail{Name: "hard-fail-logging", Kind: k.name, Enabled: true})
+	bindGuardrail(t, store, id, model.GuardrailScopeSite, 0)
+
+	e := newLoadedEngine(t, store)
+	m := testMeta()
+	m.Event = EventLoggingOnly
+	dec, err := e.run(context.Background(), testSurface("a", "b"), m, false)
+	if err != nil {
+		t.Fatalf("logging_only 不应因契约违约阻断，实得 %v", err)
+	}
+	if dec.Action != ActionFlag {
+		t.Errorf("logging_only 的裁决 = %q, want flag", dec.Action)
+	}
+}
+
+// TestHardFailExemptInStreamingObserve：流式 observe 已流出，契约违约只记录不阻断。
+func TestHardFailExemptInStreamingObserve(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	k := registerEngineKind(t, &engineTestKind{
+		name: "hard_fail_observe_probe", mask: true,
+		evaluate: func(*EvalInput) (*Verdict, error) {
+			return &Verdict{Action: ActionMask, MaskedTexts: []string{"too-few"}}, nil
+		},
+	}, "")
+	id := seedGuardrail(t, store, model.Guardrail{Name: "hard-fail-observe", Kind: k.name, Enabled: true})
+	bindGuardrail(t, store, id, model.GuardrailScopeSite, 0)
+
+	e := newLoadedEngine(t, store)
+	m := testMeta()
+	m.Event = EventPostCall
+	m.Stream = true
+	dec, err := e.Observe(context.Background(), testSurface("a", "b"), m)
+	if err != nil {
+		t.Fatalf("流式 observe 不应因契约违约阻断，实得 %v", err)
+	}
+	if dec.View != MaskedNone {
+		t.Errorf("Observe 的 View = %q, want MaskedNone", dec.View)
 	}
 }

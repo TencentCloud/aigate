@@ -156,22 +156,34 @@ func (s *snapshot) resolve(m Meta) ([]bindingRef, error) {
 	appendLayer(s.model[m.AIModelID])
 	appendLayer(s.key[m.APIKeyID])
 
+	// 点名层同样按护栏 ID 升序：X-AIGate-Guardrails 头要求 ID 升序（§5.6），
+	// 且命名层参与 mask 串行时，客户端不能靠枚举顺序改变脱敏的先后。
+	named := make([]bindingRef, 0, len(m.Guardrails))
 	for _, name := range m.Guardrails {
 		entry, ok := s.byName[name]
 		if !ok || !entry.enabled {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownGuardrail, name)
 		}
-		appendLayer([]bindingRef{{entry: entry, layer: layerNamed}})
+		named = append(named, bindingRef{entry: entry, layer: layerNamed})
 	}
+	sortRefsByID(named)
+	appendLayer(named)
 	return out, nil
 }
 
 // filterEvent 只保留在给定阶段执行、且不会被流式模式排除的护栏；保持传入顺序。
+//
+// 无效配置的条目要小心处理：若它的 event_hooks 完全无法解析（一个可用 hooks 都没有），
+// 我们就无从判断它该在哪个阶段跑。此时**不按 hooks 过滤**，让它流到 firstInvalid
+// 兜成 503——否则它会在过滤这一步被静默丢弃，请求被 fail-open 放行，
+// 违反「不允许静默跳过」。若还能解析出部分合法 hooks，则仍按这些 hooks 过滤：
+// 一条「只在 post_call 配的坏护栏」不该把 pre_call 流量也 503 掉。
 func filterEvent(refs []bindingRef, ev Event, m Meta) []bindingRef {
 	out := make([]bindingRef, 0, len(refs))
 	for _, ref := range refs {
 		entry := ref.entry
-		if !entry.allowsEvent(ev) {
+		unknownStage := entry.invalid && len(entry.hooks) == 0
+		if !entry.allowsEvent(ev) && !unknownStage {
 			continue
 		}
 		// stream_mode=off 的语义是「不扫描响应」（设计 §5.4 表格）；
