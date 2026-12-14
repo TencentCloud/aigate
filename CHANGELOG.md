@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Private and loopback upstreams are now allowed by default.** A self-hosted gateway's
+  upstreams are frequently local or on the intranet (Ollama / vLLM, a self-hosted model
+  service, a local API proxy such as one-api), and strict-by-default made the console's
+  "fetch model list" step fail with `network unreachable: target address not allowed:
+  127.0.0.1` on a provider that was in fact reachable. `-allow-private-upstreams` /
+  `AIGATE_ALLOW_PRIVATE_UPSTREAMS` now default to `true`; run with `=false` for the previous
+  strict behaviour.
+- **The always-denied set is unchanged.** Cloud metadata endpoints, link-local, unspecified,
+  multicast/broadcast, `0.0.0.0/8`, `192.0.0.0/24`, `240.0.0.0/4` and the TEST-NET ranges stay
+  blocked in every configuration, and URL, dial-time and redirect validation still run on every
+  outbound request (upstreams and webhook receivers alike).
+
 ## [0.2.10] - 2026-12-09
 
 ### Added

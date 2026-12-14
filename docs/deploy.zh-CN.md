@@ -86,7 +86,7 @@ schema 变更需在 GORM 模型与 `sql/init.sql` 两处同步（`init.sql` 是�
 | `-max-request-body-mb` | `AIGATE_MAX_REQUEST_BODY_MB` | `200` | 数据面（`/v1/*`）请求体上限（MiB，1–1024）。默认 200 MiB 已覆盖 Codex 等每轮携带完整历史与截图的 Agent 客户端；管理面与用户面固定 1 MiB。 |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | 仅支持 `429` 或 `403`；配额校验拒绝请求时使用的状态码。 |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | （空） | 引导管理员 token；为空表示「自动生成并打印一次」。 |
-| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false` | 为 true 时放宽 SSRF 严格模式，放行私网/回环上游。 |
+| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `true` | 放行私网/回环上游；置 false 收紧为 SSRF 严格模式。 |
 | `-master-key` | `AIGATE_MASTER_KEY` | （空） | AES-256-GCM 主密钥：64 位 hex 或 base64（解码后 32 字节）。为空则禁用加密（明文存储 + 启动告警）。见「密钥加密」。 |
 | `-migrate-encrypt` | — | `false` | 一次性启动开关：加密存量明文密钥行后退出（不起服务）。需同时配置 `-master-key`。见「密钥加密」。 |
 | `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite` 或 `es`；未知名字在启动阶段拒绝。启用后注册 `GET /admin/request-logs` 与 `GET /admin/request-logs/{id}`。 |
@@ -213,23 +213,23 @@ docker run -d --name aigate \
    （`169.254.0.0/16`、`fe80::/10`）、未指定地址（`0.0.0.0`、`::`）、多播/广播、
    `0.0.0.0/8`、`192.0.0.0/24`、`240.0.0.0/4`，以及 TEST-NET 网段
    （`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）。
-2. **仅严格模式拒绝** —— 默认拒绝，置 `-allow-private-upstreams=true` 后放行。
+2. **仅严格模式拒绝** —— 默认放行，置 `-allow-private-upstreams=false` 后拒绝。
    包含回环（`127.0.0.0/8`、`::1`）、RFC1918（`10/8`、`172.16/12`、`192.168/16`）、
    CGNAT（`100.64.0.0/10`）、`198.18.0.0/15`、ULA（`fc00::/7`）与
    `2001:db8::/32`。
 
-由于默认是严格模式，解析到私网或回环地址的上游会被拒绝，报 `target address not
-allowed`。当模型端点确实在本地或内网时（例如本机的 Ollama/vLLM，或内网自建的模型
-服务），请开启该 flag：
+因此指向本机或内网的上游开箱可用（本机的 Ollama/vLLM、内网自建的模型服务、本地
+API 代理等）。当出站目标只允许公网时，显式收紧：
 
 ```bash
-bin/aigate ... -allow-private-upstreams=true
+bin/aigate ... -allow-private-upstreams=false
 # 或
-AIGATE_ALLOW_PRIVATE_UPSTREAMS=true bin/aigate ...
+AIGATE_ALLOW_PRIVATE_UPSTREAMS=false bin/aigate ...
 ```
 
-放宽该 flag 只会解除严格档；永久拒绝集（含云元数据地址）在任何配置下都保持拦截。
-同一策略也作用于 webhook 投递——内网接收端同样需要开启该 flag。
+收紧后，解析到私网或回环地址的上游会被拒绝，报 `target address not allowed`。
+该开关只控制这一档；永久拒绝集（含云元数据地址）在任何配置下都保持拦截。
+同一策略也作用于 webhook 投递——内网接收端受同一开关控制。
 
 上游请求**不使用环境变量代理**（`HTTP_PROXY` / `HTTPS_PROXY`）：一旦走代理，拨号层
 校验的将是代理地址而非真实目标，与「SSRF 全链硬化」冲突。需要代理出口时请使用透明

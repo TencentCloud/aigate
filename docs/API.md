@@ -909,7 +909,7 @@ Probe an upstream with a minimal request — one user message asking the model t
 
 A 2xx response alone is not treated as success: the body must parse into a non-empty assistant message, otherwise the probe fails with `upstream_client`. This keeps a gateway that answers 200 without actually calling the model from looking reachable.
 
-The outbound request uses the same SSRF protection as the data plane: under the default strict mode a private/loopback upstream is blocked and classified as `network_unreachable`; start with `-allow-private-upstreams` to allow it. The upstream key is resolved live (credential first, then the model's `api_key`); a resolution failure is a server-configuration error and returns `500` rather than a probe result.
+The outbound request uses the same SSRF protection as the data plane: a private/loopback upstream is allowed by default; start with `-allow-private-upstreams=false` for strict mode, which blocks it and classifies the failure as `network_unreachable`. The upstream key is resolved live (credential first, then the model's `api_key`); a resolution failure is a server-configuration error and returns `500` rather than a probe result.
 
 A `user_key_required` (BYOK) model has no shared key to probe: the endpoint returns `400 user_key_required model has no shared key to probe; verify it from the data plane with a binding key`.
 
@@ -944,7 +944,7 @@ The result follows the connectivity convention — always HTTP `200`, with succe
 | `{"ok": true, "models": ["gpt-4o", …]}` | Model ids reported by the upstream `/models` endpoint. |
 | `{"ok": false, "error_kind": "…", "message": "…"}` | Same `error_kind` enum as the connectivity probe. |
 
-Outbound requests use the data-plane SSRF protection: private/loopback targets are blocked unless `-allow-private-upstreams` is set, and are reported as `network_unreachable`.
+Outbound requests use the data-plane SSRF protection: private/loopback targets are allowed by default; with `-allow-private-upstreams=false` they are blocked and reported as `network_unreachable`.
 
 | Status | Condition |
 |--------|-----------|
@@ -2251,7 +2251,7 @@ See [docs/deploy.md](deploy.md) for the full runbook, including the warning to b
 | Topic | Detail |
 |-------|--------|
 | Upstream URL joining | See "Upstream URL joining" below. Trailing slashes on `url` are trimmed. |
-| SSRF policy | Outbound requests (upstreams and webhook receivers) are validated by default, which **rejects private/loopback addresses**. Local endpoints require `-allow-private-upstreams` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`). |
+| SSRF policy | Outbound requests (upstreams and webhook receivers) always run through URL, dial and redirect validation. Private/loopback targets are **allowed by default**; start with `-allow-private-upstreams=false` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=false`) for strict mode. The permanently denied set (cloud metadata, link-local, unspecified, multicast, TEST-NET) is blocked in every configuration. |
 | Body size | 200 MiB per request on the data plane by default (`-max-request-body-mb`), 1 MiB on the admin/user planes; larger bodies are rejected (`413` on the data plane, `400` on the admin/user planes) — never truncated. |
 | Business timezone | Affects quota windows and usage/date bookkeeping only; it does not change API responses. |
 | Usage write path | Usage is written asynchronously; under extreme load a small number of entries can be dropped and the gateway is not the billing source of truth. |

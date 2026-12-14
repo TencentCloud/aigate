@@ -96,7 +96,7 @@ malformed master key) makes the process exit rather than fall back silently.
 | `-max-request-body-mb` | `AIGATE_MAX_REQUEST_BODY_MB` | `200` | Data-plane (`/v1/*`) request body limit in MiB (1–1024). The 200 MiB default covers agent clients such as Codex, which resend the full history plus screenshots on every turn. Admin and user planes stay at 1 MiB. |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | `429` or `403` only. Status code used when a quota check rejects a request. |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | (empty) | Bootstrap admin token. Empty means "generate and print once". |
-| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false` | When true, relaxes SSRF strict mode to allow private/loopback upstreams. |
+| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `true` | Allow private/loopback upstreams; set `false` to enable SSRF strict mode. |
 | `-master-key` | `AIGATE_MASTER_KEY` | (empty) | AES-256-GCM master key: 64 hex characters or base64 decoding to 32 bytes. Empty disables encryption (plaintext storage plus a startup warning). See "Secret encryption". |
 | `-migrate-encrypt` | — | `false` | One-off start-up switch: encrypt existing plaintext secret rows and exit without serving. Requires `-master-key`. See "Secret encryption". |
 | `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite` or `es`. An unknown name is rejected at startup. Enabling it registers `GET /admin/request-logs` and `GET /admin/request-logs/{id}`. |
@@ -243,27 +243,27 @@ Two tiers of addresses are denied:
    (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0`, `::`),
    multicast/broadcast, `0.0.0.0/8`, `192.0.0.0/24`, `240.0.0.0/4`, and the
    TEST-NET ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`).
-2. **Denied in strict mode only** — rejected by default, allowed when
-   `-allow-private-upstreams=true`. This covers loopback (`127.0.0.0/8`,
+2. **Denied in strict mode only** — allowed by default, rejected when
+   `-allow-private-upstreams=false`. This covers loopback (`127.0.0.0/8`,
    `::1`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT
    (`100.64.0.0/10`), `198.18.0.0/15`, ULA (`fc00::/7`), and `2001:db8::/32`.
 
-Because the default is strict, an upstream that resolves to a private or
-loopback address is rejected with a `target address not allowed` error. Set
-the flag when the model endpoint really is local or internal — for example a
-local Ollama/vLLM instance, or a self-hosted model service on a private
-network:
+Private and loopback upstreams are therefore usable out of the box — a local
+Ollama/vLLM instance, a self-hosted model service on a private network, or a
+local API proxy. When every outbound target must be public, tighten it:
 
 ```bash
-bin/aigate ... -allow-private-upstreams=true
+bin/aigate ... -allow-private-upstreams=false
 # or
-AIGATE_ALLOW_PRIVATE_UPSTREAMS=true bin/aigate ...
+AIGATE_ALLOW_PRIVATE_UPSTREAMS=false bin/aigate ...
 ```
 
-Relaxing the flag only lifts the strict tier; the permanently denied set
-(including cloud metadata addresses) stays blocked in every configuration.
-The same policy applies to webhook delivery, so a webhook receiver on a private
-network also requires the flag.
+In strict mode an upstream that resolves to a private or loopback address is
+rejected with a `target address not allowed` error. The switch only controls
+this tier; the permanently denied set (including cloud metadata addresses)
+stays blocked in every configuration. The same policy applies to webhook
+delivery, so a webhook receiver on a private network is governed by the same
+switch.
 
 Environment proxies (`HTTP_PROXY` / `HTTPS_PROXY`) are **not** honored for
 upstream requests: with a proxy, the dial-time check would validate the proxy

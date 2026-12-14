@@ -919,8 +919,9 @@ curl -X PUT http://127.0.0.1:8080/admin/models/1 \
 | `upstream_server` | 上游返回 5xx。 |
 | `upstream_client` | 上游返回其它 4xx。 |
 
-出站请求复用数据面一致的 SSRF 防护：默认严格模式下私网/回环上游会被拦截并归类为
-`network_unreachable`，需要放行时启动加 `-allow-private-upstreams`。上游密钥实时解析
+出站请求复用数据面一致的 SSRF 防护：私网/回环上游默认放行，启动加
+`-allow-private-upstreams=false` 收紧为严格模式，收紧后才会被拦截并归类为
+`network_unreachable`。上游密钥实时解析
 （优先凭据，其次模型自身 `api_key`）；解析失败属服务端配置问题，按 `500` 返回而非探测结果。
 
 `user_key_required`（自备 Key）模型没有共享密钥可探测：返回 `400 user_key_required model has no shared key to probe; verify it from the data plane with a binding key`。
@@ -958,7 +959,7 @@ curl -X PUT http://127.0.0.1:8080/admin/models/1 \
 
 只有 2xx 不算通过：响应体必须能解析出非空的助手消息，否则按 `upstream_client` 判失败，避免「网关回了 200 但没真正调用模型」被当成连通。
 
-出站请求复用数据面 SSRF 防护：默认严格模式下私网/回环地址被拦截，归类为 `network_unreachable`，需要放行时启动加 `-allow-private-upstreams`。
+出站请求复用数据面 SSRF 防护：私网/回环地址默认放行，启动加 `-allow-private-upstreams=false` 收紧后才会被拦截，归类为 `network_unreachable`。
 
 | 状态码 | 条件 |
 |--------|------|
@@ -2264,7 +2265,7 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
 | 事项 | 说明 |
 |------|------|
 | 上游 URL 拼接 | 见下方「上游 URL 拼接规则」。`url` 末尾的斜杠会被去除。 |
-| SSRF 策略 | 出站请求（上游与 webhook 接收端）默认校验，会**拒绝私网/回环地址**。本地端点需以 `-allow-private-upstreams`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`）启动。 |
+| SSRF 策略 | 出站请求（上游与 webhook 接收端）始终经 URL、拨号与重定向校验。私网/回环地址**默认放行**；以 `-allow-private-upstreams=false`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=false`）启动收紧为严格模式。永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET）在任何配置下都拦截。 |
 | 请求体大小 | 数据面默认每请求 200 MiB（可用 `-max-request-body-mb` 调整）、管理面与用户面 1 MiB；超限直接拒绝（数据面 413、管理面/用户面 400），不截断。 |
 | 业务时区 | 仅影响配额窗口与用量/日期记账口径，不改变 API 响应。 |
 | 用量写入 | 用量异步写入；极端负载下可能丢失少量条目，网关不承担计费真源职责。 |

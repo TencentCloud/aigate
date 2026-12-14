@@ -87,7 +87,7 @@ make test-e2e       # 需要本地 MySQL + mysql 客户端：重置 aigate_e2e �
 
 - 不提交真实 API key、token、客户数据或内部端点（见 `CONTRIBUTING.md`、`SECURITY.md`）。
 - 密钥类字段只在写入时加密（`internal/crypto`）、读接口只返回掩码或 `prefix`，明文 token 仅在创建/rotate 的响应中返回一次。
-- 出站请求必须经 SSRF 防护（URL 校验、拨号时重解析、重定向校验）；私网/回环默认拒绝，仅靠 `-allow-private-upstreams` 放行。
+- 出站请求必须经 SSRF 防护（URL 校验、拨号时重解析、重定向校验）；私网/回环默认放行，可用 `-allow-private-upstreams=false` 收紧为严格模式；永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET 等）在任何配置下都拦截。
 - 未配置 `AIGATE_MASTER_KEY` 时密钥明文落库，启动会告警——不要在生产接受该状态。
 
 ## 版本发布

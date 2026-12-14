@@ -103,7 +103,7 @@ func TestLoad_DefaultsAndHelp(t *testing.T) {
 		cfg.WebhookDeliveryRetentionDays != 7 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
-	if cfg.QuotaExceededStatus != 429 || cfg.AllowPrivateUpstreams {
+	if cfg.QuotaExceededStatus != 429 || !cfg.AllowPrivateUpstreams {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 	// Responses 有状态能力：存储默认开启、保留期默认 7 天（design §7）。
@@ -117,6 +117,26 @@ func TestLoad_DefaultsAndHelp(t *testing.T) {
 
 	if _, err := config.Load([]string{"-h"}); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("Load(-h) err = %v, want flag.ErrHelp", err)
+	}
+}
+
+// TestLoad_AllowPrivateUpstreams：私网/回环上游默认放行（自托管常见场景），
+// 置 false（env 或 flag）收紧为严格模式，flag 优先。
+func TestLoad_AllowPrivateUpstreams(t *testing.T) {
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load() err = %v", err)
+	}
+	if !cfg.AllowPrivateUpstreams {
+		t.Fatalf("default AllowPrivateUpstreams = false, want true")
+	}
+
+	t.Setenv("AIGATE_ALLOW_PRIVATE_UPSTREAMS", "false")
+	if cfg, err = config.Load(nil); err != nil || cfg.AllowPrivateUpstreams {
+		t.Fatalf("env value not applied: allow=%v (err=%v)", cfg.AllowPrivateUpstreams, err)
+	}
+	if cfg, err = config.Load([]string{"-allow-private-upstreams=true"}); err != nil || !cfg.AllowPrivateUpstreams {
+		t.Fatalf("flag must win over env: allow=%v (err=%v)", cfg.AllowPrivateUpstreams, err)
 	}
 }
 

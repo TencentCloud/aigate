@@ -567,8 +567,8 @@ paths:
           `network_unreachable` / `invalid_api_key` / `forbidden` / `rate_limited` /
           `upstream_server` / `upstream_client`。
 
-        出站复用数据面一致的 SSRF 防护；默认严格模式下私网/回环地址会被拦截并归类为
-        `network_unreachable`，需要放行时启动加 `-allow-private-upstreams`。
+        出站复用数据面一致的 SSRF 防护；私网/回环地址默认放行，置
+        `-allow-private-upstreams=false` 收紧后才会被拦截并归类为 `network_unreachable`。
 
         仅路径 id 非法（400）与模型不存在（404）走统一错误体。
       security:
@@ -601,8 +601,8 @@ paths:
         - 成功：`{"ok":true,"models":["gpt-4o",…]}`；
         - 失败：`{"ok":false,"error_kind":"…","message":"…"}`，`error_kind` 与连通性探测同一枚举。
 
-        出站复用数据面 SSRF 防护；默认严格模式下私网/回环地址被拦截并归类为
-        `network_unreachable`，需要放行时启动加 `-allow-private-upstreams`。
+        出站复用数据面 SSRF 防护；私网/回环地址默认放行，置
+        `-allow-private-upstreams=false` 收紧后才会被拦截并归类为 `network_unreachable`。
       security:
         - bearerAuth: []
       requestBody:

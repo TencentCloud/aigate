@@ -94,7 +94,7 @@ func run() error {
 		return errors.New("-migrate-encrypt requires a master key (-master-key or AIGATE_MASTER_KEY)")
 	}
 
-	// SSRF 策略：默认严格（拒绝私网/回环上游），按配置放行。
+	// SSRF 策略：默认放行私网/回环上游（本地与内网自建模型服务），显式置 false 收紧为严格模式。
 	provider.SetAllowPrivateUpstreams(cfg.AllowPrivateUpstreams)
 
 	store, err := model.Open(cfg.DBType, cfg.DBDSN)

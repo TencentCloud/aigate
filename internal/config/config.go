@@ -62,7 +62,7 @@ type Config struct {
 	MaxRequestBodyMB             int           // 数据面请求体上限（MiB，默认 200；Codex 等带完整历史与截图的客户端需调大）
 	QuotaExceededStatus          int           // 配额超限状态码（M2 使用；默认 429）
 	InitAdminToken               string        // 初始管理员 token（为空时首次启动自动生成并打印一次）
-	AllowPrivateUpstreams        bool          // 是否放行私网/回环上游地址（SSRF 严格模式开关，默认 false）
+	AllowPrivateUpstreams        bool          // 是否放行私网/回环上游地址（SSRF 严格模式开关，默认 true；置 false 收紧）
 	MasterKey                    string        // 主密钥（64 位 hex 或 base64，解码后 32 字节）；空 = 禁用加密
 	MigrateEncrypt               bool          // 启动开关：把存量明文密钥类字段加密后退出（需主密钥）
 	RequestLog                   string        // 请求日志实现名（-request-log / AIGATE_REQUEST_LOG，默认 "none"）
@@ -88,7 +88,9 @@ func Load(args []string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	allowPrivateDefault, err := envBool("AIGATE_ALLOW_PRIVATE_UPSTREAMS", false)
+	// 自托管网关的常见上游就在本机或内网（Ollama / vLLM / one-api 等本地代理），
+	// 默认放行私网/回环，避免新建供应商时被 SSRF 防护拦死；需要收紧时显式置 false。
+	allowPrivateDefault, err := envBool("AIGATE_ALLOW_PRIVATE_UPSTREAMS", true)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +172,7 @@ func Load(args []string) (*Config, error) {
 		&cfg.AllowPrivateUpstreams,
 		"allow-private-upstreams",
 		allowPrivateDefault,
-		"allow private/loopback upstreams (relaxes SSRF strict mode)",
+		"allow private/loopback upstreams (default true; set false to enable SSRF strict mode)",
 	)
 	fs.StringVar(
 		&cfg.MasterKey,
