@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -65,11 +64,12 @@ type Event struct {
 	Attempts                  int
 	Error                     string
 	Input, Output             []byte
-	Truncated                 bool
+	Truncated                 bool // 请求或响应任一侧被截断即为 true
 	Usage                     *Usage
 }
 
 // Plugin 是日志回调实现的完整能力：装配期 Init、异步批量投递与关闭。
+// Init 失败时 Open 会回收实例（调用 Close），实现需保证 Close 幂等、可安全调用。
 type Plugin interface {
 	Name() string
 	Init(ctx context.Context, raw json.RawMessage) error
@@ -125,16 +125,15 @@ func Open(ctx context.Context, name string, raw json.RawMessage) (Plugin, error)
 	}
 	p := f()
 	if err := p.Init(ctx, raw); err != nil {
+		_ = p.Close()
 		return nil, fmt.Errorf("init callback plugin %q: %w", name, err)
 	}
 	return p, nil
 }
 
-// newID 生成 16 随机字节的 32 位十六进制 ID（随机源不可用时退化为纳秒时间戳）。
+// newID 生成 16 随机字节的 32 位十六进制 ID（Go 1.24 起 crypto/rand 不会返回错误）。
 func newID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 10)
-	}
+	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
