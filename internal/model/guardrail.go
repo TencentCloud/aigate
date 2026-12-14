@@ -48,7 +48,7 @@ type Guardrail struct {
 	ID          uint      `gorm:"primaryKey"`
 	Name        string    `gorm:"size:128;not null;default:'';uniqueIndex:uk_guardrails_name"`
 	Kind        string    `gorm:"size:32;not null;default:''"`
-	Enabled     bool      `gorm:"not null;default:true"`
+	Enabled     bool      `gorm:"not null"`
 	EventHooks  string    `gorm:"size:255;not null;default:''"`
 	Action      string    `gorm:"size:16;not null;default:'block'"`
 	FailureMode string    `gorm:"size:16;not null"`
@@ -66,28 +66,33 @@ type GuardrailBinding struct {
 	GuardrailID uint      `gorm:"not null;default:0;uniqueIndex:uk_guardrail_binding,priority:1"`
 	Scope       string    `gorm:"size:16;not null;default:'site';uniqueIndex:uk_guardrail_binding,priority:2;index:idx_guardrail_bindings_scope_target,priority:1"`
 	TargetID    uint      `gorm:"not null;default:0;uniqueIndex:uk_guardrail_binding,priority:3;index:idx_guardrail_bindings_scope_target,priority:2"`
-	Enabled     bool      `gorm:"not null;default:true"`
+	Enabled     bool      `gorm:"not null"`
 	CreatedAt   time.Time `gorm:"not null"`
 }
 
 // GuardrailRun 是一次护栏执行记录（异步写入，见设计 §可观测性与事件）。
 // Detail 是结构化细节 JSON，禁止包含原文；Score 可空（keyword 等类型不产生分数）。
 type GuardrailRun struct {
-	ID            uint      `gorm:"primaryKey"`
-	RequestID     string    `gorm:"size:64;not null;default:'';index:idx_guardrail_runs_request"`
-	APIKeyID      uint      `gorm:"not null;default:0"`
-	UserID        uint      `gorm:"not null;default:0"`
-	GroupID       uint      `gorm:"not null;default:0"`
-	Model         string    `gorm:"size:191;not null;default:''"`
-	GuardrailID   uint      `gorm:"not null;default:0;index:idx_guardrail_runs_guardrail"`
-	GuardrailName string    `gorm:"size:128;not null;default:''"`
-	Kind          string    `gorm:"size:32;not null;default:''"`
-	Stage         string    `gorm:"size:16;not null;default:''"`
-	Action        string    `gorm:"size:16;not null;default:''"`
-	LatencyMS     int       `gorm:"not null;default:0"`
-	Score         *float64  `gorm:"default:null"`
-	Detail        string    `gorm:"type:text;not null"`
-	CreatedAt     time.Time `gorm:"not null;index:idx_guardrail_runs_created"`
+	ID            uint   `gorm:"primaryKey"`
+	RequestID     string `gorm:"size:64;not null;default:'';index:idx_guardrail_runs_request"`
+	APIKeyID      uint   `gorm:"not null;default:0"`
+	UserID        uint   `gorm:"not null;default:0"`
+	GroupID       uint   `gorm:"not null;default:0"`
+	Model         string `gorm:"size:191;not null;default:''"`
+	GuardrailID   uint   `gorm:"not null;default:0;index:idx_guardrail_runs_guardrail"`
+	GuardrailName string `gorm:"size:128;not null;default:''"`
+	Kind          string `gorm:"size:32;not null;default:''"`
+	Stage         string `gorm:"size:16;not null;default:''"`
+	Action        string `gorm:"size:16;not null;default:''"`
+	LatencyMS     int    `gorm:"not null;default:0"`
+	// Score 用指针表达「本类型不产生分数」。**刻意不给任何 gorm default 标签**：
+	// 带 default 的字段会被 GORM 归入 FieldsWithDefaultDBValue，批量 INSERT 时 nil 元素
+	// 被渲染成 SQL 关键字 DEFAULT，混合批次（keyword 无分数 + llm_judge 有分数，异步
+	// writer 的必然形态）会直接报 `near "DEFAULT": syntax error`，整批记录丢失。
+	// 指针本身就映射 NULL，无需标签。
+	Score     *float64
+	Detail    string    `gorm:"type:text;not null"`
+	CreatedAt time.Time `gorm:"not null;index:idx_guardrail_runs_created"`
 }
 
 // GuardrailRunQuery 是运行记录列表的过滤与分页条件；零值字段表示不过滤，
@@ -103,25 +108,14 @@ type GuardrailRunQuery struct {
 
 // CreateGuardrail 创建护栏（重名返回驱动唯一键冲突，调用方用 IsDuplicated 判定）。
 //
-// enabled 列带 default:true，GORM 的 INSERT 会把零值 false 替换成列默认值 true，
-// 「显式停用」会被静默改回启用（模板实例化要求恒 enabled=false，这是安全默认）。
-// 因此在同一事务内补一次定向更新，保证调用方传入的 false 真实落库。
+// Enabled 字段刻意不给 gorm default 标签：带 default 的零值会被 GORM 的 INSERT 替换成
+// 列默认值，显式 enabled=false（模板实例化要求恒停用）会被静默改回 true。
+// SQL 侧仍保留 DEFAULT 1 供库外写入使用，本层写入永远显式带值。
 func (s *Store) CreateGuardrail(ctx context.Context, g *Guardrail) error {
-	enabled := g.Enabled
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(g).Error; err != nil {
-			return fmt.Errorf("create guardrail: %w", err)
-		}
-		if enabled {
-			return nil
-		}
-		if err := tx.Model(&Guardrail{}).Where("id = ?", g.ID).Update("enabled", false).Error; err != nil {
-			return fmt.Errorf("disable guardrail: %w", err)
-		}
-		g.Enabled = false
-		return nil
-	})
-	return err
+	if err := s.db.WithContext(ctx).Create(g).Error; err != nil {
+		return fmt.Errorf("create guardrail: %w", err)
+	}
+	return nil
 }
 
 // GetGuardrail 按 ID 查询护栏（不存在时返回 gorm.ErrRecordNotFound，可用 IsNotFound 判定）。
@@ -197,18 +191,8 @@ func (s *Store) ReplaceGuardrailBindings(ctx context.Context, guardrailID uint, 
 			row := bindings[i]
 			row.ID = 0
 			row.GuardrailID = guardrailID
-			// enabled 列带 default:true，零值 false 会在 INSERT 时被列默认值顶回 true；
-			// 停用绑定是合法操作（停用只靠绑定时唯一的关停路径），必须定向补写。
-			enabled := row.Enabled
 			if err := tx.Create(&row).Error; err != nil {
 				return fmt.Errorf("create guardrail binding: %w", err)
-			}
-			if !enabled {
-				if err := tx.Model(&GuardrailBinding{}).Where("id = ?", row.ID).
-					Update("enabled", false).Error; err != nil {
-					return fmt.Errorf("disable guardrail binding: %w", err)
-				}
-				row.Enabled = false
 			}
 			bindings[i] = row
 		}
@@ -283,8 +267,10 @@ func (s *Store) ListGuardrailRuns(ctx context.Context, q GuardrailRunQuery) ([]G
 	if !q.End.IsZero() {
 		base = base.Where("created_at < ?", q.End.UTC())
 	}
+	// Count 走 clone：GORM 的 Count 会改写调用它的那条链的 SELECT 子句，
+	// 运行记录是审计表，不让计数污染随后的 Find（也不给将来复用 base 的人留坑）。
 	var total int64
-	if err := base.Count(&total).Error; err != nil {
+	if err := base.Session(&gorm.Session{}).Count(&total).Error; err != nil {
 		return nil, 0, fmt.Errorf("count guardrail runs: %w", err)
 	}
 	var rows []GuardrailRun

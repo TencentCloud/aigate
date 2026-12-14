@@ -95,8 +95,9 @@ func TestGuardrailCRUD(t *testing.T) {
 	}
 }
 
-// TestCreateGuardrailPersistsDisabled 覆盖显式 enabled=false 的落库：
-// enabled 列在 SQL 里有 DEFAULT 1，而模板实例化要求「恒停用」，显式 false 不能被默认值吃掉。
+// TestCreateGuardrailPersistsDisabled 覆盖显式 enabled=false 的落库。
+// 模板实例化要求「恒停用」（设计 §安全要求 14），初值必须是我们传的 false，
+// 不能被任何默认值（SQL 列的 DEFAULT 1 或 GORM 的 default 标签）顶回 true。
 func TestCreateGuardrailPersistsDisabled(t *testing.T) {
 	store := newTestStore(t)
 	ctx := testCtx()
@@ -113,7 +114,7 @@ func TestCreateGuardrailPersistsDisabled(t *testing.T) {
 		t.Fatalf("get: %v", err)
 	}
 	if got.Enabled {
-		t.Fatal("显式的 enabled=false 被列默认值改回 true")
+		t.Fatal("显式的 enabled=false 落库后变成了 true")
 	}
 }
 
@@ -286,8 +287,8 @@ func TestReplaceGuardrailBindings(t *testing.T) {
 	}
 }
 
-// TestReplaceGuardrailBindingsPersistsDisabled 覆盖显式 enabled=false 的绑定：
-// enabled 列有 DEFAULT 1，而「停用绑定」是管理台提供的关停路径之一，不能被默认值吃掉。
+// TestReplaceGuardrailBindingsPersistsDisabled 覆盖显式 enabled=false 的绑定落库。
+// 「停用绑定」是请求方无法绕过的关停路径之一（设计 §安全要求 10），不能被默认值顶回 true。
 func TestReplaceGuardrailBindingsPersistsDisabled(t *testing.T) {
 	store := newTestStore(t)
 	ctx := testCtx()
@@ -306,7 +307,7 @@ func TestReplaceGuardrailBindingsPersistsDisabled(t *testing.T) {
 		t.Fatalf("绑定数 = %d, want 1", len(got))
 	}
 	if got[0].Enabled {
-		t.Fatal("显式的绑定 enabled=false 被列默认值改回 true")
+		t.Fatal("显式的绑定 enabled=false 落库后变成了 true")
 	}
 }
 
@@ -440,6 +441,72 @@ func TestCreateGuardrailRuns(t *testing.T) {
 		if r.CreatedAt.IsZero() {
 			t.Error("批量写入后 CreatedAt 未回填")
 		}
+	}
+}
+
+// TestCreateGuardrailRunsMixedScore 覆盖同一批次里「有分数」与「无分数」混排。
+//
+// 这是异步 writer 的必然形态：keyword（无 Score）与 llm_judge（有 Score）落在同一批。
+// Score 若带 gorm default 标签会被归入 FieldsWithDefaultDBValue，nil 元素在批量 INSERT
+// 中被渲染成 SQL 关键字 DEFAULT，整批以 `near "DEFAULT": syntax error` 失败——
+// 记录静默丢失，且单条/全 nil 批次的用例都发现不了。同时覆盖 batch 边界（100 行）。
+func TestCreateGuardrailRunsMixedScore(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+	score := 0.87
+
+	// 1) 最小混合批次：一条无分数、一条有分数、一条无分数。
+	trio := []model.GuardrailRun{
+		{RequestID: "mixed", GuardrailID: 1, Kind: "keyword", Action: "allow", Detail: "{}"},
+		{RequestID: "mixed", GuardrailID: 2, Kind: "llm_judge", Action: "block", Score: &score, Detail: "{}"},
+		{RequestID: "mixed", GuardrailID: 3, Kind: "keyword", Action: "allow", Detail: "{}"},
+	}
+	if err := store.CreateGuardrailRuns(ctx, trio); err != nil {
+		t.Fatalf("混合 score 批次写入失败: %v", err)
+	}
+	rows, total, err := store.ListGuardrailRuns(ctx, model.GuardrailRunQuery{RequestID: "mixed"})
+	if err != nil {
+		t.Fatalf("list mixed runs: %v", err)
+	}
+	if total != 3 || len(rows) != 3 {
+		t.Fatalf("total/len = %d/%d, want 3/3", total, len(rows))
+	}
+	scored, unscored := 0, 0
+	for _, r := range rows {
+		if r.GuardrailID == 2 {
+			if r.Score == nil || *r.Score != score {
+				t.Errorf("有分数的行 Score = %v, want %v", r.Score, score)
+			}
+			scored++
+			continue
+		}
+		if r.Score != nil {
+			t.Errorf("无分数的行 %d Score = %v, want nil", r.GuardrailID, *r.Score)
+		}
+		unscored++
+	}
+	if scored != 1 || unscored != 2 {
+		t.Fatalf("scored/unscored 行数 = %d/%d, want 1/2", scored, unscored)
+	}
+
+	// 2) 批大小边界：100 行 50/50 混排，跨过 guardrailRunInsertBatch。
+	bulk := make([]model.GuardrailRun, 0, 100)
+	for i := 0; i < 100; i++ {
+		row := model.GuardrailRun{RequestID: "bulk", GuardrailID: uint(i + 1), Action: "allow", Detail: "{}"}
+		if i%2 == 0 {
+			row.Score = &score
+		}
+		bulk = append(bulk, row)
+	}
+	if err := store.CreateGuardrailRuns(ctx, bulk); err != nil {
+		t.Fatalf("100 行混合批次写入失败: %v", err)
+	}
+	_, total, err = store.ListGuardrailRuns(ctx, model.GuardrailRunQuery{RequestID: "bulk"})
+	if err != nil {
+		t.Fatalf("count bulk runs: %v", err)
+	}
+	if total != 100 {
+		t.Fatalf("bulk total = %d, want 100", total)
 	}
 }
 
