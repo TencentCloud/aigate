@@ -61,7 +61,11 @@ func Middleware(next http.Handler, sink Sink) http.Handler {
 		}
 
 		// 请求 ID 在调用 next 之前写入响应头，保证客户端能拿到并与日志行对齐。
-		id := newRequestID()
+		// 外层中间件（如日志回调）已设置时复用同一 ID，保证 trace 与请求日志可对账。
+		id := w.Header().Get(RequestIDHeader)
+		if id == "" {
+			id = newRequestID()
+		}
 		w.Header().Set(RequestIDHeader, id)
 
 		// 身份只取哈希：与数据面一致，x-api-key 优先、其次 Authorization: Bearer。

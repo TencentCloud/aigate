@@ -503,3 +503,25 @@ func TestCapture_ModelAndStream(t *testing.T) {
 		t.Error("CreatedAt 应被赋值")
 	}
 }
+
+// TestCapture_ReusesPresetRequestID：外层中间件（如日志回调）已设置请求 ID 时，
+// 采集层必须复用同一 ID，保证 Langfuse trace 与请求日志可对账。
+func TestCapture_ReusesPresetRequestID(t *testing.T) {
+	sink := &recordingSink{}
+	h := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}), sink)
+
+	req := newCaptureRequest("/v1/chat/completions", []byte(`{}`))
+	rec := httptest.NewRecorder()
+	rec.Header().Set(RequestIDHeader, "preset-from-callback")
+	h.ServeHTTP(rec, req)
+
+	got := singleEntry(t, sink)
+	if got.ID != "preset-from-callback" {
+		t.Errorf("应复用已存在的请求 ID，实得 %q", got.ID)
+	}
+	if rec.Header().Get(RequestIDHeader) != "preset-from-callback" {
+		t.Errorf("响应头应保持预设值，实得 %q", rec.Header().Get(RequestIDHeader))
+	}
+}
