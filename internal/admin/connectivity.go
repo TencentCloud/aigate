@@ -90,11 +90,7 @@ func handleModelConnectivity(store *model.Store) http.HandlerFunc {
 		if provider.IsDecisionModelType(m.ModelType) {
 			latency, yes, err := provider.ProbeDecision(r.Context(), m.ModelType, apiKey, m.URL, m.ModelID)
 			if err != nil {
-				httpx.WriteJSON(w, http.StatusOK, connectivityFailure{
-					OK:        false,
-					ErrorKind: classifyConnectivityError(err),
-					Message:   err.Error(),
-				})
+				writeConnectivityFailure(w, err, apiKey)
 				return
 			}
 			httpx.WriteJSON(w, http.StatusOK, connectivityOK{
@@ -107,11 +103,7 @@ func handleModelConnectivity(store *model.Store) http.HandlerFunc {
 		latency, outcome, err := provider.GetProvider(m.ModelType).
 			CheckConnectivityWithChat(r.Context(), apiKey, m.URL, m.ModelID)
 		if err != nil {
-			httpx.WriteJSON(w, http.StatusOK, connectivityFailure{
-				OK:        false,
-				ErrorKind: classifyConnectivityError(err),
-				Message:   err.Error(),
-			})
+			writeConnectivityFailure(w, err, apiKey)
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, connectivityOK{
@@ -122,6 +114,30 @@ func handleModelConnectivity(store *model.Store) http.HandlerFunc {
 			UpstreamModel: outcome.UpstreamModel,
 		})
 	}
+}
+
+// writeConnectivityFailure 以 200 写出探测失败结果（探测失败不是接口调用失败）。
+func writeConnectivityFailure(w http.ResponseWriter, err error, apiKey string) {
+	httpx.WriteJSON(w, http.StatusOK, connectivityFailure{
+		OK:        false,
+		ErrorKind: classifyConnectivityError(err),
+		Message:   failureMessage(err, apiKey),
+	})
+}
+
+// failureMessage 在探测失败消息后补充本地配置诊断。
+//
+// 模型没有可用的上游密钥（既无凭据引用、api_key 也为空）时探测不会发送 Authorization 头，
+// 上游通常回 401；此时用户会看到「invalid api key」，容易误以为密钥填错，而实际是本机
+// 没有配置密钥。空密钥本身不算错误（本地 Ollama / vLLM 常无需鉴权），所以只补提示、
+// 不改 error_kind 归属。
+func failureMessage(err error, apiKey string) string {
+	if apiKey == "" && errors.Is(err, provider.ErrInvalidAPIKey) {
+		return err.Error() +
+			"; no upstream API key is configured for this model (no credential or api_key)" +
+			" — attach a credential if the upstream requires one"
+	}
+	return err.Error()
 }
 
 // classifyConnectivityError 把 provider 的错误哨兵映射为 error_kind 枚举。

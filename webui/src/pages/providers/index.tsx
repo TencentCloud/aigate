@@ -478,12 +478,26 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
         return;
       }
     }
+    // 密钥与凭据名必须成对出现：只填其一时凭据不会被创建，密钥被静默丢弃，
+    // 模型落库后没有凭据引用，连通性探测就会 401。
+    // 掩码值（含 *）代表「保留已存的密钥」，不算新填的密钥，不要求重填名字。
+    const secrets = keys.filter((k) => k.value.trim() !== "");
+    const plainSecrets = secrets.filter((k) => !k.value.includes("*"));
+    const hasCredentialName = credentialName.trim() !== "";
+    if (plainSecrets.length > 0 && !hasCredentialName) {
+      setError(t("provider.credentialNameRequired"));
+      return;
+    }
+    // 新建凭据却没有密钥：建出来也是空密钥，直接挡住；编辑既有凭据时留空表示不改动。
+    if (hasCredentialName && secrets.length === 0 && credentialID === 0) {
+      setError(t("provider.apiKeyRequired"));
+      return;
+    }
     setBusy(true);
     setError("");
     try {
-      const secrets = keys.filter((k) => k.value.trim() !== "");
       let targetCredential = credentialID;
-      if (credentialName.trim() !== "" && secrets.length > 0) {
+      if (hasCredentialName && secrets.length > 0) {
         if (credentialID > 0) {
           await api("/admin/credentials/" + credentialID, {
             method: "PUT",

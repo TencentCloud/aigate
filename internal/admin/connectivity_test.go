@@ -209,6 +209,10 @@ func TestModelConnectivity_ErrorKindMapping(t *testing.T) {
 			if !strings.Contains(resp.Message, "status") {
 				t.Fatalf("message should contain upstream status description, got %q", resp.Message)
 			}
+			// 模型带了 api_key，失败消息不该出现「本地未配置密钥」提示。
+			if strings.Contains(resp.Message, "no upstream API key is configured") {
+				t.Fatalf("message = %q, want no missing-key hint when api_key is set", resp.Message)
+			}
 		})
 	}
 }
@@ -260,6 +264,44 @@ func TestModelConnectivity_ModelNotFound(t *testing.T) {
 	assertStatus(t, status, http.StatusNotFound, body)
 	if msg := decodeError(t, body).Error.Message; msg != "model not found" {
 		t.Fatalf("message = %q, want model not found", msg)
+	}
+}
+
+// TestModelConnectivity_NoLocalKeyHint 验证模型没有配置任何上游密钥、上游回 401 时，
+// 失败消息带上「本地未配置密钥」的提示，避免用户误判为密钥填错。
+func TestModelConnectivity_NoLocalKeyHint(t *testing.T) {
+	allowPrivateUpstreamsForTest(t)
+	srv, _, adminToken := newAdminServer(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("model without key must not send Authorization, got %q", r.Header.Get("Authorization"))
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"valid":false,"message":"Missing Authorization header"}`))
+	}))
+	defer upstream.Close()
+
+	// 不带 api_key、不引用凭据：模型创建后没有可用的上游密钥。
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/models", adminToken, map[string]any{
+		"provider":   "mock",
+		"model_id":   "m-nokey",
+		"model_name": "m-nokey",
+		"url":        upstream.URL + "/v1",
+		"model_type": "openai-completions",
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+	id := mustDecode[modelResp](t, body).ID
+
+	status, resp := probeModel(t, srv, adminToken, id)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (probe result in body)", status)
+	}
+	if resp.OK || resp.ErrorKind != "invalid_api_key" {
+		t.Fatalf("resp = %+v, want ok=false kind=invalid_api_key", resp)
+	}
+	if !strings.Contains(resp.Message, "no upstream API key is configured") {
+		t.Fatalf("message = %q, want the missing-local-key hint", resp.Message)
 	}
 }
 

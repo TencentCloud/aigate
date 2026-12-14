@@ -30,6 +30,8 @@ export const zhCN: Record<MessageKey, string> = {
   "provider.existingModels": "现有模型（{count}）",
   "provider.existing": "已添加",
   "provider.keepKeyHint": "掩码值不改动即保留原密钥",
+  "provider.credentialNameRequired": "同时填写凭据名称，否则 API Key 不会被保存",
+  "provider.apiKeyRequired": "同时填写 API Key，或清空凭据名称以保留原密钥",
   "provider.name": "供应商",
   "provider.models": "模型",
   "provider.credentials": "凭据",

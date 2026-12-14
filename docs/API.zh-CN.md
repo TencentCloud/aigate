@@ -919,6 +919,11 @@ curl -X PUT http://127.0.0.1:8080/admin/models/1 \
 | `upstream_server` | 上游返回 5xx。 |
 | `upstream_client` | 上游返回其它 4xx。 |
 
+模型既没有凭据引用、`api_key` 也为空时，探测不会发送 `Authorization` 头；上游若因此回 401，
+`error_kind` 仍是 `invalid_api_key`，但 `message` 末尾会补一句
+`no upstream API key is configured for this model ...`，提示这是本地未配置密钥而非密钥填错。
+空密钥本身不判失败（本地 Ollama / vLLM 等常无需鉴权）。
+
 出站请求复用数据面一致的 SSRF 防护：私网/回环上游默认放行，启动加
 `-allow-private-upstreams=false` 收紧为严格模式，收紧后才会被拦截并归类为
 `network_unreachable`。上游密钥实时解析

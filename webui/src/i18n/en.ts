@@ -29,6 +29,8 @@ export const en = {
   "provider.existingModels": "Existing models ({count})",
   "provider.existing": "already added",
   "provider.keepKeyHint": "Leave the masked value unchanged to keep the stored key",
+  "provider.credentialNameRequired": "Fill in a credential name as well, otherwise the API key is not saved",
+  "provider.apiKeyRequired": "Fill in an API key as well, or clear the credential name to keep the stored key",
   "provider.name": "Provider",
   "provider.models": "Models",
   "provider.credentials": "Credential",

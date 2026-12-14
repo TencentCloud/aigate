@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The provider form no longer discards an API key silently.** Typing a key without a
+  credential name used to skip credential creation entirely while still saving the models, so
+  every later "test connectivity" hit the upstream unauthenticated and reported
+  `invalid_api_key` with no hint that the key was never stored. Saving now stops with an
+  explicit message instead (masked values that mean "keep the stored key" are not affected, and
+  leaving the key blank while keeping the credential name still means "keep the stored key").
+- **The connectivity probe says when no local key is configured.** If a model resolves to an
+  empty upstream key and the upstream answers 401, the failure message now appends
+  `no upstream API key is configured for this model ...`, so a missing credential is not
+  mistaken for a wrong one. `error_kind` stays `invalid_api_key`, and an empty key alone is not
+  treated as a failure, because local Ollama / vLLM endpoints often need no auth.
+
 ### Changed
 
 - **Private and loopback upstreams are now allowed by default.** A self-hosted gateway's

@@ -103,3 +103,23 @@ test("manual entry wins over a fetched duplicate", async ({ page }) => {
   await page.getByTestId("model-row-mock-model-e2e").getByRole("button", { name: "Edit" }).click();
   await expect(page.getByTestId("model-context-window")).toHaveValue("2000000");
 });
+
+test("refuses to save an API key without a credential name", async ({ page }) => {
+  await login(page);
+  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("button", { name: "New provider" }).click();
+  await page.getByLabel("Provider", { exact: true }).fill("keyless-provider");
+  await page.getByLabel("Endpoint").fill("http://127.0.0.1:19090/v1");
+  // 只填密钥、不填凭据名：此前会静默丢弃密钥，导致模型建出来后「测试连通性」报 401。
+  await page.getByPlaceholder("sk-...").fill("sk-mock");
+  await page.getByRole("button", { name: "Add model" }).click();
+  await page.getByTestId("manual-model-id").fill("keyless-model");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByRole("button", { name: "Save" }).click();
+
+  await expect(page.getByText("Fill in a credential name as well")).toBeVisible();
+  // 抽屉保持打开、供应商没有被建出来。
+  await expect(page.getByRole("button", { name: "Save" })).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByText("keyless-provider", { exact: true })).toHaveCount(0);
+});

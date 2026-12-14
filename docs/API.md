@@ -907,6 +907,13 @@ Probe an upstream with a minimal request — one user message asking the model t
 | `upstream_server` | The upstream returned a 5xx. |
 | `upstream_client` | The upstream returned another 4xx. |
 
+When a model has neither a credential reference nor its own `api_key`, the probe sends no
+`Authorization` header. If the upstream then answers 401, `error_kind` stays
+`invalid_api_key` but the `message` gains a trailing
+`no upstream API key is configured for this model ...` hint, so a missing local key is not
+mistaken for a wrong one. An empty key alone is not a failure (local Ollama / vLLM often
+need no auth).
+
 A 2xx response alone is not treated as success: the body must parse into a non-empty assistant message, otherwise the probe fails with `upstream_client`. This keeps a gateway that answers 200 without actually calling the model from looking reachable.
 
 The outbound request uses the same SSRF protection as the data plane: a private/loopback upstream is allowed by default; start with `-allow-private-upstreams=false` for strict mode, which blocks it and classifies the failure as `network_unreachable`. The upstream key is resolved live (credential first, then the model's `api_key`); a resolution failure is a server-configuration error and returns `500` rather than a probe result.
