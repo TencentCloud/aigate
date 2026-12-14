@@ -81,10 +81,14 @@ test("manual entry wins over a fetched duplicate", async ({ page }) => {
   // 上游返回 mock-model-e2e 与 mock-model-fallback，两个都默认勾上。
   await page.getByRole("button", { name: "Fetch models" }).click();
   await expect(page.getByRole("checkbox", { name: "mock-model-e2e" })).toBeChecked();
+  // 上游返回的另一个模型取消勾选：本用例只验证「手动优先」，不该把无关模型写进共享库。
+  await page.getByRole("checkbox", { name: "mock-model-fallback" }).uncheck();
 
   // 手动再登记同名模型：拉取那一行变成不可选，最终只建一条且带手动填的窗口。
+  // 显示名取唯一值，避免与其他 spec 的模型名撞车（密钥页的模型下拉按名字显示）。
   await page.getByRole("button", { name: "Add model" }).click();
   await page.getByTestId("manual-model-id").fill("mock-model-e2e");
+  await page.getByTestId("manual-model-name").fill("Dup E2E");
   await page.getByTestId("model-context-window").fill("2M");
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await expect(page.getByRole("checkbox", { name: "mock-model-e2e" })).toBeDisabled();
@@ -93,6 +97,8 @@ test("manual entry wins over a fetched duplicate", async ({ page }) => {
   const providerRow = page.getByText("manual-provider-dup", { exact: true }).first();
   await expect(providerRow).toBeVisible();
   await providerRow.click();
+  // 本用例只该建出这一条：不顺带把无关模型写进共享库，免得污染其他 spec 的模型下拉标签。
+  await expect(page.getByTestId(/^model-row-/)).toHaveCount(1);
   await expect(page.getByTestId("model-row-mock-model-e2e")).toHaveCount(1);
   await page.getByTestId("model-row-mock-model-e2e").getByRole("button", { name: "Edit" }).click();
   await expect(page.getByTestId("model-context-window")).toHaveValue("2000000");
