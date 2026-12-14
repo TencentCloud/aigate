@@ -51,6 +51,7 @@ type Facts struct {
 // Event 是一次推理请求的完整观测记录，交给实现映射成后端事件。
 type Event struct {
 	ID                        string // trace id（16 字节 hex 或客户端指定）
+	RequestID                 string // 网关请求 id（与 requestlog 共用，不受客户端 trace 覆盖）
 	Start, End, CompletionAt  time.Time
 	Path                      string
 	Stream                    bool

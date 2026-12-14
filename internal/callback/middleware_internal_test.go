@@ -93,6 +93,9 @@ func TestMiddlewareCapturesAndSubmits(t *testing.T) {
 	if len(e.ID) != 32 {
 		t.Errorf("trace id 应为 32 hex，实得 %q", e.ID)
 	}
+	if e.RequestID != e.ID {
+		t.Errorf("无客户端 trace 时 RequestID 应等于网关生成的 trace id，实得 %q vs %q", e.RequestID, e.ID)
+	}
 	if e.CompletionAt.IsZero() {
 		t.Error("CompletionAt 应被记录")
 	}
@@ -196,6 +199,9 @@ func TestMiddlewareReusesRequestIDAndTraceHeader(t *testing.T) {
 	if e.ID != "client-trace-01" || e.SessionID != "sess-9" {
 		t.Errorf("trace/session 头未生效：%+v", e)
 	}
+	if e.RequestID != "preset-request-id" {
+		t.Errorf("RequestID 应保持网关请求 id，不受客户端 trace 覆盖，实得 %q", e.RequestID)
+	}
 }
 
 func TestMiddlewareInvalidTraceHeaderFallsBack(t *testing.T) {
@@ -255,6 +261,9 @@ func TestMiddlewareStreamFirstByteAndReconstruct(t *testing.T) {
 	if e.CompletionAt.IsZero() {
 		t.Error("CompletionAt 应记录首字节时间")
 	}
+	if !e.CompletionAt.After(e.Start) || !e.CompletionAt.Before(e.End) {
+		t.Errorf("CompletionAt 应严格位于 Start/End 之间：start=%v first=%v end=%v", e.Start, e.CompletionAt, e.End)
+	}
 }
 
 func TestMiddlewareTruncatesOversizeResponse(t *testing.T) {
@@ -301,5 +310,132 @@ func TestMiddlewareErrorExtraction(t *testing.T) {
 	e := sink.last(t)
 	if e.StatusCode != 429 || e.Error != "rate limited" {
 		t.Errorf("状态/错误不符：%+v", e)
+	}
+}
+
+// TestMiddlewareStreamDetectedFromContentType：超大且非法的请求体解析不出 stream，
+// 但响应头是 text/event-stream 时仍须按流式重建 output。
+func TestMiddlewareStreamDetectedFromContentType(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1, ModelResolved: "m"})
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n"))
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+
+	body := strings.Repeat("x", MaxCapturedBodyBytes+256)
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	e := sink.last(t)
+	if !e.Stream {
+		t.Error("Content-Type 为 text/event-stream 时应标记 stream")
+	}
+	if !strings.Contains(string(e.Output), `"content":"Hi"`) {
+		t.Errorf("流式 output 应重建成功，实得 %s", e.Output)
+	}
+}
+
+// TestMiddlewareStatusCodeFallsBackToWriter：记账事实没有状态码时用客户端可见状态码。
+func TestMiddlewareStatusCodeFallsBackToWriter(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1}) // StatusCode 为 0
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	e := sink.last(t)
+	if e.StatusCode != http.StatusBadGateway {
+		t.Errorf("facts 无状态码时应回退响应状态，实得 %d", e.StatusCode)
+	}
+	if e.Error != http.StatusText(http.StatusBadGateway) {
+		t.Errorf("错误提取应使用同一状态码，实得 %q", e.Error)
+	}
+}
+
+// TestMiddlewareLatencyFallsBackToEdgeElapsed：记账事实没有耗时时用边缘耗时补齐。
+func TestMiddlewareLatencyFallsBackToEdgeElapsed(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1}) // LatencyMS 为 0
+		time.Sleep(2 * time.Millisecond)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	e := sink.last(t)
+	if e.LatencyMS <= 0 {
+		t.Errorf("facts 无耗时时应回退边缘耗时，实得 %d", e.LatencyMS)
+	}
+}
+
+// TestMiddlewareEndUserFallsBackToGatewayUser：请求体无 user 时用网关用户 ID。
+func TestMiddlewareEndUserFallsBackToGatewayUser(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1, UserID: 3})
+		_, _ = w.Write([]byte(`{}`))
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	e := sink.last(t)
+	if e.EndUser != "3" {
+		t.Errorf("EndUser 应回退网关用户 ID，实得 %q", e.EndUser)
+	}
+}
+
+// TestCaptureWriterInterfaceContract：包装器必须保留 Flusher/Unwrap 契约，Unwrap 返回原 writer。
+func TestCaptureWriterInterfaceContract(t *testing.T) {
+	under := httptest.NewRecorder()
+	cw := &captureWriter{w: under, statusCode: http.StatusOK}
+
+	var _ http.Flusher = cw
+	var _ interface{ Unwrap() http.ResponseWriter } = cw
+
+	if _, ok := any(cw).(http.Flusher); !ok {
+		t.Fatal("captureWriter 应实现 http.Flusher")
+	}
+	u, ok := any(cw).(interface{ Unwrap() http.ResponseWriter })
+	if !ok {
+		t.Fatal("captureWriter 应实现 Unwrap")
+	}
+	if u.Unwrap() != under {
+		t.Error("Unwrap 应返回底层 ResponseWriter")
+	}
+}
+
+// TestCaptureWriterFlushImpliesStatusOK：未写头就 Flush 时，按 net/http 语义视为已发送 200。
+func TestCaptureWriterFlushImpliesStatusOK(t *testing.T) {
+	under := httptest.NewRecorder()
+	cw := &captureWriter{w: under, statusCode: http.StatusOK}
+
+	cw.Flush()
+
+	if !cw.wroteHeader || cw.statusCode != http.StatusOK {
+		t.Fatalf("Flush 应隐式完成 200 头，实得 wroteHeader=%v status=%d", cw.wroteHeader, cw.statusCode)
+	}
+	if under.Code != http.StatusOK {
+		t.Errorf("底层应收到 200 头，实得 %d", under.Code)
 	}
 }

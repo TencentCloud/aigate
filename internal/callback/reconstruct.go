@@ -65,7 +65,8 @@ func nonStreamOutput(path string, body []byte) []byte {
 		if msg := bytes.TrimSpace(v.Choices[0].Message); len(msg) > 0 && !bytes.Equal(msg, []byte("null")) {
 			var obj map[string]json.RawMessage
 			if json.Unmarshal(msg, &obj) == nil && len(obj) > 0 {
-				return v.Choices[0].Message
+				// 从响应体切片上克隆：避免小消息把整个 1 MiB 缓冲拖到 Event 生命周期。
+				return bytes.Clone(v.Choices[0].Message)
 			}
 		}
 	}

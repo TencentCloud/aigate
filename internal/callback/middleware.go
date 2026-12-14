@@ -61,8 +61,8 @@ func Middleware(next http.Handler, sink Sink) http.Handler {
 
 		start := time.Now().UTC()
 
-		// 请求 ID 复用已存在的响应头值（requestlog 已生成时），保证请求日志行与
-		// Langfuse trace 可对账；都没有时由本层生成。
+		// 请求 ID 复用更外层已生成的 ID；当前 callback 在 requestlog 外层，
+		// 通常由本层生成并供 requestlog 复用，保证请求日志行与 Langfuse trace 可对账。
 		id := w.Header().Get(RequestIDHeader)
 		if id == "" {
 			id = newID()
@@ -98,29 +98,34 @@ func Middleware(next http.Handler, sink Sink) http.Handler {
 			return
 		}
 
-		statusCode := facts.StatusCode
-		if statusCode == 0 {
-			statusCode = cw.statusCode
+		// 状态码以客户端实际看到的为准；handler 未写头时才回退记账事实。
+		statusCode := cw.statusCode
+		if !cw.wroteHeader && facts.StatusCode != 0 {
+			statusCode = facts.StatusCode
 		}
-		output := buildOutput(r.URL.Path, meta.stream, cw.buf.Bytes())
+		// 请求体超限截断或非 JSON 时 body 里的 stream 不可靠，按响应头补判：
+		// SSE 响应一律视为流式，否则整段可解析的 SSE 会被丢弃。
+		stream := meta.stream || strings.HasPrefix(cw.Header().Get("Content-Type"), "text/event-stream")
+		output := buildOutput(r.URL.Path, stream, cw.buf.Bytes())
 		if output == nil && cw.buf.Len() > 0 {
 			// 响应正文存在但重建失败：事件照发，仅告警，便于定位上游格式变化。
 			slog.Warn("callback: reconstruct output failed", "path", r.URL.Path)
 		}
 		e := Event{
 			ID:             traceID,
+			RequestID:      id,
 			Start:          start,
 			End:            end,
 			CompletionAt:   cw.firstWrite,
 			Path:           r.URL.Path,
-			Stream:         meta.stream,
+			Stream:         stream,
 			ModelRequested: meta.model,
 			ModelResolved:  facts.ModelResolved,
 			Provider:       facts.Provider,
 			APIKeyID:       facts.APIKeyID,
 			UserID:         facts.UserID,
 			GroupID:        facts.GroupID,
-			EndUser:        endUser(meta.user, facts.UserID),
+			EndUser:        clip(endUser(meta.user, facts.UserID), 200),
 			SessionID:      sessionID,
 			StatusCode:     statusCode,
 			LatencyMS:      facts.LatencyMS,
@@ -242,7 +247,11 @@ func (cw *captureWriter) Write(p []byte) (int, error) {
 }
 
 // Flush 透传 http.Flusher 语义给底层（流式 SSE 需要）。
+// 尚未写头时 Flush 会隐式发送 200，这里同步状态，保证客户端可见状态码一致。
 func (cw *captureWriter) Flush() {
+	if !cw.wroteHeader {
+		cw.WriteHeader(http.StatusOK)
+	}
 	if f, ok := cw.w.(http.Flusher); ok {
 		f.Flush()
 	}
