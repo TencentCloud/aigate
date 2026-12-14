@@ -1,0 +1,89 @@
+//
+//
+// Tencent is pleased to support the open source community by making Tencent Cloud AIGate available.
+//
+// Copyright (C) 2026 Tencent.
+// All rights reserved.
+//
+// If you have downloaded a copy of the Tencent Cloud AIGate source code from Tencent,
+// please note that Tencent Cloud AIGate source code is licensed under the Apache 2.0 License,
+// A copy of the Apache 2.0 License is included in this file.
+//
+//
+
+package guardrail
+
+import "fmt"
+
+// TextUnit 是一个待扫描的文本片段。Path 是稳定定位符，用于审计与回写，
+// 例如 "messages.3.content"、"messages.0.tool_calls.0.function.arguments"。
+type TextUnit struct {
+	Path string
+	Text string
+	// Role 是该片段所属消息的角色（system/user/assistant/tool）；
+	// 不属于任何消息的片段（如 Responses 的 instructions）为空。
+	Role string
+}
+
+// Message 是 role 结构化的一行，对应 structured_messages 视图。
+// 裁判护栏靠它取「末尾连续 user 块」与对话上下文，远程护栏靠它收发 structured_messages。
+type Message struct {
+	Role    string
+	Content string
+}
+
+// Surface 是一次请求或响应的可扫描视图。
+type Surface interface {
+	// Route 返回入口标识：chat.completions | anthropic.messages | responses。
+	Route() string
+	// Units 返回全部待扫描文本，顺序稳定。
+	Units() []TextUnit
+	// Messages 返回 role 结构化视图，顺序稳定；无法还原角色的入口返回 nil。
+	Messages() []Message
+	// ApplyMask 按与 Units 一一对应的顺序写回脱敏文本。
+	// 长度不一致返回错误，调用方按护栏失败策略处理。
+	ApplyMask(masked []string) error
+	// ApplyMessages 按与 Messages 一一对应的顺序写回结构化消息。
+	// 长度不一致返回错误，调用方按护栏失败策略处理。
+	ApplyMessages(rows []Message) error
+	// Bytes 返回回写后的完整 body。
+	Bytes() ([]byte, error)
+}
+
+// ApplyDecision 把引擎给出的脱敏结果写回 Surface；无 mask 时为 no-op。
+// View 与数据不匹配、或 Surface 长度不一致时返回错误，调用方按 failure_mode 处理。
+//
+// 回写路径互斥由本函数兜底：一次裁决只会走 ApplyMask 或 ApplyMessages 其中之一，
+// 因为 Decision.View 只能取一个值。不匹配（View 要求某个字段而该字段为空）按实现缺陷
+// 处理并返回 ErrInvalidConfig，绝不静默降级为不改写。
+func ApplyDecision(s Surface, d *Decision) error {
+	// 两个入参都是调用方的必备参数：nil 属编程缺陷，返回错误而非 panic。
+	if s == nil {
+		return fmt.Errorf("%w: surface is nil", ErrInvalidConfig)
+	}
+	if d == nil {
+		return fmt.Errorf("%w: decision is nil", ErrInvalidConfig)
+	}
+	switch d.View {
+	case MaskedNone:
+		return nil
+	case MaskedUnits:
+		if len(d.MaskedTexts) == 0 {
+			return fmt.Errorf("%w: view=units requires non-empty MaskedTexts", ErrInvalidConfig)
+		}
+		if err := s.ApplyMask(d.MaskedTexts); err != nil {
+			return fmt.Errorf("apply mask: %w", err)
+		}
+		return nil
+	case MaskedMessages:
+		if len(d.MaskedRows) == 0 {
+			return fmt.Errorf("%w: view=messages requires non-empty MaskedRows", ErrInvalidConfig)
+		}
+		if err := s.ApplyMessages(d.MaskedRows); err != nil {
+			return fmt.Errorf("apply messages: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown masked view %q", ErrInvalidConfig, d.View)
+	}
+}
