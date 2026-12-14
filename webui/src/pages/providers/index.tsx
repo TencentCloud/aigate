@@ -13,6 +13,16 @@ import { parseTokenCount } from "@/lib/tokens";
 
 type ProviderGroup = { key: string; models: AIGateModel[] };
 
+// PendingModel 是手动添加、尚未保存的模型：能力参数在加入列表时就已解析成整数。
+type PendingModel = {
+  modelId: string;
+  modelName: string;
+  contextWindow: number;
+  maxOutputTokens: number;
+  supportsImage: boolean;
+  effortLevels: string[];
+};
+
 // MAX_AUTO_SELECT 是「拉取模型」后默认勾选的上限：超过就一个都不勾，避免一次点出上百个请求。
 const MAX_AUTO_SELECT = 20;
 
@@ -213,6 +223,7 @@ export function ProvidersPage() {
                         <div
                           key={model.id}
                           className="grid min-w-[980px] grid-cols-[minmax(160px,1.2fr)_minmax(90px,0.7fr)_80px_minmax(170px,1fr)_minmax(180px,1fr)_330px] items-center gap-3 rounded-lg bg-white px-3 py-2 text-sm"
+                          data-testid={"model-row-" + model.model_id}
                         >
                           <div className="min-w-0">
                             <div className="truncate font-medium">{model.model_name}</div>
@@ -319,7 +330,11 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
   const [keys, setKeys] = useState<SecretItem[]>([{ key: "api_key", value: "", location: "header" }]);
   const [fetched, setFetched] = useState<string[] | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [manual, setManual] = useState("");
+  const [pending, setPending] = useState<PendingModel[]>([]);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualId, setManualId] = useState("");
+  const [manualName, setManualName] = useState("");
+  const [manualCaps, setManualCaps] = useState<CapabilityValues>(EMPTY_CAPABILITIES);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [hydrated, setHydrated] = useState(false);
@@ -336,6 +351,11 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
   }
 
   const existingIDs = new Set((group?.models ?? []).map((m) => m.model_id));
+  // takenIDs 是「已存在 + 已手动加入」的并集：拉取结果与手动添加共用同一套去重口径。
+  const takenIDs = useMemo(
+    () => new Set([...(group?.models ?? []).map((m) => m.model_id), ...pending.map((p) => p.modelId)]),
+    [group, pending],
+  );
   const candidateIDs = (fetched ?? []).filter((id) => !existingIDs.has(id));
   const distinctURLCount = new Set((group?.models ?? []).map((m) => m.url)).size;
 
@@ -368,6 +388,30 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
     } finally {
       setBusy(false);
     }
+  }
+
+  function addPending() {
+    setError("");
+    const id = manualId.trim();
+    if (id === "") return setError(t("common.required"));
+    if (takenIDs.has(id)) return setError(t("provider.duplicateModel"));
+    const contextWindow = parseTokenCount(manualCaps.contextWindow);
+    const maxOutputTokens = parseTokenCount(manualCaps.maxOutputTokens);
+    if (contextWindow === null || maxOutputTokens === null) return setError(t("model.positiveIntegerRequired"));
+    setPending([
+      ...pending,
+      {
+        modelId: id,
+        modelName: manualName.trim() || id,
+        contextWindow,
+        maxOutputTokens,
+        supportsImage: manualCaps.supportsImage,
+        effortLevels: manualCaps.effortLevels,
+      },
+    ]);
+    setManualId("");
+    setManualName("");
+    setManualCaps(EMPTY_CAPABILITIES);
   }
 
   async function submit() {
@@ -404,22 +448,26 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
         api("/admin/models/" + model.id, { method: "PUT", body: JSON.stringify(patch) }),
       );
 
-      const toCreate = [...(fetched ?? []).filter((id) => selected.has(id)), manual.trim()].filter(
-        (id) => id !== "" && !existingIDs.has(id),
-      );
-      const failedCreates = await runBatch(toCreate, (id) =>
-        api("/admin/models", {
-          method: "POST",
-          body: JSON.stringify({
-            provider: name,
-            model_id: id,
-            model_name: id,
-            url,
-            model_type: modelType,
-            enabled: true,
-            ...(targetCredential > 0 ? { credential_id: targetCredential } : {}),
-          }),
-        }),
+      // 撞车时手动优先：拉取那份被 takenIDs 过滤掉，落库的是带能力参数的手动那份。
+      const toCreate: Array<Record<string, unknown>> = [
+        ...(fetched ?? [])
+          .filter((id) => selected.has(id) && !takenIDs.has(id))
+          .map((id) => ({ provider: name, model_id: id, model_name: id, url, model_type: modelType, enabled: true })),
+        ...pending.filter((p) => !existingIDs.has(p.modelId)).map((p) => ({
+          provider: name,
+          model_id: p.modelId,
+          model_name: p.modelName,
+          url,
+          model_type: modelType,
+          enabled: true,
+          context_window: p.contextWindow,
+          max_output_tokens: p.maxOutputTokens,
+          supports_image: p.supportsImage,
+          effort_levels: p.effortLevels,
+        })),
+      ].map((body) => (targetCredential > 0 ? { ...body, credential_id: targetCredential } : body));
+      const failedCreates = await runBatch(toCreate, (body) =>
+        api("/admin/models", { method: "POST", body: JSON.stringify(body) }),
       );
 
       await client.invalidateQueries({ queryKey: ["models"] });
@@ -531,8 +579,66 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
           <Button variant="secondary" onClick={() => void fetchModels()} disabled={busy || url.trim() === ""}>
             {t("provider.fetch")}
           </Button>
+          <Button variant="secondary" onClick={() => setManualOpen((open) => !open)} disabled={busy}>
+            {t("provider.addModel")}
+          </Button>
           {fetched ? <span className="text-xs text-slate-500">{t("provider.fetched", { count: fetched.length })}</span> : null}
         </div>
+
+        {manualOpen ? (
+          <div className="space-y-2 rounded-lg border border-slate-200 p-3">
+            <Field label={t("model.modelId")}>
+              <Input
+                value={manualId}
+                onChange={(e) => setManualId(e.target.value)}
+                placeholder="gpt-4o"
+                data-testid="manual-model-id"
+              />
+            </Field>
+            <Field label={t("model.name")} hint={t("provider.nameHint")}>
+              <Input value={manualName} onChange={(e) => setManualName(e.target.value)} data-testid="manual-model-name" />
+            </Field>
+            <p className="text-xs text-slate-500">{t("provider.tokenHint")}</p>
+            <CapabilityFields value={manualCaps} onChange={setManualCaps} />
+            <div className="flex justify-end">
+              <Button onClick={addPending}>{t("provider.addToPending")}</Button>
+            </div>
+          </div>
+        ) : null}
+
+        {pending.length > 0 ? (
+          <div className="rounded-lg border border-slate-200 p-3">
+            <div className="mb-2 text-xs font-medium text-slate-500">{t("provider.pendingModels")}</div>
+            <div className="space-y-1">
+              {pending.map((item) => (
+                <div
+                  key={item.modelId}
+                  className="flex items-center gap-2 rounded-md bg-slate-50 px-2 py-1"
+                  data-testid={"pending-" + item.modelId}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-mono text-xs">{item.modelId}</div>
+                    <div className="truncate text-xs text-slate-500">
+                      {item.modelName} ·{" "}
+                      {t("provider.capabilitiesSummary", {
+                        context: item.contextWindow > 0 ? item.contextWindow : "—",
+                        output: item.maxOutputTokens > 0 ? item.maxOutputTokens : "—",
+                        efforts: item.effortLevels.join(",") || "—",
+                      })}
+                    </div>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    className="text-red-600"
+                    onClick={() => setPending(pending.filter((p) => p.modelId !== item.modelId))}
+                  >
+                    {t("common.delete")}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
 
         {fetched ? (
           <div className="rounded-lg border border-slate-200 p-3">
@@ -542,7 +648,7 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
             ) : null}
             <div className="max-h-56 space-y-1 overflow-y-auto">
               {fetched.map((id) => {
-                const exists = existingIDs.has(id);
+                const exists = takenIDs.has(id);
                 return (
                   <label key={id} className="flex items-center gap-2 text-sm">
                     <input type="checkbox" checked={exists || selected.has(id)} disabled={exists} onChange={() => toggle(id)} />
@@ -553,9 +659,6 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
               })}
               {fetched.length === 0 ? <p className="text-xs text-slate-500">{t("common.empty")}</p> : null}
             </div>
-            <Field label={t("provider.manualAdd")}>
-              <Input value={manual} onChange={(e) => setManual(e.target.value)} placeholder={t("provider.manualAdd")} />
-            </Field>
           </div>
         ) : null}
 

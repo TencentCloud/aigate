@@ -27,7 +27,6 @@ export const zhCN: Record<MessageKey, string> = {
   "provider.nameHint": "留空则与模型 ID 相同",
   "provider.tokenHint": "留空表示不限制；支持 128K / 1M 简写",
   "provider.capabilitiesSummary": "窗口 {context} · 输出 {output} · 思考等级 {efforts}",
-  "provider.manualAdd": "手动添加模型 ID",
   "provider.existing": "已添加",
   "provider.keepKeyHint": "掩码值不改动即保留原密钥",
   "provider.name": "供应商",
