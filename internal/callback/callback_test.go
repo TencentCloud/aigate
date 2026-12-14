@@ -71,7 +71,7 @@ func TestOpenUnknownRejected(t *testing.T) {
 		t.Fatal("未知实现应拒绝")
 	}
 	if !strings.Contains(err.Error(), `unknown callback implementation "datadog"`) ||
-		!strings.Contains(err.Error(), "(available: boom, langfuse, none)") {
+		!strings.Contains(err.Error(), "(available: boom, langfuse, langfuse_otel, none)") {
 		t.Errorf("错误应含未知实现名与完整可用清单，实得 %v", err)
 	}
 }
