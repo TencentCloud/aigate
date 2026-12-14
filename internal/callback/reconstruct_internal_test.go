@@ -179,7 +179,7 @@ func TestNonStreamChatNullMessageFallsBack(t *testing.T) {
 
 func TestStreamedJSONErrorBodyKeptAsOutput(t *testing.T) {
 	body := []byte(`{"error":{"message":"boom"}}`)
-	for _, path := range []string{"/v1/chat/completions", "/v1/messages"} {
+	for _, path := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"} {
 		if out := buildOutput(path, true, body); string(out) != string(body) {
 			t.Errorf("%s 流式错误体应原样作为 output，实得 %s", path, out)
 		}
@@ -294,5 +294,68 @@ func TestReconstructAnthropicStreamInvalidToolInputKeptRaw(t *testing.T) {
 	}
 	if msg.Content[0].Input != `{"x":` {
 		t.Errorf("非法 partial_json 应保留原始字符串，实得 %#v", msg.Content[0].Input)
+	}
+}
+
+func TestReconstructChatStreamIgnoresNonZeroChoiceIndex(t *testing.T) {
+	body := []byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"A\"}},{\"index\":1,\"delta\":{\"content\":\"B\"}}]}\n\n")
+	out := buildOutput("/v1/chat/completions", true, body)
+	var msg struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(out, &msg); err != nil {
+		t.Fatalf("output 不是 JSON：%v (%s)", err, out)
+	}
+	if msg.Content != "A" {
+		t.Errorf("应只处理 index 0 的分片，content = %q，want A", msg.Content)
+	}
+}
+
+func TestReconstructAnthropicStreamOutOfOrderDeltas(t *testing.T) {
+	body := []byte(strings.Join([]string{
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		``,
+		`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+		``,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"one"}}`,
+		``,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"zero"}}`,
+		``,
+	}, "\n"))
+	out := buildOutput("/v1/messages", true, body)
+	var msg struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(out, &msg); err != nil {
+		t.Fatalf("output 不是 JSON：%v (%s)", err, out)
+	}
+	if len(msg.Content) != 2 {
+		t.Fatalf("应有两个 text block，实得 %s", out)
+	}
+	if msg.Content[0].Text != "zero" || msg.Content[1].Text != "one" {
+		t.Errorf("delta 应按 index 归属，输出顺序按 start，实得 %+v", msg.Content)
+	}
+}
+
+func TestReconstructAnthropicStreamSeedText(t *testing.T) {
+	body := []byte(strings.Join([]string{
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"seed"}}`,
+		``,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"X"}}`,
+		``,
+	}, "\n"))
+	out := buildOutput("/v1/messages", true, body)
+	var msg struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(out, &msg); err != nil {
+		t.Fatalf("output 不是 JSON：%v (%s)", err, out)
+	}
+	if len(msg.Content) != 1 || msg.Content[0].Text != "seedX" {
+		t.Errorf("start 的初始文本应保留并拼接 delta，实得 %s", out)
 	}
 }
