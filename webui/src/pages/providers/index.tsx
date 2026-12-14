@@ -23,6 +23,45 @@ type PendingModel = {
   effortLevels: string[];
 };
 
+// ExistingModelDraft 是「现有模型」行的编辑草稿：能力参数用字符串承接，保存时才解析。
+type ExistingModelDraft = {
+  modelName: string;
+  quotaDay: number;
+  enabled: boolean;
+  capabilities: CapabilityValues;
+};
+
+function draftFromModel(model: AIGateModel): ExistingModelDraft {
+  return {
+    modelName: model.model_name,
+    quotaDay: model.quota_day,
+    enabled: model.enabled,
+    capabilities: {
+      contextWindow: model.context_window > 0 ? String(model.context_window) : "",
+      maxOutputTokens: model.max_output_tokens > 0 ? String(model.max_output_tokens) : "",
+      supportsImage: model.supports_image,
+      effortLevels: model.effort_levels,
+    },
+  };
+}
+
+/**
+ * draftEqualsModel 判断这一行是否被真正改过：没改过的行不写任何字段，
+ * 避免「只改供应商名」把别处（另一个管理员/另一个标签页）更新的模型字段回滚成旧快照。
+ */
+function draftEqualsModel(draft: ExistingModelDraft, model: AIGateModel): boolean {
+  const base = draftFromModel(model);
+  return (
+    draft.modelName === base.modelName &&
+    draft.quotaDay === base.quotaDay &&
+    draft.enabled === base.enabled &&
+    draft.capabilities.contextWindow === base.capabilities.contextWindow &&
+    draft.capabilities.maxOutputTokens === base.capabilities.maxOutputTokens &&
+    draft.capabilities.supportsImage === base.capabilities.supportsImage &&
+    draft.capabilities.effortLevels.join(",") === base.capabilities.effortLevels.join(",")
+  );
+}
+
 // MAX_AUTO_SELECT 是「拉取模型」后默认勾选的上限：超过就一个都不勾，避免一次点出上百个请求。
 const MAX_AUTO_SELECT = 20;
 
@@ -178,7 +217,10 @@ export function ProvidersPage() {
             const endpoints = [...new Set(group.models.map((m) => m.url).filter(Boolean))];
             return (
               <div key={group.key} className="border-b border-slate-100 last:border-b-0">
-                <div className="grid min-w-[840px] grid-cols-[minmax(220px,1.2fr)_80px_minmax(160px,1fr)_minmax(200px,1fr)_160px] items-center gap-3 px-4 py-2.5 hover:bg-slate-50">
+                <div
+                  className="grid min-w-[840px] grid-cols-[minmax(220px,1.2fr)_80px_minmax(160px,1fr)_minmax(200px,1fr)_160px] items-center gap-3 px-4 py-2.5 hover:bg-slate-50"
+                  data-testid={"provider-row-" + group.key}
+                >
                   <button
                     type="button"
                     aria-expanded={isOpen}
@@ -335,6 +377,12 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
   const [manualId, setManualId] = useState("");
   const [manualName, setManualName] = useState("");
   const [manualCaps, setManualCaps] = useState<CapabilityValues>(EMPTY_CAPABILITIES);
+  const [drafts, setDrafts] = useState<Record<number, ExistingModelDraft>>(() => {
+    const initial: Record<number, ExistingModelDraft> = {};
+    for (const model of group?.models ?? []) initial[model.id] = draftFromModel(model);
+    return initial;
+  });
+  const [openRows, setOpenRows] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [hydrated, setHydrated] = useState(false);
@@ -419,6 +467,17 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
       setError(t("common.required"));
       return;
     }
+    // 现有模型的能力参数先在本地整体校验：任一行非法就整体不提交，避免半截写库。
+    for (const model of group?.models ?? []) {
+      const draft = drafts[model.id];
+      if (!draft) continue;
+      const context = parseTokenCount(draft.capabilities.contextWindow);
+      const output = parseTokenCount(draft.capabilities.maxOutputTokens);
+      if (context === null || output === null) {
+        setError(t("model.positiveIntegerRequired"));
+        return;
+      }
+    }
     setBusy(true);
     setError("");
     try {
@@ -444,9 +503,22 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
       if (!group || typeDirty) patch.model_type = modelType;
       if (targetCredential > 0) patch.credential_id = targetCredential;
 
-      const failedUpdates = await runBatch(group?.models ?? [], (model) =>
-        api("/admin/models/" + model.id, { method: "PUT", body: JSON.stringify(patch) }),
-      );
+      // 每个模型一次 PUT：共享 patch（供应商/端点/类型/凭据）+ 该行自己的身份与能力字段。
+      const failedUpdates = await runBatch(group?.models ?? [], (model) => {
+        const draft = drafts[model.id];
+        const body: Record<string, unknown> = { ...patch };
+        if (draft && !draftEqualsModel(draft, model)) {
+          // 已在上面统一校验，这里的 ?? 0 只是兜底。
+          body.model_name = draft.modelName;
+          body.quota_day = draft.quotaDay;
+          body.enabled = draft.enabled;
+          body.context_window = parseTokenCount(draft.capabilities.contextWindow) ?? 0;
+          body.max_output_tokens = parseTokenCount(draft.capabilities.maxOutputTokens) ?? 0;
+          body.supports_image = draft.capabilities.supportsImage;
+          body.effort_levels = draft.capabilities.effortLevels;
+        }
+        return api("/admin/models/" + model.id, { method: "PUT", body: JSON.stringify(body) });
+      });
 
       // 撞车时手动优先：拉取那份被 takenIDs 过滤掉，落库的是带能力参数的手动那份。
       const toCreate: Array<Record<string, unknown>> = [
@@ -488,6 +560,15 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
 
   const toggle = (id: string) =>
     setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const setDraft = (id: number, next: ExistingModelDraft) => setDrafts((prev) => ({ ...prev, [id]: next }));
+  const toggleRow = (id: number) =>
+    setOpenRows((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -574,6 +655,89 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
             <p className="text-xs text-slate-500">{t("provider.keepKeyHint")}</p>
           </div>
         </div>
+
+        {group ? (
+          <div className="rounded-lg border border-slate-200 p-3">
+            <div className="mb-2 text-xs font-medium text-slate-500">
+              {t("provider.existingModels", { count: group.models.length })}
+            </div>
+            <div className="max-h-64 space-y-1 overflow-y-auto">
+              {group.models.map((model) => {
+                const draft = drafts[model.id] ?? draftFromModel(model);
+                const open = openRows.has(model.id);
+                const context = parseTokenCount(draft.capabilities.contextWindow);
+                const output = parseTokenCount(draft.capabilities.maxOutputTokens);
+                return (
+                  <div
+                    key={model.id}
+                    className="rounded-md bg-slate-50 px-2 py-1"
+                    data-testid={"existing-model-" + model.model_id}
+                  >
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        onClick={() => toggleRow(model.id)}
+                        className="min-w-0 flex-1 rounded-md text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500"
+                      >
+                        <span className="block truncate font-mono text-xs">{model.model_id}</span>
+                        <span className="block truncate text-xs text-slate-500">
+                          {draft.modelName} ·{" "}
+                          {t("provider.capabilitiesSummary", {
+                            context: context !== null && context > 0 ? context : "—",
+                            output: output !== null && output > 0 ? output : "—",
+                            efforts: draft.capabilities.effortLevels.join(",") || "—",
+                          })}
+                        </span>
+                      </button>
+                      <Button variant="ghost" onClick={() => toggleRow(model.id)}>
+                        {open ? t("common.collapse") : t("common.expand")}
+                      </Button>
+                    </div>
+                    {open ? (
+                      <div className="mt-2 space-y-2 border-t border-slate-200 pt-2">
+                        <Field label={t("model.name")}>
+                          <Input
+                            value={draft.modelName}
+                            onChange={(e) => setDraft(model.id, { ...draft, modelName: e.target.value })}
+                            data-testid={"existing-name-" + model.model_id}
+                          />
+                        </Field>
+                        <div className="flex items-end gap-3">
+                          <div className="flex-1">
+                            <Field label={t("model.quotaDay")}>
+                              <Input
+                                type="number"
+                                min={0}
+                                value={draft.quotaDay}
+                                onChange={(e) => setDraft(model.id, { ...draft, quotaDay: Number(e.target.value) })}
+                                data-testid={"existing-quota-" + model.model_id}
+                              />
+                            </Field>
+                          </div>
+                          <label className="mb-2 flex items-center gap-2 text-sm">
+                            <input
+                              type="checkbox"
+                              checked={draft.enabled}
+                              onChange={(e) => setDraft(model.id, { ...draft, enabled: e.target.checked })}
+                              data-testid={"existing-enabled-" + model.model_id}
+                            />
+                            {t("common.enabled")}
+                          </label>
+                        </div>
+                        <CapabilityFields
+                          value={draft.capabilities}
+                          onChange={(next) => setDraft(model.id, { ...draft, capabilities: next })}
+                          testIdPrefix={"existing-" + model.model_id}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
 
         <div className="flex items-center gap-2">
           <Button variant="secondary" onClick={() => void fetchModels()} disabled={busy || url.trim() === ""}>
@@ -690,9 +854,11 @@ export const EMPTY_CAPABILITIES: CapabilityValues = {
 function CapabilityFields({
   value,
   onChange,
+  testIdPrefix = "model",
 }: {
   value: CapabilityValues;
   onChange: (next: CapabilityValues) => void;
+  testIdPrefix?: string;
 }) {
   const { t } = useI18n();
   return (
@@ -705,7 +871,7 @@ function CapabilityFields({
           value={value.contextWindow}
           onChange={(e) => onChange({ ...value, contextWindow: e.target.value })}
           placeholder="128000 或 128K"
-          data-testid="model-context-window"
+          data-testid={testIdPrefix + "-context-window"}
         />
       </Field>
       <Field label={t("model.maxOutputTokens")} hint={t("model.maxOutputTokensHint")}>
@@ -714,7 +880,7 @@ function CapabilityFields({
           value={value.maxOutputTokens}
           onChange={(e) => onChange({ ...value, maxOutputTokens: e.target.value })}
           placeholder="8192 或 8K"
-          data-testid="model-max-output-tokens"
+          data-testid={testIdPrefix + "-max-output-tokens"}
         />
       </Field>
       <label className="flex items-center gap-2 text-sm">
@@ -722,13 +888,13 @@ function CapabilityFields({
           type="checkbox"
           checked={value.supportsImage}
           onChange={(e) => onChange({ ...value, supportsImage: e.target.checked })}
-          data-testid="model-supports-image"
+          data-testid={testIdPrefix + "-supports-image"}
         />
         {t("model.supportsImage")}
       </label>
       <p className="text-xs text-slate-500">{t("model.supportsImageHint")}</p>
       <div className="text-sm">{t("model.effortLevels")}</div>
-      <div className="flex flex-wrap gap-3 text-sm" data-testid="model-effort-levels">
+      <div className="flex flex-wrap gap-3 text-sm" data-testid={testIdPrefix + "-effort-levels"}>
         {EFFORT_OPTIONS.map((level) => (
           <label key={level} className="flex items-center gap-1">
             <input
