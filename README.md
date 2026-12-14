@@ -291,7 +291,7 @@ precedence over the default.
 | `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite` or `es` |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON config passed verbatim to the request-log plugin |
 | `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | JSON config file path (takes precedence); put ES credentials here so they stay out of argv |
-| `-callback` | `AIGATE_CALLBACK` | `none` | Log callback implementation: `none` (default, off) or `langfuse`. An unknown name is rejected at startup. |
+| `-callback` | `AIGATE_CALLBACK` | `none` | Log callback implementation: `none` (default, off), `langfuse` or `langfuse_otel`. An unknown name is rejected at startup. |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | (empty) | Inline JSON object handed verbatim to the callback plugin; a non-empty value must be a valid JSON object. |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-callback-config`. **Put Langfuse credentials here**. |
 

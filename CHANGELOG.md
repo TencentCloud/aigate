@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default and can be redacted with `log_content=false`; credentials belong in
   `-callback-config-file`. Delivery is asynchronous and best-effort and never blocks the data
   plane. See `docs/log-callback.md` for coverage and limits.
+- **Langfuse v4 (OTLP) callback.** A new `langfuse_otel` implementation sends one
+  OTLP/HTTP JSON generation span per inference request to `/api/public/otel/v1/traces`,
+  for Langfuse v4 `events_only` deployments where the legacy ingestion endpoint rejects
+  trace and observation events. It shares configuration and the attribute mapping with
+  the existing `langfuse` implementation and needs no new dependencies. See
+  `docs/log-callback.md`.
 
 ### Fixed
 

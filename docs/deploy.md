@@ -102,7 +102,7 @@ malformed master key) makes the process exit rather than fall back silently.
 | `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite` or `es`. An unknown name is rejected at startup. Enabling it registers `GET /admin/request-logs` and `GET /admin/request-logs/{id}`. |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON object handed verbatim to the request-log plugin; a non-empty value must be a valid JSON object. |
 | `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-request-log-config`. **Put ES credentials here**, not in the inline flag or argv. |
-| `-callback` | `AIGATE_CALLBACK` | `none` | Log callback implementation: `none` (default, off) or `langfuse`. An unknown name is rejected at startup. |
+| `-callback` | `AIGATE_CALLBACK` | `none` | Log callback implementation: `none` (default, off), `langfuse` or `langfuse_otel`. An unknown name is rejected at startup. |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | (empty) | Inline JSON object handed verbatim to the callback plugin; a non-empty value must be a valid JSON object. |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-callback-config`. **Put Langfuse credentials here**. |
 
@@ -119,6 +119,10 @@ produce warnings and never block the data plane.
 Log callbacks are also **off by default** (`-callback=none`). With `-callback=langfuse` the
 gateway asynchronously delivers a trace/generation to Langfuse per request; for the setup
 (credentials file, coverage and limitations) see [docs/log-callback.md](log-callback.md).
+For Langfuse v4 `events_only` deployments (the local docker-compose instance) use
+`-callback=langfuse_otel` (OTLP endpoint) instead: the legacy ingestion endpoint is rejected
+with 207 there. Both implementations share the same config keys, so the same credentials file
+is enough.
 
 `-init-admin-token` is consulted only when no admin exists yet. If an admin is
 already present the flag is ignored and a log line records that. The token is

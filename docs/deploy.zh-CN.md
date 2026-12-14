@@ -92,7 +92,7 @@ schema 变更需在 GORM 模型与 `sql/init.sql` 两处同步（`init.sql` 是�
 | `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite` 或 `es`；未知名字在启动阶段拒绝。启用后注册 `GET /admin/request-logs` 与 `GET /admin/request-logs/{id}`。 |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | （空） | 内联 JSON 对象，原样交给请求日志插件；非空时必须是合法 JSON 对象。 |
 | `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-request-log-config`；**ES 凭据请放这里**，不要放内联 flag 或命令行。 |
-| `-callback` | `AIGATE_CALLBACK` | `none` | 日志回调实现：`none`（默认，关闭）或 `langfuse`；未知名字在启动阶段拒绝。 |
+| `-callback` | `AIGATE_CALLBACK` | `none` | 日志回调实现：`none`（默认，关闭）、`langfuse` 或 `langfuse_otel`；未知名字在启动阶段拒绝。 |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | （空） | 内联 JSON 对象，原样交给回调插件；非空时必须是合法 JSON 对象。 |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-callback-config`；**Langfuse 凭据请放这里**。 |
 
@@ -106,7 +106,9 @@ schema 变更需在 GORM 模型与 `sql/init.sql` 两处同步（`init.sql` 是�
 
 日志回调同样**默认关闭**（`-callback=none`），启用 `-callback=langfuse` 时按请求向 Langfuse
 异步投递 trace/generation，配置说明（含凭据文件、覆盖范围与限制）见
-[docs/log-callback.zh-CN.md](log-callback.zh-CN.md)。
+[docs/log-callback.zh-CN.md](log-callback.zh-CN.md)。Langfuse v4 `events_only` 部署（本机
+docker-compose 实例）请改用 `-callback=langfuse_otel`（OTLP 端点）：旧摄取端点在此类部署下
+会被 207 拒绝；两个实现配置键相同，凭据文件同一份即可。
 
 `-init-admin-token` 只在尚不存在管理员时生效。若管理员已存在，该 flag 被忽略并记
 一条日志。token 以哈希入库，明文不落库。
