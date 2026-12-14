@@ -22,18 +22,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 )
-
-// defaultLangfuseHost 是 Langfuse Cloud EU 的默认地址。
-const defaultLangfuseHost = "https://cloud.langfuse.com"
 
 func init() {
 	Register("langfuse", func() Plugin { return &langfusePlugin{} })
@@ -53,55 +47,16 @@ func (*langfusePlugin) Name() string { return "langfuse" }
 
 // Init 解析并校验配置；任何非法配置都在启动阶段拒绝。
 func (p *langfusePlugin) Init(_ context.Context, raw json.RawMessage) error {
-	var cfg struct {
-		Host        string `json:"host"`
-		PublicKey   string `json:"public_key"`
-		SecretKey   string `json:"secret_key"`
-		Environment string `json:"environment"`
-		LogContent  *bool  `json:"log_content"`
-		Timeout     string `json:"timeout"`
+	cfg, err := parseLangfuseConfig(raw)
+	if err != nil {
+		return err
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
-		return fmt.Errorf("parse langfuse config: %w", err)
-	}
-	host := strings.TrimRight(strings.TrimSpace(cfg.Host), "/")
-	if host == "" {
-		host = defaultLangfuseHost
-	}
-	u, err := url.Parse(host)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("invalid langfuse host %q", cfg.Host)
-	}
-	// 保留 u.Path 以支持反代前缀，但 query/fragment/opaque 会让端点拼接产生歧义；
-	// ForceQuery 与 String()!=host 覆盖 "https://x?" 与 "https://x#" 这类空 query/fragment。
-	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.String() != host {
-		return fmt.Errorf("invalid langfuse host %q", cfg.Host)
-	}
-	if u.User != nil {
-		return errors.New("langfuse host must not contain credentials")
-	}
-	p.publicKey = strings.TrimSpace(cfg.PublicKey)
-	p.secretKey = strings.TrimSpace(cfg.SecretKey)
-	if p.publicKey == "" || p.secretKey == "" {
-		return errors.New("langfuse public_key and secret_key are required")
-	}
-	p.endpoint = host + "/api/public/ingestion"
-	p.environment = strings.TrimSpace(cfg.Environment)
-	p.logContent = true
-	if cfg.LogContent != nil {
-		p.logContent = *cfg.LogContent
-	}
-	timeout := 5 * time.Second
-	if cfg.Timeout != "" {
-		d, err := time.ParseDuration(cfg.Timeout)
-		if err != nil || d <= 0 {
-			return fmt.Errorf("invalid langfuse timeout %q", cfg.Timeout)
-		}
-		timeout = d
-	}
-	p.client = &http.Client{Timeout: timeout}
+	p.endpoint = cfg.host + "/api/public/ingestion"
+	p.publicKey = cfg.publicKey
+	p.secretKey = cfg.secretKey
+	p.environment = cfg.environment
+	p.logContent = cfg.logContent
+	p.client = &http.Client{Timeout: cfg.timeout}
 	return nil
 }
 
@@ -217,8 +172,8 @@ func (p *langfusePlugin) ingest(e Event) []ingestEvent {
 	}
 	// 正文只解码一次；脱敏只作用于上报内容，modelParameters 仍从原始结构提取。
 	rawInput := decodeContent(e.Input)
-	input := p.redact(rawInput)
-	output := p.redact(decodeContent(e.Output))
+	input := redactContent(rawInput, p.logContent)
+	output := redactContent(decodeContent(e.Output), p.logContent)
 	// 摄取 API 的 timestamp/startTime 是必填项：时间零值时用当前时刻兜底，body 与信封共用。
 	ts := formatTime(e.Start)
 	if ts == "" {
@@ -275,14 +230,6 @@ func decodeContent(raw []byte) any {
 		return v
 	}
 	return string(raw)
-}
-
-// redact 按 log_content 配置对已解码内容脱敏；关闭内容上报时统一替换为标记串。
-func (p *langfusePlugin) redact(v any) any {
-	if !p.logContent {
-		return "redacted-by-aigate"
-	}
-	return v
 }
 
 // traceName 把入口路径映射成 trace/generation 名。

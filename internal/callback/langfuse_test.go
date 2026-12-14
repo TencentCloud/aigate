@@ -507,6 +507,23 @@ func TestLangfuseNetworkErrorReturnsError(t *testing.T) {
 	}
 }
 
+func TestLangfuseConfigSharedParserRejectsBadHost(t *testing.T) {
+	cases := []struct{ name, cfg, want string }{
+		{"userinfo", `{"host":"https://pk:sk@x","public_key":"p","secret_key":"s"}`, "host"},
+		{"query", `{"host":"https://x?foo=1","public_key":"p","secret_key":"s"}`, "host"},
+		{"fragment", `{"host":"https://x#","public_key":"p","secret_key":"s"}`, "host"},
+		{"zero timeout", `{"public_key":"p","secret_key":"s","timeout":"0s"}`, "timeout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := callback.Open(context.Background(), "langfuse", json.RawMessage(tc.cfg))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v，want 含 %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestLangfuseConfigValidation(t *testing.T) {
 	cases := []struct{ name, cfg, wantSub string }{
 		{"missing keys", `{"host":"http://x"}`, "public_key"},
