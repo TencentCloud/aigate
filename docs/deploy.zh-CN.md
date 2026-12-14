@@ -209,9 +209,11 @@ docker run -d --name aigate \
 
 ## 上游 SSRF 策略
 
-所有出站请求 —— 发往上游模型端点以及发往 webhook 接收端 —— 都会经过 SSRF 防护，
-覆盖三个点位：请求前的 URL 校验、拨号时的地址校验（会重新解析 DNS）、以及每一个
-重定向目标的校验。
+发往上游模型端点与 webhook 接收端的出站请求都会经过 SSRF 防护，覆盖三个点位：
+请求前的 URL 校验、拨号时的地址校验（会重新解析 DNS）、以及每一个重定向目标的校验。
+
+日志回调的 Langfuse 出口不在此策略内：目标由运维配置的 `host` 决定，使用标准库
+HTTP 客户端、不经过 SSRF 拨号器，也不受 `-allow-private-upstreams` 约束。
 
 被拒绝的地址分两档：
 
@@ -226,7 +228,7 @@ docker run -d --name aigate \
    `2001:db8::/32`。
 
 因此指向本机或内网的上游开箱可用（本机的 Ollama/vLLM、内网自建的模型服务、本地
-API 代理等）。当出站目标只允许公网时，显式收紧：
+API 代理等）。当上游与 webhook 目标只允许公网时，显式收紧：
 
 ```bash
 bin/aigate ... -allow-private-upstreams=false
@@ -246,15 +248,17 @@ AIGATE_ALLOW_PRIVATE_UPSTREAMS=false bin/aigate ...
 
 ### 启动与优雅停机
 
-收到 `SIGINT`/`SIGTERM` 后，网关先停止接受新请求，最多等待 10 秒让在途请求完成，
-随后依次排空用量写入队列与 webhook 事件队列（同样受该 10 秒预算约束，超时即退出）后退出。停机日志会给出 `usage_dropped` 与
-`webhook_dropped`，即因各自队列满而丢弃的条数。两个队列都是异步写入，极端负载下可能
-丢失少量条目；网关不承担计费真源职责，webhook 投递也是「尽力而为 + 重试」语义。
+收到 `SIGINT`/`SIGTERM` 后，网关先停止接受新请求，最多等待 10 秒让在途请求完成，随后
+按 `srv.Shutdown` → 请求日志 writer → 回调 Dispatcher → 用量队列 → webhook 队列的顺序
+排空；各阶段共用同一 10 秒预算，预算耗尽时未排空事件会丢失。`stopped` 日志给出四个
+计数：`usage_dropped` / `webhook_dropped` / `request_log_dropped` / `callback_dropped`
+（后者只统计 `Submit` 侧丢弃）。队列都是异步写入，极端负载下可能丢失少量条目；网关
+不承担计费真源职责，webhook 投递也是「尽力而为 + 重试」语义。
 
 ### 日志
 
 日志为结构化输出，经 `log/slog` 写到 stderr。启动日志包含监听地址、DB 类型、时区与
-SSRF 设置（未配置主密钥时含安全告警）；停机日志包含丢弃的用量与 webhook 条数。请求
+SSRF 设置（未配置主密钥时含安全告警）；`stopped` 日志包含上述四个丢弃计数。请求
 链路中的失败（模型解析、上游错误、用量写入失败）与 webhook 投递失败都会连同相关标识
 一起记录。
 

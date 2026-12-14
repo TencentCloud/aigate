@@ -237,10 +237,14 @@ Notes:
 
 ## Upstream SSRF policy
 
-All outbound requests — to upstream model endpoints and to webhook receivers —
+Outbound requests to upstream model endpoints and to webhook receivers
 pass through SSRF protection on three points: URL validation before the request,
 address validation at dial time (re-resolving DNS), and validation of every
 redirect target.
+
+The Langfuse log-callback egress is outside this policy: its target is set by the
+operator-configured `host`, it uses the standard-library HTTP client instead of the
+SSRF dialer, and `-allow-private-upstreams` does not apply to it.
 
 Two tiers of addresses are denied:
 
@@ -257,7 +261,7 @@ Two tiers of addresses are denied:
 
 Private and loopback upstreams are therefore usable out of the box — a local
 Ollama/vLLM instance, a self-hosted model service on a private network, or a
-local API proxy. When every outbound target must be public, tighten it:
+local API proxy. When every upstream or webhook target must be public, tighten it:
 
 ```bash
 bin/aigate ... -allow-private-upstreams=false
@@ -282,18 +286,21 @@ chain. Terminate egress through a transparent proxy or a dedicated NAT instead.
 ### Start-up and graceful shutdown
 
 On `SIGINT`/`SIGTERM` the gateway stops accepting new requests, waits up to
-10 seconds for in-flight requests to finish, then drains the usage-write queue
-and the webhook event queue (bounded by the same shutdown budget) before exiting. The shutdown log line reports
-`usage_dropped` and `webhook_dropped`, the number of entries dropped because the
-respective queue was full. Both queues are written asynchronously, so a small
-number of entries can be lost under extreme load; the gateway is not the billing
-source of truth, and webhook delivery is best-effort with retries.
+10 seconds for in-flight requests to finish, then drains in this order:
+`srv.Shutdown` → request-log writer → callback Dispatcher → usage-write queue →
+webhook event queue. All stages share the same 10-second budget, so undrained
+events are lost when it runs out. The `stopped` log line reports four counters:
+`usage_dropped`, `webhook_dropped`, `request_log_dropped` and `callback_dropped`
+(the latter counts `Submit`-side drops only). The queues are written
+asynchronously, so a small number of entries can be lost under extreme load; the
+gateway is not the billing source of truth, and webhook delivery is best-effort
+with retries.
 
 ### Logging
 
 Logs are structured and go to stderr via `log/slog`. Startup logs the listen
 address, DB type, timezone, and the SSRF setting (and a warning when no master
-key is set); the shutdown logs the dropped usage and webhook counts. Request-path
+key is set); the `stopped` line logs all four dropped counters. Request-path
 failures (model resolution, upstream errors, usage write failures) and webhook
 delivery failures are logged with the relevant identifiers.
 

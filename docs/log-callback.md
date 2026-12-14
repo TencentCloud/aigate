@@ -77,7 +77,7 @@ normalised.
 | `host` | no | `https://cloud.langfuse.com` | Langfuse base URL (without `/api/public`), trailing slashes stripped; `http` / `https` only, no credentials in the URL. Use your own address for self-hosted instances. |
 | `public_key` | yes | — | Langfuse project public key. |
 | `secret_key` | yes | — | Langfuse project secret key. |
-| `environment` | no | `""` | Written to the event `environment` field to distinguish environments. |
+| `environment` | no | `""` | Written to the trace `environment` field to distinguish environments. |
 | `log_content` | no | `true` | Send bodies; `false` replaces both `input` and `output` with `redacted-by-aigate`. |
 | `timeout` | no | `5s` | HTTP delivery timeout, parsed with `time.ParseDuration`; must be positive. |
 
@@ -98,11 +98,27 @@ the implementation name, never the config.
    a separate `http.Client` bounded by `timeout` (it does not go through the SSRF dialer).
 3. Set `environment` to distinguish environments; clients pass `X-Langfuse-Session-Id` to
    group turns into a session.
-4. Credentials file example (`-callback-config-file=/etc/aigate/callback.json`, mode 0600):
+4. Credentials file example (mode 0600), here for a self-hosted instance:
+
+```json
+{
+  "host": "https://langfuse.internal",
+  "public_key": "pk-lf-...",
+  "secret_key": "sk-lf-...",
+  "environment": "production",
+  "log_content": true,
+  "timeout": "5s"
+}
+```
 
 ```bash
 chmod 600 /etc/aigate/callback.json
 aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
+# systemd: EnvironmentFile=/etc/aigate/callback.env
+#   AIGATE_CALLBACK=langfuse
+#   AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json
+# Docker: docker run -e AIGATE_CALLBACK=langfuse \
+#   -e AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json ...
 ```
 
 Startup only checks that `public_key` / `secret_key` are non-empty and that the host is
@@ -125,7 +141,7 @@ Each event maps to two ingestion events; bodies use the ingestion API's camelCas
 | `sessionId` | `X-Langfuse-Session-Id` (omitted when empty) |
 | `tags` | `["aigate"]` |
 | `environment` | Config value (omitted when empty) |
-| `metadata` | `request_id`, `api_key_id`, `user_id`, `group_id`, `path`, `status_code`, `latency_ms`, `stream`, `attempts`, `truncated`, `model_requested`, `provider` (zero/empty values omitted) |
+| `metadata` | `request_id`, `api_key_id`, `user_id`, `group_id`, `path`, `status_code`, `latency_ms`, `stream`, `attempts`, `truncated`, `model_requested`, `provider` (only ID fields and `model_requested` / `provider` are omitted on zero/empty values; `path`, `status_code`, `latency_ms`, `stream`, `attempts`, `truncated` are always reported) |
 
 ### generation-create
 
@@ -138,7 +154,7 @@ Each event maps to two ingestion events; bodies use the ingestion API's camelCas
 | `startTime` / `endTime` / `completionStartTime` | Request start / end / first response byte |
 | `input` / `output` | Same as trace |
 | `usageDetails` | `input` (net of `cache_read_input_tokens`), `output`, `total`, `cache_read_input_tokens`, `cache_creation_input_tokens` (cache keys only when non-zero); **usage shares the same source as billing**, taken from the accounting point |
-| `modelParameters` | Whitelist of scalar parameters from the request body (`temperature`, `top_p`, `max_tokens`, `stream`, etc.), passed through verbatim |
+| `modelParameters` | Whitelist of scalar parameters from the request body (`temperature`, `top_p`, `max_tokens`, `stream`, etc.), passed through verbatim; string arrays for `stop` / `stop_sequences` are passed through too |
 | `level` / `statusMessage` | `ERROR` / error message when status >= 400; omitted on success |
 | `metadata` | Same as trace |
 
@@ -154,13 +170,14 @@ reaches the accounting point without attempt counting is recorded as 1.
   goes to Langfuse; `log_content=false` makes both `input` and `output` `redacted-by-aigate`.
   Keep credentials in `-callback-config-file` (0600).
 - **Best-effort, lossy**: bounded queue capacity **256**, full means drop (counted on the
-  `Submit` side as `callback_dropped`); delivery failures only warn, with **no retry**; `207`
-  `errors` are aggregated into a single warn with no per-item retry.
+  `Submit` side as `callback_dropped`); delivery failures only warn, with **no retry**; the
+  `errors` array of a 2xx (including 207) response body is aggregated into a single warn and
+  that batch is not retried.
 - **1 MiB truncation per body side**: request-body prefix and accumulated response are each
   capped at 1 MiB (same as `httpx.MaxBodyBytes`), setting `metadata.truncated` on overflow; a
   batch has an **8 MiB byte budget** accumulated from `len(Input)+len(Output)` — the current
   batch flushes before exceeding it, and a single oversized event gets its own batch instead
-  of being split. A batch holds at most 32 events and flushes at most every 2s.
+  of being split. A batch holds at most 32 events and waits at most 2s before flushing.
 - **`attempts` is not the physical request count**: see above; L1 retries are invisible.
 - **Shutdown shares a 10s budget**: `srv.Shutdown` → requestlog `writer.Stop` →
   `callbackDispatcher.Stop` → remaining queue Stops all share the same 10s; when the budget
@@ -171,8 +188,11 @@ reaches the accounting point without attempt counting is recorded as 1.
   remains in `metadata.request_id`.
 - **`background:true` Responses are not traced**, decisions/systemone ingresses are not
   collected, and auth failures and quota rejections produce no trace.
-- **Unknown config keys and unknown implementation names are startup errors**; even with
-  `-callback=none` the config file is read, so a missing file or invalid JSON refuses startup.
+- **With `langfuse` enabled, unknown config keys are startup errors**
+  (`DisallowUnknownFields`), and unknown implementation names are startup errors too;
+  `timeout` is parsed with `time.ParseDuration`, so an invalid, zero or negative value refuses
+  startup (default `5s`). Even with `-callback=none` the config file is read, so a missing
+  file or invalid JSON refuses startup.
 - **No credentials are sent**: no plaintext API keys, request headers or client credentials;
   identity is only numeric IDs and `userId`.
 - **No new HTTP routes and no database schema change**; the core `sql/init.sql` is untouched and

@@ -66,7 +66,7 @@
 | `host` | 否 | `https://cloud.langfuse.com` | Langfuse base URL（不带 `/api/public`），尾部斜杠会被去掉；仅 `http` / `https`，不得带凭据；自建实例填自己的地址。 |
 | `public_key` | 是 | — | Langfuse 项目 public key。 |
 | `secret_key` | 是 | — | Langfuse 项目 secret key。 |
-| `environment` | 否 | `""` | 写入事件 `environment` 字段，用于区分环境。 |
+| `environment` | 否 | `""` | 写入 trace 的 `environment` 字段，用于区分环境。 |
 | `log_content` | 否 | `true` | 是否外发正文；`false` 时 `input` / `output` 一律替换为 `redacted-by-aigate`。 |
 | `timeout` | 否 | `5s` | HTTP 投递超时，用 `time.ParseDuration` 解析，须为正数。 |
 
@@ -81,11 +81,27 @@
 2. 自建实例把 `host` 设为自己的 base URL，网关会拼出 `/api/public/ingestion`；该地址来自运维
    配置而非请求输入，出站使用独立 `http.Client`（受 `timeout` 约束），不经过 SSRF 拨号器。
 3. 需要区分环境时设 `environment`；需要把多轮请求聚合时由客户端传 `X-Langfuse-Session-Id`。
-4. 凭据文件示例（`-callback-config-file=/etc/aigate/callback.json`，权限 0600）：
+4. 凭据文件示例（权限 0600），自建实例内容如下：
+
+```json
+{
+  "host": "https://langfuse.internal",
+  "public_key": "pk-lf-...",
+  "secret_key": "sk-lf-...",
+  "environment": "production",
+  "log_content": true,
+  "timeout": "5s"
+}
+```
 
 ```bash
 chmod 600 /etc/aigate/callback.json
 aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
+# systemd：EnvironmentFile=/etc/aigate/callback.env
+#   AIGATE_CALLBACK=langfuse
+#   AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json
+# Docker：docker run -e AIGATE_CALLBACK=langfuse \
+#   -e AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json ...
 ```
 
 网关启动时只校验 `public_key` / `secret_key` 非空与 host 形态，**不向 Langfuse 发起探测**；
@@ -107,7 +123,7 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
 | `sessionId` | `X-Langfuse-Session-Id`（空则省略） |
 | `tags` | `["aigate"]` |
 | `environment` | 配置值（空则省略） |
-| `metadata` | `request_id`、`api_key_id`、`user_id`、`group_id`、`path`、`status_code`、`latency_ms`、`stream`、`attempts`、`truncated`、`model_requested`、`provider`（零值/空值省略） |
+| `metadata` | `request_id`、`api_key_id`、`user_id`、`group_id`、`path`、`status_code`、`latency_ms`、`stream`、`attempts`、`truncated`、`model_requested`、`provider`（仅 ID 类字段及 `model_requested` / `provider` 零值/空值省略；`path`、`status_code`、`latency_ms`、`stream`、`attempts`、`truncated` 恒定上报） |
 
 ### generation-create
 
@@ -120,7 +136,7 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
 | `startTime` / `endTime` / `completionStartTime` | 请求开始 / 请求结束 / 响应首字节时刻 |
 | `input` / `output` | 同 trace |
 | `usageDetails` | `input`（已扣除 `cache_read_input_tokens`）、`output`、`total`、`cache_read_input_tokens`、`cache_creation_input_tokens`（缓存键有值才写）；**usage 与计费同源**，取自同一记账点 |
-| `modelParameters` | 请求体中标量参数白名单（`temperature`、`top_p`、`max_tokens`、`stream` 等），原样透传 |
+| `modelParameters` | 请求体中标量参数白名单（`temperature`、`top_p`、`max_tokens`、`stream` 等）原样透传；`stop` / `stop_sequences` 的字符串数组也透传 |
 | `level` / `statusMessage` | 状态码 >= 400 时为 `ERROR` / 错误信息；成功省略 |
 | `metadata` | 与 trace 相同 |
 
@@ -133,7 +149,7 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
 - **内容默认外发**：`log_content=true`（默认）把 prompt/补全全文推给 Langfuse；`log_content=false`
   时 `input` / `output` 均为 `redacted-by-aigate`。凭据放 `-callback-config-file`（0600）。
 - **尽力而为、会丢数据**：有界队列容量 **256**，满即丢弃（`Submit` 侧计数到 `callback_dropped`）；
-  投递失败只告警、**不重试**；响应 `207` 的 `errors` 聚合成一条 warn，不逐条重试。
+  投递失败只告警、**不重试**；2xx（含 207）响应体的 `errors` 聚合成一条 warn，本批不重试。
 - **正文两侧各 1 MiB 截断**：请求体前缀与响应累积各上限 1 MiB（与 `httpx.MaxBodyBytes` 一致），
   超限置 `metadata.truncated`；单批按 `len(Input)+len(Output)` 累计的**字节预算 8 MiB**，
   超预算先刷写已有批次，单条超预算事件独占一批，不拆分。单批最多 32 条事件、最长 2s 刷写一次。
@@ -145,8 +161,10 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
   短/重复 id 会把多条请求合并进同一 trace；网关请求 id 仍在 `metadata.request_id`。
 - **`background:true` 的 Responses 不追踪**，decisions/systemone 入口不采集；鉴权失败与
   配额拒绝也不产生 trace。
-- **未知配置键与未知实现名都是启动错误**；即使 `-callback=none` 仍读取
-  `-callback-config[-file]`，文件缺失或非法 JSON 会拒绝启动。
+- **启用 `langfuse` 时未知配置键是启动错误**（`DisallowUnknownFields`），未知实现名
+  同样是启动错误；`timeout` 由 `time.ParseDuration` 解析，非法、为 `0` 或为负都拒绝启动
+  （默认 `5s`）。即使 `-callback=none` 仍读取 `-callback-config[-file]`，文件缺失或
+  非法 JSON 会拒绝启动。
 - **不发送凭据**：不上报 API key 明文、请求头或客户端凭据，身份只发数值 ID 与 `userId`。
 - **不新增 HTTP 路由、无数据库 schema 变更**；核心 `sql/init.sql` 未改动，不需要 MySQL 迁移。
 

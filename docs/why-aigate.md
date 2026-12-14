@@ -40,7 +40,7 @@ actually operate a model gateway? The answers became its design principles:
 - **Operate it like a CLI, not a platform.** One static binary; SQLite for a
   laptop and MySQL for production; no sidecars and no proxy fleet. Small teams
   should be able to run it, and enterprises to standardize on it.
-- **Secure by default.** Every outbound request is SSRF-hardened (URL
+- **Secure by default.** Upstream and webhook requests are SSRF-hardened (URL
   validation, dial-time re-resolution, redirect checks); data-plane keys are
   stored as SHA-256 hashes only; upstream secrets are encrypted at rest when a
   master key is configured.

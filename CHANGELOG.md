@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or not, successes and failures) to the Langfuse ingestion API. Content is sent in full by
   default and can be redacted with `log_content=false`; credentials belong in
   `-callback-config-file`. Delivery is asynchronous and best-effort and never blocks the data
-  plane. See `docs/log-callback.md`.
+  plane. See `docs/log-callback.md` (see docs for coverage and limits).
 
 ### Fixed
 
