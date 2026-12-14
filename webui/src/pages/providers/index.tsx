@@ -9,6 +9,7 @@ import { useToast } from "@/components/ui/Toast";
 import { Badge, Button, EmptyState, ErrorText, Field, Input, PageHeader, Select, Spinner } from "@/components/ui/primitives";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { parseTokenCount } from "@/lib/tokens";
 
 type ProviderGroup = { key: string; models: AIGateModel[] };
 
@@ -567,6 +568,87 @@ function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null; onClo
 // EFFORT_OPTIONS 是 reasoning_effort 的可选等级（升序）；与后端 model.effortLevelLadder 同口径。
 const EFFORT_OPTIONS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+// CapabilityValues 是能力字段的草稿表示：两个上限用字符串承接（可填 128K / 1M，且能区分「空」与 0）。
+type CapabilityValues = {
+  contextWindow: string;
+  maxOutputTokens: string;
+  supportsImage: boolean;
+  effortLevels: string[];
+};
+
+export const EMPTY_CAPABILITIES: CapabilityValues = {
+  contextWindow: "",
+  maxOutputTokens: "",
+  supportsImage: false,
+  effortLevels: [],
+};
+
+/** CapabilityFields 是模型能力字段块：编辑抽屉与手动添加表单共用，避免两处能力口径漂移。 */
+function CapabilityFields({
+  value,
+  onChange,
+}: {
+  value: CapabilityValues;
+  onChange: (next: CapabilityValues) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="space-y-2 rounded-lg border border-slate-200 p-3">
+      <div className="text-sm font-medium text-slate-700">{t("model.capabilities")}</div>
+      <p className="text-xs text-slate-500">{t("model.capabilitiesHint")}</p>
+      <Field label={t("model.contextWindow")} hint={t("model.contextWindowHint")}>
+        <Input
+          inputMode="numeric"
+          value={value.contextWindow}
+          onChange={(e) => onChange({ ...value, contextWindow: e.target.value })}
+          placeholder="128000 或 128K"
+          data-testid="model-context-window"
+        />
+      </Field>
+      <Field label={t("model.maxOutputTokens")} hint={t("model.maxOutputTokensHint")}>
+        <Input
+          inputMode="numeric"
+          value={value.maxOutputTokens}
+          onChange={(e) => onChange({ ...value, maxOutputTokens: e.target.value })}
+          placeholder="8192 或 8K"
+          data-testid="model-max-output-tokens"
+        />
+      </Field>
+      <label className="flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          checked={value.supportsImage}
+          onChange={(e) => onChange({ ...value, supportsImage: e.target.checked })}
+          data-testid="model-supports-image"
+        />
+        {t("model.supportsImage")}
+      </label>
+      <p className="text-xs text-slate-500">{t("model.supportsImageHint")}</p>
+      <div className="text-sm">{t("model.effortLevels")}</div>
+      <div className="flex flex-wrap gap-3 text-sm" data-testid="model-effort-levels">
+        {EFFORT_OPTIONS.map((level) => (
+          <label key={level} className="flex items-center gap-1">
+            <input
+              type="checkbox"
+              checked={value.effortLevels.includes(level)}
+              onChange={(e) =>
+                onChange({
+                  ...value,
+                  effortLevels: e.target.checked
+                    ? [...value.effortLevels, level]
+                    : value.effortLevels.filter((item) => item !== level),
+                })
+              }
+            />
+            {level}
+          </label>
+        ))}
+      </div>
+      <p className="text-xs text-slate-500">{t("model.effortLevelsHint")}</p>
+    </div>
+  );
+}
+
 /**
  * ModelDrawer 只编辑模型自身的能力与身份：显示名、配额、启停，以及上下文窗口、
  * 输出上限、图片支持、effort 等级。计价相关的配置（币种、峰谷开关、采信上游成本）
@@ -579,27 +661,19 @@ function ModelDrawer({ model, onClose }: { model: AIGateModel; onClose: () => vo
   const [quotaDay, setQuotaDay] = useState(model.quota_day);
   const [enabled, setEnabled] = useState(model.enabled);
   // 空输入用空串承接（不能塞进 number，否则用户删空就变成 0 而无法区分「未配置」）。
-  const [contextWindow, setContextWindow] = useState(model.context_window > 0 ? String(model.context_window) : "");
-  const [maxOutputTokens, setMaxOutputTokens] = useState(
-    model.max_output_tokens > 0 ? String(model.max_output_tokens) : "",
-  );
-  const [supportsImage, setSupportsImage] = useState(model.supports_image);
-  const [efforts, setEfforts] = useState<string[]>(model.effort_levels);
+  const [capabilities, setCapabilities] = useState<CapabilityValues>({
+    contextWindow: model.context_window > 0 ? String(model.context_window) : "",
+    maxOutputTokens: model.max_output_tokens > 0 ? String(model.max_output_tokens) : "",
+    supportsImage: model.supports_image,
+    effortLevels: model.effort_levels,
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  // parsePositive 把「可留空的非负整数」解析成数字：空串 → 0，非法 → null。
-  function parsePositive(raw: string): number | null {
-    const text = raw.trim();
-    if (text === "") return 0;
-    const n = Number(text);
-    return Number.isInteger(n) && n >= 0 ? n : null;
-  }
-
   async function submit() {
     setError("");
-    const context = parsePositive(contextWindow);
-    const output = parsePositive(maxOutputTokens);
+    const context = parseTokenCount(capabilities.contextWindow);
+    const output = parseTokenCount(capabilities.maxOutputTokens);
     if (context === null || output === null) {
       setError(t("model.positiveIntegerRequired"));
       return;
@@ -614,8 +688,8 @@ function ModelDrawer({ model, onClose }: { model: AIGateModel; onClose: () => vo
           enabled,
           context_window: context,
           max_output_tokens: output,
-          supports_image: supportsImage,
-          effort_levels: efforts,
+          supports_image: capabilities.supportsImage,
+          effort_levels: capabilities.effortLevels,
         }),
       });
       await client.invalidateQueries({ queryKey: ["models"] });
@@ -650,56 +724,7 @@ function ModelDrawer({ model, onClose }: { model: AIGateModel; onClose: () => vo
           {t("common.enabled")}
         </label>
 
-        <div className="space-y-2 rounded-lg border border-slate-200 p-3">
-          <div className="text-sm font-medium text-slate-700">{t("model.capabilities")}</div>
-          <p className="text-xs text-slate-500">{t("model.capabilitiesHint")}</p>
-          <Field label={t("model.contextWindow")} hint={t("model.contextWindowHint")}>
-            <Input
-              type="number"
-              min={0}
-              value={contextWindow}
-              onChange={(e) => setContextWindow(e.target.value)}
-              placeholder="128000"
-              data-testid="model-context-window"
-            />
-          </Field>
-          <Field label={t("model.maxOutputTokens")} hint={t("model.maxOutputTokensHint")}>
-            <Input
-              type="number"
-              min={0}
-              value={maxOutputTokens}
-              onChange={(e) => setMaxOutputTokens(e.target.value)}
-              placeholder="8192"
-              data-testid="model-max-output-tokens"
-            />
-          </Field>
-          <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={supportsImage}
-              onChange={(e) => setSupportsImage(e.target.checked)}
-              data-testid="model-supports-image"
-            />
-            {t("model.supportsImage")}
-          </label>
-          <p className="text-xs text-slate-500">{t("model.supportsImageHint")}</p>
-          <div className="text-sm">{t("model.effortLevels")}</div>
-          <div className="flex flex-wrap gap-3 text-sm" data-testid="model-effort-levels">
-            {EFFORT_OPTIONS.map((level) => (
-              <label key={level} className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={efforts.includes(level)}
-                  onChange={(e) =>
-                    setEfforts(e.target.checked ? [...efforts, level] : efforts.filter((item) => item !== level))
-                  }
-                />
-                {level}
-              </label>
-            ))}
-          </div>
-          <p className="text-xs text-slate-500">{t("model.effortLevelsHint")}</p>
-        </div>
+        <CapabilityFields value={capabilities} onChange={setCapabilities} />
 
         {error ? <ErrorText>{error}</ErrorText> : null}
       </div>
