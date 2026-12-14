@@ -15,6 +15,7 @@ package callback_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,17 @@ func newLangfuseServer(t *testing.T, status int, respBody string) (*httptest.Ser
 	}))
 	t.Cleanup(srv.Close)
 	return srv, batches
+}
+
+// openLangfuse 用给定配置打开插件并登记关闭。
+func openLangfuse(t *testing.T, cfg string) callback.Plugin {
+	t.Helper()
+	p, err := callback.Open(context.Background(), "langfuse", json.RawMessage(cfg))
+	if err != nil {
+		t.Fatalf("Open(langfuse) 失败：%v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	return p
 }
 
 func TestLangfuseDeliverBatchShape(t *testing.T) {
@@ -97,8 +109,8 @@ func TestLangfuseDeliverBatchShape(t *testing.T) {
 		t.Errorf("时间字段缺失：%v", gen)
 	}
 	usage := gen["usageDetails"].(map[string]any)
-	if usage["input"] != float64(3) || usage["output"] != float64(5) || usage["cache_read_input_tokens"] != float64(2) {
-		t.Errorf("usageDetails 不符：%v", usage)
+	if usage["input"] != float64(1) || usage["output"] != float64(5) || usage["cache_read_input_tokens"] != float64(2) {
+		t.Errorf("usageDetails 不符（input 应扣除 cache_read）：%v", usage)
 	}
 	params := gen["modelParameters"].(map[string]any)
 	if params["temperature"] != 0.2 {
@@ -111,9 +123,9 @@ func TestLangfuseDeliverBatchShape(t *testing.T) {
 }
 
 func TestLangfuseDeliverBasicAuth(t *testing.T) {
-	var gotAuth string
+	authCh := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
+		authCh <- r.Header.Get("Authorization")
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
@@ -126,8 +138,23 @@ func TestLangfuseDeliverBasicAuth(t *testing.T) {
 	if err := p.Deliver(context.Background(), []callback.Event{{ID: "t", Start: time.Now()}}); err != nil {
 		t.Fatalf("Deliver 失败：%v", err)
 	}
-	if !strings.HasPrefix(gotAuth, "Basic ") {
-		t.Errorf("应使用 Basic auth，实得 %q", gotAuth)
+	var gotAuth string
+	select {
+	case gotAuth = <-authCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("mock 服务未收到请求")
+	}
+	const prefix = "Basic "
+	if !strings.HasPrefix(gotAuth, prefix) {
+		t.Fatalf("应使用 Basic auth，实得 %q", gotAuth)
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(gotAuth, prefix))
+	if err != nil {
+		t.Fatalf("Basic 凭据解码失败：%v", err)
+	}
+	user, pass, ok := strings.Cut(string(raw), ":")
+	if !ok || user != "pk" || pass != "sk" {
+		t.Errorf("Basic 凭据应为 public_key:secret_key，实得 %q", string(raw))
 	}
 }
 
@@ -199,11 +226,167 @@ func TestLangfuseHTTPErrorReturnsError(t *testing.T) {
 	}
 }
 
+func TestLangfuseMultiEventBatch(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	start := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	if err := p.Deliver(context.Background(), []callback.Event{
+		{ID: "trace-a", Start: start, StatusCode: 200},
+		{ID: "trace-b", Start: start.Add(time.Second), StatusCode: 200},
+	}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	batch := <-batches
+	if len(batch) != 4 {
+		t.Fatalf("2 个 Event 应产生 4 个摄取事件，实得 %d", len(batch))
+	}
+	seen := map[string]bool{}
+	for i, ev := range batch {
+		id, _ := ev["id"].(string)
+		if id == "" {
+			t.Fatalf("第 %d 个信封 id 为空：%v", i, ev)
+		}
+		if seen[id] {
+			t.Fatalf("信封 id 重复：%q", id)
+		}
+		seen[id] = true
+		wantType := "trace-create"
+		if i%2 == 1 {
+			wantType = "generation-create"
+		}
+		if ev["type"] != wantType {
+			t.Fatalf("第 %d 个信封类型 = %v，want %s", i, ev["type"], wantType)
+		}
+	}
+	for i, traceID := range []string{"trace-a", "trace-b"} {
+		tb := batch[2*i]["body"].(map[string]any)
+		gb := batch[2*i+1]["body"].(map[string]any)
+		if tb["id"] != traceID || gb["traceId"] != traceID {
+			t.Fatalf("第 %d 对事件未指向 %q：trace=%v generation=%v", i, traceID, tb, gb)
+		}
+	}
+}
+
+func TestLangfuseOmitsUsageWhenNil(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{{ID: "t", Start: time.Now()}}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	gen := (<-batches)[1]["body"].(map[string]any)
+	if _, ok := gen["usageDetails"]; ok {
+		t.Errorf("Usage 为 nil 时不应输出 usageDetails：%v", gen)
+	}
+}
+
+func TestLangfuseMetadataOmitsZeroFields(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{{ID: "t", Start: time.Now(), StatusCode: 200}}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	trace := (<-batches)[0]["body"].(map[string]any)
+	meta := trace["metadata"].(map[string]any)
+	for _, k := range []string{"request_id", "api_key_id", "user_id", "group_id"} {
+		if _, ok := meta[k]; ok {
+			t.Errorf("零值/空值不应出现在 metadata：%q = %v", k, meta[k])
+		}
+	}
+	for _, k := range []string{"userId", "sessionId"} {
+		if _, ok := trace[k]; ok {
+			t.Errorf("空值不应出现在 trace body：%q = %v", k, trace[k])
+		}
+	}
+}
+
+func TestLangfuseContentEncoding(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{{
+		ID: "t", Start: time.Now(), Input: []byte("plain text"),
+	}}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	batch := <-batches
+	trace := batch[0]["body"].(map[string]any)
+	if trace["input"] != "plain text" {
+		t.Errorf("非 JSON 正文应原样作为字符串：%v", trace["input"])
+	}
+	if _, ok := trace["output"]; ok {
+		t.Errorf("空正文应省略 output：%v", trace)
+	}
+	gen := batch[1]["body"].(map[string]any)
+	if _, ok := gen["modelParameters"]; ok {
+		t.Errorf("非对象正文不应产生 modelParameters：%v", gen)
+	}
+}
+
+func TestLangfuseModelParameters(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	input := `{"messages":[{"role":"user","content":"hi"}],"temperature":0.1,` +
+		`"stop":["a","b"],"stop_sequences":["x"],"seed":["mixed",1]}`
+	if err := p.Deliver(context.Background(), []callback.Event{{
+		ID: "t", Start: time.Now(), Input: []byte(input),
+	}}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	gen := (<-batches)[1]["body"].(map[string]any)
+	params := gen["modelParameters"].(map[string]any)
+	if _, ok := params["messages"]; ok {
+		t.Errorf("messages 不应进入 modelParameters：%v", params)
+	}
+	stop, ok := params["stop"].([]any)
+	if !ok || len(stop) != 2 || stop[0] != "a" || stop[1] != "b" {
+		t.Errorf("stop 字符串数组应原样透传：%v", params["stop"])
+	}
+	if _, ok := params["stop_sequences"]; !ok {
+		t.Errorf("stop_sequences 应透传：%v", params)
+	}
+	if _, ok := params["seed"]; ok {
+		t.Errorf("混类型数组应丢弃：%v", params["seed"])
+	}
+	if params["temperature"] != 0.1 {
+		t.Errorf("temperature 应透传：%v", params)
+	}
+}
+
+func TestLangfuseEnvelopeTimestampsParse(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{
+		{ID: "zero-start"},
+		{ID: "with-start", Start: time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)},
+	}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	for i, ev := range <-batches {
+		ts, _ := ev["timestamp"].(string)
+		if ts == "" {
+			t.Fatalf("第 %d 个信封 timestamp 为空", i)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, ts); err != nil {
+			t.Fatalf("第 %d 个信封 timestamp 不可解析：%q", i, ts)
+		}
+	}
+}
+
+func TestLangfuseNetworkErrorReturnsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	addr := srv.URL
+	srv.Close()
+	p := openLangfuse(t, `{"host":"`+addr+`","public_key":"pk","secret_key":"sk","timeout":"500ms"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{{ID: "t", Start: time.Now()}}); err == nil {
+		t.Error("网络错误应返回错误")
+	}
+}
+
 func TestLangfuseConfigValidation(t *testing.T) {
 	cases := []struct{ name, cfg, wantSub string }{
 		{"missing keys", `{"host":"http://x"}`, "public_key"},
 		{"unknown field", `{"public_key":"p","secret_key":"s","nope":1}`, "unknown field"},
 		{"bad host", `{"host":"ftp://x","public_key":"p","secret_key":"s"}`, "host"},
+		{"host userinfo", `{"host":"http://u:p@x","public_key":"p","secret_key":"s"}`, "credentials"},
 		{"bad timeout", `{"public_key":"p","secret_key":"s","timeout":"3"}`, "timeout"},
 		{"zero timeout", `{"public_key":"p","secret_key":"s","timeout":"0s"}`, "timeout"},
 	}

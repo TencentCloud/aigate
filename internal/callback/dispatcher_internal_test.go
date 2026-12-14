@@ -172,6 +172,31 @@ func TestDispatcherFlushesFullBatch(t *testing.T) {
 	}
 }
 
+func TestDispatcherFlushesOnByteBudget(t *testing.T) {
+	p := &fakePlugin{}
+	d := NewDispatcher(p)
+	d.batchInterval = time.Hour
+	d.batchBytesLimit = 1 << 10
+	d.Start()
+	d.Submit(Event{ID: "a", Input: make([]byte, 800)})
+	d.Submit(Event{ID: "b", Input: make([]byte, 800)})
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	d.Stop(stopCtx)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.batches) != 2 {
+		t.Fatalf("超预算应拆成两批，实得 %d 批：%+v", len(p.batches), p.batches)
+	}
+	for i, want := range []string{"a", "b"} {
+		if len(p.batches[i]) != 1 || p.batches[i][0].ID != want {
+			t.Fatalf("第 %d 批应只含 %q，实得 %+v", i, want, p.batches[i])
+		}
+	}
+}
+
 func TestDispatcherDropsWhenQueueFull(t *testing.T) {
 	p := &fakePlugin{}
 	d := NewDispatcher(p)

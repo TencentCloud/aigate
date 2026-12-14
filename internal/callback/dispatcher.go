@@ -31,6 +31,9 @@ const (
 	// BatchSize 是单次 Deliver 的最大事件数，达到即刷写。
 	// Event 含请求/响应全文，单条体积远大于日志行，32 条批次控制单请求体积与内存峰值。
 	BatchSize = 32
+	// BatchBytesLimit 是单次 Deliver 的正文体积预算（按输入+输出字节累计），超出即先刷写，
+	// 避免一个 POST 达数十 MiB 被摄取端以 413 整批拒绝。
+	BatchBytesLimit = 8 << 20
 	// BatchInterval 是未凑满一批时的最长等待，到点刷写当前批次。
 	BatchInterval = 2 * time.Second
 )
@@ -44,6 +47,8 @@ type Dispatcher struct {
 
 	// batchInterval 允许测试注入更短周期（生产由 BatchInterval 初始化）。
 	batchInterval time.Duration
+	// batchBytesLimit 允许测试注入更小体积预算（生产由 BatchBytesLimit 初始化）。
+	batchBytesLimit int
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -60,10 +65,11 @@ var _ Sink = (*Dispatcher)(nil)
 // NewDispatcher 创建投递器；消费循环由 Start 启动。
 func NewDispatcher(p Plugin) *Dispatcher {
 	return &Dispatcher{
-		p:             p,
-		ch:            make(chan Event, QueueCapacity),
-		done:          make(chan struct{}),
-		batchInterval: BatchInterval,
+		p:               p,
+		ch:              make(chan Event, QueueCapacity),
+		done:            make(chan struct{}),
+		batchInterval:   BatchInterval,
+		batchBytesLimit: BatchBytesLimit,
 	}
 }
 
@@ -122,6 +128,7 @@ func (d *Dispatcher) loop() {
 	defer close(d.done)
 	ctx := context.Background()
 	batch := make([]Event, 0, BatchSize)
+	batchBytes := 0
 	ticker := time.NewTicker(d.batchInterval)
 	defer ticker.Stop()
 
@@ -135,6 +142,7 @@ func (d *Dispatcher) loop() {
 			slog.Warn("callback deliver batch failed", "error", err, "events", len(batch))
 		}
 		batch = make([]Event, 0, BatchSize)
+		batchBytes = 0
 	}
 
 	for {
@@ -144,7 +152,13 @@ func (d *Dispatcher) loop() {
 				flush() // 排空：提交最后不足一批的事件
 				return
 			}
+			// 正文体积超预算时先刷写已有批次；单条超预算的事件独占一批，不拆分。
+			size := len(e.Input) + len(e.Output)
+			if len(batch) > 0 && batchBytes+size > d.batchBytesLimit {
+				flush()
+			}
 			batch = append(batch, e)
+			batchBytes += size
 			if len(batch) >= BatchSize {
 				flush()
 			}

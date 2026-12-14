@@ -74,6 +74,9 @@ func (p *langfusePlugin) Init(_ context.Context, raw json.RawMessage) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("invalid langfuse host %q", cfg.Host)
 	}
+	if u.User != nil {
+		return errors.New("langfuse host must not contain credentials")
+	}
 	p.publicKey = strings.TrimSpace(cfg.PublicKey)
 	p.secretKey = strings.TrimSpace(cfg.SecretKey)
 	if p.publicKey == "" || p.secretKey == "" {
@@ -167,10 +170,8 @@ func (p *langfusePlugin) Deliver(ctx context.Context, events []Event) error {
 	}
 	var out struct {
 		Errors []struct {
-			ID      string `json:"id"`
 			Status  int    `json:"status"`
 			Message string `json:"message"`
-			Error   string `json:"error"`
 		} `json:"errors"`
 	}
 	if json.Unmarshal(body, &out) == nil && len(out.Errors) > 0 {
@@ -218,7 +219,7 @@ func (p *langfusePlugin) ingest(e Event) []ingestEvent {
 		StartTime:       formatTime(e.Start),
 		EndTime:         formatTime(e.End),
 		Model:           firstNonEmpty(e.ModelResolved, e.ModelRequested),
-		ModelParameters: pickModelParameters(e.Input),
+		ModelParameters: pickModelParameters(input),
 		Input:           input,
 		Output:          output,
 		Metadata:        meta,
@@ -229,9 +230,14 @@ func (p *langfusePlugin) ingest(e Event) []ingestEvent {
 	if !e.CompletionAt.IsZero() {
 		gen.CompletionStartTime = formatTime(e.CompletionAt)
 	}
+	// 信封 timestamp 是摄取 API 的必填项：Start 缺失时用当前时间兜底，body 内时间保持不变。
+	ts := formatTime(e.Start)
+	if ts == "" {
+		ts = formatTime(time.Now())
+	}
 	return []ingestEvent{
-		{ID: newID(), Type: "trace-create", Timestamp: formatTime(e.Start), Body: trace},
-		{ID: newID(), Type: "generation-create", Timestamp: formatTime(e.Start), Body: gen},
+		{ID: newID(), Type: "trace-create", Timestamp: ts, Body: trace},
+		{ID: newID(), Type: "generation-create", Timestamp: ts, Body: gen},
 	}
 }
 
@@ -296,12 +302,18 @@ func eventMetadata(e Event) map[string]any {
 }
 
 // usageDetails 把 usage 转成 Langfuse 的 usageDetails 键。
+// input 扣除缓存命中（cache_read_input_tokens）避免重复计费，
+// 计费口径仍是 total；不扣 cache_creation。
 func usageDetails(u *Usage) map[string]int {
 	if u == nil {
 		return nil
 	}
+	input := u.PromptTokens - u.PromptCacheReadTokens
+	if input < 0 {
+		input = 0
+	}
 	m := map[string]int{
-		"input":  u.PromptTokens,
+		"input":  input,
 		"output": u.CompletionTokens,
 		"total":  u.TotalTokens,
 	}
@@ -317,21 +329,19 @@ func usageDetails(u *Usage) map[string]int {
 // modelParamKeys 是透传到 Langfuse modelParameters 的请求参数白名单。
 var modelParamKeys = []string{
 	"temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens",
-	"frequency_penalty", "presence_penalty", "seed", "stop", "stream",
+	"frequency_penalty", "presence_penalty", "seed", "stop", "stop_sequences", "stream",
 }
 
-// pickModelParameters 从请求体中挑出标量参数（及字符串数组）原样透传。
-func pickModelParameters(input []byte) map[string]any {
-	if len(input) == 0 {
-		return nil
-	}
-	var v map[string]any
-	if json.Unmarshal(input, &v) != nil {
+// pickModelParameters 从已解码的请求体中挑出标量参数（及字符串数组）原样透传；
+// 非对象正文（含脱敏标记、纯字符串）一律返回 nil。
+func pickModelParameters(v any) map[string]any {
+	m, ok := v.(map[string]any)
+	if !ok {
 		return nil
 	}
 	out := map[string]any{}
 	for _, k := range modelParamKeys {
-		val, ok := v[k]
+		val, ok := m[k]
 		if !ok {
 			continue
 		}
