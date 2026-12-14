@@ -15,7 +15,7 @@ package callback
 
 // 本文件实现回调事件的异步投递器：有界队列 + 单 consumer + 满即丢 + 按批次/周期刷写。
 // 数据面中间件在请求路径上同步调用 Submit，因此 Submit 绝不阻塞、绝不 panic；
-// 投递失败只告警，绝不影响数据面。参数与 requestlog.Writer 保持同口径。
+// 投递失败只告警，绝不影响数据面。除 BatchSize 外与 requestlog.Writer 保持同口径。
 
 import (
 	"context"
