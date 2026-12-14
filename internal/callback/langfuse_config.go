@@ -29,6 +29,9 @@ import (
 // defaultLangfuseHost 是 Langfuse Cloud EU 的默认地址。
 const defaultLangfuseHost = "https://cloud.langfuse.com"
 
+// redactedContent 是 log_content=false 时统一替换上报内容的标记串。
+const redactedContent = "redacted-by-aigate"
+
 // langfuseConfig 是两个实现共用的已校验配置。
 type langfuseConfig struct {
 	host        string
@@ -97,7 +100,7 @@ func parseLangfuseConfig(raw json.RawMessage) (*langfuseConfig, error) {
 // redactContent 按 log_content 配置对已解码内容脱敏；关闭内容上报时统一替换为标记串。
 func redactContent(v any, logContent bool) any {
 	if !logContent {
-		return "redacted-by-aigate"
+		return redactedContent
 	}
 	return v
 }

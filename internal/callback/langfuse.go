@@ -167,7 +167,7 @@ func (p *langfusePlugin) ingest(e Event) []ingestEvent {
 		}
 		// log_content=false 时错误文案同样脱敏，避免响应体里的 error.message 外发。
 		if !p.logContent {
-			status = "redacted-by-aigate"
+			status = redactedContent
 		}
 	}
 	// 正文只解码一次；脱敏只作用于上报内容，modelParameters 仍从原始结构提取。
