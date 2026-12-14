@@ -9,12 +9,14 @@
 // please note that Tencent Cloud AIGate source code is licensed under the Apache 2.0 License,
 // A copy of the Apache 2.0 License is included in this file.
 //
+//
 
 package callback_test
 
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,7 +54,7 @@ func TestOpenUnknownRejected(t *testing.T) {
 
 func TestNamesSorted(t *testing.T) {
 	names := callback.Names()
-	if len(names) < 1 {
+	if !slices.Contains(names, "none") {
 		t.Fatalf("Names() = %v，至少应含 none", names)
 	}
 	for i := 1; i < len(names); i++ {
