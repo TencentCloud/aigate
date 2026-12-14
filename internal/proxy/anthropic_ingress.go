@@ -32,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"aigate/internal/callback"
 	"aigate/internal/httpx"
 	"aigate/internal/model"
 	"aigate/internal/provider"
@@ -300,6 +301,8 @@ func (h *Handler) forwardAnthropicWithFallback(
 			return
 		}
 		tried[target.AIModelID] = true
+		// 每次上游尝试开始时计数：失败尝试通常不经过记账点，只能在这里计入。
+		callback.ObserveAttempt(ctx)
 		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
 		setFallbackHeader(w, primary, target)
 
@@ -390,7 +393,7 @@ func (h *Handler) anthropicPassthroughAttempt(
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(body)
-		h.logUsage(key, target, anthropicUsageFromBody(body), resp.StatusCode, start)
+		h.logUsage(ctx, key, target, anthropicUsageFromBody(body), resp.StatusCode, start)
 		return attemptOutcome{committed: true}
 	}
 
@@ -405,7 +408,7 @@ func (h *Handler) anthropicPassthroughAttempt(
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(respBody)
-		h.logUsage(key, target, anthropicUsageFromBody(respBody), resp.StatusCode, start)
+		h.logUsage(ctx, key, target, anthropicUsageFromBody(respBody), resp.StatusCode, start)
 		return attemptOutcome{committed: true}
 	}
 
@@ -437,7 +440,7 @@ func (h *Handler) anthropicPassthroughAttempt(
 			break
 		}
 	}
-	h.logUsage(key, target, usage.usage(), resp.StatusCode, start)
+	h.logUsage(ctx, key, target, usage.usage(), resp.StatusCode, start)
 	return attemptOutcome{committed: true}
 }
 
@@ -478,7 +481,7 @@ func (h *Handler) openAIConversionAttempt(
 			if tw.Wrote() {
 				// 已写出部分事件后中断：不补发收尾事件，让客户端感知到流不完整。
 				slog.Error("upstream stream error after output", "error", err, "model", target.ModelID)
-				h.logUsage(key, target, streamResultUsage(result), http.StatusBadGateway, start)
+				h.logUsage(ctx, key, target, streamResultUsage(result), http.StatusBadGateway, start)
 				return attemptOutcome{committed: true}
 			}
 			// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
@@ -490,13 +493,13 @@ func (h *Handler) openAIConversionAttempt(
 			if failure.retryable && fallbackEnabled(target) {
 				return attemptOutcome{failure: &failure}
 			}
-			h.logUsage(key, target, streamResultUsage(result), statusCode, start)
+			h.logUsage(ctx, key, target, streamResultUsage(result), statusCode, start)
 			writeAnthropicError(w, statusCode, anthropicErrorKindForStatus(statusCode),
 				upstreamStatusMessage(statusCode))
 			return attemptOutcome{committed: true}
 		}
 		tw.Finish()
-		h.logUsage(key, target, streamResultUsage(result), statusCode, start)
+		h.logUsage(ctx, key, target, streamResultUsage(result), statusCode, start)
 		return attemptOutcome{committed: true}
 	}
 
@@ -514,14 +517,14 @@ func (h *Handler) openAIConversionAttempt(
 		if failure.retryable && fallbackEnabled(target) {
 			return attemptOutcome{failure: &failure}
 		}
-		h.logUsage(key, target, completionResultUsage(result), statusCode, start)
+		h.logUsage(ctx, key, target, completionResultUsage(result), statusCode, start)
 		writeAnthropicError(w, statusCode, anthropicErrorKindForStatus(statusCode),
 			upstreamStatusMessage(statusCode))
 		return attemptOutcome{committed: true}
 	}
 	body, convErr := openAIResponseToAnthropic(result.Body, requestedModel)
 	if convErr != nil {
-		h.logUsage(key, target, completionResultUsage(result), http.StatusBadGateway, start)
+		h.logUsage(ctx, key, target, completionResultUsage(result), http.StatusBadGateway, start)
 		writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgInvalidUpstreamResponse)
 		return attemptOutcome{committed: true}
 	}
@@ -529,7 +532,7 @@ func (h *Handler) openAIConversionAttempt(
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
-	h.logUsage(key, target, completionResultUsage(result), http.StatusOK, start)
+	h.logUsage(ctx, key, target, completionResultUsage(result), http.StatusOK, start)
 	return attemptOutcome{committed: true}
 }
 
@@ -596,7 +599,7 @@ func (h *Handler) forwardAnthropicPassthrough(
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(respBody)
-		h.logUsage(key, resolved, anthropicUsageFromBody(respBody), resp.StatusCode, start)
+		h.logUsage(r.Context(), key, resolved, anthropicUsageFromBody(respBody), resp.StatusCode, start)
 		return
 	}
 
@@ -628,7 +631,7 @@ func (h *Handler) forwardAnthropicPassthrough(
 			break
 		}
 	}
-	h.logUsage(key, resolved, usage.usage(), resp.StatusCode, start)
+	h.logUsage(r.Context(), key, resolved, usage.usage(), resp.StatusCode, start)
 }
 
 // buildAnthropicPassthroughBody 复刻入站请求体，仅替换 model 并施加密钥 max_tokens 上限。
@@ -709,11 +712,11 @@ func (h *Handler) forwardViaOpenAIConversion(
 			// 已写出部分事件后中断：不补发收尾事件，让客户端感知到流不完整。
 			// 记账完整性：上游已开始回包、客户端已收到一半内容，这次请求就是被消耗掉的，
 			// 必须落库（金额按已抓到的 usage 计算；未收到 usage 帧时为 0，但行不能丢）。
-			h.logUsage(key, resolved, streamResultUsage(result), http.StatusBadGateway, start)
+			h.logUsage(ctx, key, resolved, streamResultUsage(result), http.StatusBadGateway, start)
 			return
 		}
 		if statusCode >= http.StatusBadRequest && !tw.Wrote() {
-			h.logUsage(key, resolved, streamResultUsage(result), statusCode, start)
+			h.logUsage(ctx, key, resolved, streamResultUsage(result), statusCode, start)
 			writeAnthropicError(
 				w,
 				statusCode,
@@ -723,7 +726,7 @@ func (h *Handler) forwardViaOpenAIConversion(
 			return
 		}
 		tw.Finish()
-		h.logUsage(key, resolved, streamResultUsage(result), statusCode, start)
+		h.logUsage(ctx, key, resolved, streamResultUsage(result), statusCode, start)
 		return
 	}
 
@@ -742,13 +745,13 @@ func (h *Handler) forwardViaOpenAIConversion(
 		return
 	}
 	if statusCode != http.StatusOK {
-		h.logUsage(key, resolved, completionResultUsage(result), statusCode, start)
+		h.logUsage(ctx, key, resolved, completionResultUsage(result), statusCode, start)
 		writeAnthropicError(w, statusCode, anthropicErrorKindForStatus(statusCode), upstreamStatusMessage(statusCode))
 		return
 	}
 	body, err := openAIResponseToAnthropic(result.Body, requestedModel)
 	if err != nil {
-		h.logUsage(key, resolved, completionResultUsage(result), http.StatusBadGateway, start)
+		h.logUsage(ctx, key, resolved, completionResultUsage(result), http.StatusBadGateway, start)
 		writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgInvalidUpstreamResponse)
 		return
 	}
@@ -756,7 +759,7 @@ func (h *Handler) forwardViaOpenAIConversion(
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
-	h.logUsage(key, resolved, completionResultUsage(result), http.StatusOK, start)
+	h.logUsage(ctx, key, resolved, completionResultUsage(result), http.StatusOK, start)
 }
 
 // translationWriter 让流式翻译器可作为 http.ResponseWriter 传给 provider

@@ -130,7 +130,7 @@ func (h *Handler) forwardViaMessages(
 			// 首字节之前的连接失败：交给调用方决定是否换模型（不记账——没有任何计费依据）。
 			return attemptOutcome{failure: &failure, err: run.connectErr}
 		}
-		h.logUsage(key, resolved, nil, http.StatusBadGateway, start)
+		h.logUsage(ctx, key, resolved, nil, http.StatusBadGateway, start)
 		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
 		return attemptOutcome{committed: true}
 	case run.upstreamErr != nil:
@@ -141,7 +141,7 @@ func (h *Handler) forwardViaMessages(
 		if failure.retryable && !committed && fallbackEnabled(resolved) {
 			return attemptOutcome{failure: &failure}
 		}
-		h.logUsage(key, resolved, nil, run.upstreamErr.status, start)
+		h.logUsage(ctx, key, resolved, nil, run.upstreamErr.status, start)
 		h.writeMessagesUpstreamError(w, run, isStream, sink)
 		return attemptOutcome{committed: true}
 	}
@@ -154,7 +154,7 @@ func (h *Handler) forwardViaMessages(
 	if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
 		h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
 	}
-	h.logUsage(key, resolved, conv.providerUsage(), statusCode, start)
+	h.logUsage(ctx, key, resolved, conv.providerUsage(), statusCode, start)
 	if isStream {
 		return attemptOutcome{committed: true}
 	}
@@ -237,7 +237,7 @@ func (h *Handler) runResponseBackgroundMessages(
 		return
 	}
 	conv := run.conv
-	h.logUsage(bg.key, bg.resolved, conv.providerUsage(), http.StatusOK, start)
+	h.logUsage(ctx, bg.key, bg.resolved, conv.providerUsage(), http.StatusOK, start)
 	body, err := json.Marshal(conv.terminal)
 	if err != nil || conv.terminal == nil {
 		fail(msgResponsesInvalidUpstream)

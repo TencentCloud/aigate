@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"aigate/internal/callback"
 	"aigate/internal/event"
 	"aigate/internal/httpx"
 	"aigate/internal/model"
@@ -192,6 +193,8 @@ func (h *Handler) forwardChatWithFallback(
 			return
 		}
 		tried[target.AIModelID] = true
+		// 每次上游尝试开始时计数：失败尝试通常不经过记账点，只能在这里计入。
+		callback.ObserveAttempt(ctx)
 		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
 		setFallbackHeader(w, primary, target)
 
@@ -242,7 +245,7 @@ func (h *Handler) forwardChatWithFallback(
 			// 记账完整性：上游已回包但响应体读取中断（截断）时，这次请求确实被消耗掉了，必须落库。
 			// 完全无响应（连接/DNS 失败）没有任何计费依据，不记。
 			if isUpstreamBodyReadError(outcome.err) {
-				h.logUsage(key, target, nil, http.StatusInternalServerError, start)
+				h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start)
 			}
 			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
 			return
@@ -250,7 +253,7 @@ func (h *Handler) forwardChatWithFallback(
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(result.Body)
-		h.logUsage(key, target, result.Usage, statusCode, start)
+		h.logUsage(ctx, key, target, result.Usage, statusCode, start)
 		return
 	}
 }
@@ -291,7 +294,7 @@ func (h *Handler) chatStreamAttempt(
 		usage = result.Usage
 	}
 	if result != nil || statusCode != 0 {
-		h.logUsage(key, target, usage, statusCode, start)
+		h.logUsage(ctx, key, target, usage, statusCode, start)
 	}
 	return attemptOutcome{committed: sw.wrote}, sw.wrote
 }
@@ -707,6 +710,7 @@ func (s *streamWriter) Flush() {
 // logUsage 投递用量日志（异步、不阻塞）并发出 request.completed 事件。
 // 事件 data 的 usage 与用量记账口径一致（流式路径同样在流结束后调用本函数）。
 func (h *Handler) logUsage(
+	ctx context.Context,
 	key *model.APIKey,
 	resolved *model.Resolved,
 	usage *provider.Usage,
@@ -735,6 +739,28 @@ func (h *Handler) logUsage(
 	}
 	// 普通请求一律计入配额；auto 路由的决策调用另走 logAutoUsage 显式置 false。
 	entry.SetCountTowardQuota(true)
+
+	var cbUsage *callback.Usage
+	if usage != nil {
+		cbUsage = &callback.Usage{
+			PromptTokens:           usage.PromptTokens,
+			CompletionTokens:       usage.CompletionTokens,
+			TotalTokens:            usage.TotalTokens,
+			PromptCacheReadTokens:  usage.PromptCacheReadTokens,
+			PromptCacheWriteTokens: usage.PromptCacheWriteTokens,
+		}
+	}
+	callback.Observe(ctx, callback.Facts{
+		APIKeyID:      key.ID,
+		UserID:        key.UserID,
+		GroupID:       key.GroupID,
+		ModelResolved: resolved.ModelID,
+		Provider:      resolved.Provider,
+		Usage:         cbUsage,
+		StatusCode:    statusCode,
+		LatencyMS:     entry.Latency,
+	})
+
 	h.usage.Submit(entry)
 
 	event.Emit(event.TypeRequestCompleted, map[string]any{

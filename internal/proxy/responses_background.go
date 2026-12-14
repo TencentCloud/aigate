@@ -304,7 +304,7 @@ func (h *Handler) runResponseBackgroundConversion(
 		return
 	}
 	if statusCode == http.StatusOK {
-		h.logUsage(bg.key, bg.resolved, completionResultUsage(result), statusCode, start)
+		h.logUsage(ctx, bg.key, bg.resolved, completionResultUsage(result), statusCode, start)
 	}
 	if statusCode != http.StatusOK {
 		reason := upstreamStatusMessage(statusCode)
@@ -357,13 +357,13 @@ func (h *Handler) runResponseBackgroundStream(
 	if err != nil {
 		slog.Error("background upstream stream error", "error", err,
 			"model", bg.resolved.ModelID, "response_id", bg.respID)
-		h.logUsage(bg.key, bg.resolved, streamResultUsage(result), statusCode, start)
+		h.logUsage(ctx, bg.key, bg.resolved, streamResultUsage(result), statusCode, start)
 		h.finishResponseBackground(persist, bg.respID, model.ResponseStateStatusFailed, msgUpstreamConnect,
 			nil, failedResponseBody(bg.respID, msgUpstreamConnect))
 		return
 	}
 	if statusCode < http.StatusBadRequest {
-		h.logUsage(bg.key, bg.resolved, streamResultUsage(result), statusCode, start)
+		h.logUsage(ctx, bg.key, bg.resolved, streamResultUsage(result), statusCode, start)
 	}
 	if statusCode >= http.StatusBadRequest {
 		reason := upstreamStatusMessage(statusCode)
@@ -457,7 +457,7 @@ func (h *Handler) runResponseBackgroundPassthrough(
 		return
 	}
 	if resp.StatusCode < http.StatusBadRequest {
-		h.logUsage(bg.key, bg.resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start)
+		h.logUsage(ctx, bg.key, bg.resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start)
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
 		reason := upstreamStatusMessage(resp.StatusCode)

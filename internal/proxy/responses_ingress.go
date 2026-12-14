@@ -51,6 +51,7 @@ import (
 	"strings"
 	"time"
 
+	"aigate/internal/callback"
 	"aigate/internal/httpx"
 	"aigate/internal/model"
 	"aigate/internal/provider"
@@ -200,6 +201,8 @@ func (h *Handler) forwardResponsesWithFallback(
 			return
 		}
 		tried[target.AIModelID] = true
+		// 每次上游尝试开始时计数：失败尝试通常不经过记账点，只能在这里计入。
+		callback.ObserveAttempt(ctx)
 		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
 		setFallbackHeader(w, primary, target)
 
@@ -402,7 +405,7 @@ func (h *Handler) forwardViaChatConversion(
 			slog.Debug("upstream stream ended after terminal event", "error", err, "model", resolved.ModelID)
 			h.persistResponsesStream(r, key, state, respID, requestedModel, reqBody,
 				tw.responsesStreamTranslator)
-			h.logUsage(key, resolved, streamResultUsage(result), http.StatusOK, start)
+			h.logUsage(ctx, key, resolved, streamResultUsage(result), http.StatusOK, start)
 			return attemptOutcome{committed: true}
 		}
 		if err != nil {
@@ -419,7 +422,7 @@ func (h *Handler) forwardViaChatConversion(
 			// 「出错」不等于「没成本」（与取消/后台失败同一口径），漏记会让同步与后台
 			// 两条路径的配额/计费口径不一致。记账放在写出错误响应之前，与下面
 			// 「上游状态码异常」分支的形态一致。
-			h.logUsage(key, resolved, streamResultUsage(result), http.StatusBadGateway, start)
+			h.logUsage(ctx, key, resolved, streamResultUsage(result), http.StatusBadGateway, start)
 			// 读取出错（连接重置、单行超限、超时等）且已写出部分事件：内容可能不完整，
 			// 必须以 response.failed 收尾，否则客户端只拿到半截事件、永远等不到终态。
 			// 注意这条路径**不**调用 Finish()：干净 EOF 才走 Finish（正常完成）。
@@ -434,7 +437,7 @@ func (h *Handler) forwardViaChatConversion(
 				failure := upstreamFailure{retryable: true, status: statusCode}
 				return attemptOutcome{failure: &failure}
 			}
-			h.logUsage(key, resolved, streamResultUsage(result), statusCode, start)
+			h.logUsage(ctx, key, resolved, streamResultUsage(result), statusCode, start)
 			// 上游已经写出了状态码与错误体（provider 会把 4xx 的 body 原样透传到 w），只是翻译器
 			// 尚未产出任何 Responses 事件。此时若再用本地拼的 "upstream returned status N" 覆盖，
 			// 调用方就永远看不到真实原因（配额耗尽 / max_tokens 超限 / 参数非法）。
@@ -447,7 +450,7 @@ func (h *Handler) forwardViaChatConversion(
 		tw.Finish()
 		h.persistResponsesStream(r, key, state, respID, requestedModel, reqBody,
 			tw.responsesStreamTranslator)
-		h.logUsage(key, resolved, streamResultUsage(result), statusCode, start)
+		h.logUsage(ctx, key, resolved, streamResultUsage(result), statusCode, start)
 		return attemptOutcome{committed: true}
 	}
 
@@ -485,12 +488,12 @@ func (h *Handler) forwardViaChatConversion(
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(upstreamBody)
-		h.logUsage(key, resolved, completionResultUsage(result), statusCode, start)
+		h.logUsage(ctx, key, resolved, completionResultUsage(result), statusCode, start)
 		return attemptOutcome{committed: true}
 	}
 	out, err := chatResponseToResponsesWithTools(result.Body, requestedModel, respID, tools)
 	if err != nil {
-		h.logUsage(key, resolved, completionResultUsage(result), http.StatusBadGateway, start)
+		h.logUsage(ctx, key, resolved, completionResultUsage(result), http.StatusBadGateway, start)
 		slog.Error("chat to responses conversion failed", "error", err, "model", resolved.ModelID)
 		httpx.WriteError(w, http.StatusBadGateway, msgResponsesInvalidUpstream)
 		return attemptOutcome{committed: true}
@@ -507,7 +510,7 @@ func (h *Handler) forwardViaChatConversion(
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
-	h.logUsage(key, resolved, completionResultUsage(result), http.StatusOK, start)
+	h.logUsage(ctx, key, resolved, completionResultUsage(result), http.StatusOK, start)
 	return attemptOutcome{committed: true}
 }
 
@@ -699,7 +702,7 @@ func (h *Handler) forwardResponsesPassthrough(
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(respBody)
-		h.logUsage(key, resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start)
+		h.logUsage(ctx, key, resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start)
 		return attemptOutcome{committed: true}
 	}
 
@@ -730,7 +733,7 @@ func (h *Handler) forwardResponsesPassthrough(
 		h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items,
 			marshalJSONOrEmpty(terminal))
 	}
-	h.logUsage(key, resolved, sink.usage, resp.StatusCode, start)
+	h.logUsage(ctx, key, resolved, sink.usage, resp.StatusCode, start)
 	return attemptOutcome{committed: true}
 }
 

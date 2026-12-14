@@ -28,6 +28,7 @@ package proxy
 // 决策协议没有流式：stream:true 在解码阶段就被拒绝。
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -125,7 +126,7 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 	if err != nil {
 		slog.Error("decision upstream error", "error", err, "model", resolved.ModelID)
 		h.writeDecisionBadRequest(w, kind, err)
-		h.logDecisionUsage(key, resolved, nil, http.StatusBadGateway, start)
+		h.logDecisionUsage(r.Context(), key, resolved, nil, http.StatusBadGateway, start)
 		return
 	}
 
@@ -134,14 +135,14 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(result.StatusCode)
 		_, _ = w.Write(result.Body)
-		h.logDecisionUsage(key, resolved, result.Resp, result.StatusCode, start)
+		h.logDecisionUsage(r.Context(), key, resolved, result.Resp, result.StatusCode, start)
 		return
 	}
 	out, err := encodeDecisionResponse(kind, result.Resp)
 	if err != nil {
 		slog.Error("encode decision response failed", "error", err, "model", resolved.ModelID)
 		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
-		h.logDecisionUsage(key, resolved, result.Resp, http.StatusBadGateway, start)
+		h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusBadGateway, start)
 		return
 	}
 
@@ -149,7 +150,7 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
-	h.logDecisionUsage(key, resolved, result.Resp, http.StatusOK, start)
+	h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusOK, start)
 }
 
 // encodeDecisionResponse 按入口格式把 IR 编成响应体。
@@ -195,6 +196,7 @@ func decisionBadRequestFormat(kind ingressKind) string {
 // prompt——UpsertDailyUsage 在 total_tokens<=0 时直接跳过，只置 0 而不改 total
 // 会让当日聚合缺行。响应体里的 usage 保持上游原值，不受此处影响。
 func (h *Handler) logDecisionUsage(
+	ctx context.Context,
 	key *model.APIKey,
 	resolved *model.Resolved,
 	resp *provider.DecisionResponse,
@@ -209,5 +211,5 @@ func (h *Handler) logDecisionUsage(
 			usage.TotalTokens = usage.PromptTokens
 		}
 	}
-	h.logUsage(key, resolved, usage, statusCode, start)
+	h.logUsage(ctx, key, resolved, usage, statusCode, start)
 }
