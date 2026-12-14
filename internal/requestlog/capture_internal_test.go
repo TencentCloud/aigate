@@ -308,6 +308,13 @@ func TestCapture_RequestIDHeader(t *testing.T) {
 	}
 }
 
+// TestRequestIDHeaderValue：头名是与 callback 共用的协议常量，改名会让两侧请求 ID 漂移。
+func TestRequestIDHeaderValue(t *testing.T) {
+	if RequestIDHeader != "X-AIGate-Request-Id" {
+		t.Errorf("RequestIDHeader 应钉死为 X-AIGate-Request-Id，实得 %q", RequestIDHeader)
+	}
+}
+
 // TestCapture_HeaderAllowlist：仅白名单头进入日志，敏感头与框架头一律丢弃。
 func TestCapture_HeaderAllowlist(t *testing.T) {
 	var sink recordingSink
@@ -504,24 +511,44 @@ func TestCapture_ModelAndStream(t *testing.T) {
 	}
 }
 
-// TestCapture_ReusesPresetRequestID：外层中间件（如日志回调）已设置请求 ID 时，
-// 采集层必须复用同一 ID，保证 Langfuse trace 与请求日志可对账。
+// TestCapture_ReusesPresetRequestID：外层中间件（如日志回调）已设置请求 ID 时复用同一 ID，
+// 未预设或预设空串时自行生成 32 位 hex；响应头以实际写出时的快照为准。
 func TestCapture_ReusesPresetRequestID(t *testing.T) {
-	sink := &recordingSink{}
-	h := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{}`))
-	}), sink)
-
-	req := newCaptureRequest("/v1/chat/completions", []byte(`{}`))
-	rec := httptest.NewRecorder()
-	rec.Header().Set(RequestIDHeader, "preset-from-callback")
-	h.ServeHTTP(rec, req)
-
-	got := singleEntry(t, sink)
-	if got.ID != "preset-from-callback" {
-		t.Errorf("应复用已存在的请求 ID，实得 %q", got.ID)
+	cases := []struct {
+		name      string
+		setHeader bool
+		preset    string
+	}{
+		{"未预设", false, ""},
+		{"预设空串", true, ""},
+		{"预设合法值", true, "preset-from-callback"},
 	}
-	if rec.Header().Get(RequestIDHeader) != "preset-from-callback" {
-		t.Errorf("响应头应保持预设值，实得 %q", rec.Header().Get(RequestIDHeader))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &recordingSink{}
+			h := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{}`))
+			}), sink)
+
+			req := newCaptureRequest("/v1/chat/completions", []byte(`{}`))
+			rec := httptest.NewRecorder()
+			if tc.setHeader {
+				rec.Header().Set(RequestIDHeader, tc.preset)
+			}
+			h.ServeHTTP(rec, req)
+
+			got := singleEntry(t, sink)
+			if tc.preset != "" {
+				if got.ID != tc.preset {
+					t.Errorf("应复用已存在的请求 ID %q，实得 %q", tc.preset, got.ID)
+				}
+			} else if !isHex32(got.ID) {
+				t.Errorf("未预设时应生成 32 位 hex，实得 %q", got.ID)
+			}
+			// 读实际写出的响应快照，避免活 header map 掩盖写头之后的变更。
+			if hdr := rec.Result().Header.Get(RequestIDHeader); hdr != got.ID {
+				t.Errorf("响应头应与 Entry.ID 一致：header=%q id=%q", hdr, got.ID)
+			}
+		})
 	}
 }

@@ -51,6 +51,13 @@ func (s *captureSink) last(t *testing.T) Event {
 	return s.events[len(s.events)-1]
 }
 
+// TestRequestIDHeaderValue：头名是与 requestlog 共用的协议常量，改名会让两侧请求 ID 漂移。
+func TestRequestIDHeaderValue(t *testing.T) {
+	if RequestIDHeader != "X-AIGate-Request-Id" {
+		t.Errorf("RequestIDHeader 应钉死为 X-AIGate-Request-Id，实得 %q", RequestIDHeader)
+	}
+}
+
 func TestMiddlewareCapturesAndSubmits(t *testing.T) {
 	sink := &captureSink{}
 	var gotBody []byte

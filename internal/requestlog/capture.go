@@ -61,7 +61,8 @@ func Middleware(next http.Handler, sink Sink) http.Handler {
 		}
 
 		// 请求 ID 在调用 next 之前写入响应头，保证客户端能拿到并与日志行对齐。
-		// 外层中间件（如日志回调）已设置时复用同一 ID，保证 trace 与请求日志可对账。
+		// 两侧都是 generate-if-empty，因此外层无论是本层还是日志回调，任一包裹顺序都共享同一 ID，
+		// trace 与请求日志可对账。不变量：写入方（当前仅 callback）只允许写 32 位 hex，这里不做 TrimSpace 等净化。
 		id := w.Header().Get(RequestIDHeader)
 		if id == "" {
 			id = newRequestID()
