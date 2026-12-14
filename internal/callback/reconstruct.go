@@ -15,8 +15,9 @@ package callback
 
 // 本文件把客户端实际收到的响应重建为 Langfuse 的 output：
 //   - 非流式 chat 取 choices[0].message，其它入口保留完整 JSON；
+//   - 流式请求返回单个合法 JSON 文档（如上游错误体）时按非流式处理，原样呈现；
 //   - 流式按 path 解析 SSE 原始帧，重建 assistant 消息（文本 + 工具调用）；
-//   - 解析失败返回 nil，事件仍按 usage/metadata 投递。
+//   - 没有任何可解析帧或解析失败返回 nil，事件仍按 usage/metadata 投递。
 
 import (
 	"bytes"
@@ -29,7 +30,9 @@ func buildOutput(path string, stream bool, body []byte) []byte {
 	if len(body) == 0 {
 		return nil
 	}
-	if !stream {
+	// 流式请求也可能在开始 SSE 之前直接返回错误 JSON（如上游校验失败），
+	// 此时整段 body 是单个合法 JSON 文档，不能按 SSE 解析。
+	if !stream || json.Valid(body) {
 		return nonStreamOutput(path, body)
 	}
 	switch path {
@@ -57,23 +60,36 @@ func nonStreamOutput(path string, body []byte) []byte {
 			Message json.RawMessage `json:"message"`
 		} `json:"choices"`
 	}
-	if json.Unmarshal(body, &v) != nil || len(v.Choices) == 0 || len(v.Choices[0].Message) == 0 {
-		if json.Valid(body) {
-			return body
+	if json.Unmarshal(body, &v) == nil && len(v.Choices) > 0 {
+		// message 为 null 或空对象时没有可用正文，回退整个响应体（通常是错误体）。
+		if msg := bytes.TrimSpace(v.Choices[0].Message); len(msg) > 0 && !bytes.Equal(msg, []byte("null")) {
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(msg, &obj) == nil && len(obj) > 0 {
+				return v.Choices[0].Message
+			}
 		}
-		return nil
 	}
-	return v.Choices[0].Message
+	if json.Valid(body) {
+		return body
+	}
+	return nil
 }
 
-// sseDataLines 提取 SSE 中的 data 负载（兼容 \r\n 行尾）。
+// sseDataLines 提取 SSE 中的 data 负载（兼容 \r\n 行尾与 data: 后无空格），
+// 空负载与其它字段行（event:/注释）直接忽略。
 func sseDataLines(body []byte) [][]byte {
 	var out [][]byte
-	for _, line := range bytes.Split(body, []byte("\n")) {
+	for line := range bytes.SplitSeq(body, []byte("\n")) {
 		line = bytes.TrimRight(line, "\r")
-		if bytes.HasPrefix(line, []byte("data: ")) {
-			out = append(out, bytes.TrimSpace(line[len("data: "):]))
+		payload, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
+			continue
 		}
+		payload = bytes.TrimSpace(payload)
+		if len(payload) == 0 {
+			continue
+		}
+		out = append(out, payload)
 	}
 	return out
 }
@@ -85,17 +101,22 @@ type chatToolCall struct {
 }
 
 // reconstructChatStream 把 OpenAI chat 分片重建为 assistant 消息。
+// 只处理 choices[].index == 0 的分片（n=1 语义）；只有解析出合法 chunk
+// 或遇到 [DONE] 才算有帧，否则返回 nil。
 func reconstructChatStream(body []byte) []byte {
 	var content, reasoning strings.Builder
 	calls := map[int]*chatToolCall{}
 	var order []int
+	seen := false
 
 	for _, data := range sseDataLines(body) {
 		if string(data) == "[DONE]" {
+			seen = true
 			break
 		}
 		var chunk struct {
 			Choices []struct {
+				Index int `json:"index"`
 				Delta struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
@@ -113,7 +134,11 @@ func reconstructChatStream(body []byte) []byte {
 		if json.Unmarshal(data, &chunk) != nil {
 			continue
 		}
+		seen = true
 		for _, ch := range chunk.Choices {
+			if ch.Index != 0 {
+				continue
+			}
 			content.WriteString(ch.Delta.Content)
 			reasoning.WriteString(ch.Delta.ReasoningContent)
 			for _, tc := range ch.Delta.ToolCalls {
@@ -134,6 +159,9 @@ func reconstructChatStream(body []byte) []byte {
 		}
 	}
 
+	if !seen {
+		return nil
+	}
 	msg := map[string]any{"role": "assistant", "content": content.String()}
 	if reasoning.Len() > 0 {
 		msg["reasoning_content"] = reasoning.String()
@@ -168,13 +196,18 @@ type anthropicBlock struct {
 }
 
 // reconstructAnthropicStream 把 Anthropic SSE 事件重建为 assistant 消息。
+// 内容块按事件里的 index 关联；没有任何可识别事件时返回 nil。
 func reconstructAnthropicStream(body []byte) []byte {
-	var blocks []*anthropicBlock
+	var order []*anthropicBlock
+	blocks := map[int]*anthropicBlock{}
+	seen := false
 	for _, data := range sseDataLines(body) {
 		var ev struct {
 			Type         string `json:"type"`
+			Index        int    `json:"index"`
 			ContentBlock struct {
 				Type string `json:"type"`
+				Text string `json:"text"`
 				ID   string `json:"id"`
 				Name string `json:"name"`
 			} `json:"content_block"`
@@ -189,27 +222,36 @@ func reconstructAnthropicStream(body []byte) []byte {
 		}
 		switch ev.Type {
 		case "content_block_start":
-			blocks = append(blocks, &anthropicBlock{
+			b := &anthropicBlock{
 				kind: ev.ContentBlock.Type,
 				id:   ev.ContentBlock.ID,
 				name: ev.ContentBlock.Name,
-			})
+			}
+			b.text.WriteString(ev.ContentBlock.Text)
+			blocks[ev.Index] = b
+			order = append(order, b)
+			seen = true
 		case "content_block_delta":
-			if len(blocks) == 0 {
+			b := blocks[ev.Index]
+			if b == nil {
 				continue
 			}
-			cur := blocks[len(blocks)-1]
 			switch ev.Delta.Type {
 			case "text_delta":
-				cur.text.WriteString(ev.Delta.Text)
+				b.text.WriteString(ev.Delta.Text)
+				seen = true
 			case "input_json_delta":
-				cur.partialJSON.WriteString(ev.Delta.PartialJSON)
+				b.partialJSON.WriteString(ev.Delta.PartialJSON)
+				seen = true
 			}
 		}
 	}
+	if !seen {
+		return nil
+	}
 
-	content := make([]any, 0, len(blocks))
-	for _, b := range blocks {
+	content := make([]any, 0, len(order))
+	for _, b := range order {
 		switch b.kind {
 		case "text":
 			if b.text.Len() == 0 {
