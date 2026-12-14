@@ -320,6 +320,10 @@ func TestLoad_RequestLogConfigFilePath(t *testing.T) {
 
 // 日志回调三项配置：默认 none；空实现名与非法内联配置都拒绝启动。
 func TestLoad_CallbackDefaultsAndValidation(t *testing.T) {
+	// 显式清空相关环境变量，避免外部 env 干扰默认值断言。
+	t.Setenv("AIGATE_CALLBACK", "")
+	t.Setenv("AIGATE_CALLBACK_CONFIG", "")
+	t.Setenv("AIGATE_CALLBACK_CONFIG_FILE", "")
 	cfg, err := config.Load(nil)
 	if err != nil {
 		t.Fatalf("Load(nil) err = %v", err)
@@ -343,5 +347,55 @@ func TestLoad_CallbackDefaultsAndValidation(t *testing.T) {
 				t.Fatalf("err = %v，want 含 %q", err, tc.wantSub)
 			}
 		})
+	}
+}
+
+// 三项回调配置遵循 flag > env > 默认；非法内联配置与空白路径一律拒绝启动。
+func TestLoad_CallbackOptions(t *testing.T) {
+	t.Setenv("AIGATE_CALLBACK", "langfuse")
+	t.Setenv("AIGATE_CALLBACK_CONFIG", `{"env":true}`)
+	t.Setenv("AIGATE_CALLBACK_CONFIG_FILE", "/env/cb.json")
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load() 失败：%v", err)
+	}
+	if cfg.Callback != "langfuse" || cfg.CallbackConfig != `{"env":true}` || cfg.CallbackConfigFile != "/env/cb.json" {
+		t.Fatalf("env 未生效：callback=%q config=%q file=%q",
+			cfg.Callback, cfg.CallbackConfig, cfg.CallbackConfigFile)
+	}
+
+	// flag 覆盖 env。
+	cfg, err = config.Load([]string{
+		"-callback", "none",
+		"-callback-config", `{"flag":true}`,
+		"-callback-config-file", "/flag/cb.json",
+	})
+	if err != nil {
+		t.Fatalf("Load() 失败：%v", err)
+	}
+	if cfg.Callback != "none" || cfg.CallbackConfig != `{"flag":true}` || cfg.CallbackConfigFile != "/flag/cb.json" {
+		t.Fatalf("flag 未覆盖 env：callback=%q config=%q file=%q",
+			cfg.Callback, cfg.CallbackConfig, cfg.CallbackConfigFile)
+	}
+
+	// 非法 env 覆盖同口径。
+	t.Setenv("AIGATE_CALLBACK_CONFIG", "[]")
+	_, err = config.Load(nil)
+	if err == nil || !strings.Contains(err.Error(), "callback-config") {
+		t.Fatalf("非法 env 内联配置应拒绝，实得 %v", err)
+	}
+	t.Setenv("AIGATE_CALLBACK_CONFIG", "")
+
+	// 空白路径拒绝，禁止静默归一；合法非空路径通过。
+	_, err = config.Load([]string{"-callback-config-file", "   "})
+	if err == nil || !strings.Contains(err.Error(), "callback-config-file") {
+		t.Fatalf("空白路径应拒绝，实得 %v", err)
+	}
+	cfg, err = config.Load([]string{"-callback-config-file", "/tmp/cb.json"})
+	if err != nil {
+		t.Fatalf("合法非空路径被拒绝：%v", err)
+	}
+	if cfg.CallbackConfigFile != "/tmp/cb.json" {
+		t.Fatalf("路径未生效：%q", cfg.CallbackConfigFile)
 	}
 }

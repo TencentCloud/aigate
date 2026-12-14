@@ -270,7 +270,7 @@ func run() error {
 	case <-ctx.Done():
 	}
 
-	// 优雅停机：停新请求 → 排空请求日志与回调事件 → 卸载事件投递器 → 排空用量与事件队列（各自受停机预算约束）→ 退出。
+	// 优雅停机：停新请求 → 排空请求日志与回调事件 → 卸载事件投递器 → 排空用量与事件队列（共用同一 10s 停机预算）→ 退出。
 	slog.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

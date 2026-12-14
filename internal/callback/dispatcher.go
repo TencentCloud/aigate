@@ -116,6 +116,9 @@ func (d *Dispatcher) Stop(ctx context.Context) {
 		select {
 		case <-d.done:
 		case <-ctx.Done():
+			// 超时放行：consumer 可能仍卡在 Deliver，队列里未投递的事件随进程退出丢失；
+			// 只补一条可见性告警，不改变停机顺序与预算，Close 仍在下方照常调用。
+			slog.Warn("callback dispatcher stop timed out, undelivered events may be lost", "dropped", d.Dropped())
 		}
 		if err := d.p.Close(); err != nil {
 			slog.Warn("callback close plugin failed", "error", err)

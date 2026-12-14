@@ -265,3 +265,53 @@ func TestDispatcherConcurrentSubmitStop(t *testing.T) {
 		t.Fatalf("事件必须守恒（delivered+dropped），实得 %d", got)
 	}
 }
+
+// blockingPlugin 的 Deliver 阻塞到 test 放行，用于构造「Stop 超时时 Deliver 仍在飞行」。
+type blockingPlugin struct {
+	entered chan struct{} // Deliver 首次进入时关闭
+	release chan struct{} // test 放行 Deliver
+	closed  chan struct{} // Close 被调用时关闭
+}
+
+func (*blockingPlugin) Name() string                                { return "blocking" }
+func (*blockingPlugin) Init(context.Context, json.RawMessage) error { return nil }
+
+func (p *blockingPlugin) Deliver(_ context.Context, _ []Event) error {
+	close(p.entered)
+	<-p.release
+	return nil
+}
+
+func (p *blockingPlugin) Close() error {
+	close(p.closed)
+	return nil
+}
+
+// Stop 的 ctx 到期时放行：不 panic、不阻塞调用方，且无论 Deliver 仍在飞行都调用 Close。
+func TestDispatcherStopTimeoutStillCloses(t *testing.T) {
+	p := &blockingPlugin{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	d := NewDispatcher(p)
+	d.batchInterval = time.Millisecond
+	d.Start()
+	d.Submit(Event{ID: "x"})
+	select {
+	case <-p.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Deliver 未进入阻塞")
+	}
+	// 测试结束放行 Deliver，避免 consumer goroutine 泄漏。
+	t.Cleanup(func() { close(p.release) })
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	d.Stop(stopCtx)
+	select {
+	case <-p.closed:
+	default:
+		t.Fatal("Stop 超时放行后仍应调用 plugin.Close()")
+	}
+}
