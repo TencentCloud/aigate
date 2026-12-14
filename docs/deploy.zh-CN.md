@@ -106,9 +106,10 @@ schema 变更需在 GORM 模型与 `sql/init.sql` 两处同步（`init.sql` 是�
 
 日志回调同样**默认关闭**（`-callback=none`），启用 `-callback=langfuse` 时按请求向 Langfuse
 异步投递 trace/generation，配置说明（含凭据文件、覆盖范围与限制）见
-[docs/log-callback.zh-CN.md](log-callback.zh-CN.md)。Langfuse v4 `events_only` 部署（本机
-docker-compose 实例）请改用 `-callback=langfuse_otel`（OTLP 端点）：旧摄取端点在此类部署下
-会被 207 拒绝；两个实现配置键相同，凭据文件同一份即可。
+[docs/log-callback.zh-CN.md](log-callback.zh-CN.md)。自建的 Langfuse v4 `events_only` 部署
+（如 docker-compose 部署）请改用 `-callback=langfuse_otel`（OTLP 端点）：旧摄取端点在此类部署
+下只接受 score，返回 207 且每条事件 400，trace/generation 全被拒；两个实现配置键相同，凭据
+文件同一份即可。
 
 `-init-admin-token` 只在尚不存在管理员时生效。若管理员已存在，该 flag 被忽略并记
 一条日志。token 以哈希入库，明文不落库。

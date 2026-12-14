@@ -20,17 +20,17 @@ The `langfuse` implementation uses the Langfuse ingestion API
 `POST {host}/api/public/ingestion` (Basic auth + `{"batch":[...]}`) and delivers **one
 `trace-create` and one `generation-create` per inference request**.
 
-The `langfuse_otel` implementation targets Langfuse v4 `events_only` deployments (the local
-docker-compose instance); these **must use `langfuse_otel`**. The legacy `langfuse`
-implementation uses `/api/public/ingestion`, which under v4 `events_only` accepts only scores
-and rejects trace/generation events with 207. Both implementations share the same
-configuration keys; the endpoint is chosen by the implementation name. See
-"Langfuse v4 (OTLP)".
+The `langfuse_otel` implementation targets self-hosted Langfuse v4 `events_only` deployments
+(such as a docker-compose deployment); these **must use `langfuse_otel`**. The legacy
+`langfuse` implementation uses `/api/public/ingestion`, which under v4 `events_only` accepts
+only scores: it returns 207 with a 400 for every event, so all trace/generation events are
+rejected. Both implementations share the same configuration keys; the endpoint is chosen by
+the implementation name. See "Langfuse v4 (OTLP)".
 
 | Item | Coverage |
 |------|----------|
 | Ingresses | `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/responses` (exact paths + POST; everything else passes through) |
-| Shapes | Streamed (SSE) and non-streamed; successes and failures (failures get `ERROR` level + `statusMessage`) |
+| Shapes | Streamed (SSE) and non-streamed; successes and failures (failures get `ERROR` level + an error message: `statusMessage` in `langfuse`, `langfuse.observation.status_message` in `langfuse_otel`) |
 | Not traced | Auth failures and quota rejections (they never reach the accounting point, so no trace is produced); `background:true` Responses (the HTTP response returns early and generation happens in the background, so collector facts are dropped after the middleware returns); decisions/systemone custom ingresses |
 | Transport | Async and best-effort; capture parsing, a full queue and delivery failures only produce a warn and a counter, never blocking or changing the data-plane response |
 
@@ -64,9 +64,9 @@ to start**.
 
 ## Langfuse implementation configuration
 
-Config is a JSON object; `{}` (or an empty value) means "use the implementation's defaults".
-`DisallowUnknownFields` applies, so a misspelled key is a startup error, never silently
-normalised.
+Both Langfuse implementations share the same config parsing: config is a JSON object; `{}` (or
+an empty value) means "use the implementation's defaults". `DisallowUnknownFields` applies, so
+a misspelled key is a startup error, never silently normalised.
 
 ```json
 {
@@ -100,9 +100,10 @@ the implementation name, never the config.
 
 1. Create a project in Langfuse (Cloud or self-hosted) and obtain `public_key` /
    `secret_key`; either missing refuses startup.
-2. For a self-hosted instance, set `host` to its base URL; the gateway appends
-   `/api/public/ingestion`. The target comes from operator config, not request input, and uses
-   a separate `http.Client` bounded by `timeout` (it does not go through the SSRF dialer).
+2. For a self-hosted instance, set `host` to its base URL; the suffix is chosen by the
+   implementation name: `langfuse` → `/api/public/ingestion`, `langfuse_otel` →
+   `/api/public/otel/v1/traces`. The target comes from operator config, not request input, and
+   uses a separate `http.Client` bounded by `timeout` (it does not go through the SSRF dialer).
 3. Set `environment` to distinguish environments; clients pass `X-Langfuse-Session-Id` to
    group turns into a session.
 4. Credentials file example (mode 0600), here for a self-hosted instance:
@@ -135,7 +136,9 @@ first batch is delivered (network errors or non-2xx drop the batch with no retry
 
 ## Data mapping
 
-Each event maps to two ingestion events; bodies use the ingestion API's camelCase fields.
+With the `langfuse` implementation, each event maps to two ingestion events; bodies use the
+ingestion API's camelCase fields. `langfuse_otel` maps one root generation span per request
+instead; see "Langfuse v4 (OTLP)".
 
 ### trace-create
 
@@ -194,16 +197,16 @@ Main attribute names (OTLP `stringValue` / `intValue`):
 |-----------|-------|
 | `langfuse.observation.type` | Always `generation` |
 | `langfuse.observation.input` / `langfuse.observation.output` | JSON string of the request body / reconstructed response; the bare marker `redacted-by-aigate` when `log_content=false` |
-| `langfuse.observation.model.name` | `ModelResolved`, falling back to the `model` parsed from the request body |
-| `langfuse.observation.model.parameters` | The same scalar parameter whitelist (and string arrays) as the legacy implementation, as a JSON string |
-| `langfuse.observation.usage_details` | JSON string from the same source as the legacy `usageDetails`: `input` (net of `cache_read_input_tokens`), `output`, `total`, plus cache keys only when non-zero |
-| `langfuse.observation.level` / `langfuse.observation.status_message` | `ERROR` / error message when status >= 400 or an error message is present; omitted on success; the error message is `redacted-by-aigate` when `log_content=false` |
+| `langfuse.observation.model.name` | Same as the legacy `model`: `ModelResolved`, falling back to the `model` parsed from the request body |
+| `langfuse.observation.model.parameters` | JSON string of the same scalar parameter whitelist (and string arrays) as the legacy `modelParameters` |
+| `langfuse.observation.usage_details` | JSON string with the same shape as the legacy `usageDetails`: `input` (net of `cache_read_input_tokens`), `output`, `total`, plus cache keys only when non-zero |
+| `langfuse.observation.level` / `langfuse.observation.status_message` | `ERROR` / error message when status >= 400 or an error message is present; omitted on success; an empty error message falls back to `http.StatusText(status_code)`, then to `request failed`; with `log_content=false` the message is `redacted-by-aigate` (also used as `status.code=2` message) |
 | `langfuse.observation.completion_start_time` | First response byte (RFC3339Nano UTC), only when present |
 | `langfuse.trace.name` / `langfuse.trace.tags` | `aigate-chat` / `aigate-messages` / `aigate-responses`; `["aigate"]` as a JSON string |
 | `langfuse.environment` | Config value (omitted when empty) |
-| `user.id` / `session.id` | Request-body `user` / Anthropic `metadata.user_id`, otherwise the gateway user ID; `X-Langfuse-Session-Id` (omitted when empty) |
-| `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` | With usage present, the same integer values as `usage_details` `input` / `output`; with no usage, none of the three usage attributes are sent |
-| `langfuse.observation.metadata` | JSON string with the same shape as the legacy `metadata`: `path` / `status_code` / `latency_ms` / `stream` / `attempts` / `truncated` are always reported, ID-like zero values are omitted, and the gateway `request_id` is included |
+| `user.id` / `session.id` | Same as the legacy `userId` / `sessionId`: request-body `user` / Anthropic `metadata.user_id`, otherwise the gateway user ID; `X-Langfuse-Session-Id`; omitted when empty |
+| `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` | With usage present, the same integer values as `langfuse.observation.usage_details` `input` / `output`; with no usage, none of these three usage attributes are sent |
+| `langfuse.observation.metadata` | JSON string of the same fields and omission rules as the `metadata` row above (including the gateway `request_id`) |
 
 **traceId normalisation**: OTLP requires a 32-hex `traceId`. By default it is the gateway
 request id (itself 32 hex); when a client-supplied `X-Langfuse-Trace-Id` is not 32-hex it is
@@ -212,25 +215,53 @@ client-supplied value nor the gateway request id. The gateway `request_id` is al
 `langfuse.observation.metadata`; use that field to reconcile per request. `session.id` still
 comes from `X-Langfuse-Session-Id`.
 
+Credentials file and startup example (placeholder values, mode 0600), in the same style as the
+snippets above:
+
+```json
+{
+  "host": "http://localhost:3000",
+  "public_key": "pk-lf-...",
+  "secret_key": "sk-lf-...",
+  "environment": "production",
+  "log_content": true,
+  "timeout": "5s"
+}
+```
+
+```bash
+chmod 600 /etc/aigate/callback.json
+aigate -callback=langfuse_otel -callback-config-file=/etc/aigate/callback.json
+# systemd: EnvironmentFile=/etc/aigate/callback.env
+#   AIGATE_CALLBACK=langfuse_otel
+#   AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json
+# Docker: docker run -e AIGATE_CALLBACK=langfuse_otel \
+#   -e AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json \
+#   -v /etc/aigate/callback.json:/etc/aigate/callback.json:ro ...
+```
+
 ## Limitations and risks
 
 - **Content is sent by default**: with `log_content=true` (default) full prompt/completion text
-  goes to Langfuse; `log_content=false` makes `input`, `output` and `statusMessage` (the error
-  message) `redacted-by-aigate`. `userId`, `modelParameters` and `metadata` are still reported
-  verbatim. Keep credentials in `-callback-config-file` (0600).
+  goes to Langfuse; `log_content=false` makes `input`, `output` and the error message
+  `redacted-by-aigate` (`statusMessage` in `langfuse`,
+  `langfuse.observation.status_message` in `langfuse_otel`). Model parameters and metadata are
+  still reported verbatim. Keep credentials in `-callback-config-file` (0600).
 - **Half-streamed failures are ERROR too**: a request whose client-visible status is 200 but
   whose accounting point is 4xx/5xx (upstream breaks after partial SSE output) is also marked
   `ERROR`; `metadata.billing_status_code` records the accounting status while
   `metadata.status_code` remains the client-visible one.
 - **Best-effort, lossy**: bounded queue capacity **256**, full means drop (counted on the
   `Submit` side as `callback_dropped`); delivery failures only warn, with **no retry**; the
-  `errors` array of a 2xx (including 207) response body is aggregated into a single warn and
-  that batch is not retried.
+  `langfuse` implementation also aggregates the `errors` array of a 2xx (including 207) response
+  body into a single warn (`langfuse_otel` does not parse the response body), and that batch is
+  not retried.
 - **1 MiB truncation per body side**: request-body prefix and accumulated response are each
   capped at 1 MiB (same as `httpx.MaxBodyBytes`), setting `metadata.truncated` on overflow; a
-  batch has an **8 MiB byte budget** accumulated from `len(Input)+len(Output)` — the current
-  batch flushes before exceeding it, and a single oversized event gets its own batch instead
-  of being split. A batch holds at most 32 events and waits at most 2s before flushing.
+  batch has an **8 MiB byte budget** accumulated from `len(Input)+len(Output)` (raw bodies, not
+  the serialised size): the current batch flushes before exceeding it, and a single oversized
+  event gets its own batch instead of being split. A batch holds at most 32 events and waits at
+  most 2s before flushing.
   **The 8 MiB is only a single-batch POST budget, not a queued-memory cap**: 256 queue slots ×
   1 MiB per body side means up to roughly **512 MiB of body content waiting in memory**.
 - **`attempts` is not the physical request count**: see above; L1 retries are invisible.
@@ -240,28 +271,33 @@ comes from `X-Langfuse-Session-Id`.
   `Submit`-side drops**, not shutdown-leftover or delivery-failure losses.
 - **Trace id override risk**: with `X-Langfuse-Trace-Id`, the trace id is no longer the request
   id, and short/repeated ids merge multiple requests into one trace; the gateway request id
-  remains in `metadata.request_id`.
+  remains as `request_id` in metadata (`metadata` in `langfuse`,
+  `langfuse.observation.metadata` in `langfuse_otel`).
 - **`background:true` Responses are not traced**, decisions/systemone ingresses are not
   collected, and auth failures and quota rejections produce no trace.
-- **With `langfuse` enabled, unknown config keys are startup errors**
+- **With either Langfuse implementation enabled, unknown config keys are startup errors**
   (`DisallowUnknownFields`), and unknown implementation names are startup errors too;
   `timeout` is parsed with `time.ParseDuration`, so an invalid, zero or negative value refuses
   startup (default `5s`). Even with `-callback=none` the config file is read, so a missing
   file or invalid JSON refuses startup.
 - **No credentials are sent**: no plaintext API keys, request headers or client credentials;
-  identity is only numeric IDs and `userId`.
+  identity is only numeric IDs and the end-user identifier (`userId` in `langfuse`, `user.id` in
+  `langfuse_otel`).
 - **No new HTTP routes and no database schema change**; the core `sql/init.sql` is untouched and
   no MySQL migration is needed.
-- **The legacy `langfuse` implementation is incompatible with v4 `events_only`**: such a
-  deployment accepts only scores, and trace/generation events at `/api/public/ingestion` are
-  rejected with 207; these instances must use `langfuse_otel`, see "Langfuse v4 (OTLP)".
+- **The legacy `langfuse` implementation is incompatible with self-hosted v4 `events_only`
+  deployments**: such a deployment accepts only scores; `/api/public/ingestion` returns 207 with
+  a 400 for every event, so all trace/generation events are rejected. These instances must use
+  `langfuse_otel`, see "Langfuse v4 (OTLP)".
 - **The OTLP endpoint body limit may be lower than the batch budget**: the
   `/api/public/otel/v1/traces` request body may be capped at **4.5 MB**, while the Dispatcher's
-  per-batch body **byte budget is 8 MiB**; in the worst case an oversized batch is **dropped
-  wholesale with a 413** (warn only, no retry). v1 does not change the constants.
+  per-batch body **byte budget is 8 MiB** (accumulated from raw bodies, not the serialised size);
+  in the worst case an oversized batch is **dropped wholesale with a 413** (warn only, no retry).
+  v1 does not change the constants.
 - **With `log_content=false` and an empty body, the bare marker is still sent**: the `input` /
   `output` attributes are still `redacted-by-aigate` (without JSON quotes), same as the legacy
-  `langfuse` implementation; `modelParameters` is still extracted from the original request body.
+  `langfuse` implementation; `langfuse.observation.model.parameters` is still extracted from the
+  original request body.
 
 ## Related documents
 

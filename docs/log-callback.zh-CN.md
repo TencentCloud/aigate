@@ -14,15 +14,15 @@
 默认实现 `langfuse` 使用 Langfuse 摄取 API `POST {host}/api/public/ingestion`（Basic auth +
 `{"batch":[...]}`），**每次推理请求投递一条 `trace-create` 与一条 `generation-create`**。
 
-实现 `langfuse_otel` 面向 Langfuse v4 的 `events_only` 部署（本机 docker-compose 实例），
+实现 `langfuse_otel` 面向自建的 Langfuse v4 `events_only` 部署（如 docker-compose 部署），
 这类部署**必须选 `langfuse_otel`**：旧 `langfuse` 实现走 `/api/public/ingestion`，在 v4
-`events_only` 下只接受 score，trace/generation 事件会被 207 拒绝。两个实现共用同一份配置字段，
-端点由实现名决定，详见「Langfuse v4（OTLP）」。
+`events_only` 下只接受 score，返回 207 且每条事件 400，trace/generation 全被拒。两个实现共用
+同一份配置字段，端点由实现名决定，详见「Langfuse v4（OTLP）」。
 
 | 项目 | 覆盖范围 |
 |------|----------|
 | 入口 | `POST /v1/chat/completions`、`POST /v1/messages`、`POST /v1/responses`（精确路径 + POST，其余直通） |
-| 形态 | 流式（SSE）与非流式；成功与失败（失败标 `ERROR` 级 + `statusMessage`） |
+| 形态 | 流式（SSE）与非流式；成功与失败（失败标 `ERROR` 级 + 错误信息：`langfuse` 的 `statusMessage` / `langfuse_otel` 的 `langfuse.observation.status_message`） |
 | 不追踪 | 鉴权失败、配额拒绝等未走到记账点的请求（不产生 trace）；`background:true` 的 Responses（HTTP 响应提前返回、生成发生在后台，中间件返回后收集器事实被丢弃）；decisions/systemone 自定义入口 |
 | 传输 | 异步、尽力而为；采集解析、队列满、投递失败只记 warn 与计数，绝不阻塞或改变数据面响应 |
 
@@ -52,8 +52,8 @@
 
 ## Langfuse 实现配置
 
-配置是一个 JSON 对象，`{}`（或空值）表示「用实现默认值」；`DisallowUnknownFields`，拼错的键
-是启动错误，不做静默归一。
+两个 Langfuse 实现共用同一份配置解析：配置是一个 JSON 对象，`{}`（或空值）表示「用实现
+默认值」；`DisallowUnknownFields`，拼错的键是启动错误，不做静默归一。
 
 ```json
 {
@@ -83,7 +83,8 @@
 ## Langfuse 侧准备
 
 1. 在 Langfuse（Cloud 或自建）创建项目，取得 `public_key` / `secret_key`；两者缺一即拒绝启动。
-2. 自建实例把 `host` 设为自己的 base URL，网关会拼出 `/api/public/ingestion`；该地址来自运维
+2. 自建实例把 `host` 设为自己的 base URL，后缀由实现名决定：`langfuse` →
+   `/api/public/ingestion`，`langfuse_otel` → `/api/public/otel/v1/traces`；该地址来自运维
    配置而非请求输入，出站使用独立 `http.Client`（受 `timeout` 约束），不经过 SSRF 拨号器。
 3. 需要区分环境时设 `environment`；需要把多轮请求聚合时由客户端传 `X-Langfuse-Session-Id`。
 4. 凭据文件示例（权限 0600），自建实例内容如下：
@@ -115,7 +116,8 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
 
 ## 数据映射
 
-每条事件映射为两个摄取事件，body 用 Langfuse 摄取 API 的 camelCase 字段。
+`langfuse` 实现下每条事件映射为两个摄取事件，body 用 Langfuse 摄取 API 的 camelCase 字段；
+`langfuse_otel` 每请求一个根 generation span，见「Langfuse v4（OTLP）」。
 
 ### trace-create
 
@@ -169,16 +171,16 @@ Basic auth（`public_key` / `secret_key`）、`Content-Type: application/json`�
 |------|------|
 | `langfuse.observation.type` | 固定 `generation` |
 | `langfuse.observation.input` / `langfuse.observation.output` | 请求体 / 重建后的响应体的 JSON 字符串；`log_content=false` 时为裸标记串 `redacted-by-aigate` |
-| `langfuse.observation.model.name` | `ModelResolved`，回退请求体解析出的 `model` |
-| `langfuse.observation.model.parameters` | 与旧实现相同的标量参数白名单（及字符串数组），JSON 字符串 |
-| `langfuse.observation.usage_details` | 与旧实现 `usageDetails` 同源的 JSON 字符串：`input`（扣除 `cache_read_input_tokens`）、`output`、`total`，缓存键有值才写 |
-| `langfuse.observation.level` / `langfuse.observation.status_message` | 状态码 >= 400 或带错误文案时为 `ERROR` / 错误信息；成功省略；`log_content=false` 时错误文案为 `redacted-by-aigate` |
+| `langfuse.observation.model.name` | 同旧实现 `model` 口径：`ModelResolved`，回退请求体解析出的 `model` |
+| `langfuse.observation.model.parameters` | 同旧实现 `modelParameters` 口径的标量参数白名单（及字符串数组），JSON 字符串 |
+| `langfuse.observation.usage_details` | 同旧实现 `usageDetails` 口径的 JSON 字符串：`input`（扣除 `cache_read_input_tokens`）、`output`、`total`，缓存键有值才写 |
+| `langfuse.observation.level` / `langfuse.observation.status_message` | 状态码 >= 400 或带错误文案时为 `ERROR` / 错误信息；成功省略；错误文案为空时回退 `http.StatusText(status_code)`，仍为空则 `request failed`；`log_content=false` 时错误文案为 `redacted-by-aigate`（`status.code=2` 同带该文案） |
 | `langfuse.observation.completion_start_time` | 响应首字节时刻（RFC3339Nano UTC），有值才发 |
 | `langfuse.trace.name` / `langfuse.trace.tags` | `aigate-chat` / `aigate-messages` / `aigate-responses`；`["aigate"]`（JSON 字符串） |
 | `langfuse.environment` | 配置值（空则省略） |
-| `user.id` / `session.id` | 请求体 `user` / Anthropic `metadata.user_id`，否则网关用户 ID；`X-Langfuse-Session-Id`（空则省略） |
-| `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` | 有 usage 时与 `usage_details` 的 `input` / `output` 同值（整数）；无 usage 时 usage 相关三个属性都不发 |
-| `langfuse.observation.metadata` | 与旧实现 `metadata` 同口径的 JSON 字符串，`path` / `status_code` / `latency_ms` / `stream` / `attempts` / `truncated` 恒定上报，ID 类等零值省略，含网关 `request_id` |
+| `user.id` / `session.id` | 同旧实现 `userId` / `sessionId` 口径：请求体 `user` / Anthropic `metadata.user_id`，否则网关用户 ID；`X-Langfuse-Session-Id`；空值省略 |
+| `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` | 有 usage 时与 `langfuse.observation.usage_details` 的 `input` / `output` 同值（整数）；无 usage 时这三个 usage 属性都不发 |
+| `langfuse.observation.metadata` | 字段与省略规则同上文 `metadata` 行（含网关 `request_id`）的 JSON 字符串 |
 
 **traceId 归一**：OTLP 要求 32 位 hex 的 `traceId`。默认取网关请求 id（本身即 32 hex）；
 客户端自定义 `X-Langfuse-Trace-Id` 且不是 32 位 hex 时，经 **sha256 派生**（取前 16 字节的
@@ -186,20 +188,46 @@ hex）作为 `traceId`，此时 `traceId` 既不等于客户端传入值，也�
 `request_id` 始终在 `langfuse.observation.metadata` 里，按请求对账请用该字段；`session.id`
 仍取 `X-Langfuse-Session-Id`。
 
+凭据文件与启用命令示例（占位值，权限 0600），与上面的片段同风格：
+
+```json
+{
+  "host": "http://localhost:3000",
+  "public_key": "pk-lf-...",
+  "secret_key": "sk-lf-...",
+  "environment": "production",
+  "log_content": true,
+  "timeout": "5s"
+}
+```
+
+```bash
+chmod 600 /etc/aigate/callback.json
+aigate -callback=langfuse_otel -callback-config-file=/etc/aigate/callback.json
+# systemd：EnvironmentFile=/etc/aigate/callback.env
+#   AIGATE_CALLBACK=langfuse_otel
+#   AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json
+# Docker：docker run -e AIGATE_CALLBACK=langfuse_otel \
+#   -e AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json \
+#   -v /etc/aigate/callback.json:/etc/aigate/callback.json:ro ...
+```
+
 ## 限制与风险
 
 - **内容默认外发**：`log_content=true`（默认）把 prompt/补全全文推给 Langfuse；`log_content=false`
-  时 `input` / `output` 均为 `redacted-by-aigate`，`statusMessage`（错误文案）同样脱敏为
-  `redacted-by-aigate`；`userId`、`modelParameters`、`metadata` 仍按原样上报。凭据放
-  `-callback-config-file`（0600）。
+  时 `input` / `output` 均为 `redacted-by-aigate`，错误文案同样脱敏为 `redacted-by-aigate`
+  （`langfuse` 写在 `statusMessage`，`langfuse_otel` 写在 `langfuse.observation.status_message`）；
+  模型参数与 metadata 仍按原样上报。凭据放 `-callback-config-file`（0600）。
 - **半截流也标 ERROR**：客户端可见状态码为 200 但记账点为 4xx/5xx（已输出部分 SSE 后上游中断）
   的请求也标 `ERROR`，`metadata.billing_status_code` 记录记账状态，`metadata.status_code` 仍是
   客户端可见状态。
 - **尽力而为、会丢数据**：有界队列容量 **256**，满即丢弃（`Submit` 侧计数到 `callback_dropped`）；
-  投递失败只告警、**不重试**；2xx（含 207）响应体的 `errors` 聚合成一条 warn，本批不重试。
+  投递失败只告警、**不重试**；`langfuse` 实现还会把 2xx（含 207）响应体的 `errors` 聚合成
+  一条 warn（`langfuse_otel` 不解析响应体），本批不重试。
 - **正文两侧各 1 MiB 截断**：请求体前缀与响应累积各上限 1 MiB（与 `httpx.MaxBodyBytes` 一致），
-  超限置 `metadata.truncated`；单批按 `len(Input)+len(Output)` 累计的**字节预算 8 MiB**，
-  超预算先刷写已有批次，单条超预算事件独占一批，不拆分。单批最多 32 条事件、最长 2s 刷写一次。
+  超限置 `metadata.truncated`；单批按 `len(Input)+len(Output)` 累计的**字节预算 8 MiB**
+  （按原始正文累计，非序列化后大小），超预算先刷写已有批次，单条超预算事件独占一批，
+  不拆分。单批最多 32 条事件、最长 2s 刷写一次。
   **8 MiB 只是单批 POST 预算，不限制排队内存**：队列 256 槽 × 两侧各 1 MiB，最坏约
   **512 MiB 正文排队**。
 - **`attempts` 不是物理请求数**：见上文，L1 重试不可见。
@@ -207,24 +235,26 @@ hex）作为 `traceId`，此时 `traceId` 既不等于客户端传入值，也�
   其余队列 Stop 共用同一 10s；预算耗尽时队列中**未排空事件会丢失**，并打一条 warn。
   `callback_dropped` **只统计 `Submit` 侧丢弃**，不含停机未排空与投递失败丢弃的事件。
 - **trace id 覆盖风险**：客户端指定 `X-Langfuse-Trace-Id` 后 trace id 不等于请求 id，
-  短/重复 id 会把多条请求合并进同一 trace；网关请求 id 仍在 `metadata.request_id`。
+  短/重复 id 会把多条请求合并进同一 trace；网关请求 id 仍在 metadata 的 `request_id`
+  （`langfuse` 的 `metadata` / `langfuse_otel` 的 `langfuse.observation.metadata`）。
 - **`background:true` 的 Responses 不追踪**，decisions/systemone 入口不采集；鉴权失败与
   配额拒绝也不产生 trace。
-- **启用 `langfuse` 时未知配置键是启动错误**（`DisallowUnknownFields`），未知实现名
+- **两个 Langfuse 实现下未知配置键都是启动错误**（`DisallowUnknownFields`），未知实现名
   同样是启动错误；`timeout` 由 `time.ParseDuration` 解析，非法、为 `0` 或为负都拒绝启动
   （默认 `5s`）。即使 `-callback=none` 仍读取 `-callback-config[-file]`，文件缺失或
   非法 JSON 会拒绝启动。
-- **不发送凭据**：不上报 API key 明文、请求头或客户端凭据，身份只发数值 ID 与 `userId`。
+- **不发送凭据**：不上报 API key 明文、请求头或客户端凭据，身份只发数值 ID 与终端用户标识
+  （`langfuse` 的 `userId` / `langfuse_otel` 的 `user.id`）。
 - **不新增 HTTP 路由、无数据库 schema 变更**；核心 `sql/init.sql` 未改动，不需要 MySQL 迁移。
-- **旧 `langfuse` 实现与 v4 `events_only` 不兼容**：该部署只接受 score，`/api/public/ingestion`
-  的 trace/generation 事件会被 207 拒绝；这类实例必须选 `langfuse_otel`，见
-  「Langfuse v4（OTLP）」。
+- **旧 `langfuse` 实现与自建 v4 `events_only` 部署不兼容**：该部署只接受 score，
+  `/api/public/ingestion` 返回 207 且每条事件 400，trace/generation 全被拒；这类实例必须选
+  `langfuse_otel`，见「Langfuse v4（OTLP）」。
 - **OTLP 端点请求体上限可能低于批次预算**：`/api/public/otel/v1/traces` 的请求体可能受
-  **4.5 MB** 上限约束，而 Dispatcher 单批正文**字节预算 8 MiB**；最坏情况下超限批次被
-  **413 整批丢弃**（只告警、不重试）。v1 不改常量。
+  **4.5 MB** 上限约束，而 Dispatcher 单批正文**字节预算 8 MiB**（按原始正文累计，非序列化后
+  大小）；最坏情况下超限批次被 **413 整批丢弃**（只告警、不重试）。v1 不改常量。
 - **`log_content=false` 且正文为空时仍发裸标记串**：`input` / `output` 属性仍写
-  `redacted-by-aigate`（不带 JSON 引号），与旧 `langfuse` 实现一致；`modelParameters` 仍从
-  原始请求体提取。
+  `redacted-by-aigate`（不带 JSON 引号），与旧 `langfuse` 实现一致；
+  `langfuse.observation.model.parameters` 仍从原始请求体提取。
 
 ## 相关文档
 
