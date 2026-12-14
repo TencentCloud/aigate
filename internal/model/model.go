@@ -116,6 +116,9 @@ var autoMigrateModels = []any{
 	&BillingCalendarDay{},
 	&CurrencyRate{},
 	&ModelRouter{},
+	&Guardrail{},
+	&GuardrailBinding{},
+	&GuardrailRun{},
 }
 
 // AutoMigrate 建表（仅用于 SQLite 本地开发；MySQL 生产使用 sql/init.sql）。
