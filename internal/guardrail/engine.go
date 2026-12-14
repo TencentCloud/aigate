@@ -98,10 +98,8 @@ type Engine struct {
 	snapshot atomic.Pointer[snapshot] // 无锁读，写时整体替换
 	reloadMu sync.Mutex
 
-	// runs 是运行记录写入器；nil 表示不记录。Task 5 接入真实的异步写入器。
+	// runs 是运行记录写入器；nil 表示不记录（管理面测试接口即如此）。
 	runs runSink
-	// stopWriter 排空并停止运行记录写入器；nil 时 Stop 跳过。Task 5 装配。
-	stopWriter func(ctx context.Context) error
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -110,10 +108,14 @@ type Engine struct {
 }
 
 // NewEngine 创建引擎；Start 之前 Before/After/Observe 视快照为空（不执行任何护栏）。
+//
+// 运行记录写入器在这里一并装配（任务 5）：Start 启动它、Stop 排空它，
+// 调用方（main）无需再单独管理。需要关闭记录时用 setRunSink(nil)。
 func NewEngine(store *model.Store) *Engine {
 	return &Engine{
 		store: store,
 		deps:  &Deps{Store: store},
+		runs:  NewGuardrailRunWriter(store),
 		done:  make(chan struct{}),
 	}
 }
@@ -131,6 +133,9 @@ func (e *Engine) Start(ctx context.Context) error {
 		if err := e.Reload(ctx); err != nil {
 			startErr = err
 			return
+		}
+		if w, ok := e.runs.(*GuardrailRunWriter); ok {
+			w.Start()
 		}
 		refreshCtx, cancel := context.WithCancel(context.Background())
 		e.cancel = cancel
@@ -150,8 +155,8 @@ func (e *Engine) Stop(ctx context.Context) error {
 			e.cancel()
 			<-e.done
 		}
-		if e.stopWriter != nil {
-			stopErr = e.stopWriter(ctx)
+		if w, ok := e.runs.(*GuardrailRunWriter); ok {
+			stopErr = w.Stop(ctx)
 		}
 	})
 	return stopErr
@@ -222,9 +227,11 @@ func (e *Engine) After(ctx context.Context, s Surface, m Meta) (*Decision, error
 
 // Observe 在流式响应结束后对累积文本做 post_call / logging_only 判定。
 //
-// View 恒为 MaskedNone：流式改写在 v1 固定 block_only（§5.4），原文本已流出，
-// 此时再回写脱敏只会让运行记录与客户端内容不一致。被判为 mask 的结果仍按 mask
-// 记录，并在 detail 里写 dropped_rewrite=true（§可观测性与事件要求可断言）。
+// 流式写出层在 v1 固定 block_only（§5.4），原文本已经流向客户端，因此这里必须
+// 把两个动作按写出层语义收敛（否则运行记录会与客户端实际收到内容不一致）：
+//   - mask：裁决仍是 mask（不改成 flag），但丢弃改写、View 恒为 MaskedNone，
+//     detail 里写 dropped_rewrite=true，供集成测试断言「改写被丢弃」；
+//   - block：降级为 flag——内容已流出，拦不住，只能记录。
 func (e *Engine) Observe(ctx context.Context, s Surface, m Meta) (*Decision, error) {
 	if m.Event == "" {
 		m.Event = EventPostCall
@@ -234,12 +241,18 @@ func (e *Engine) Observe(ctx context.Context, s Surface, m Meta) (*Decision, err
 		dec.View = MaskedNone
 		dec.MaskedTexts = nil
 		dec.MaskedRows = nil
+		if dec.Action == ActionBlock {
+			dec.Action = ActionFlag
+		}
 	}
 	return dec, err
 }
 
 // Test 用护栏当前配置试运行：不写 guardrail_runs、不发 webhook、不影响流量。
-// 即使护栏 enabled=false 也可测试（管理面测试接口的契约）。
+//
+// 即使护栏 enabled=false 也可测试；也不按 event_hooks 过滤——管理面要能在保存前
+// 试跑任意阶段。阶段取自 Meta.Event（缺省 pre_call），因为 llm_judge 对请求侧与
+// 响应侧取文方式不同，测试面板必须能分别验证。
 func (e *Engine) Test(ctx context.Context, id uint, texts []string, m Meta) (*Decision, error) {
 	snap := e.current()
 	entry, ok := snap.byID[id]
@@ -250,7 +263,9 @@ func (e *Engine) Test(ctx context.Context, id uint, texts []string, m Meta) (*De
 		return nil, invalidGuardrailError(entry)
 	}
 
-	m.Event = EventPreCall
+	if m.Event == "" {
+		m.Event = EventPreCall
+	}
 	in := &EvalInput{
 		Texts:     append([]string(nil), texts...),
 		Units:     make([]TextUnit, len(texts)),
@@ -262,7 +277,7 @@ func (e *Engine) Test(ctx context.Context, id uint, texts []string, m Meta) (*De
 		GroupID:   m.GroupID,
 		Model:     m.Model,
 		Stream:    m.Stream,
-		InputType: inputTypeOrDefault(m.InputType),
+		InputType: inputTypeFor(m),
 	}
 	for i, text := range texts {
 		in.Units[i] = TextUnit{Path: fmt.Sprintf("texts.%d", i), Text: text}
@@ -281,6 +296,18 @@ func (e *Engine) Test(ctx context.Context, id uint, texts []string, m Meta) (*De
 // inputTypeOrDefault 归一化 Meta.InputType：非法值按调用阶段的口径兜底。
 func inputTypeOrDefault(inputType string) string {
 	if inputType == "response" {
+		return "response"
+	}
+	return "request"
+}
+
+// inputTypeFor 按 Meta 决定输入侧别：显式给了就照用，否则按阶段推断
+// （post_call 是响应侧，pre_call 是请求侧；logging_only 由调用方显式指定）。
+func inputTypeFor(m Meta) string {
+	if m.InputType != "" {
+		return inputTypeOrDefault(m.InputType)
+	}
+	if m.Event == EventPostCall {
 		return "response"
 	}
 	return "request"
@@ -321,7 +348,7 @@ func (e *Engine) run(ctx context.Context, s Surface, m Meta, dropRewrite bool) (
 		GroupID:   m.GroupID,
 		Model:     m.Model,
 		Stream:    m.Stream,
-		InputType: inputTypeOrDefault(m.InputType),
+		InputType: inputTypeFor(m),
 	}
 	in.Texts = make([]string, len(in.Units))
 	for i := range in.Units {
@@ -331,12 +358,10 @@ func (e *Engine) run(ctx context.Context, s Surface, m Meta, dropRewrite bool) (
 	return e.evaluateAll(ctx, refs, in, dropRewrite), nil
 }
 
-// evalOutcome 是单条护栏的执行结果：Result 进 Decision，decision 携带改写通道，
-// errType 是失败类型（只进 detail，不对外）。
+// evalOutcome 是单条护栏的执行结果：Result 进 Decision，decision 携带改写通道。
 type evalOutcome struct {
 	result   Result
 	decision *Decision
-	errType  string
 }
 
 // evaluateAll 先串行跑 mask 类护栏（后者看到前者已脱敏的文本），其余并发跑。
@@ -538,6 +563,12 @@ func (e *Engine) evaluate(
 		action = ActionFlag
 		decision = nil
 	}
+	// 流式 observe 的写出层语义（§5.4）：block 拦不住已流出的内容，降级为 flag；
+	// mask 的裁决保留，只丢弃改写（在 run/Observe 层置 View=MaskedNone）。
+	if dropRewrite && action == ActionBlock {
+		action = ActionFlag
+		decision = nil
+	}
 
 	result := Result{
 		GuardrailID:   entry.id,
@@ -562,7 +593,7 @@ func (e *Engine) evaluate(
 			"guardrail", entry.name, "kind", entry.kind, "stage", in.Event,
 			"request_id", in.RequestID, "model", in.Model, "dropped_rewrite", true)
 	}
-	return evalOutcome{result: result, decision: decision, errType: errType}
+	return evalOutcome{result: result, decision: decision}
 }
 
 // normalizeVerdict 把 Verdict 折成聚合用的 Action，并校验改写通道的自洽性。

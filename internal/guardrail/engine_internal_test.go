@@ -1334,3 +1334,75 @@ func (b *syncBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+// TestTestAPIHonorsStageAndInputType 钉住测试接口的阶段语义：
+// post_call 缺省按响应侧（input_type=response），显式值优先。
+func TestTestAPIHonorsStageAndInputType(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	k := registerEngineKind(t, &engineTestKind{name: "test_stage_probe"}, "")
+	id := seedGuardrail(t, store, model.Guardrail{Name: "stage-probe", Kind: k.name, Enabled: true})
+
+	e := newLoadedEngine(t, store)
+
+	m := testMeta()
+	m.Event = EventPostCall
+	m.InputType = ""
+	if _, err := e.Test(context.Background(), id, []string{"x"}, m); err != nil {
+		t.Fatalf("Test: %v", err)
+	}
+	seen := k.lastSeen()
+	if seen == nil {
+		t.Fatal("Test 未执行护栏")
+	}
+	if seen.Event != EventPostCall {
+		t.Errorf("EvalInput.Event = %q, want post_call", seen.Event)
+	}
+	if seen.InputType != "response" {
+		t.Errorf("input_type = %q, want response（post_call 缺省按响应侧）", seen.InputType)
+	}
+
+	// 显式 InputType 优先。
+	m.InputType = "request"
+	if _, err := e.Test(context.Background(), id, []string{"x"}, m); err != nil {
+		t.Fatalf("Test: %v", err)
+	}
+	if got := k.lastSeen().InputType; got != "request" {
+		t.Errorf("显式 input_type = %q, want request", got)
+	}
+}
+
+// TestObserveDowngradesBlockToFlag 钉住流式 observe 的写出层语义（设计 §5.4）：
+// 内容已经流向客户端，block 拦不住，因此裁决与运行记录都必须降级为 flag。
+func TestObserveDowngradesBlockToFlag(t *testing.T) {
+	store := newEngineTestStore(t)
+
+	k := registerEngineKind(t, &engineTestKind{name: "observe_block_probe",
+		evaluate: func(*EvalInput) (*Verdict, error) {
+			return &Verdict{Action: ActionBlock, Reason: "hit"}, nil
+		}}, "")
+	id := seedGuardrail(t, store, model.Guardrail{Name: "observe-block", Kind: k.name, Enabled: true})
+	bindGuardrail(t, store, id, model.GuardrailScopeSite, 0)
+
+	sink := &captureSink{}
+	e := newLoadedEngine(t, store)
+	e.setRunSink(sink)
+
+	m := testMeta()
+	m.Event = EventPostCall
+	m.Stream = true
+	dec, err := e.Observe(context.Background(), testSurface("secret"), m)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if dec.Action != ActionFlag {
+		t.Errorf("Observe 的 Action = %q, want flag（已流出的内容拦不住）", dec.Action)
+	}
+	runs := sink.runs()
+	if len(runs) != 1 {
+		t.Fatalf("运行记录条数 = %d, want 1", len(runs))
+	}
+	if runs[0].Action != string(ActionFlag) {
+		t.Errorf("运行记录 action = %q, want flag（记录必须与客户端实际收到的一致）", runs[0].Action)
+	}
+}
