@@ -1,0 +1,104 @@
+{
+  "patterns": [
+    {
+      "name": "visa",
+      "display_name": "Credit Card (Visa)",
+      "pattern": "\\b4\\d{3}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}\\b",
+      "category": "Payment Card Patterns",
+      "description": "Detects Visa credit card numbers"
+    },
+    {
+      "name": "mastercard",
+      "display_name": "Credit Card (Mastercard)",
+      "pattern": "\\b5[1-5]\\d{2}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}\\b",
+      "category": "Payment Card Patterns",
+      "description": "Detects Mastercard credit card numbers"
+    },
+    {
+      "name": "amex",
+      "display_name": "Credit Card (American Express)",
+      "pattern": "\\b3[47]\\d{2}[\\s\\-]?\\d{6}[\\s\\-]?\\d{5}\\b",
+      "category": "Payment Card Patterns",
+      "description": "Detects American Express credit card numbers"
+    },
+    {
+      "name": "discover",
+      "display_name": "Credit Card (Discover)",
+      "pattern": "\\b6(?:011|5\\d{2})[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}\\b",
+      "category": "Payment Card Patterns",
+      "description": "Detects Discover credit card numbers"
+    },
+    {
+      "name": "credit_card",
+      "display_name": "Credit Card (Any)",
+      "pattern": "(?:\\b4\\d{3}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}\\b|\\b5[1-5]\\d{2}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}\\b|\\b3[47]\\d{2}[\\s\\-]?\\d{6}[\\s\\-]?\\d{5}\\b|\\b6(?:011|5\\d{2})[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}[\\s\\-]?\\d{4}\\b)",
+      "category": "Payment Card Patterns",
+      "description": "Detects any major credit card number"
+    },
+    {
+      "name": "aws_access_key",
+      "display_name": "AWS Access Key",
+      "pattern": "\\b(AKIA[0-9A-Z]{16})\\b",
+      "category": "Credential Patterns",
+      "description": "Detects AWS access keys (AKIA...)"
+    },
+    {
+      "name": "aws_secret_key",
+      "display_name": "AWS Secret Key",
+      "pattern": "\\b([A-Za-z0-9/+=]{40})\\b",
+      "category": "Credential Patterns",
+      "description": "Detects AWS secret keys (40 characters)"
+    },
+    {
+      "name": "github_token",
+      "display_name": "GitHub Token",
+      "pattern": "\\b(gh[ps]_[a-zA-Z0-9]{36})\\b",
+      "category": "Credential Patterns",
+      "description": "Detects GitHub personal access tokens"
+    },
+    {
+      "name": "slack_token",
+      "display_name": "Slack Token",
+      "pattern": "\\b(xox[pboa]-[0-9]{10,13}-[0-9]{10,13}-[a-zA-Z0-9]{24,32})\\b",
+      "category": "Credential Patterns",
+      "description": "Detects Slack API tokens"
+    },
+    {
+      "name": "generic_api_key",
+      "display_name": "API Key (Generic)",
+      "pattern": "\\b([Aa][Pp][Ii][-_]?[Kk][Ee][Yy][\\s:=]+['\"]?[A-Za-z0-9_\\-]{20,}['\"]?)\\b",
+      "category": "Credential Patterns",
+      "description": "Detects generic API key patterns"
+    },
+    {
+      "name": "au_tfn",
+      "display_name": "TFN (Australian Tax File Number)",
+      "pattern": "\\b\\d{8,9}\\b",
+      "category": "PII Patterns",
+      "description": "Detects Australian Tax File Numbers (8-9 digits) only when near TFN/tax file context to avoid false positives on arbitrary numbers",
+      "keyword_pattern": "\\b(?:TFN|T\\.F\\.N\\.|tax\\s*file\\s*(?:number|no\\.?)|tax\\s*file\\s*#?|ATO\\s*number)\\b",
+      "allow_word_numbers": false
+    },
+    {
+      "name": "au_abn",
+      "display_name": "ABN (Australian Business Number)",
+      "pattern": "\\b\\d{2}\\s?\\d{3}\\s?\\d{3}\\s?\\d{3}\\b",
+      "category": "PII Patterns",
+      "description": "Detects Australian Business Numbers (11 digits, optional spaces: XX XXX XXX XXX)"
+    },
+    {
+      "name": "au_medicare",
+      "display_name": "Medicare Number (Australia)",
+      "pattern": "\\b(?:\\d{4}\\s?\\d{5}\\s?\\d{1}|\\d{11})\\b",
+      "category": "PII Patterns",
+      "description": "Detects Australian Medicare numbers (formatted XXXX XXXXX X or 11 consecutive digits)"
+    },
+    {
+      "name": "iban",
+      "display_name": "IBAN (International Bank Account Number)",
+      "pattern": "\\b[A-Z]{2}\\d{2}[A-Z0-9]{11,30}\\b",
+      "category": "Payment Card Patterns",
+      "description": "Detects IBANs (2 letter country code + 2 check digits + 4 char bank code + 7 digit base + optional 0-16 alphanumeric)"
+    }
+  ]
+}
