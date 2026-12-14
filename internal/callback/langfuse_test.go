@@ -249,6 +249,21 @@ func TestLangfuseLateStreamFailureIsError(t *testing.T) {
 	}
 }
 
+// TestLangfuseUnknownStatusFallsBack：无错误文案且 StatusText 为空时兜底为 request failed。
+func TestLangfuseUnknownStatusFallsBack(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{{
+		ID: "t", Start: time.Now(), StatusCode: 599,
+	}}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	gen := (<-batches)[1]["body"].(map[string]any)
+	if gen["level"] != "ERROR" || gen["statusMessage"] != "request failed" {
+		t.Errorf("未知状态码应兜底错误文案：%v", gen)
+	}
+}
+
 // TestLangfuseRedactsStatusMessage：log_content=false 时错误文案不得随 statusMessage 外发。
 func TestLangfuseRedactsStatusMessage(t *testing.T) {
 	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
@@ -498,7 +513,9 @@ func TestLangfuseConfigValidation(t *testing.T) {
 		{"unknown field", `{"public_key":"p","secret_key":"s","nope":1}`, "unknown field"},
 		{"bad host", `{"host":"ftp://x","public_key":"p","secret_key":"s"}`, "host"},
 		{"host query", `{"host":"https://x?foo=bar","public_key":"p","secret_key":"s"}`, "host"},
+		{"empty host query", `{"host":"https://x?","public_key":"p","secret_key":"s"}`, "host"},
 		{"host fragment", `{"host":"https://x#frag","public_key":"p","secret_key":"s"}`, "host"},
+		{"empty host fragment", `{"host":"https://x#","public_key":"p","secret_key":"s"}`, "host"},
 		{"host userinfo", `{"host":"http://u:p@x","public_key":"p","secret_key":"s"}`, "credentials"},
 		{"bad timeout", `{"public_key":"p","secret_key":"s","timeout":"3"}`, "timeout"},
 		{"zero timeout", `{"public_key":"p","secret_key":"s","timeout":"0s"}`, "timeout"},

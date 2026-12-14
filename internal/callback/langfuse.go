@@ -74,8 +74,9 @@ func (p *langfusePlugin) Init(_ context.Context, raw json.RawMessage) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("invalid langfuse host %q", cfg.Host)
 	}
-	// 保留 u.Path 以支持反代前缀，但 query/fragment/opaque 会让端点拼接产生歧义。
-	if u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+	// 保留 u.Path 以支持反代前缀，但 query/fragment/opaque 会让端点拼接产生歧义；
+	// ForceQuery 与 String()!=host 覆盖 "https://x?" 与 "https://x#" 这类空 query/fragment。
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.String() != host {
 		return fmt.Errorf("invalid langfuse host %q", cfg.Host)
 	}
 	if u.User != nil {
@@ -205,6 +206,9 @@ func (p *langfusePlugin) ingest(e Event) []ingestEvent {
 		level, status = "ERROR", e.Error
 		if status == "" {
 			status = http.StatusText(e.StatusCode)
+			if status == "" {
+				status = "request failed"
+			}
 		}
 		// log_content=false 时错误文案同样脱敏，避免响应体里的 error.message 外发。
 		if !p.logContent {

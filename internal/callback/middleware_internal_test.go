@@ -468,18 +468,18 @@ func TestMiddlewareLateStreamFailureKeepsClientStatus(t *testing.T) {
 	}
 }
 
-// TestClipKeepsUTF8Valid：中文/emoji 多字节字符不得被按字节截断切坏。
+// TestClipKeepsUTF8Valid：n 落在多字节 rune 内部时须回退到该 rune 起点，
+// 旧实现 s[:n] 会切出半个字符（既非精确结果也非合法 UTF-8）。
 func TestClipKeepsUTF8Valid(t *testing.T) {
-	s := strings.Repeat("中文🙂", 30)
+	// 70 个「中」（每 3 字节）共 210 字节 + 5 字节 ASCII：200 落在第 67 个「中」内部。
+	s := strings.Repeat("中", 70) + "xxxxx"
 	got := clip(s, 200)
+	want := strings.Repeat("中", 66) // 198 字节
+	if got != want {
+		t.Errorf("clip(s,200) = %q（%d 字节），want %q（%d 字节）", got, len(got), want, len(want))
+	}
 	if !utf8.ValidString(got) {
 		t.Errorf("clip 结果应为合法 UTF-8，实得 %q", got)
-	}
-	if len(got) > 200 {
-		t.Errorf("clip 应受 200 字节上限约束，实得 %d", len(got))
-	}
-	if !strings.HasPrefix(got, "中文🙂") {
-		t.Errorf("clip 应保留完整前缀 rune，实得 %q", got)
 	}
 	if clip("short", 200) != "short" {
 		t.Error("未超限字符串应原样返回")
