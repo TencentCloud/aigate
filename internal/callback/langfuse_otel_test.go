@@ -333,3 +333,275 @@ func TestOTelNoUsageOmitsTokenAttributes(t *testing.T) {
 		}
 	}
 }
+
+// deliverOTel 投递一批事件并返回捕获的请求与解码后的 OTLP 载荷。
+func deliverOTel(t *testing.T, p callback.Plugin, ch <-chan otelCapture, events ...callback.Event) (otelCapture, otelPayload) {
+	t.Helper()
+	if err := p.Deliver(context.Background(), events); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	c := <-ch
+	return c, decodeOTel(t, c)
+}
+
+func TestOTelMultipleSpansAndUniqueIDs(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	a, b := sampleEvent(), sampleEvent()
+	a.ID, b.ID = "trace-a", "trace-b"
+	_, got := deliverOTel(t, p, ch, a, b)
+	spans := got.ResourceSpans[0].ScopeSpans[0].Spans
+	if len(spans) != 2 {
+		t.Fatalf("span 数 = %d，want 2", len(spans))
+	}
+	for _, s := range spans {
+		if _, err := hex.DecodeString(s.TraceID); err != nil || len(s.TraceID) != 32 {
+			t.Errorf("traceId 应为 32 hex：%q err=%v", s.TraceID, err)
+		}
+		if _, err := hex.DecodeString(s.SpanID); err != nil || len(s.SpanID) != 16 {
+			t.Errorf("spanId 应为 16 hex：%q err=%v", s.SpanID, err)
+		}
+	}
+	if spans[0].SpanID == spans[1].SpanID {
+		t.Errorf("spanId 应互不相同：%q", spans[0].SpanID)
+	}
+	if spans[0].TraceID == spans[1].TraceID {
+		t.Errorf("不同 Event.ID 应产生不同 traceId：%q", spans[0].TraceID)
+	}
+}
+
+func TestOTelRedaction(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk","log_content":false}`)
+	e := sampleEvent()
+	e.StatusCode, e.Error = http.StatusTooManyRequests, "rate limited"
+	_, got := deliverOTel(t, p, ch, e)
+	a := attrMap(t, got, 0)
+	for _, k := range []string{
+		"langfuse.observation.input", "langfuse.observation.output",
+		"langfuse.observation.status_message",
+	} {
+		if a[k] != "redacted-by-aigate" {
+			t.Errorf("属性 %s = %q，want redacted-by-aigate", k, a[k])
+		}
+	}
+	if params := a["langfuse.observation.model.parameters"]; params == "" || !json.Valid([]byte(params)) {
+		t.Errorf("脱敏不应抹掉 model.parameters：%q", params)
+	}
+	if a["langfuse.observation.level"] != "ERROR" {
+		t.Errorf("level = %q，want ERROR", a["langfuse.observation.level"])
+	}
+	if s := got.ResourceSpans[0].ScopeSpans[0].Spans[0].Status; s == nil || s.Code != 2 {
+		t.Errorf("span.Status.Code = %+v，want 2", s)
+	}
+}
+
+func TestOTelCustomTraceIDDerived(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	e := sampleEvent()
+	e.ID = "client-trace-01"
+	_, got := deliverOTel(t, p, ch, e)
+	s := got.ResourceSpans[0].ScopeSpans[0].Spans[0]
+	if len(s.TraceID) != 32 {
+		t.Errorf("traceId 长度 = %d，want 32：%q", len(s.TraceID), s.TraceID)
+	}
+	if _, err := hex.DecodeString(s.TraceID); err != nil {
+		t.Errorf("traceId 非 hex：%v", err)
+	}
+	if s.TraceID == e.ID {
+		t.Errorf("客户端自定义 id 不应原样作为 traceId：%q", s.TraceID)
+	}
+	var meta map[string]any
+	a := attrMap(t, got, 0)
+	if err := json.Unmarshal([]byte(a["langfuse.observation.metadata"]), &meta); err != nil || meta["request_id"] != "req-1" {
+		t.Errorf("metadata.request_id 不符：%v err=%v", meta, err)
+	}
+}
+
+func TestOTelConfigValidation(t *testing.T) {
+	cases := []struct{ name, cfg, want string }{
+		{"缺 secret_key", `{"host":"http://x","public_key":"pk"}`, "public_key"},
+		{"缺全部 key", `{"host":"http://x"}`, "public_key"},
+		{"未知字段", `{"public_key":"p","secret_key":"s","nope":1}`, "unknown field"},
+		{"坏 host", `{"host":"ftp://x","public_key":"p","secret_key":"s"}`, "host"},
+		{"host 空 query", `{"host":"https://x?","public_key":"p","secret_key":"s"}`, "host"},
+		{"坏 timeout", `{"public_key":"p","secret_key":"s","timeout":"3"}`, "timeout"},
+		{"零 timeout", `{"public_key":"p","secret_key":"s","timeout":"0s"}`, "timeout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := callback.Open(context.Background(), "langfuse_otel", json.RawMessage(tc.cfg))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v，want 含 %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestOTelHTTPErrorAndEmptyBatch(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusUnauthorized)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{sampleEvent()}); err == nil {
+		t.Fatal("401 端点应让 Deliver 返回错误")
+	} else if !strings.Contains(err.Error(), "401") {
+		t.Errorf("错误应含状态码：%v", err)
+	}
+	<-ch // 消费失败请求的捕获，确保后续非阻塞检查只观察空批次
+	if err := p.Deliver(context.Background(), nil); err != nil {
+		t.Fatalf("空批次不应报错：%v", err)
+	}
+	if err := p.Deliver(context.Background(), []callback.Event{}); err != nil {
+		t.Fatalf("空切片不应报错：%v", err)
+	}
+	select {
+	case <-ch:
+		t.Error("空批次不应发起请求")
+	default:
+	}
+}
+
+func TestOTelZeroAndReversedTimes(t *testing.T) {
+	base := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name       string
+		start, end time.Time
+	}{
+		{"start zero", time.Time{}, base.Add(time.Second)},
+		{"end zero", base, time.Time{}},
+		{"end before start", base, base.Add(-time.Second)},
+		{"both zero", time.Time{}, time.Time{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, ch := newOTelServer(t, http.StatusOK)
+			p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+			e := sampleEvent()
+			e.Start, e.End = tc.start, tc.end
+			_, got := deliverOTel(t, p, ch, e)
+			s := got.ResourceSpans[0].ScopeSpans[0].Spans[0]
+			start, err := strconv.ParseUint(s.StartTimeUnixNano, 10, 64)
+			if err != nil {
+				t.Fatalf("startTimeUnixNano 不可解析：%q err=%v", s.StartTimeUnixNano, err)
+			}
+			end, err := strconv.ParseUint(s.EndTimeUnixNano, 10, 64)
+			if err != nil {
+				t.Fatalf("endTimeUnixNano 不可解析：%q err=%v", s.EndTimeUnixNano, err)
+			}
+			if start > end {
+				t.Errorf("start > end：%d > %d", start, end)
+			}
+		})
+	}
+}
+
+func TestOTelErrorFallbackChain(t *testing.T) {
+	cases := []struct {
+		name       string
+		statusCode int
+		errText    string
+		wantMsg    string
+	}{
+		{"unknown status without error", 599, "", "request failed"},
+		{"partial stream failure", 200, "Bad Gateway", "Bad Gateway"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, ch := newOTelServer(t, http.StatusOK)
+			p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+			e := sampleEvent()
+			e.StatusCode, e.Error = tc.statusCode, tc.errText
+			_, got := deliverOTel(t, p, ch, e)
+			a := attrMap(t, got, 0)
+			if a["langfuse.observation.level"] != "ERROR" {
+				t.Errorf("level = %q，want ERROR", a["langfuse.observation.level"])
+			}
+			if a["langfuse.observation.status_message"] != tc.wantMsg {
+				t.Errorf("status_message = %q，want %q", a["langfuse.observation.status_message"], tc.wantMsg)
+			}
+			s := got.ResourceSpans[0].ScopeSpans[0].Spans[0]
+			if s.Status == nil || s.Status.Code != 2 {
+				t.Errorf("status.code = %+v，want 2", s.Status)
+			} else if s.Status.Message != tc.wantMsg {
+				t.Errorf("status.message = %q，want %q", s.Status.Message, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestOTelOptionalAttributesOmitted(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	start := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	_, got := deliverOTel(t, p, ch, callback.Event{
+		ID: "t", Start: start, End: start.Add(time.Second), StatusCode: 200,
+	})
+	want := []string{
+		"langfuse.observation.metadata",
+		"langfuse.observation.type",
+		"langfuse.trace.name",
+		"langfuse.trace.tags",
+	}
+	if keys := strings.Join(attrKeys(t, got, 0), ","); keys != strings.Join(want, ",") {
+		t.Errorf("属性全集 = %q，want %q", keys, strings.Join(want, ","))
+	}
+	if s := got.ResourceSpans[0].ScopeSpans[0].Spans[0]; s.Status != nil {
+		t.Errorf("成功请求不应带 status 字段：%+v", s.Status)
+	}
+}
+
+func TestOTelNonJSONInputIsQuotedJSONString(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	e := sampleEvent()
+	e.Input = []byte("plain text")
+	_, got := deliverOTel(t, p, ch, e)
+	raw := attrMap(t, got, 0)["langfuse.observation.input"]
+	if !json.Valid([]byte(raw)) {
+		t.Fatalf("input 应为合法 JSON：%q", raw)
+	}
+	var s string
+	if err := json.Unmarshal([]byte(raw), &s); err != nil || s != "plain text" {
+		t.Errorf("input 解码为 %q err=%v，want plain text", s, err)
+	}
+}
+
+// TestOTelRedactionEmptyBodyPinsBareMarker：log_content=false 时正文为空仍发裸标记串（非 JSON 字符串），
+// 与 langfuse legacy 实现的 redactContent 行为一致；此处钉住现状，不改实现。
+func TestOTelRedactionEmptyBodyPinsBareMarker(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk","log_content":false}`)
+	_, got := deliverOTel(t, p, ch, callback.Event{ID: "t", Start: time.Now(), StatusCode: 200})
+	a := attrMap(t, got, 0)
+	for _, k := range []string{"langfuse.observation.input", "langfuse.observation.output"} {
+		if a[k] != "redacted-by-aigate" {
+			t.Errorf("属性 %s = %q，want 裸标记串 redacted-by-aigate", k, a[k])
+		}
+	}
+}
+
+func TestOTelHostPathPrefix(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK) // handler 处理任意路径
+	p := openOTel(t, `{"host":"`+srv.URL+`/aigate","public_key":"pk","secret_key":"sk"}`)
+	c, _ := deliverOTel(t, p, ch, sampleEvent())
+	if c.path != "/aigate/api/public/otel/v1/traces" {
+		t.Errorf("path = %q，want /aigate/api/public/otel/v1/traces", c.path)
+	}
+}
+
+func TestOTelErrorBodyClipped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, strings.Repeat("x", 70<<10))
+	}))
+	t.Cleanup(srv.Close)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	err := p.Deliver(context.Background(), []callback.Event{sampleEvent()})
+	if err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("err = %v，want 含 500", err)
+	}
+	// 错误 = 固定前缀 + clip(body, 512)，给前缀留余量后仍应远小于 64 KiB 响应体。
+	if len(err.Error()) > 512+64 {
+		t.Errorf("错误片段未裁剪到 512 字节：len=%d", len(err.Error()))
+	}
+}
