@@ -364,6 +364,31 @@ func TestMiddlewareStatusCodeFallsBackToWriter(t *testing.T) {
 	}
 }
 
+// TestMiddlewareClientStatusWinsOverFacts：客户端实际看到的状态码优先于记账事实。
+// 若改回「facts 优先」，本用例的状态断言必须失败。
+func TestMiddlewareClientStatusWinsOverFacts(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1, StatusCode: http.StatusInternalServerError})
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream connect failed"}}`))
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	e := sink.last(t)
+	if e.StatusCode != http.StatusBadGateway {
+		t.Errorf("客户端可见状态码应优先，实得 %d", e.StatusCode)
+	}
+	if e.Error != "upstream connect failed" {
+		t.Errorf("错误提取应基于客户端可见响应的正文，实得 %q", e.Error)
+	}
+}
+
 // TestMiddlewareLatencyFallsBackToEdgeElapsed：记账事实没有耗时时用边缘耗时补齐。
 func TestMiddlewareLatencyFallsBackToEdgeElapsed(t *testing.T) {
 	sink := &captureSink{}
