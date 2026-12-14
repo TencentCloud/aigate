@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OTLP/HTTP JSON generation span per inference request to `/api/public/otel/v1/traces`,
   for Langfuse v4 `events_only` deployments where the legacy ingestion endpoint rejects
   trace and observation events. It shares the configuration parsing and the event field
-  mapping with the existing `langfuse` implementation and needs no new dependencies. See
+  helpers with the existing `langfuse` implementation and needs no new dependencies. See
   `docs/log-callback.md`.
 
 ### Fixed

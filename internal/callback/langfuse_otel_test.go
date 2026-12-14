@@ -307,6 +307,28 @@ func TestOTelHexTraceIDPreserved(t *testing.T) {
 	}
 }
 
+func TestOTelAllZeroTraceIDDerived(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	e := sampleEvent()
+	e.ID = "00000000000000000000000000000000"
+	_, got := deliverOTel(t, p, ch, e)
+	s := got.ResourceSpans[0].ScopeSpans[0].Spans[0]
+	if len(s.TraceID) != 32 {
+		t.Fatalf("traceId 长度 = %d，want 32：%q", len(s.TraceID), s.TraceID)
+	}
+	if _, err := hex.DecodeString(s.TraceID); err != nil {
+		t.Errorf("traceId 非 hex：%v", err)
+	}
+	if s.TraceID == e.ID {
+		t.Errorf("全零 traceId 不应原样保留：%q", s.TraceID)
+	}
+	sum := sha256.Sum256([]byte(e.ID))
+	if want := hex.EncodeToString(sum[:16]); s.TraceID != want {
+		t.Errorf("全零 ID 应 sha256 派生：%q，want %q", s.TraceID, want)
+	}
+}
+
 // countTypeTags 统计 AnyValue 中非空的类型标签数量。
 func countTypeTags(stringValue, intValue string, boolValue *bool) int {
 	n := 0
@@ -686,7 +708,7 @@ func TestOTelErrorBodyClipped(t *testing.T) {
 		_, _ = io.WriteString(w, strings.Repeat("x", 70<<10))
 	}))
 	t.Cleanup(srv.Close)
-	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk-secret-value","secret_key":"sk-secret-value"}`)
 	err := p.Deliver(context.Background(), []callback.Event{sampleEvent()})
 	if err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("err = %v，want 含 500", err)
@@ -694,5 +716,11 @@ func TestOTelErrorBodyClipped(t *testing.T) {
 	// 错误 = 固定前缀 + clip(body, 512)，给前缀留余量后仍应远小于 64 KiB 响应体。
 	if len(err.Error()) > 512+64 {
 		t.Errorf("错误片段未裁剪到 512 字节：len=%d", len(err.Error()))
+	}
+	// 错误文本只带裁剪后的响应体，不得带出配置里的凭据。
+	for _, secret := range []string{"pk-secret-value", "sk-secret-value"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("错误文本泄露凭据 %q：%v", secret, err)
+		}
 	}
 }

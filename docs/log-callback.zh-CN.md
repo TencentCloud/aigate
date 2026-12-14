@@ -218,6 +218,10 @@ aigate -callback=langfuse_otel -callback-config-file=/etc/aigate/callback.json
   时 `input` / `output` 均为 `redacted-by-aigate`，错误文案同样脱敏为 `redacted-by-aigate`
   （`langfuse` 写在 `statusMessage`，`langfuse_otel` 写在 `langfuse.observation.status_message`）；
   模型参数与 metadata 仍按原样上报。凭据放 `-callback-config-file`（0600）。
+- **脱敏边界明确**：`log_content=false` 时 `user.id`（请求体 `user` / Anthropic
+  `metadata.user_id`）、`session.id`（`X-Langfuse-Session-Id` 头）与 `model.parameters`
+  （`langfuse.observation.model.parameters`）里的 `stop` / `stop_sequences` 仍按原样上报；
+  这些值都由客户端可控，`user.id` / `session.id` 各截断到 200 字节。
 - **半截流也标 ERROR**：客户端可见状态码为 200 但记账点为 4xx/5xx（已输出部分 SSE 后上游中断）
   的请求也标 `ERROR`，`metadata.billing_status_code` 记录记账状态，`metadata.status_code` 仍是
   客户端可见状态。
@@ -249,9 +253,10 @@ aigate -callback=langfuse_otel -callback-config-file=/etc/aigate/callback.json
 - **旧 `langfuse` 实现与自建 v4 `events_only` 部署不兼容**：该部署只接受 score，
   `/api/public/ingestion` 返回 207 且每条事件 400，trace/generation 全被拒；这类实例必须选
   `langfuse_otel`，见「Langfuse v4（OTLP）」。
-- **OTLP 端点请求体上限可能低于批次预算**：`/api/public/otel/v1/traces` 的请求体可能受
-  **4.5 MB** 上限约束，而 Dispatcher 单批正文**字节预算 8 MiB**（按原始正文累计，非序列化后
-  大小）；最坏情况下超限批次被 **413 整批丢弃**（只告警、不重试）。v1 不改常量。
+- **OTLP 路由请求体上限**：`/api/public/otel/v1/traces` 注册为 `bodyParser: false`，由
+  `LANGFUSE_OTEL_INGESTION_MAX_BODY_BYTES` 控制，默认 **512 MiB**（可配置调小），超过
+  **16 MiB** 仅告警；4.5 MB 的 `bodyParser.sizeLimit` 属于旧 `/api/public/ingestion` 路由。
+  Dispatcher 单批 **8 MiB** 字节预算按原始正文累计（非序列化后大小）；v1 不改常量。
 - **`log_content=false` 且正文为空时仍发裸标记串**：`input` / `output` 属性仍写
   `redacted-by-aigate`（不带 JSON 引号），与旧 `langfuse` 实现一致；
   `langfuse.observation.model.parameters` 仍从原始请求体提取。

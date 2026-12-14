@@ -148,7 +148,8 @@ func isHex32(s string) bool {
 
 // otelTraceID 把 Event.ID 归一成 OTLP 的 32 hex traceId；非 hex 的客户端自定义 id 用 sha256 派生。
 func otelTraceID(id string) string {
-	if isHex32(id) {
+	// OTLP 规定 traceId 不能全零；isHex32 只做纯格式判定，全零在此单独排除后走派生。
+	if isHex32(id) && id != "00000000000000000000000000000000" {
 		return id
 	}
 	sum := sha256.Sum256([]byte(id))

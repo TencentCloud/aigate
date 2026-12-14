@@ -247,6 +247,11 @@ aigate -callback=langfuse_otel -callback-config-file=/etc/aigate/callback.json
   `redacted-by-aigate` (`statusMessage` in `langfuse`,
   `langfuse.observation.status_message` in `langfuse_otel`). Model parameters and metadata are
   still reported verbatim. Keep credentials in `-callback-config-file` (0600).
+- **Redaction has a named boundary**: with `log_content=false`, `user.id` (request-body `user` /
+  Anthropic `metadata.user_id`), `session.id` (`X-Langfuse-Session-Id` header) and the `stop` /
+  `stop_sequences` entries of `model.parameters` (`langfuse.observation.model.parameters`) are
+  still reported verbatim; all are client-controlled, and `user.id` / `session.id` are each
+  capped at 200 bytes.
 - **Half-streamed failures are ERROR too**: a request whose client-visible status is 200 but
   whose accounting point is 4xx/5xx (upstream breaks after partial SSE output) is also marked
   `ERROR`; `metadata.billing_status_code` records the accounting status while
@@ -289,11 +294,12 @@ aigate -callback=langfuse_otel -callback-config-file=/etc/aigate/callback.json
   deployments**: such a deployment accepts only scores; `/api/public/ingestion` returns 207 with
   a 400 for every event, so all trace/generation events are rejected. These instances must use
   `langfuse_otel`, see "Langfuse v4 (OTLP)".
-- **The OTLP endpoint body limit may be lower than the batch budget**: the
-  `/api/public/otel/v1/traces` request body may be capped at **4.5 MB**, while the Dispatcher's
-  per-batch body **byte budget is 8 MiB** (accumulated from raw bodies, not the serialised size);
-  in the worst case an oversized batch is **dropped wholesale with a 413** (warn only, no retry).
-  v1 does not change the constants.
+- **OTLP request body limit**: `/api/public/otel/v1/traces` is registered with
+  `bodyParser: false` and limits the body via `LANGFUSE_OTEL_INGESTION_MAX_BODY_BYTES`, default
+  **512 MiB** (configurable downward); bodies above **16 MiB** are only warned about. The 4.5 MB
+  `bodyParser.sizeLimit` belongs to the legacy `/api/public/ingestion` route. The Dispatcher's
+  per-batch **8 MiB** byte budget is accumulated from raw bodies (`len(Input)+len(Output)`), not
+  the serialised size; v1 does not change the constants.
 - **With `log_content=false` and an empty body, the bare marker is still sent**: the `input` /
   `output` attributes are still `redacted-by-aigate` (without JSON quotes), same as the legacy
   `langfuse` implementation; `langfuse.observation.model.parameters` is still extracted from the
