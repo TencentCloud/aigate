@@ -198,11 +198,23 @@ func (p *langfusePlugin) ingest(e Event) []ingestEvent {
 	if e.StatusCode >= http.StatusBadRequest {
 		level, status = "ERROR", e.Error
 	}
-	input, output := p.content(e.Input), p.content(e.Output)
+	// 正文只解码一次；脱敏只作用于上报内容，modelParameters 仍从原始结构提取。
+	rawInput := decodeContent(e.Input)
+	input := p.redact(rawInput)
+	output := p.redact(decodeContent(e.Output))
+	// 摄取 API 的 timestamp/startTime 是必填项：时间零值时用当前时刻兜底，body 与信封共用。
+	ts := formatTime(e.Start)
+	if ts == "" {
+		ts = formatTime(time.Now())
+	}
+	endTime := formatTime(e.End)
+	if endTime == "" {
+		endTime = ts
+	}
 
 	trace := traceBody{
 		ID:          e.ID,
-		Timestamp:   formatTime(e.Start),
+		Timestamp:   ts,
 		Name:        name,
 		Input:       input,
 		Output:      output,
@@ -216,10 +228,10 @@ func (p *langfusePlugin) ingest(e Event) []ingestEvent {
 		ID:              newID(),
 		TraceID:         e.ID,
 		Name:            name,
-		StartTime:       formatTime(e.Start),
-		EndTime:         formatTime(e.End),
+		StartTime:       ts,
+		EndTime:         endTime,
 		Model:           firstNonEmpty(e.ModelResolved, e.ModelRequested),
-		ModelParameters: pickModelParameters(input),
+		ModelParameters: pickModelParameters(rawInput),
 		Input:           input,
 		Output:          output,
 		Metadata:        meta,
@@ -230,22 +242,14 @@ func (p *langfusePlugin) ingest(e Event) []ingestEvent {
 	if !e.CompletionAt.IsZero() {
 		gen.CompletionStartTime = formatTime(e.CompletionAt)
 	}
-	// 信封 timestamp 是摄取 API 的必填项：Start 缺失时用当前时间兜底，body 内时间保持不变。
-	ts := formatTime(e.Start)
-	if ts == "" {
-		ts = formatTime(time.Now())
-	}
 	return []ingestEvent{
 		{ID: newID(), Type: "trace-create", Timestamp: ts, Body: trace},
 		{ID: newID(), Type: "generation-create", Timestamp: ts, Body: gen},
 	}
 }
 
-// content 把原始正文转成摄取值；关闭内容上报时返回脱敏标记。
-func (p *langfusePlugin) content(raw []byte) any {
-	if !p.logContent {
-		return "redacted-by-aigate"
-	}
+// decodeContent 把原始正文解码成摄取值；空正文返回 nil，非 JSON 正文返回原字符串。
+func decodeContent(raw []byte) any {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -254,6 +258,14 @@ func (p *langfusePlugin) content(raw []byte) any {
 		return v
 	}
 	return string(raw)
+}
+
+// redact 按 log_content 配置对已解码内容脱敏；关闭内容上报时统一替换为标记串。
+func (p *langfusePlugin) redact(v any) any {
+	if !p.logContent {
+		return "redacted-by-aigate"
+	}
+	return v
 }
 
 // traceName 把入口路径映射成 trace/generation 名。
@@ -333,7 +345,7 @@ var modelParamKeys = []string{
 }
 
 // pickModelParameters 从已解码的请求体中挑出标量参数（及字符串数组）原样透传；
-// 非对象正文（含脱敏标记、纯字符串）一律返回 nil。
+// 非对象正文（如纯字符串、空正文）返回 nil。
 func pickModelParameters(v any) map[string]any {
 	m, ok := v.(map[string]any)
 	if !ok {

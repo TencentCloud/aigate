@@ -180,6 +180,33 @@ func TestLangfuseLogContentFalse(t *testing.T) {
 	}
 }
 
+func TestLangfuseRedactionKeepsModelParameters(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk","log_content":false}`)
+	if err := p.Deliver(context.Background(), []callback.Event{{
+		ID: "t", Start: time.Now(), StatusCode: 200,
+		Input:  []byte(`{"temperature":0.2,"messages":[{"role":"user","content":"secret"}]}`),
+		Output: []byte(`{"role":"assistant","content":"secret"}`),
+	}}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	batch := <-batches
+	for _, ev := range batch {
+		body := ev["body"].(map[string]any)
+		if body["input"] != "redacted-by-aigate" || body["output"] != "redacted-by-aigate" {
+			t.Errorf("log_content=false 时内容应脱敏：%v", body)
+		}
+	}
+	gen := batch[1]["body"].(map[string]any)
+	params, ok := gen["modelParameters"].(map[string]any)
+	if !ok || params["temperature"] != 0.2 {
+		t.Errorf("脱敏不应影响 modelParameters：%v", gen["modelParameters"])
+	}
+	if _, ok := params["messages"]; ok {
+		t.Errorf("messages 不应进入 modelParameters：%v", params)
+	}
+}
+
 func TestLangfuseErrorLevel(t *testing.T) {
 	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
 	cfg := `{"host":"` + srv.URL + `","public_key":"pk","secret_key":"sk"}`
@@ -279,6 +306,21 @@ func TestLangfuseOmitsUsageWhenNil(t *testing.T) {
 	}
 }
 
+func TestLangfuseUsageInputClamped(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{{
+		ID: "t", Start: time.Now(), StatusCode: 200,
+		Usage: &callback.Usage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3, PromptCacheReadTokens: 5},
+	}}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	usage := (<-batches)[1]["body"].(map[string]any)["usageDetails"].(map[string]any)
+	if usage["input"] != float64(0) {
+		t.Errorf("cache_read 超过 prompt 时 input 应钳位为 0：%v", usage)
+	}
+}
+
 func TestLangfuseMetadataOmitsZeroFields(t *testing.T) {
 	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
 	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
@@ -321,6 +363,27 @@ func TestLangfuseContentEncoding(t *testing.T) {
 	}
 }
 
+func TestLangfuseTraceNames(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	now := time.Now()
+	if err := p.Deliver(context.Background(), []callback.Event{
+		{ID: "m", Start: now, Path: "/v1/messages"},
+		{ID: "r", Start: now, Path: "/v1/responses"},
+	}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	batch := <-batches
+	for i, want := range []string{"aigate-messages", "aigate-responses"} {
+		for _, ev := range batch[2*i : 2*i+2] {
+			body := ev["body"].(map[string]any)
+			if body["name"] != want {
+				t.Fatalf("path %q 的 name = %v，want %q", []string{"/v1/messages", "/v1/responses"}[i], body["name"], want)
+			}
+		}
+	}
+}
+
 func TestLangfuseModelParameters(t *testing.T) {
 	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
 	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
@@ -351,7 +414,7 @@ func TestLangfuseModelParameters(t *testing.T) {
 	}
 }
 
-func TestLangfuseEnvelopeTimestampsParse(t *testing.T) {
+func TestLangfuseTimestampsParse(t *testing.T) {
 	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
 	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
 	if err := p.Deliver(context.Background(), []callback.Event{
@@ -360,13 +423,23 @@ func TestLangfuseEnvelopeTimestampsParse(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Deliver 失败：%v", err)
 	}
-	for i, ev := range <-batches {
-		ts, _ := ev["timestamp"].(string)
+	checkTS := func(i int, field string, v any) {
+		ts, _ := v.(string)
 		if ts == "" {
-			t.Fatalf("第 %d 个信封 timestamp 为空", i)
+			t.Fatalf("第 %d 个事件 %s 为空", i, field)
 		}
 		if _, err := time.Parse(time.RFC3339Nano, ts); err != nil {
-			t.Fatalf("第 %d 个信封 timestamp 不可解析：%q", i, ts)
+			t.Fatalf("第 %d 个事件 %s 不可解析：%q", i, field, ts)
+		}
+	}
+	for i, ev := range <-batches {
+		checkTS(i, "timestamp", ev["timestamp"])
+		body := ev["body"].(map[string]any)
+		if ev["type"] == "trace-create" {
+			checkTS(i, "body.timestamp", body["timestamp"])
+		} else {
+			checkTS(i, "body.startTime", body["startTime"])
+			checkTS(i, "body.endTime", body["endTime"])
 		}
 	}
 }
