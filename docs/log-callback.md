@@ -118,11 +118,12 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
 #   AIGATE_CALLBACK=langfuse
 #   AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json
 # Docker: docker run -e AIGATE_CALLBACK=langfuse \
-#   -e AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json ...
+#   -e AIGATE_CALLBACK_CONFIG_FILE=/etc/aigate/callback.json \
+#   -v /etc/aigate/callback.json:/etc/aigate/callback.json:ro ...
 ```
 
-Startup only checks that `public_key` / `secret_key` are non-empty and that the host is
-well-formed; **no probe is sent to Langfuse**. Invalid credentials surface as a warn when the
+Startup performs local config validation only (required keys, host shape, timeout, unknown
+fields); **no probe is sent to Langfuse**. Invalid credentials surface as a warn when the
 first batch is delivered (network errors or non-2xx drop the batch with no retry).
 
 ## Data mapping
