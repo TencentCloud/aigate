@@ -1,0 +1,158 @@
+# 日志回调（Langfuse）
+
+日志回调是一个**可替换实现的能力**（能力级插件），不是插件链：数据面外层中间件 tee 推理
+请求的正文与响应，proxy 在记账点注入结构化事实，请求结束后组装成事件，经异步投递器交给
+所选实现，由实现把观测数据推到外部系统。它**默认关闭**：`-callback=none`（默认值）不安装
+采集中间件、不启动投递器、不产生任何外发请求。v1 的唯一实现是 `langfuse`；**未知实现名在
+启动阶段直接拒绝**，不静默兜底。启用**不需要 SQL 迁移**：核心 schema（`sql/init.sql`）未变，
+也**不新增任何 HTTP 路由**。回调与请求日志互不依赖，可单独或同时开启。
+
+本文是配置、数据映射与限制的事实源；英文镜像见 [log-callback.md](log-callback.md)。
+
+## 能力说明
+
+默认实现 `langfuse` 使用 Langfuse 摄取 API `POST {host}/api/public/ingestion`（Basic auth +
+`{"batch":[...]}`），**每次推理请求投递一条 `trace-create` 与一条 `generation-create`**。
+
+| 项目 | 覆盖范围 |
+|------|----------|
+| 入口 | `POST /v1/chat/completions`、`POST /v1/messages`、`POST /v1/responses`（精确路径 + POST，其余直通） |
+| 形态 | 流式（SSE）与非流式；成功与失败（失败标 `ERROR` 级 + `statusMessage`） |
+| 不追踪 | 鉴权失败、配额拒绝等未走到记账点的请求（不产生 trace）；`background:true` 的 Responses（HTTP 响应提前返回、生成发生在后台，中间件返回后收集器事实被丢弃）；decisions/systemone 自定义入口 |
+| 传输 | 异步、尽力而为；采集解析、队列满、投递失败只记 warn 与计数，绝不阻塞或改变数据面响应 |
+
+**trace id 与请求 id**。网关生成 16 随机字节（32 位 hex）的请求 id，写入响应头
+`X-AIGate-Request-Id`；未指定客户端 trace id 时 Langfuse 的 trace id 就是该请求 id，可直接与
+[请求日志](request-log.zh-CN.md)的行 `id` 对账。客户端可用 `X-Langfuse-Trace-Id`
+（取值须匹配 `^[a-zA-Z0-9_-]{1,64}$`，否则忽略）与 `X-Langfuse-Session-Id`（截断到 200 字节）
+把跨系统、多轮请求关联到同一 trace / session。**风险提示**：客户端一旦指定 trace id，trace id
+就**不再等于**请求 id；短 id 或重复 id 会把多条不同请求合并进 Langfuse 的同一条 trace。
+网关请求 id 始终保留在事件 `metadata` 的 `request_id` 字段，需要按请求对账请用该字段。
+
+## 核心配置
+
+| Flag | 环境变量 | 默认值 | 说明 |
+|------|----------|--------|------|
+| `-callback` | `AIGATE_CALLBACK` | `none` | 日志回调实现：`none`（默认，关闭）或 `langfuse`；未知名字在启动阶段拒绝。 |
+| `-callback-config` | `AIGATE_CALLBACK_CONFIG` | （空） | 内联 JSON 对象，原样交给回调插件；非空时必须是合法 JSON 对象。 |
+| `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-callback-config`；**Langfuse 凭据请放这里**。 |
+
+优先级为 flag > 环境变量 > 默认值，且配置文件优先于内联配置。核心只校验**结构**：实现名非空、
+非空的内联配置必须是 JSON 对象、文件路径非空；对象内容归实现所有。内置实现为 `none`（空实现）
+与 `langfuse`。
+
+**即使 `-callback=none`，仍会读取 `-callback-config[-file]`**（与 requestlog 一致）：文件
+优先于内联，两者都为空时按 `{}` 处理；读取到的内容必须是合法 JSON 对象，否则启动失败。因此
+`-callback=none` 时指向一个不存在的文件或一份非法 JSON，**依然会拒绝启动**。
+
+## Langfuse 实现配置
+
+配置是一个 JSON 对象，`{}`（或空值）表示「用实现默认值」；`DisallowUnknownFields`，拼错的键
+是启动错误，不做静默归一。
+
+```json
+{
+  "host": "https://cloud.langfuse.com",
+  "public_key": "pk-lf-...",
+  "secret_key": "sk-lf-...",
+  "environment": "production",
+  "log_content": true,
+  "timeout": "5s"
+}
+```
+
+| 键 | 必填 | 默认值 | 说明 |
+|----|------|--------|------|
+| `host` | 否 | `https://cloud.langfuse.com` | Langfuse base URL（不带 `/api/public`），尾部斜杠会被去掉；仅 `http` / `https`，不得带凭据；自建实例填自己的地址。 |
+| `public_key` | 是 | — | Langfuse 项目 public key。 |
+| `secret_key` | 是 | — | Langfuse 项目 secret key。 |
+| `environment` | 否 | `""` | 写入事件 `environment` 字段，用于区分环境。 |
+| `log_content` | 否 | `true` | 是否外发正文；`false` 时 `input` / `output` 一律替换为 `redacted-by-aigate`。 |
+| `timeout` | 否 | `5s` | HTTP 投递超时，用 `time.ParseDuration` 解析，须为正数。 |
+
+**默认外发 prompt/补全全文，属敏感行为**：会把用户数据与模型响应推到第三方 Langfuse 实例。
+不需要内容时用 `log_content=false`；脱敏只作用于上报内容，`modelParameters` 仍从原始请求体
+提取。凭据是密钥类信息，推荐放进 `-callback-config-file` 指向的文件（权限 0600），
+**不要用内联 `-callback-config`**——它会出现在进程命令行。启动日志只带实现名，不打印配置。
+
+## Langfuse 侧准备
+
+1. 在 Langfuse（Cloud 或自建）创建项目，取得 `public_key` / `secret_key`；两者缺一即拒绝启动。
+2. 自建实例把 `host` 设为自己的 base URL，网关会拼出 `/api/public/ingestion`；该地址来自运维
+   配置而非请求输入，出站使用独立 `http.Client`（受 `timeout` 约束），不经过 SSRF 拨号器。
+3. 需要区分环境时设 `environment`；需要把多轮请求聚合时由客户端传 `X-Langfuse-Session-Id`。
+4. 凭据文件示例（`-callback-config-file=/etc/aigate/callback.json`，权限 0600）：
+
+```bash
+chmod 600 /etc/aigate/callback.json
+aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
+```
+
+网关启动时只校验 `public_key` / `secret_key` 非空与 host 形态，**不向 Langfuse 发起探测**；
+凭据是否有效要到第一批事件投递时才会以 warn 日志暴露（网络错误或非 2xx 丢弃本批、不重试）。
+
+## 数据映射
+
+每条事件映射为两个摄取事件，body 用 Langfuse 摄取 API 的 camelCase 字段。
+
+### trace-create
+
+| 字段 | 取值 |
+|------|------|
+| `id` | 事件 trace id（默认 = 网关请求 id，可被 `X-Langfuse-Trace-Id` 覆盖） |
+| `name` | `aigate-chat` / `aigate-messages` / `aigate-responses` |
+| `timestamp` | 请求开始时刻（RFC3339Nano UTC） |
+| `input` / `output` | 请求体 / 重建后的响应体；`log_content=false` 时为 `redacted-by-aigate` |
+| `userId` | 请求体 `user`，Anthropic 入口取 `metadata.user_id`；都没有则用网关用户 ID |
+| `sessionId` | `X-Langfuse-Session-Id`（空则省略） |
+| `tags` | `["aigate"]` |
+| `environment` | 配置值（空则省略） |
+| `metadata` | `request_id`、`api_key_id`、`user_id`、`group_id`、`path`、`status_code`、`latency_ms`、`stream`、`attempts`、`truncated`、`model_requested`、`provider`（零值/空值省略） |
+
+### generation-create
+
+| 字段 | 取值 |
+|------|------|
+| `id` | 随机 32 位 hex |
+| `traceId` | 同 trace id |
+| `name` | 同 trace name |
+| `model` | `ModelResolved`，缺省回退请求体解析出的 `model` |
+| `startTime` / `endTime` / `completionStartTime` | 请求开始 / 请求结束 / 响应首字节时刻 |
+| `input` / `output` | 同 trace |
+| `usageDetails` | `input`（已扣除 `cache_read_input_tokens`）、`output`、`total`、`cache_read_input_tokens`、`cache_creation_input_tokens`（缓存键有值才写）；**usage 与计费同源**，取自同一记账点 |
+| `modelParameters` | 请求体中标量参数白名单（`temperature`、`top_p`、`max_tokens`、`stream` 等），原样透传 |
+| `level` / `statusMessage` | 状态码 >= 400 时为 `ERROR` / 错误信息；成功省略 |
+| `metadata` | 与 trace 相同 |
+
+`metadata.attempts` 是**模型级尝试次数（fallback 循环轮次）**，由三个 fallback 循环在每次
+上游尝试开始时累计，**不是物理请求数**：L1 重试（连接失败、`429`、`5xx`、`529` 的自动重试）
+发生在同一次尝试内部，对回调不可见。仅走到记账点但没经过尝试计数的路径按 1 次计。
+
+## 限制与风险
+
+- **内容默认外发**：`log_content=true`（默认）把 prompt/补全全文推给 Langfuse；`log_content=false`
+  时 `input` / `output` 均为 `redacted-by-aigate`。凭据放 `-callback-config-file`（0600）。
+- **尽力而为、会丢数据**：有界队列容量 **256**，满即丢弃（`Submit` 侧计数到 `callback_dropped`）；
+  投递失败只告警、**不重试**；响应 `207` 的 `errors` 聚合成一条 warn，不逐条重试。
+- **正文两侧各 1 MiB 截断**：请求体前缀与响应累积各上限 1 MiB（与 `httpx.MaxBodyBytes` 一致），
+  超限置 `metadata.truncated`；单批按 `len(Input)+len(Output)` 累计的**字节预算 8 MiB**，
+  超预算先刷写已有批次，单条超预算事件独占一批，不拆分。单批最多 32 条事件、最长 2s 刷写一次。
+- **`attempts` 不是物理请求数**：见上文，L1 重试不可见。
+- **停机共用 10s 预算**：`srv.Shutdown` → requestlog `writer.Stop` → `callbackDispatcher.Stop` →
+  其余队列 Stop 共用同一 10s；预算耗尽时队列中**未排空事件会丢失**，并打一条 warn。
+  `callback_dropped` **只统计 `Submit` 侧丢弃**，不含停机未排空与投递失败丢弃的事件。
+- **trace id 覆盖风险**：客户端指定 `X-Langfuse-Trace-Id` 后 trace id 不等于请求 id，
+  短/重复 id 会把多条请求合并进同一 trace；网关请求 id 仍在 `metadata.request_id`。
+- **`background:true` 的 Responses 不追踪**，decisions/systemone 入口不采集；鉴权失败与
+  配额拒绝也不产生 trace。
+- **未知配置键与未知实现名都是启动错误**；即使 `-callback=none` 仍读取
+  `-callback-config[-file]`，文件缺失或非法 JSON 会拒绝启动。
+- **不发送凭据**：不上报 API key 明文、请求头或客户端凭据，身份只发数值 ID 与 `userId`。
+- **不新增 HTTP 路由、无数据库 schema 变更**；核心 `sql/init.sql` 未改动，不需要 MySQL 迁移。
+
+## 相关文档
+
+- [部署与配置表](deploy.zh-CN.md)
+- [请求日志插件](request-log.zh-CN.md)
+- [API.zh-CN.md](API.zh-CN.md)、[openapi.yaml](openapi.yaml)
+- [log-callback.md](log-callback.md)（英文镜像）

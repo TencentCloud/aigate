@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Log callbacks with Langfuse.** A new `-callback` / `AIGATE_CALLBACK` switch selects a
+  pluggable log-callback implementation; the first one (`langfuse`) pushes one trace and one
+  generation per inference request (chat completions, Anthropic messages and Responses, streamed
+  or not, successes and failures) to the Langfuse ingestion API. Content is sent in full by
+  default and can be redacted with `log_content=false`; credentials belong in
+  `-callback-config-file`. Delivery is asynchronous and best-effort and never blocks the data
+  plane. See `docs/log-callback.md`.
+
 ### Fixed
 
 - **The provider form no longer discards an API key silently.** Typing a key without a

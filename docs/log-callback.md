@@ -1,0 +1,186 @@
+# Log callbacks (Langfuse)
+
+Log callbacks are a **replaceable capability** (an ability with pluggable implementations),
+not a plugin chain. An outer data-plane middleware tees inference request/response bodies,
+the proxy injects structured facts at the accounting point, and the completed event is handed
+to the selected implementation through an async dispatcher, which pushes observation data to
+an external system. It is **off by default**: `-callback=none` (the default) installs no
+collection middleware, starts no dispatcher and sends nothing outbound. `langfuse` is the
+only v1 implementation; **an unknown implementation name is rejected at startup** rather
+than silently falling back. Enabling it needs **no SQL migration**: the core schema
+(`sql/init.sql`) is unchanged and **no new HTTP routes are added**. Callbacks and request
+logging are independent and can be enabled separately or together.
+
+This document is the source of truth for configuration, data mapping and limitations. The
+Chinese mirror is [log-callback.zh-CN.md](log-callback.zh-CN.md).
+
+## What it does
+
+The `langfuse` implementation uses the Langfuse ingestion API
+`POST {host}/api/public/ingestion` (Basic auth + `{"batch":[...]}`) and delivers **one
+`trace-create` and one `generation-create` per inference request**.
+
+| Item | Coverage |
+|------|----------|
+| Ingresses | `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/responses` (exact paths + POST; everything else passes through) |
+| Shapes | Streamed (SSE) and non-streamed; successes and failures (failures get `ERROR` level + `statusMessage`) |
+| Not traced | Auth failures and quota rejections (they never reach the accounting point, so no trace is produced); `background:true` Responses (the HTTP response returns early and generation happens in the background, so collector facts are dropped after the middleware returns); decisions/systemone custom ingresses |
+| Transport | Async and best-effort; capture parsing, a full queue and delivery failures only produce a warn and a counter, never blocking or changing the data-plane response |
+
+**Trace id vs request id.** The gateway generates a 16-random-byte (32 hex char) request id
+and sets it on `X-AIGate-Request-Id`. Unless a client trace id is supplied, the Langfuse trace
+id equals that request id, so it reconciles directly with the request-log row `id` (see
+[request-log.md](request-log.md)). Clients can use `X-Langfuse-Trace-Id` (must match
+`^[a-zA-Z0-9_-]{1,64}$`, otherwise ignored) and `X-Langfuse-Session-Id` (clipped to 200
+bytes) to correlate across systems or group turns into a session. **Risk:** once a client
+sets a trace id, the trace id is **no longer equal** to the request id, and short or repeated
+ids merge several distinct requests into the same Langfuse trace. The gateway request id is
+always kept in event `metadata` as `request_id`; use that field to reconcile per request.
+
+## Core configuration
+
+| Flag | Environment variable | Default | Meaning |
+|------|----------------------|---------|---------|
+| `-callback` | `AIGATE_CALLBACK` | `none` | Log callback implementation: `none` (default, off) or `langfuse`; an unknown name is rejected at startup. |
+| `-callback-config` | `AIGATE_CALLBACK_CONFIG` | (empty) | Inline JSON object handed verbatim to the callback plugin; a non-empty value must be a valid JSON object. |
+| `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-callback-config`. **Put Langfuse credentials here**. |
+
+Precedence is flag > env > default, and a file wins over the inline config. The core only
+validates the *shape*: a non-empty name, a valid JSON object for a non-empty inline config, and
+a non-empty file path. The object's content belongs to the implementation. Built-in
+implementations are `none` (no-op) and `langfuse`.
+
+**Even with `-callback=none`, `-callback-config[-file]` is still read** (same as requestlog):
+the file wins over inline, both empty means `{}`, and whatever is loaded must be a valid JSON
+object or startup fails. So with `-callback=none`, a missing file or invalid JSON **still refuses
+to start**.
+
+## Langfuse implementation configuration
+
+Config is a JSON object; `{}` (or an empty value) means "use the implementation's defaults".
+`DisallowUnknownFields` applies, so a misspelled key is a startup error, never silently
+normalised.
+
+```json
+{
+  "host": "https://cloud.langfuse.com",
+  "public_key": "pk-lf-...",
+  "secret_key": "sk-lf-...",
+  "environment": "production",
+  "log_content": true,
+  "timeout": "5s"
+}
+```
+
+| Key | Required | Default | Meaning |
+|-----|----------|---------|---------|
+| `host` | no | `https://cloud.langfuse.com` | Langfuse base URL (without `/api/public`), trailing slashes stripped; `http` / `https` only, no credentials in the URL. Use your own address for self-hosted instances. |
+| `public_key` | yes | — | Langfuse project public key. |
+| `secret_key` | yes | — | Langfuse project secret key. |
+| `environment` | no | `""` | Written to the event `environment` field to distinguish environments. |
+| `log_content` | no | `true` | Send bodies; `false` replaces both `input` and `output` with `redacted-by-aigate`. |
+| `timeout` | no | `5s` | HTTP delivery timeout, parsed with `time.ParseDuration`; must be positive. |
+
+**Full prompt/completion content is sent by default, which is a sensitive behaviour**: user
+data and model responses are pushed to a third-party Langfuse instance. Set
+`log_content=false` when content is not needed; redaction applies only to reported content,
+so `modelParameters` is still extracted from the original request body. Credentials belong in
+the file pointed to by `-callback-config-file` (mode 0600); **do not use inline
+`-callback-config`**, which exposes them on the process command line. Startup logs carry only
+the implementation name, never the config.
+
+## Langfuse-side preparation
+
+1. Create a project in Langfuse (Cloud or self-hosted) and obtain `public_key` /
+   `secret_key`; either missing refuses startup.
+2. For a self-hosted instance, set `host` to its base URL; the gateway appends
+   `/api/public/ingestion`. The target comes from operator config, not request input, and uses
+   a separate `http.Client` bounded by `timeout` (it does not go through the SSRF dialer).
+3. Set `environment` to distinguish environments; clients pass `X-Langfuse-Session-Id` to
+   group turns into a session.
+4. Credentials file example (`-callback-config-file=/etc/aigate/callback.json`, mode 0600):
+
+```bash
+chmod 600 /etc/aigate/callback.json
+aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
+```
+
+Startup only checks that `public_key` / `secret_key` are non-empty and that the host is
+well-formed; **no probe is sent to Langfuse**. Invalid credentials surface as a warn when the
+first batch is delivered (network errors or non-2xx drop the batch with no retry).
+
+## Data mapping
+
+Each event maps to two ingestion events; bodies use the ingestion API's camelCase fields.
+
+### trace-create
+
+| Field | Value |
+|-------|-------|
+| `id` | Event trace id (default = gateway request id, overridable with `X-Langfuse-Trace-Id`) |
+| `name` | `aigate-chat` / `aigate-messages` / `aigate-responses` |
+| `timestamp` | Request start (RFC3339Nano UTC) |
+| `input` / `output` | Request body / reconstructed response; `redacted-by-aigate` when `log_content=false` |
+| `userId` | Request-body `user`, or `metadata.user_id` for Anthropic; otherwise the gateway user ID |
+| `sessionId` | `X-Langfuse-Session-Id` (omitted when empty) |
+| `tags` | `["aigate"]` |
+| `environment` | Config value (omitted when empty) |
+| `metadata` | `request_id`, `api_key_id`, `user_id`, `group_id`, `path`, `status_code`, `latency_ms`, `stream`, `attempts`, `truncated`, `model_requested`, `provider` (zero/empty values omitted) |
+
+### generation-create
+
+| Field | Value |
+|-------|-------|
+| `id` | Random 32 hex chars |
+| `traceId` | Same as the trace id |
+| `name` | Same as the trace name |
+| `model` | `ModelResolved`, falling back to the `model` parsed from the request body |
+| `startTime` / `endTime` / `completionStartTime` | Request start / end / first response byte |
+| `input` / `output` | Same as trace |
+| `usageDetails` | `input` (net of `cache_read_input_tokens`), `output`, `total`, `cache_read_input_tokens`, `cache_creation_input_tokens` (cache keys only when non-zero); **usage shares the same source as billing**, taken from the accounting point |
+| `modelParameters` | Whitelist of scalar parameters from the request body (`temperature`, `top_p`, `max_tokens`, `stream`, etc.), passed through verbatim |
+| `level` / `statusMessage` | `ERROR` / error message when status >= 400; omitted on success |
+| `metadata` | Same as trace |
+
+`metadata.attempts` is the **model-level attempt count (fallback loop rounds)**, accumulated by
+the three fallback loops at the start of each upstream attempt; it is **not the number of
+physical requests**: L1 retries (automatic retries on connection failures, `429`, `5xx`,
+`529`) happen inside a single attempt and are invisible to the callback. A path that only
+reaches the accounting point without attempt counting is recorded as 1.
+
+## Limitations and risks
+
+- **Content is sent by default**: with `log_content=true` (default) full prompt/completion text
+  goes to Langfuse; `log_content=false` makes both `input` and `output` `redacted-by-aigate`.
+  Keep credentials in `-callback-config-file` (0600).
+- **Best-effort, lossy**: bounded queue capacity **256**, full means drop (counted on the
+  `Submit` side as `callback_dropped`); delivery failures only warn, with **no retry**; `207`
+  `errors` are aggregated into a single warn with no per-item retry.
+- **1 MiB truncation per body side**: request-body prefix and accumulated response are each
+  capped at 1 MiB (same as `httpx.MaxBodyBytes`), setting `metadata.truncated` on overflow; a
+  batch has an **8 MiB byte budget** accumulated from `len(Input)+len(Output)` — the current
+  batch flushes before exceeding it, and a single oversized event gets its own batch instead
+  of being split. A batch holds at most 32 events and flushes at most every 2s.
+- **`attempts` is not the physical request count**: see above; L1 retries are invisible.
+- **Shutdown shares a 10s budget**: `srv.Shutdown` → requestlog `writer.Stop` →
+  `callbackDispatcher.Stop` → remaining queue Stops all share the same 10s; when the budget
+  runs out, **undrained events are lost**, with one warn. `callback_dropped` **counts only
+  `Submit`-side drops**, not shutdown-leftover or delivery-failure losses.
+- **Trace id override risk**: with `X-Langfuse-Trace-Id`, the trace id is no longer the request
+  id, and short/repeated ids merge multiple requests into one trace; the gateway request id
+  remains in `metadata.request_id`.
+- **`background:true` Responses are not traced**, decisions/systemone ingresses are not
+  collected, and auth failures and quota rejections produce no trace.
+- **Unknown config keys and unknown implementation names are startup errors**; even with
+  `-callback=none` the config file is read, so a missing file or invalid JSON refuses startup.
+- **No credentials are sent**: no plaintext API keys, request headers or client credentials;
+  identity is only numeric IDs and `userId`.
+- **No new HTTP routes and no database schema change**; the core `sql/init.sql` is untouched and
+  no MySQL migration is needed.
+
+## Related documents
+
+- [Deployment and configuration table](deploy.md)
+- [Request log plugin](request-log.md)
+- [API.md](API.md), [openapi.yaml](openapi.yaml)
+- [log-callback.zh-CN.md](log-callback.zh-CN.md) (Chinese mirror)
