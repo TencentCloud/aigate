@@ -28,6 +28,7 @@ import (
 
 	"aigate/internal/admin"
 	"aigate/internal/billing"
+	"aigate/internal/callback"
 	"aigate/internal/config"
 	"aigate/internal/crypto"
 	"aigate/internal/event"
@@ -158,6 +159,20 @@ func run() error {
 		writer.Start()
 	}
 
+	// 日志回调：装载原始配置（可能含 Langfuse 凭据，绝不打印）、按名选择实现、启动异步投递器。
+	callbackRaw, err := callback.LoadRawConfig(cfg.CallbackConfig, cfg.CallbackConfigFile)
+	if err != nil {
+		return err
+	}
+	callbackPlugin, err := callback.Open(context.Background(), cfg.Callback, callbackRaw)
+	if err != nil {
+		return err
+	}
+	callbackDispatcher := callback.NewDispatcher(callbackPlugin)
+	if cfg.Callback != "none" {
+		callbackDispatcher.Start()
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -203,9 +218,13 @@ func run() error {
 	})
 
 	// R2：在构造 http.Server 之前确定 Handler，不在构造后再赋值。
+	// 回调必须在 requestlog 外层：先由它设置请求 ID，内层 requestlog 复用同一个 ID。
 	var handler http.Handler = mux
 	if cfg.RequestLog != "none" {
-		handler = requestlog.Middleware(mux, writer)
+		handler = requestlog.Middleware(handler, writer)
+	}
+	if cfg.Callback != "none" {
+		handler = callback.Middleware(handler, callbackDispatcher)
 	}
 
 	srv := &http.Server{
@@ -237,6 +256,8 @@ func run() error {
 			cfg.ResponseBackgroundTimeout.String(),
 			"request_log",
 			cfg.RequestLog,
+			"callback",
+			cfg.Callback,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -249,7 +270,7 @@ func run() error {
 	case <-ctx.Done():
 	}
 
-	// 优雅停机：停新请求 → 排空请求日志 → 卸载事件投递器 → 排空用量与事件队列（各自受停机预算约束）→ 退出。
+	// 优雅停机：停新请求 → 排空请求日志与回调事件 → 卸载事件投递器 → 排空用量与事件队列（各自受停机预算约束）→ 退出。
 	slog.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -259,6 +280,8 @@ func run() error {
 	}
 	// 排空请求日志：与其余 Stop 共用同一 10s 停机预算；plugin.Close() 由 writer.Stop 负责。
 	writer.Stop(shutdownCtx)
+	// 排空回调事件：callbackDispatcher.Stop 负责 Close 插件，同样受停机预算约束。
+	callbackDispatcher.Stop(shutdownCtx)
 	event.SetDefault(nil)
 	usage.Stop(shutdownCtx)
 	dispatcher.Stop(shutdownCtx)
@@ -266,6 +289,7 @@ func run() error {
 		"usage_dropped", usage.Dropped(),
 		"webhook_dropped", dispatcher.Dropped(),
 		"request_log_dropped", writer.Dropped(),
+		"callback_dropped", callbackDispatcher.Dropped(),
 	)
 	return nil
 }

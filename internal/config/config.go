@@ -68,6 +68,9 @@ type Config struct {
 	RequestLog                   string        // 请求日志实现名（-request-log / AIGATE_REQUEST_LOG，默认 "none"）
 	RequestLogConfig             string        // 请求日志插件内联配置（-request-log-config / AIGATE_REQUEST_LOG_CONFIG，JSON 对象）
 	RequestLogConfigFile         string        // 请求日志插件配置文件路径（-request-log-config-file / AIGATE_REQUEST_LOG_CONFIG_FILE）
+	Callback                     string        // 日志回调实现名（-callback / AIGATE_CALLBACK，默认 "none"）
+	CallbackConfig               string        // 日志回调插件内联配置（-callback-config / AIGATE_CALLBACK_CONFIG，JSON 对象）
+	CallbackConfigFile           string        // 日志回调插件配置文件路径（-callback-config-file / AIGATE_CALLBACK_CONFIG_FILE）
 }
 
 // Load 解析配置。args 为命令行参数（不含程序名）。
@@ -204,6 +207,9 @@ func Load(args []string) (*Config, error) {
 		envOr("AIGATE_REQUEST_LOG_CONFIG_FILE", ""),
 		"path to request log plugin config file (JSON object)",
 	)
+	fs.StringVar(&cfg.Callback, "callback", envOr("AIGATE_CALLBACK", "none"), "log callback implementation name")
+	fs.StringVar(&cfg.CallbackConfig, "callback-config", envOr("AIGATE_CALLBACK_CONFIG", ""), "inline log callback plugin config (JSON object)")
+	fs.StringVar(&cfg.CallbackConfigFile, "callback-config-file", envOr("AIGATE_CALLBACK_CONFIG_FILE", ""), "path to log callback plugin config file (JSON object)")
 	if err := fs.Parse(args); err != nil {
 		// -h/--help：把用法与 flag 列表打印到 stdout，交给调用方以成功退出。
 		if errors.Is(err, flag.ErrHelp) {
@@ -283,6 +289,16 @@ func (c *Config) validate() error {
 	}
 	if c.RequestLogConfigFile != "" && strings.TrimSpace(c.RequestLogConfigFile) == "" {
 		return fmt.Errorf("request-log-config-file must be a non-empty path")
+	}
+	// 日志回调三项配置：与请求日志同口径，非法值启动期拒绝，禁止静默归一。
+	if c.Callback == "" {
+		return fmt.Errorf("callback must not be empty")
+	}
+	if c.CallbackConfig != "" && !isJSONObject(c.CallbackConfig) {
+		return fmt.Errorf("callback-config must be a valid JSON object")
+	}
+	if c.CallbackConfigFile != "" && strings.TrimSpace(c.CallbackConfigFile) == "" {
+		return fmt.Errorf("callback-config-file must be a non-empty path")
 	}
 	return nil
 }

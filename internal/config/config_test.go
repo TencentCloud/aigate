@@ -317,3 +317,31 @@ func TestLoad_RequestLogConfigFilePath(t *testing.T) {
 		t.Fatalf("路径未生效：%q", cfg.RequestLogConfigFile)
 	}
 }
+
+// 日志回调三项配置：默认 none；空实现名与非法内联配置都拒绝启动。
+func TestLoad_CallbackDefaultsAndValidation(t *testing.T) {
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load(nil) err = %v", err)
+	}
+	if cfg.Callback != "none" {
+		t.Errorf("默认 callback 应为 none，实得 %q", cfg.Callback)
+	}
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{"empty callback", []string{"-callback", ""}, "callback must not be empty"},
+		{"bad inline", []string{"-callback", "langfuse", "-callback-config", "[]"}, "callback-config must be a valid JSON object"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("err = %v，want 含 %q", err, tc.wantSub)
+			}
+		})
+	}
+}
