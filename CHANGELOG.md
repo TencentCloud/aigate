@@ -5,6 +5,81 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.10] - 2026-12-09
+
+### Added
+
+- **Upstream failures no longer surface as user-visible errors** — three layers, all opt-in per
+  model through `compat_options`, all defaulting to the previous behaviour:
+  - **L1 retry** — `max_retries` now applies to **every** data-plane route (`/v1/chat/completions`,
+    `/v1/messages`, the `chat` conversion route, the `messages` route and the
+    `openai-responses` passthrough), not just the last two. Retries happen before any byte
+    reaches the client, on connection failures, `429`, `5xx` and `529`, with the same 1 s / 3 s
+    backoff. Request bodies are replayed through `GetBody`, and every abandoned response body is
+    drained and closed so a retry cannot leak a connection.
+  - **L2 circuit breaker** — `breaker_threshold` / `breaker_cooldown_seconds` open a per-model
+    breaker after N consecutive availability failures **within a 60 s window**. While open, the model
+    is skipped entirely (including as a fallback target), so a request is not sent into an upstream
+    that is already down. The counter is cleared by a success, by a failure more than the window
+    after the previous one, and by the cooldown elapsing — so a single blip never accumulates into a
+    trip, a model that fails twice a day is never tripped, and an upstream that stays down still
+    gets a probe after its cooldown instead of being skipped forever.
+  - **L3 fallback** — `fallback: "on"` switches to the next `role=fallback` model bound to the key
+    (by `sort_order`) once retries are exhausted. The model actually used is reported in the
+    `X-AIGate-Fallback-Model` response header, on every ingress (`/v1/chat/completions`,
+    `/v1/messages`, `/v1/responses`) and on both streaming and non-streaming requests; the header
+    is set before the attempt starts, because response headers are only mutable before the first
+    byte is written. Its absence means no fallback happened.
+- **Three hard rules keep fallback from corrupting a response or hiding a bug**:
+  - it only happens **before the first byte is written** — falling back mid-stream would emit a
+    second `response.created` and break the client's SSE state machine;
+  - a fallback target whose `context_window` cannot hold the same history is skipped, so the
+    switch cannot immediately fail with a context-length error;
+  - `4xx` responses never trigger a retry or a fallback — the request itself is at fault, and
+    switching models would only mask the defect.
+
+## [0.2.9] - 2026-12-09
+
+### Fixed
+
+- **Tool results containing images no longer blow past the upstream context window** — tools such
+  as `view_image` return `[{"type":"input_image","image_url":"data:image/png;base64,..."}]`. The
+  chat route only looked for a `text` field in those parts and, finding none, JSON-serialised the
+  whole array into the `tool` message, so the base64 payload was tokenised as ordinary text. A
+  single 1.6 MB screenshot costs about 1.13 M tokens that way — past minimax-m4's 1,024,000-token
+  window — and the upstream answered with a blanket
+  `400001 the request was rejected by an internal MaaS component`. Because clients resend the
+  whole history every turn, one screenshot wedged the conversation permanently. The chat route now
+  extracts images from tool results and sends them as real `image_url` parts on a `user` message
+  following the tool results, matching what the Anthropic `messages` route has always done; the
+  tool message keeps only its text parts plus a short marker. Measured on the failing conversation,
+  the same 2 MB request drops from about 1.13 M prompt tokens to 110,299 and returns `200`.
+  Images are flushed only after the whole run of tool results, so an assistant message's parallel
+  `tool_calls` stay answered by contiguous `tool` messages.
+
+## [0.2.8] - 2026-12-09
+
+### Fixed
+
+- **Histories that start with a tool call no longer fail on TokenPlan upstreams** — a Responses
+  `input` whose first item is a `function_call` / `custom_tool_call` (common after compaction,
+  trimming, or resuming mid-conversation) translated to a chat `messages` array that begins with
+  an `assistant` message carrying `tool_calls`. Some chat-completions upstreams (Tencent Cloud
+  TokenPlan's MiniMax and Kimi) require the first non-system message to be `user` and otherwise
+  reject the request with `400001 the request was rejected by an internal MaaS component`.
+  Because clients resend the whole history every turn, one such turn wedged the conversation
+  permanently. The chat route now prepends a short, instruction-free `user` message when the
+  sequence would otherwise start with `assistant` or `tool`; requests that already start with a
+  `system` / `developer` / `user` message are left untouched.
+- **Truncated histories ending on a tool call no longer fail on TokenPlan upstreams** — a history
+  that stops right after a `function_call` / `custom_tool_call` (the call was issued but its result
+  was never written back, e.g. after compaction, trimming, or resuming mid-conversation) translated
+  to a chat `messages` array ending with an `assistant` message whose `tool_calls` are unanswered.
+  The same upstreams reject that shape with the same `400001`, wedging the conversation for the
+  same reason. The chat route now appends a placeholder `tool` result for every unanswered call;
+  the placeholder says explicitly that no result was recorded, so the model does not mistake it for
+  a real tool run. Already balanced sequences are left untouched.
+
 ## [0.2.7] - 2026-12-08
 
 ### Fixed

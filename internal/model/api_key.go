@@ -403,6 +403,40 @@ func (s *Store) ResolveModelForKey(ctx context.Context, key *APIKey, requested s
 	return nil, ErrNoResolvableModel
 }
 
+// ResolveFallbacksForKey 返回该密钥的 fallback 候选（role=fallback，按 sort_order 升序）。
+//
+// 口径与 ListKeyCandidates 一致：只取已启用的模型；user_key_required 且绑定行缺密钥的模型
+// 直接跳过（不可解析，放进候选链只会让请求在网关内部报错）。单个候选解析失败不影响其余候选。
+//
+// 刻意**不含 primary**：调用方已解析出 primary，fallback 链只负责「primary 之外的顺序」。
+func (s *Store) ResolveFallbacksForKey(ctx context.Context, key *APIKey) ([]*Resolved, error) {
+	type bindingRow struct {
+		AIModel
+		BindingAPIKey string `gorm:"column:binding_api_key"`
+	}
+	var rows []bindingRow
+	err := s.db.WithContext(ctx).Model(&AIModel{}).
+		Joins("JOIN api_key_models ON api_key_models.ai_model_id = ai_models.id").
+		Where("api_key_models.api_key_id = ? AND ai_models.enabled = ?", key.ID, true).
+		Where("api_key_models.role = ?", ModelRoleFallback).
+		Select("ai_models.*, api_key_models.api_key AS binding_api_key").
+		Order("api_key_models.sort_order ASC, ai_models.id ASC").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("resolve fallback bindings: %w", err)
+	}
+	out := make([]*Resolved, 0, len(rows))
+	for _, r := range rows {
+		resolved, rerr := s.resolvedFromAIModel(ctx, r.AIModel, r.BindingAPIKey)
+		if rerr != nil {
+			// 缺绑定密钥等不可解析情形：跳过该候选，而不是让整条 fallback 链失败。
+			continue
+		}
+		out = append(out, resolved)
+	}
+	return out, nil
+}
+
 // splitModelRef 拆分「provider/model_id」形式的模型引用（按第一个 "/" 切分）；
 // 任一侧为空（或没有 "/"）时返回 ok=false。
 func splitModelRef(ref string) (prefix, rest string, ok bool) {

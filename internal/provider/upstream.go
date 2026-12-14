@@ -52,8 +52,12 @@ func newUpstreamRequest(
 }
 
 // doUpstream 以指定超时发送上游请求；传输层错误统一包装为 "upstream request failed"。
+//
+// ctx 里带重试预算（WithRetryBudget）时，对连接失败 / 429 / 5xx / 529 在首字节前重发；
+// 未带预算时就是一次 Do，行为与旧版本逐字一致。
 func doUpstream(httpReq *http.Request, timeout time.Duration) (*http.Response, error) {
-	resp, err := httpClientForTimeout(timeout).Do(httpReq)
+	client := httpClientForTimeout(timeout)
+	resp, err := sendWithRetry(httpReq, client.Do)
 	if err != nil {
 		return nil, richErrorf(err, "upstream request failed")
 	}

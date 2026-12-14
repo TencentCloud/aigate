@@ -51,6 +51,23 @@ const (
 	ReasoningHistoryDrop = "drop"
 )
 
+// 换模型策略（CompatOptions.Fallback）。
+const (
+	// FallbackOff 关闭换模型（默认，行为与旧版本逐字一致）。
+	FallbackOff = "off"
+	// FallbackOn 开启换模型：首字节写出之前，上游出现可用性问题（连接失败、429、5xx、529）
+	// 且重试用尽时，按密钥绑定的 sort_order 切到下一个 role=fallback 的模型。
+	FallbackOn = "on"
+)
+
+// 熔断与 fallback 的取值上界。
+const (
+	// MaxBreakerThreshold 是连续失败阈值上限（超过就没有「快速失败」的意义了）。
+	MaxBreakerThreshold = 100
+	// MaxBreakerCooldownSeconds 是熔断冷却上限（1 小时）。
+	MaxBreakerCooldownSeconds = 3600
+)
+
 // maxCompatHeaders 限制固定上游头的数量，防止把任意大对象塞进模型配置。
 const maxCompatHeaders = 32
 
@@ -80,10 +97,19 @@ type CompatOptions struct {
 	// 修复/丢弃非法工具参数、重命名重复 call_id、丢弃占位工具调用、展开被序列化的助手文本。
 	// 会话中途从其他模型切入时，严格校验 id 前缀的上游（如 OpenAI）否则会 400。messages 路线恒做修复。
 	RepairHistory bool `json:"repair_history,omitempty"`
-	// MaxRetries messages 路线与 openai-responses 直通在首字节写出前的上游重试次数（连接失败、429、5xx、529）；0 表示不重试。
+	// MaxRetries 首字节写出前的上游重试次数（连接失败、429、5xx、529）；0 表示不重试。
+	// 全部数据面路线（chat / messages / responses 直通 / Anthropic 入口）通用。
 	MaxRetries int `json:"max_retries,omitempty"`
 	// StreamIdleTimeoutSeconds messages 路线流式响应两次上游数据之间允许的最长静默；0 表示不限。
 	StreamIdleTimeoutSeconds int `json:"stream_idle_timeout_seconds,omitempty"`
+	// Fallback 上游不可用时是否换模型："off"（默认）| "on"。
+	// 只在**首字节写出之前**生效；4xx（请求本身有问题）永不换模型。
+	Fallback string `json:"fallback,omitempty"`
+	// BreakerThreshold 连续多少次可用性失败后打开该模型的熔断；0 表示不熔断。
+	// 熔断打开期间该模型不参与转发（含 fallback 候选），避免把请求打进已挂掉的上游。
+	BreakerThreshold int `json:"breaker_threshold,omitempty"`
+	// BreakerCooldownSeconds 熔断打开后的冷却时长（秒）；0 表示用默认 30 秒。
+	BreakerCooldownSeconds int `json:"breaker_cooldown_seconds,omitempty"`
 }
 
 // IsZero 报告是否未配置任何兼容选项。
@@ -98,7 +124,10 @@ func (o CompatOptions) IsZero() bool {
 		!o.StripImages &&
 		!o.RepairHistory &&
 		o.MaxRetries == 0 &&
-		o.StreamIdleTimeoutSeconds == 0
+		o.StreamIdleTimeoutSeconds == 0 &&
+		o.Fallback == "" &&
+		o.BreakerThreshold == 0 &&
+		o.BreakerCooldownSeconds == 0
 }
 
 // MessagesRoute 报告 Responses 入口是否应直接走 Anthropic Messages 转换。
@@ -194,6 +223,20 @@ func (o CompatOptions) Validate() error {
 	}
 	if o.StreamIdleTimeoutSeconds < 0 || o.StreamIdleTimeoutSeconds > 3600 {
 		return fmt.Errorf("compat_options.stream_idle_timeout_seconds must be between 0 and 3600")
+	}
+	switch o.Fallback {
+	case "", FallbackOff, FallbackOn:
+	default:
+		return fmt.Errorf("compat_options.fallback must be one of: off, on")
+	}
+	if o.BreakerThreshold < 0 || o.BreakerThreshold > MaxBreakerThreshold {
+		return fmt.Errorf("compat_options.breaker_threshold must be between 0 and %d", MaxBreakerThreshold)
+	}
+	if o.BreakerCooldownSeconds < 0 || o.BreakerCooldownSeconds > MaxBreakerCooldownSeconds {
+		return fmt.Errorf("compat_options.breaker_cooldown_seconds must be between 0 and %d", MaxBreakerCooldownSeconds)
+	}
+	if o.BreakerCooldownSeconds > 0 && o.BreakerThreshold == 0 {
+		return fmt.Errorf("compat_options.breaker_cooldown_seconds requires breaker_threshold")
 	}
 	return nil
 }

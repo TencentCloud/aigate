@@ -72,6 +72,8 @@ type messagesStreamRun struct {
 type messagesFrameSink func(frames [][]byte)
 
 // forwardViaMessages 是同步 messages 路线：流式客户端逐帧写出，非流式客户端返回终态 JSON。
+//
+// 返回的 outcome 里 committed 表示已经向客户端写出过字节——调用方据此决定还能不能换模型。
 func (h *Handler) forwardViaMessages(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -82,18 +84,19 @@ func (h *Handler) forwardViaMessages(
 	isStream bool,
 	start time.Time,
 	state *responsesStatefulInput,
-) {
+	ctx context.Context,
+) attemptOutcome {
 	respID := newResponsesID()
 	if respID == "" {
 		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
-		return
+		return attemptOutcome{committed: true}
 	}
 	var flusher http.Flusher
 	if isStream {
 		f, ok := w.(http.Flusher)
 		if !ok {
 			httpx.WriteError(w, http.StatusInternalServerError, msgStreamNotSupported)
-			return
+			return attemptOutcome{committed: true}
 		}
 		flusher = f
 	}
@@ -114,21 +117,33 @@ func (h *Handler) forwardViaMessages(
 		flusher.Flush()
 	}
 
-	run := h.runMessagesStream(r.Context(), resolved, reqBody, requestedModel, respID, state.store,
+	run := h.runMessagesStream(ctx, resolved, reqBody, requestedModel, respID, state.store,
 		upstreamHeaders(r, resolved), sink)
 	switch {
 	case run.convertErr != nil:
 		httpx.WriteError(w, http.StatusBadRequest, run.convertErr.Error())
-		return
+		return attemptOutcome{committed: true}
 	case run.connectErr != nil:
 		slog.Error("messages upstream connect error", "error", run.connectErr, "model", resolved.ModelID)
+		failure := classifyUpstreamError(ctx, 0, run.connectErr)
+		if failure.retryable && !committed {
+			// 首字节之前的连接失败：交给调用方决定是否换模型（不记账——没有任何计费依据）。
+			return attemptOutcome{failure: &failure, err: run.connectErr}
+		}
 		h.logUsage(key, resolved, nil, http.StatusBadGateway, start)
 		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
-		return
+		return attemptOutcome{committed: true}
 	case run.upstreamErr != nil:
+		failure := upstreamFailure{
+			retryable: provider.IsRetryableStatus(run.upstreamErr.status),
+			status:    run.upstreamErr.status,
+		}
+		if failure.retryable && !committed && fallbackEnabled(resolved) {
+			return attemptOutcome{failure: &failure}
+		}
 		h.logUsage(key, resolved, nil, run.upstreamErr.status, start)
 		h.writeMessagesUpstreamError(w, run, isStream, sink)
-		return
+		return attemptOutcome{committed: true}
 	}
 
 	conv := run.conv
@@ -141,16 +156,17 @@ func (h *Handler) forwardViaMessages(
 	}
 	h.logUsage(key, resolved, conv.providerUsage(), statusCode, start)
 	if isStream {
-		return
+		return attemptOutcome{committed: true}
 	}
 	body, err := json.Marshal(conv.terminal)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
-		return
+		return attemptOutcome{committed: true}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
 	_, _ = w.Write(body)
+	return attemptOutcome{committed: true}
 }
 
 // writeMessagesUpstreamError 回写首字节前的上游错误。
@@ -258,7 +274,11 @@ func (h *Handler) runMessagesStream(
 	compat := resolved.Compat
 	cleanMessagesHistory(reqBody)
 	opts := messagesConvertOptions{upstreamModel: resolved.ModelID, compat: compat}
-	attempt, signatureRetried := 0, false
+	// 首字节前的重试统一交给 provider 层（L1）：ctx 里的重试预算来自 compat_options.max_retries。
+	// 本层只保留两条**语义性**重试：思考签名失效（丢弃历史思考块再试一次）与
+	// 「上游在产出内容前断流」（换一次连接），两者都不属于可用性问题。
+	ctx = provider.WithRetryBudget(ctx, compat.MaxRetries)
+	signatureRetried := false
 	for {
 		conversion, err := convertResponsesToMessages(reqBody, opts)
 		if err != nil {
@@ -271,12 +291,6 @@ func (h *Handler) runMessagesStream(
 		conv := newMessagesStreamConverter(conversion.tools, requestedModel, respID, store)
 		resp, err := provider.OpenAnthropicMessagesStream(ctx, resolved.APIKey, resolved.URL, body, headers)
 		if err != nil {
-			if attempt < compat.MaxRetries && ctx.Err() == nil && sleepCtx(ctx, retryBackoff(attempt)) {
-				attempt++
-				slog.Warn("messages upstream connect failed, retrying", "error", err, "attempt", attempt,
-					"model", resolved.ModelID)
-				continue
-			}
 			return &messagesStreamRun{conv: conv, connectErr: err}
 		}
 		if resp.StatusCode >= http.StatusBadRequest {
@@ -289,19 +303,11 @@ func (h *Handler) runMessagesStream(
 					"model", resolved.ModelID)
 				continue
 			}
-			if retryableStatus(resp.StatusCode) && attempt < compat.MaxRetries && sleepCtx(ctx, retryBackoff(attempt)) {
-				attempt++
-				slog.Warn("messages upstream returned retryable status", "status", resp.StatusCode,
-					"attempt", attempt, "model", resolved.ModelID)
-				continue
-			}
 			return &messagesStreamRun{conv: conv, upstreamErr: &messagesUpstreamError{status: resp.StatusCode, body: errBody}}
 		}
 		retry := h.pumpMessagesStream(ctx, resp, conv, compat, sink)
-		if retry && attempt < compat.MaxRetries && sleepCtx(ctx, retryBackoff(attempt)) {
-			attempt++
-			slog.Warn("messages upstream stream broke before content, retrying", "attempt", attempt,
-				"model", resolved.ModelID)
+		if retry && ctx.Err() == nil && sleepCtx(ctx, time.Second) {
+			slog.Warn("messages upstream stream broke before content, retrying", "model", resolved.ModelID)
 			continue
 		}
 		if retry {

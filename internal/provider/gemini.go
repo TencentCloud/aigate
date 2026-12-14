@@ -189,7 +189,9 @@ func (p *GeminiProvider) ChatCompletionStream(
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		forwardUpstreamError(w, resp)
+		if err := upstreamStreamStatusError(ctx, w, resp); err != nil {
+			return nil, 0, err
+		}
 		return nil, resp.StatusCode, nil
 	}
 

@@ -162,22 +162,100 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	// 7. background:true：落 queued 行 → 立即返回 → goroutine 后台执行（design §5.6）。
 	//    必须排在 §5.4.1 第 4/5 步**之后**：模型解析与配额拒绝属于「请求未被受理」，
 	//    先建行会让被拒请求在表里留下永远 queued 的孤儿行。
-	//    （第 6 步「按协议分派」被后台任务接管：它按 resolved.ModelType 自行选择同样的两条路径。）
+	//    实际分派见下方 forwardResponsesWithFallback 的 background 分支。
+	// 6. 按上游协议分派；首字节写出之前遇到上游不可用时，按 L3 fallback 换下一个候选模型。
 	if state.background {
+		// background 没有客户端字节要保护：结果落在库里由客户端轮询，
+		// 换模型的窗口比同步路径宽得多，但为控制改动面这里仍走单次尝试（只享受 L1 重试）。
 		h.startResponsesBackground(w, r, key, resolved, state, reqBody, requestedModel)
 		return
 	}
+	h.forwardResponsesWithFallback(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
+}
 
-	// 6. 按上游协议二选一。
-	switch {
-	case resolved.ModelType == model.ModelTypeResponses:
-		h.forwardResponsesPassthrough(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
-		return
-	case usesMessagesRoute(resolved):
-		h.forwardViaMessages(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
+// forwardResponsesWithFallback 在 Responses 入口按 L1 重试 → L3 fallback 的顺序尝试候选模型。
+//
+// 三条路线（直通 / messages / chat 转换）的差别只在「怎么把请求送到上游」，
+// 「能不能换模型」的判据完全一致：尚未向客户端写出任何字节，且失败属于可用性问题。
+// 已写出字节后一律不换——流式换模型会产生第二个 response.created，客户端状态机随即坏掉。
+func (h *Handler) forwardResponsesWithFallback(
+	w http.ResponseWriter,
+	r *http.Request,
+	key *model.APIKey,
+	primary *model.Resolved,
+	reqBody map[string]any,
+	requestedModel string,
+	isStream bool,
+	start time.Time,
+	state *responsesStatefulInput,
+) {
+	ctx := r.Context()
+	chain := h.fallbackChainFor(ctx, key, primary, reqBody)
+	tried := map[uint]bool{}
+
+	for attempt := 0; ; attempt++ {
+		target := h.nextFallbackTarget(chain, tried)
+		if target == nil {
+			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+			return
+		}
+		tried[target.AIModelID] = true
+		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
+		setFallbackHeader(w, primary, target)
+
+		if isFallbackTarget(primary, target) {
+			// 换模型必须按新目标重新施加它自己的兼容选项与输出预算：
+			// 沿用上一个模型的收敛结果，会让新上游直接 400（正是要避免的「切过去立刻失败」）。
+			// 主模型被熔断跳过时第一次尝试就是兜底模型，所以判据是「是不是主模型」而不是循环次数。
+			h.prepareBodyForTarget(key, target, reqBody)
+		}
+
+		attemptCtx := provider.WithRetryBudget(ctx, target.Compat.MaxRetries)
+		if fallbackEnabled(target) || breakerEnabled(target) {
+			attemptCtx = provider.WithDeferredUpstreamError(attemptCtx)
+		}
+
+		var outcome attemptOutcome
+		switch {
+		case target.ModelType == model.ModelTypeResponses:
+			outcome = h.forwardResponsesPassthrough(w, r, key, target, reqBody, requestedModel,
+				isStream, start, state, attemptCtx)
+		case usesMessagesRoute(target):
+			outcome = h.forwardViaMessages(w, r, key, target, reqBody, requestedModel,
+				isStream, start, state, attemptCtx)
+		default:
+			outcome = h.forwardViaChatConversion(w, r, key, target, reqBody, requestedModel,
+				isStream, start, state, attemptCtx)
+		}
+
+		h.observeAttempt(target, outcome)
+		if outcome.shouldFallback() && h.nextFallbackTarget(chain, tried) != nil {
+			slog.Warn("responses upstream unavailable, falling back",
+				"model", target.ModelID, "status", outcome.failure.status,
+				"error", outcome.failure.err, "attempt", attempt)
+			continue
+		}
+		if outcome.err != nil && !outcome.committed {
+			// 链已用尽且尚未写出任何字节：回写 502。细节只进日志，不回显内网地址/拓扑。
+			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+		}
 		return
 	}
-	h.forwardViaChatConversion(w, r, key, resolved, reqBody, requestedModel, isStream, start, state)
+}
+
+// prepareBodyForTarget 按目标模型重新施加兼容选项与输出预算（fallback 换模型时调用）。
+//
+// 顺序与 handleResponses 的第 4/5 步保持一致：兼容选项默认值 → 密钥上限 → 模型级收敛。
+// 三步都「只收紧、不放大」，因此对同一个 body 重复执行是幂等的。
+func (h *Handler) prepareBodyForTarget(key *model.APIKey, target *model.Resolved, reqBody map[string]any) {
+	if !target.Compat.IsZero() {
+		applyResponsesCompatDefaults(reqBody, target.Compat)
+	}
+	prepareResponsesTokens(key, reqBody)
+	if target.ModelType == model.ModelTypeResponses {
+		cleanPassthroughHistory(reqBody, target.Compat)
+	}
+	capOutputBudgetByModel(reqBody, target)
 }
 
 // usesMessagesRoute 报告该模型是否走 Responses ⇄ Messages 直译路线（而不是 chat 转换）。
@@ -266,16 +344,17 @@ func (h *Handler) forwardViaChatConversion(
 	isStream bool,
 	start time.Time,
 	state *responsesStatefulInput,
-) {
+	ctx context.Context,
+) attemptOutcome {
 	respID := newResponsesID()
 	if respID == "" {
 		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
-		return
+		return attemptOutcome{committed: true}
 	}
 	chatBody, tools, err := marshalResponsesChatBody(reqBody)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, responsesConversionMessage(err))
-		return
+		return attemptOutcome{committed: true}
 	}
 	// 兜底压制（**不要当成冗余删掉**）：
 	//   · 正常流下幂等无操作——第 4 步已把 max_output_tokens 收敛为上限，转换器再把它
@@ -290,18 +369,17 @@ func (h *Handler) forwardViaChatConversion(
 	body, err := json.Marshal(chatBody)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, msgInvalidJSON)
-		return
+		return attemptOutcome{committed: true}
 	}
 
 	p := provider.GetProvider(resolved.ModelType)
 	customHeaders := upstreamHeaders(r, resolved)
-	ctx := r.Context()
 
 	if isStream {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			httpx.WriteError(w, http.StatusInternalServerError, msgStreamNotSupported)
-			return
+			return attemptOutcome{committed: true}
 		}
 		tw := &responsesTranslationWriter{
 			responsesStreamTranslator: newResponsesStreamTranslatorWithTools(w, flusher, requestedModel, respID, tools),
@@ -325,30 +403,37 @@ func (h *Handler) forwardViaChatConversion(
 			h.persistResponsesStream(r, key, state, respID, requestedModel, reqBody,
 				tw.responsesStreamTranslator)
 			h.logUsage(key, resolved, streamResultUsage(result), http.StatusOK, start)
-			return
+			return attemptOutcome{committed: true}
 		}
 		if err != nil {
 			// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
 			slog.Error("upstream stream error", "error", err, "model", resolved.ModelID)
+			// 契约：先判 Wrote() 再 Finish()（顺序颠倒会让已落盘的 body 吃到 502）。
+			if !tw.Wrote() && !tw.BaseWrote() {
+				// 尚未向客户端写出任何字节：这是唯一还能换模型的情形。
+				// 此时没有计费依据（上游没产出任何内容），不记账。
+				failure := classifyUpstreamError(ctx, statusCode, err)
+				return attemptOutcome{failure: &failure, err: err}
+			}
 			// 两条错误分支都要记账：上游已经收下请求、通常也已产出 token，
 			// 「出错」不等于「没成本」（与取消/后台失败同一口径），漏记会让同步与后台
 			// 两条路径的配额/计费口径不一致。记账放在写出错误响应之前，与下面
 			// 「上游状态码异常」分支的形态一致。
 			h.logUsage(key, resolved, streamResultUsage(result), http.StatusBadGateway, start)
-			// 契约：先判 Wrote() 再 Finish()（顺序颠倒会让已落盘的 body 吃到 502）。
-			if !tw.Wrote() {
-				httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
-				return
-			}
 			// 读取出错（连接重置、单行超限、超时等）且已写出部分事件：内容可能不完整，
 			// 必须以 response.failed 收尾，否则客户端只拿到半截事件、永远等不到终态。
 			// 注意这条路径**不**调用 Finish()：干净 EOF 才走 Finish（正常完成）。
 			tw.Abort("upstream stream read error: " + err.Error())
-			return
+			return attemptOutcome{committed: true}
 		}
 		// 回退 502 的依据是「上游状态码异常」，不是 Wrote() 为假：
 		// 2xx 但零增量时 Finish() 仍会写出 created/in_progress/completed。
 		if statusCode >= http.StatusBadRequest && !tw.Wrote() {
+			if !tw.BaseWrote() && provider.IsRetryableStatus(statusCode) && fallbackEnabled(resolved) {
+				// 尚未写出任何字节且属于可用性问题：交给调用方决定是否换模型。
+				failure := upstreamFailure{retryable: true, status: statusCode}
+				return attemptOutcome{failure: &failure}
+			}
 			h.logUsage(key, resolved, streamResultUsage(result), statusCode, start)
 			// 上游已经写出了状态码与错误体（provider 会把 4xx 的 body 原样透传到 w），只是翻译器
 			// 尚未产出任何 Responses 事件。此时若再用本地拼的 "upstream returned status N" 覆盖，
@@ -357,13 +442,13 @@ func (h *Handler) forwardViaChatConversion(
 			if !tw.BaseWrote() {
 				httpx.WriteError(w, statusCode, upstreamStatusMessage(statusCode))
 			}
-			return
+			return attemptOutcome{committed: true}
 		}
 		tw.Finish()
 		h.persistResponsesStream(r, key, state, respID, requestedModel, reqBody,
 			tw.responsesStreamTranslator)
 		h.logUsage(key, resolved, streamResultUsage(result), statusCode, start)
-		return
+		return attemptOutcome{committed: true}
 	}
 
 	result, statusCode, err := p.ChatCompletion(
@@ -376,10 +461,15 @@ func (h *Handler) forwardViaChatConversion(
 	)
 	if err != nil {
 		slog.Error("upstream request error", "error", err, "model", resolved.ModelID)
-		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
-		return
+		failure := classifyUpstreamError(ctx, statusCode, err)
+		return attemptOutcome{failure: &failure, err: err}
 	}
 	if statusCode != http.StatusOK {
+		if provider.IsRetryableStatus(statusCode) && fallbackEnabled(resolved) {
+			// 非流式没有「首字节」约束：任何可用性错误都还能换模型。
+			failure := upstreamFailure{retryable: true, status: statusCode}
+			return attemptOutcome{failure: &failure}
+		}
 		// 与流式路径、直通路径一致：原样回写上游状态码与响应体。
 		// 丢弃上游 body（换成本地拼的 "upstream returned status N"）会让调用方看不到
 		// 真正原因（如 context_length_exceeded），也造成流式/非流式行为不一致。
@@ -396,14 +486,14 @@ func (h *Handler) forwardViaChatConversion(
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(upstreamBody)
 		h.logUsage(key, resolved, completionResultUsage(result), statusCode, start)
-		return
+		return attemptOutcome{committed: true}
 	}
 	out, err := chatResponseToResponsesWithTools(result.Body, requestedModel, respID, tools)
 	if err != nil {
 		h.logUsage(key, resolved, completionResultUsage(result), http.StatusBadGateway, start)
 		slog.Error("chat to responses conversion failed", "error", err, "model", resolved.ModelID)
 		httpx.WriteError(w, http.StatusBadGateway, msgResponsesInvalidUpstream)
-		return
+		return attemptOutcome{committed: true}
 	}
 	// 回显 store 并落库（响应已完整构造，落库失败不影响本次回包）。
 	out = normalizeResponsesStore(out, state.store)
@@ -418,6 +508,7 @@ func (h *Handler) forwardViaChatConversion(
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
 	h.logUsage(key, resolved, completionResultUsage(result), http.StatusOK, start)
+	return attemptOutcome{committed: true}
 }
 
 // persistResponsesStream 是转换路径流式收尾时的落库：累积 items 取自翻译器已合成的
@@ -554,30 +645,39 @@ func (h *Handler) forwardResponsesPassthrough(
 	isStream bool,
 	start time.Time,
 	state *responsesStatefulInput,
-) {
+	ctx context.Context,
+) attemptOutcome {
 	outBody, err := json.Marshal(buildResponsesPassthroughBody(reqBody, resolved.ModelID))
 	if err != nil {
 		slog.Error("responses passthrough body rewrite failed", "error", err, "model", resolved.ModelID)
 		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
-		return
+		return attemptOutcome{committed: true}
 	}
 	respID := newResponsesID()
 	if respID == "" {
 		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
-		return
+		return attemptOutcome{committed: true}
 	}
 
 	timeout := responsesIngressTimeout
 	if isStream {
 		timeout = responsesIngressStreamTimeout
 	}
-	resp, err := h.openResponsesPassthrough(r.Context(), resolved, outBody, upstreamHeaders(r, resolved), timeout)
+	resp, err := h.openResponsesPassthrough(ctx, resolved, outBody, upstreamHeaders(r, resolved), timeout)
 	if err != nil {
 		slog.Error("responses upstream request error", "error", err, "model", resolved.ModelID)
-		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
-		return
+		failure := classifyUpstreamError(ctx, 0, err)
+		return attemptOutcome{failure: &failure, err: err}
 	}
 	defer resp.Body.Close()
+
+	// 首字节之前的可用性错误（429/5xx）：交给调用方决定是否换模型。
+	if resp.StatusCode >= http.StatusBadRequest && provider.IsRetryableStatus(resp.StatusCode) {
+		failure := upstreamFailure{retryable: true, status: resp.StatusCode}
+		if fallbackEnabled(resolved) {
+			return attemptOutcome{failure: &failure}
+		}
+	}
 
 	// 非流式（或流式请求遇到上游错误）：JSON 原样回传（仅改写 id）。
 	if !isStream || resp.StatusCode >= http.StatusBadRequest {
@@ -585,7 +685,7 @@ func (h *Handler) forwardResponsesPassthrough(
 		if readErr != nil {
 			slog.Error("read responses upstream response failed", "error", readErr, "model", resolved.ModelID)
 			httpx.WriteError(w, http.StatusBadGateway, msgResponsesInvalidUpstream)
-			return
+			return attemptOutcome{committed: true}
 		}
 		if resp.StatusCode < http.StatusBadRequest {
 			// 改写 id 之后，响应体的 id 与 store 已经是网关口径；落库与回包使用同一份字节。
@@ -600,14 +700,14 @@ func (h *Handler) forwardResponsesPassthrough(
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(respBody)
 		h.logUsage(key, resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start)
-		return
+		return attemptOutcome{committed: true}
 	}
 
 	// 流式：SSE 头就绪后逐行透传，仅在终态事件上改写 id 并抓取 usage。
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		httpx.WriteError(w, http.StatusInternalServerError, msgStreamNotSupported)
-		return
+		return attemptOutcome{committed: true}
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -631,6 +731,7 @@ func (h *Handler) forwardResponsesPassthrough(
 			marshalJSONOrEmpty(terminal))
 	}
 	h.logUsage(key, resolved, sink.usage, resp.StatusCode, start)
+	return attemptOutcome{committed: true}
 }
 
 // openResponsesPassthrough 发起直通请求；向客户端写出任何字节之前，按 compat.max_retries

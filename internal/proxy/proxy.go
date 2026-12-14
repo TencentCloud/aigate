@@ -69,6 +69,10 @@ type Handler struct {
 	// routerBreakers 是按 router 隔离的进程内熔断器（自带锁，并发安全）。
 	routerBreakers breakerStates
 
+	// modelBreakers 是按上游模型隔离的进程内熔断器（自带锁，并发安全）。
+	// 只统计「可用性失败」（连接失败 / 429 / 5xx / 529），用于 L2 快速失败与 L3 fallback 候选过滤。
+	modelBreakers modelBreakers
+
 	// maxBodyBytes 是数据面请求体上限（-max-request-body-mb）；0 表示沿用 httpx.MaxBodyBytes。
 	// 装配阶段由 SetMaxRequestBodyBytes 设置，运行期只读，故不需要加锁。
 	maxBodyBytes int64
@@ -157,72 +161,200 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 	isStreaming, _ := reqBody["stream"].(bool)
 
-	// 4. 按模型类型分派到上游 provider。
-	p := provider.GetProvider(resolved.ModelType)
-	customHeaders := upstreamHeaders(r, resolved)
-	ctx := r.Context()
+	// 4. 按模型类型分派到上游 provider（失败时按 L1 重试 → L3 fallback 依次尝试）。
+	h.forwardChatWithFallback(w, r, key, resolved, reqBody, modifiedBody, isStreaming, start)
+}
 
-	if isStreaming {
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			httpx.WriteError(w, http.StatusInternalServerError, msgStreamNotSupported)
+// forwardChatWithFallback 把 chat 请求交给 provider 管线，并在**首字节写出之前**按
+// L1 重试 → L3 fallback 的顺序重试。
+//
+// 不变式（见 resilience.go 顶部）：只要已经向客户端写出过字节，就绝不换模型——
+// 流式响应换模型会产生第二个起始事件，客户端的 SSE 状态机随即坏掉。
+func (h *Handler) forwardChatWithFallback(
+	w http.ResponseWriter,
+	r *http.Request,
+	key *model.APIKey,
+	primary *model.Resolved,
+	reqBody map[string]any,
+	modifiedBody []byte,
+	isStreaming bool,
+	start time.Time,
+) {
+	ctx := r.Context()
+	chain := h.fallbackChainFor(ctx, key, primary, reqBody)
+	tried := map[uint]bool{}
+
+	for attempt := 0; ; attempt++ {
+		target := h.nextFallbackTarget(chain, tried)
+		if target == nil {
+			// 链已用尽：按最后一次失败回写（调用方在循环内已处理，这里只是防御）。
+			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
 			return
 		}
-		sw := &streamWriter{ResponseWriter: w, flusher: flusher}
-		result, statusCode, err := p.ChatCompletionStream(
-			ctx,
-			resolved.APIKey,
-			resolved.URL,
-			resolved.ModelID,
-			modifiedBody,
-			sw,
-			flusher,
-			customHeaders,
-		)
-		if err != nil {
-			slog.Error("upstream stream error", "error", err, "model", resolved.ModelID)
-			// 未写出任何数据（如连接失败）：返回 502，与非流式语义一致；
-			// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
-			if !sw.wrote {
+		tried[target.AIModelID] = true
+		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
+		setFallbackHeader(w, primary, target)
+
+		// 换模型必须重新按目标模型收敛输出预算与 body：不同模型的窗口与上限不同，
+		// 沿用上一个模型的 body 会让上游直接 400。主模型被熔断跳过时，第一次尝试就是兜底模型，
+		// 判据是「是不是主模型」而不是循环次数，否则 body 仍按主模型收敛，切过去立刻 400。
+		body := modifiedBody
+		if isFallbackTarget(primary, target) {
+			body = h.rewriteBodyForTarget(reqBody, key, target)
+		}
+		p := provider.GetProvider(target.ModelType)
+		customHeaders := upstreamHeaders(r, target)
+		attemptCtx := provider.WithRetryBudget(ctx, target.Compat.MaxRetries)
+		if fallbackEnabled(target) || breakerEnabled(target) {
+			attemptCtx = provider.WithDeferredUpstreamError(attemptCtx)
+		}
+
+		if isStreaming {
+			outcome, wrote := h.chatStreamAttempt(w, attemptCtx, key, target, p, body, customHeaders, start)
+			if outcome.shouldFallback() {
+				h.observeAttempt(target, outcome)
+				slog.Warn("chat upstream unavailable, falling back",
+					"model", target.ModelID, "status", outcome.failure.status,
+					"error", outcome.failure.err, "attempt", attempt)
+				if h.nextFallbackTarget(chain, tried) != nil {
+					continue
+				}
+			}
+			h.observeAttempt(target, outcome)
+			if outcome.err != nil && !wrote {
 				httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
 			}
 			return
 		}
-		var usage *provider.Usage
-		if result != nil {
-			usage = result.Usage
+
+		outcome, result, statusCode := h.chatAttempt(attemptCtx, key, target, p, body, customHeaders, start)
+		if outcome.shouldFallback() && h.nextFallbackTarget(chain, tried) != nil {
+			h.observeAttempt(target, outcome)
+			slog.Warn("chat upstream unavailable, falling back",
+				"model", target.ModelID, "status", outcome.failure.status,
+				"error", outcome.failure.err, "attempt", attempt)
+			continue
 		}
-		if result != nil || statusCode != 0 {
-			h.logUsage(key, resolved, usage, statusCode, start)
+		h.observeAttempt(target, outcome)
+		if outcome.err != nil {
+			// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
+			slog.Error("upstream request error", "error", outcome.err, "model", target.ModelID)
+			// 记账完整性：上游已回包但响应体读取中断（截断）时，这次请求确实被消耗掉了，必须落库。
+			// 完全无响应（连接/DNS 失败）没有任何计费依据，不记。
+			if isUpstreamBodyReadError(outcome.err) {
+				h.logUsage(key, target, nil, http.StatusInternalServerError, start)
+			}
+			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+			return
 		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = w.Write(result.Body)
+		h.logUsage(key, target, result.Usage, statusCode, start)
 		return
 	}
+}
 
-	result, statusCode, err := p.ChatCompletion(
-		ctx,
-		resolved.APIKey,
-		resolved.URL,
-		resolved.ModelID,
-		modifiedBody,
-		customHeaders,
+// chatStreamAttempt 发起一次流式尝试；返回结论与「是否已向客户端写出过字节」。
+//
+// 写出过字节后的失败一律不再 fallback：此时只能按既有语义收尾（502 或让流自然结束）。
+func (h *Handler) chatStreamAttempt(
+	w http.ResponseWriter,
+	ctx context.Context,
+	key *model.APIKey,
+	target *model.Resolved,
+	p provider.Provider,
+	body []byte,
+	customHeaders map[string]string,
+	start time.Time,
+) (attemptOutcome, bool) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return attemptOutcome{err: errStreamNotSupported}, false
+	}
+	sw := &streamWriter{ResponseWriter: w, flusher: flusher}
+	result, statusCode, err := p.ChatCompletionStream(
+		ctx, target.APIKey, target.URL, target.ModelID, body, sw, flusher, customHeaders,
 	)
 	if err != nil {
-		// 错误细节只进日志，不回显给调用方（避免泄漏内网地址/拓扑）。
-		slog.Error("upstream request error", "error", err, "model", resolved.ModelID)
-		// 记账完整性：上游已回包但响应体读取中断（截断）时，这次请求确实被消耗掉了，必须落库。
-		// provider 在该情形返回 result=nil、状态码 0、token 数不可得，故金额为 0，但行不能丢。
-		// 完全无响应（连接/DNS 失败）没有任何计费依据，不记。
-		if isUpstreamBodyReadError(err) {
-			h.logUsage(key, resolved, nil, http.StatusInternalServerError, start)
+		failure := classifyUpstreamError(ctx, statusCode, err)
+		if sw.wrote {
+			// 已经写出过内容：只能收尾，不能换模型。
+			slog.Error("upstream stream error after output", "error", err, "model", target.ModelID)
+			return attemptOutcome{committed: true, failure: &failure, err: err}, true
 		}
-		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
-		return
+		slog.Error("upstream stream error", "error", err, "model", target.ModelID)
+		return attemptOutcome{failure: &failure, err: err}, false
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	_, _ = w.Write(result.Body)
-	h.logUsage(key, resolved, result.Usage, statusCode, start)
+	var usage *provider.Usage
+	if result != nil {
+		usage = result.Usage
+	}
+	if result != nil || statusCode != 0 {
+		h.logUsage(key, target, usage, statusCode, start)
+	}
+	return attemptOutcome{committed: sw.wrote}, sw.wrote
 }
+
+// chatAttempt 发起一次非流式尝试。
+func (h *Handler) chatAttempt(
+	ctx context.Context,
+	key *model.APIKey,
+	target *model.Resolved,
+	p provider.Provider,
+	body []byte,
+	customHeaders map[string]string,
+	start time.Time,
+) (attemptOutcome, *provider.CompletionResult, int) {
+	result, statusCode, err := p.ChatCompletion(
+		ctx, target.APIKey, target.URL, target.ModelID, body, customHeaders,
+	)
+	if err != nil {
+		failure := classifyUpstreamError(ctx, statusCode, err)
+		return attemptOutcome{failure: &failure, err: err}, nil, statusCode
+	}
+	if provider.IsRetryableStatus(statusCode) {
+		failure := upstreamFailure{retryable: true, status: statusCode}
+		return attemptOutcome{failure: &failure}, result, statusCode
+	}
+	return attemptOutcome{}, result, statusCode
+}
+
+// fallbackChainFor 组装本次请求的 fallback 候选链；未开启 fallback 时只含 primary。
+func (h *Handler) fallbackChainFor(
+	ctx context.Context,
+	key *model.APIKey,
+	primary *model.Resolved,
+	reqBody map[string]any,
+) fallbackChain {
+	if !fallbackEnabled(primary) {
+		return fallbackChain{targets: []*model.Resolved{primary}}
+	}
+	chain := buildFallbackChain(primary, h.resolveFallbacks(ctx, key), estimateInputTokens(reqBody))
+	for _, skipped := range chain.skipped {
+		slog.Info("fallback candidate skipped",
+			"model", skipped.resolved.ModelID, "reason", skipped.reason)
+	}
+	return chain
+}
+
+// rewriteBodyForTarget 按目标模型重新收敛输出预算并改写 model 字段。
+//
+// 换模型不能沿用上一个模型的 body：不同模型的 context_window / max_output_tokens 不同，
+// 原样下发会让新上游直接 400（正是 fallback 要避免的「切过去立刻失败」）。
+func (h *Handler) rewriteBodyForTarget(reqBody map[string]any, key *model.APIKey, target *model.Resolved) []byte {
+	enforceMaxTokens(reqBody, key.MaxTokens)
+	capOutputBudgetByModel(reqBody, target)
+	reqBody["model"] = target.ModelID
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil
+	}
+	return body
+}
+
+// errStreamNotSupported 表示客户端不支持流式（与既有文案同口径）。
+var errStreamNotSupported = errors.New(msgStreamNotSupported)
 
 // isUpstreamBodyReadError 判断错误是否来自「上游已回包、但响应体读取中断」。
 // provider 对读体失败统一用 richErrorf 包装底层错误（如 io.ErrUnexpectedEOF），errors.Is 可穿透；
