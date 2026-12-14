@@ -18,6 +18,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"aigate/internal/callback"
@@ -60,10 +61,22 @@ func TestLoadRawConfig_InlineValid(t *testing.T) {
 }
 
 func TestLoadRawConfig_InvalidInline(t *testing.T) {
-	for _, in := range []string{"[]", "not-json", "123", "{bad}"} {
-		if _, err := callback.LoadRawConfig(in, ""); err == nil {
-			t.Errorf("LoadRawConfig(%q) 应报错", in)
-		}
+	cases := []struct{ name, in string }{
+		{"array", "[]"},
+		{"plain text", "not-json"},
+		{"number", "123"},
+		{"malformed object", "{bad}"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := callback.LoadRawConfig(tc.in, "")
+			if err == nil {
+				t.Fatalf("LoadRawConfig(%q) 应报错", tc.in)
+			}
+			if !strings.Contains(err.Error(), "invalid callback config") {
+				t.Errorf("错误信息 %q 未包含 'invalid callback config'", err.Error())
+			}
+		})
 	}
 }
 
@@ -82,6 +95,33 @@ func TestLoadRawConfig_InvalidFileContent(t *testing.T) {
 	}
 	if _, err := callback.LoadRawConfig("", path); err == nil {
 		t.Fatal("文件内容非 JSON 对象应报错")
+	}
+}
+
+// 文件末尾带换行是真实文件形态，应被接受。
+func TestLoadRawConfig_FileTrailingNewline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "newline.json")
+	want := []byte("{\"host\":\"x\"}\n")
+	if err := os.WriteFile(path, want, 0o600); err != nil {
+		t.Fatalf("写配置文件失败：%v", err)
+	}
+	got, err := callback.LoadRawConfig("", path)
+	if err != nil {
+		t.Fatalf("尾换行文件应被接受：%v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("应原样返回文件内容，实得 %q", got)
+	}
+}
+
+// UTF-8 BOM 使内容不是合法 JSON 对象，当前行为是拒绝。
+func TestLoadRawConfig_FileBOMRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bom.json")
+	if err := os.WriteFile(path, []byte("\xef\xbb\xbf{\"host\":\"x\"}"), 0o600); err != nil {
+		t.Fatalf("写配置文件失败：%v", err)
+	}
+	if _, err := callback.LoadRawConfig("", path); err == nil {
+		t.Fatal("带 UTF-8 BOM 的文件应被拒绝")
 	}
 }
 
