@@ -226,6 +226,44 @@ func TestLangfuseErrorLevel(t *testing.T) {
 	}
 }
 
+// TestLangfuseLateStreamFailureIsError：客户端 200 但记账点 502 的半截流也须标 ERROR，
+// 并把记账状态写进 metadata.billing_status_code。
+func TestLangfuseLateStreamFailureIsError(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{{
+		ID: "t", Start: time.Now(), StatusCode: 200, Error: "Bad Gateway", BillingStatusCode: 502,
+	}}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	batch := <-batches
+	gen := batch[1]["body"].(map[string]any)
+	if gen["level"] != "ERROR" || gen["statusMessage"] != "Bad Gateway" {
+		t.Errorf("半截流失败应标 ERROR 且带错误文案：%v", gen)
+	}
+	for _, ev := range batch {
+		meta := ev["body"].(map[string]any)["metadata"].(map[string]any)
+		if meta["billing_status_code"] != float64(502) {
+			t.Errorf("metadata 应含 billing_status_code=502：%v", meta)
+		}
+	}
+}
+
+// TestLangfuseRedactsStatusMessage：log_content=false 时错误文案不得随 statusMessage 外发。
+func TestLangfuseRedactsStatusMessage(t *testing.T) {
+	srv, batches := newLangfuseServer(t, http.StatusOK, `{}`)
+	p := openLangfuse(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk","log_content":false}`)
+	if err := p.Deliver(context.Background(), []callback.Event{{
+		ID: "t", Start: time.Now(), StatusCode: 429, Error: "rate limited",
+	}}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	gen := (<-batches)[1]["body"].(map[string]any)
+	if gen["level"] != "ERROR" || gen["statusMessage"] != "redacted-by-aigate" {
+		t.Errorf("log_content=false 时 statusMessage 应脱敏：%v", gen)
+	}
+}
+
 func TestLangfusePartialFailureIsNotFatal(t *testing.T) {
 	body := `{"successes":[],"errors":[{"id":"e1","status":400,"message":"bad"}]}`
 	srv, _ := newLangfuseServer(t, 207, body)
@@ -459,6 +497,8 @@ func TestLangfuseConfigValidation(t *testing.T) {
 		{"missing keys", `{"host":"http://x"}`, "public_key"},
 		{"unknown field", `{"public_key":"p","secret_key":"s","nope":1}`, "unknown field"},
 		{"bad host", `{"host":"ftp://x","public_key":"p","secret_key":"s"}`, "host"},
+		{"host query", `{"host":"https://x?foo=bar","public_key":"p","secret_key":"s"}`, "host"},
+		{"host fragment", `{"host":"https://x#frag","public_key":"p","secret_key":"s"}`, "host"},
 		{"host userinfo", `{"host":"http://u:p@x","public_key":"p","secret_key":"s"}`, "credentials"},
 		{"bad timeout", `{"public_key":"p","secret_key":"s","timeout":"3"}`, "timeout"},
 		{"zero timeout", `{"public_key":"p","secret_key":"s","timeout":"0s"}`, "timeout"},

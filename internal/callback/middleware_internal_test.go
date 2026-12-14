@@ -21,6 +21,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // captureSink 收集中间件提交的事件。
@@ -434,6 +435,54 @@ func TestMiddlewareEndUserFallsBackToGatewayUser(t *testing.T) {
 	e := sink.last(t)
 	if e.EndUser != "3" {
 		t.Errorf("EndUser 应回退网关用户 ID，实得 %q", e.EndUser)
+	}
+}
+
+// TestMiddlewareLateStreamFailureKeepsClientStatus：已输出部分 SSE 后上游中断时客户端看到 200，
+// 记账点是 502；Event 必须同时保留客户端状态、记账点状态和非空错误文案。
+func TestMiddlewareLateStreamFailureKeepsClientStatus(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n"))
+		Observe(r.Context(), Facts{APIKeyID: 1, StatusCode: http.StatusBadGateway, LatencyMS: 30})
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	e := sink.last(t)
+	if e.StatusCode != http.StatusOK {
+		t.Errorf("客户端可见状态码应保持 200，实得 %d", e.StatusCode)
+	}
+	if e.BillingStatusCode != http.StatusBadGateway {
+		t.Errorf("BillingStatusCode 应取记账点 502，实得 %d", e.BillingStatusCode)
+	}
+	if e.Error == "" {
+		t.Error("记账点失败时应补错误文案，便于 Langfuse 标 ERROR")
+	}
+}
+
+// TestClipKeepsUTF8Valid：中文/emoji 多字节字符不得被按字节截断切坏。
+func TestClipKeepsUTF8Valid(t *testing.T) {
+	s := strings.Repeat("中文🙂", 30)
+	got := clip(s, 200)
+	if !utf8.ValidString(got) {
+		t.Errorf("clip 结果应为合法 UTF-8，实得 %q", got)
+	}
+	if len(got) > 200 {
+		t.Errorf("clip 应受 200 字节上限约束，实得 %d", len(got))
+	}
+	if !strings.HasPrefix(got, "中文🙂") {
+		t.Errorf("clip 应保留完整前缀 rune，实得 %q", got)
+	}
+	if clip("short", 200) != "short" {
+		t.Error("未超限字符串应原样返回")
 	}
 }
 

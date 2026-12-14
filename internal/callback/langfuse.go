@@ -74,6 +74,10 @@ func (p *langfusePlugin) Init(_ context.Context, raw json.RawMessage) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("invalid langfuse host %q", cfg.Host)
 	}
+	// 保留 u.Path 以支持反代前缀，但 query/fragment/opaque 会让端点拼接产生歧义。
+	if u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return fmt.Errorf("invalid langfuse host %q", cfg.Host)
+	}
 	if u.User != nil {
 		return errors.New("langfuse host must not contain credentials")
 	}
@@ -195,8 +199,17 @@ func (p *langfusePlugin) ingest(e Event) []ingestEvent {
 	name := traceName(e.Path)
 	meta := eventMetadata(e)
 	level, status := "", ""
-	if e.StatusCode >= http.StatusBadRequest {
+	// 首字节之后的流式失败客户端仍看到 200，但记账点已是 4xx/5xx；
+	// 此时 middleware 会把错误写进 e.Error，故用「状态码或错误文案」判失败。
+	if e.StatusCode >= http.StatusBadRequest || e.Error != "" {
 		level, status = "ERROR", e.Error
+		if status == "" {
+			status = http.StatusText(e.StatusCode)
+		}
+		// log_content=false 时错误文案同样脱敏，避免响应体里的 error.message 外发。
+		if !p.logContent {
+			status = "redacted-by-aigate"
+		}
 	}
 	// 正文只解码一次；脱敏只作用于上报内容，modelParameters 仍从原始结构提取。
 	rawInput := decodeContent(e.Input)
@@ -291,6 +304,9 @@ func eventMetadata(e Event) map[string]any {
 		"stream":      e.Stream,
 		"attempts":    e.Attempts,
 		"truncated":   e.Truncated,
+	}
+	if e.BillingStatusCode != 0 {
+		m["billing_status_code"] = e.BillingStatusCode
 	}
 	if e.RequestID != "" {
 		m["request_id"] = e.RequestID

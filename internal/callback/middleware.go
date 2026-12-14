@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -112,34 +113,39 @@ func Middleware(next http.Handler, sink Sink) http.Handler {
 			slog.Warn("callback: reconstruct output failed", "path", r.URL.Path)
 		}
 		e := Event{
-			ID:             traceID,
-			RequestID:      id,
-			Start:          start,
-			End:            end,
-			CompletionAt:   cw.firstWrite,
-			Path:           r.URL.Path,
-			Stream:         stream,
-			ModelRequested: meta.model,
-			ModelResolved:  facts.ModelResolved,
-			Provider:       facts.Provider,
-			APIKeyID:       facts.APIKeyID,
-			UserID:         facts.UserID,
-			GroupID:        facts.GroupID,
-			EndUser:        clip(endUser(meta.user, facts.UserID), 200),
-			SessionID:      sessionID,
-			StatusCode:     statusCode,
-			LatencyMS:      facts.LatencyMS,
-			Attempts:       attempts,
-			Input:          prefix,
-			Output:         output,
-			Truncated:      truncated || cw.truncated,
-			Usage:          facts.Usage,
+			ID:                traceID,
+			RequestID:         id,
+			Start:             start,
+			End:               end,
+			CompletionAt:      cw.firstWrite,
+			Path:              r.URL.Path,
+			Stream:            stream,
+			ModelRequested:    meta.model,
+			ModelResolved:     facts.ModelResolved,
+			Provider:          facts.Provider,
+			APIKeyID:          facts.APIKeyID,
+			UserID:            facts.UserID,
+			GroupID:           facts.GroupID,
+			EndUser:           clip(endUser(meta.user, facts.UserID), 200),
+			SessionID:         sessionID,
+			StatusCode:        statusCode,
+			BillingStatusCode: facts.StatusCode,
+			LatencyMS:         facts.LatencyMS,
+			Attempts:          attempts,
+			Input:             prefix,
+			Output:            output,
+			Truncated:         truncated || cw.truncated,
+			Usage:             facts.Usage,
 		}
 		if e.LatencyMS == 0 {
 			e.LatencyMS = int(end.Sub(start).Milliseconds())
 		}
 		if statusCode >= http.StatusBadRequest {
 			e.Error = errorMessage(statusCode, cw.buf.Bytes())
+		} else if facts.StatusCode >= http.StatusBadRequest {
+			// 已输出部分 SSE 后上游中断：客户端看到 200，记账点为 4xx/5xx。
+			// SSE 正文不是 JSON，errorMessage 会回退状态文本。
+			e.Error = errorMessage(facts.StatusCode, cw.buf.Bytes())
 		}
 		sink.Submit(e)
 	})
@@ -206,10 +212,13 @@ func errorMessage(status int, body []byte) string {
 	return "request failed"
 }
 
-// clip 截断字符串到 n 字节（session id 等短字段用）。
+// clip 截断字符串到 n 字节上限内的最后一个 rune 边界（session id 等短字段用），避免切坏 UTF-8。
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n]
 }

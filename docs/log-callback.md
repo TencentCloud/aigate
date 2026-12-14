@@ -142,7 +142,7 @@ Each event maps to two ingestion events; bodies use the ingestion API's camelCas
 | `sessionId` | `X-Langfuse-Session-Id` (omitted when empty) |
 | `tags` | `["aigate"]` |
 | `environment` | Config value (omitted when empty) |
-| `metadata` | `request_id`, `api_key_id`, `user_id`, `group_id`, `path`, `status_code`, `latency_ms`, `stream`, `attempts`, `truncated`, `model_requested`, `provider` (only ID fields and `model_requested` / `provider` are omitted on zero/empty values; `path`, `status_code`, `latency_ms`, `stream`, `attempts`, `truncated` are always reported) |
+| `metadata` | `request_id`, `api_key_id`, `user_id`, `group_id`, `path`, `status_code`, `billing_status_code`, `latency_ms`, `stream`, `attempts`, `truncated`, `model_requested`, `provider` (only ID fields, `billing_status_code`, and `model_requested` / `provider` are omitted on zero/empty values; `path`, `status_code`, `latency_ms`, `stream`, `attempts`, `truncated` are always reported) |
 
 ### generation-create
 
@@ -156,7 +156,7 @@ Each event maps to two ingestion events; bodies use the ingestion API's camelCas
 | `input` / `output` | Same as trace |
 | `usageDetails` | `input` (net of `cache_read_input_tokens`), `output`, `total`, `cache_read_input_tokens`, `cache_creation_input_tokens` (cache keys only when non-zero); **usage shares the same source as billing**, taken from the accounting point |
 | `modelParameters` | Whitelist of scalar parameters from the request body (`temperature`, `top_p`, `max_tokens`, `stream`, etc.), passed through verbatim; string arrays for `stop` / `stop_sequences` are passed through too |
-| `level` / `statusMessage` | `ERROR` / error message when status >= 400; omitted on success |
+| `level` / `statusMessage` | `ERROR` / error message when status >= 400 or an error message is present; omitted on success; error message is `redacted-by-aigate` when `log_content=false` |
 | `metadata` | Same as trace |
 
 `metadata.attempts` is the **model-level attempt count (fallback loop rounds)**, accumulated by
@@ -168,8 +168,13 @@ reaches the accounting point without attempt counting is recorded as 1.
 ## Limitations and risks
 
 - **Content is sent by default**: with `log_content=true` (default) full prompt/completion text
-  goes to Langfuse; `log_content=false` makes both `input` and `output` `redacted-by-aigate`.
-  Keep credentials in `-callback-config-file` (0600).
+  goes to Langfuse; `log_content=false` makes `input`, `output` and `statusMessage` (the error
+  message) `redacted-by-aigate`. `userId`, `modelParameters` and `metadata` are still reported
+  verbatim. Keep credentials in `-callback-config-file` (0600).
+- **Half-streamed failures are ERROR too**: a request whose client-visible status is 200 but
+  whose accounting point is 4xx/5xx (upstream breaks after partial SSE output) is also marked
+  `ERROR`; `metadata.billing_status_code` records the accounting status while
+  `metadata.status_code` remains the client-visible one.
 - **Best-effort, lossy**: bounded queue capacity **256**, full means drop (counted on the
   `Submit` side as `callback_dropped`); delivery failures only warn, with **no retry**; the
   `errors` array of a 2xx (including 207) response body is aggregated into a single warn and
@@ -179,6 +184,8 @@ reaches the accounting point without attempt counting is recorded as 1.
   batch has an **8 MiB byte budget** accumulated from `len(Input)+len(Output)` — the current
   batch flushes before exceeding it, and a single oversized event gets its own batch instead
   of being split. A batch holds at most 32 events and waits at most 2s before flushing.
+  **The 8 MiB is only a single-batch POST budget, not a queued-memory cap**: 256 queue slots ×
+  1 MiB per body side means up to roughly **512 MiB of body content waiting in memory**.
 - **`attempts` is not the physical request count**: see above; L1 retries are invisible.
 - **Shutdown shares a 10s budget**: `srv.Shutdown` → requestlog `writer.Stop` →
   `callbackDispatcher.Stop` → remaining queue Stops all share the same 10s; when the budget

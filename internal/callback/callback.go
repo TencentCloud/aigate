@@ -62,6 +62,7 @@ type Event struct {
 	EndUser                   string
 	SessionID                 string
 	StatusCode, LatencyMS     int
+	BillingStatusCode         int // 记账点状态；已输出部分 SSE 后上游中断时可能与客户端可见状态不同
 	Attempts                  int
 	Error                     string
 	Input, Output             []byte

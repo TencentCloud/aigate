@@ -124,7 +124,7 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
 | `sessionId` | `X-Langfuse-Session-Id`（空则省略） |
 | `tags` | `["aigate"]` |
 | `environment` | 配置值（空则省略） |
-| `metadata` | `request_id`、`api_key_id`、`user_id`、`group_id`、`path`、`status_code`、`latency_ms`、`stream`、`attempts`、`truncated`、`model_requested`、`provider`（仅 ID 类字段及 `model_requested` / `provider` 零值/空值省略；`path`、`status_code`、`latency_ms`、`stream`、`attempts`、`truncated` 恒定上报） |
+| `metadata` | `request_id`、`api_key_id`、`user_id`、`group_id`、`path`、`status_code`、`billing_status_code`、`latency_ms`、`stream`、`attempts`、`truncated`、`model_requested`、`provider`（仅 ID 类字段、`billing_status_code` 及 `model_requested` / `provider` 零值/空值省略；`path`、`status_code`、`latency_ms`、`stream`、`attempts`、`truncated` 恒定上报） |
 
 ### generation-create
 
@@ -138,7 +138,7 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
 | `input` / `output` | 同 trace |
 | `usageDetails` | `input`（已扣除 `cache_read_input_tokens`）、`output`、`total`、`cache_read_input_tokens`、`cache_creation_input_tokens`（缓存键有值才写）；**usage 与计费同源**，取自同一记账点 |
 | `modelParameters` | 请求体中标量参数白名单（`temperature`、`top_p`、`max_tokens`、`stream` 等）原样透传；`stop` / `stop_sequences` 的字符串数组也透传 |
-| `level` / `statusMessage` | 状态码 >= 400 时为 `ERROR` / 错误信息；成功省略 |
+| `level` / `statusMessage` | 状态码 >= 400 或带错误文案时为 `ERROR` / 错误信息；成功省略；`log_content=false` 时错误文案为 `redacted-by-aigate` |
 | `metadata` | 与 trace 相同 |
 
 `metadata.attempts` 是**模型级尝试次数（fallback 循环轮次）**，由三个 fallback 循环在每次
@@ -148,12 +148,19 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
 ## 限制与风险
 
 - **内容默认外发**：`log_content=true`（默认）把 prompt/补全全文推给 Langfuse；`log_content=false`
-  时 `input` / `output` 均为 `redacted-by-aigate`。凭据放 `-callback-config-file`（0600）。
+  时 `input` / `output` 均为 `redacted-by-aigate`，`statusMessage`（错误文案）同样脱敏为
+  `redacted-by-aigate`；`userId`、`modelParameters`、`metadata` 仍按原样上报。凭据放
+  `-callback-config-file`（0600）。
+- **半截流也标 ERROR**：客户端可见状态码为 200 但记账点为 4xx/5xx（已输出部分 SSE 后上游中断）
+  的请求也标 `ERROR`，`metadata.billing_status_code` 记录记账状态，`metadata.status_code` 仍是
+  客户端可见状态。
 - **尽力而为、会丢数据**：有界队列容量 **256**，满即丢弃（`Submit` 侧计数到 `callback_dropped`）；
   投递失败只告警、**不重试**；2xx（含 207）响应体的 `errors` 聚合成一条 warn，本批不重试。
 - **正文两侧各 1 MiB 截断**：请求体前缀与响应累积各上限 1 MiB（与 `httpx.MaxBodyBytes` 一致），
   超限置 `metadata.truncated`；单批按 `len(Input)+len(Output)` 累计的**字节预算 8 MiB**，
   超预算先刷写已有批次，单条超预算事件独占一批，不拆分。单批最多 32 条事件、最长 2s 刷写一次。
+  **8 MiB 只是单批 POST 预算，不限制排队内存**：队列 256 槽 × 两侧各 1 MiB，最坏约
+  **512 MiB 正文排队**。
 - **`attempts` 不是物理请求数**：见上文，L1 重试不可见。
 - **停机共用 10s 预算**：`srv.Shutdown` → requestlog `writer.Stop` → `callbackDispatcher.Stop` →
   其余队列 Stop 共用同一 10s；预算耗尽时队列中**未排空事件会丢失**，并打一条 warn。
