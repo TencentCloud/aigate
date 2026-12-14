@@ -29,6 +29,7 @@ const (
 	// QueueCapacity 是待投递队列容量；满即丢弃（容忍极低概率丢失，不拖慢请求）。
 	QueueCapacity = 256
 	// BatchSize 是单次 Deliver 的最大事件数，达到即刷写。
+	// Event 含请求/响应全文，单条体积远大于日志行，32 条批次控制单请求体积与内存峰值。
 	BatchSize = 32
 	// BatchInterval 是未凑满一批时的最长等待，到点刷写当前批次。
 	BatchInterval = 2 * time.Second
@@ -67,16 +68,21 @@ func NewDispatcher(p Plugin) *Dispatcher {
 }
 
 // Submit 投递一条事件并实现 Sink：队列满或已关闭时丢弃并计数，绝不阻塞。
+//
+// 发送必须非阻塞：Submit 持读锁发送，一旦阻塞等待会与 Stop 的写锁互等；
+// closed 分支不告警是刻意的，关停期本就不再接收事件，刷日志没有意义。
 func (d *Dispatcher) Submit(e Event) {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
 	if d.closed {
+		d.mu.RUnlock()
 		d.dropped.Add(1)
 		return
 	}
 	select {
 	case d.ch <- e:
+		d.mu.RUnlock()
 	default:
+		d.mu.RUnlock()
 		n := d.dropped.Add(1)
 		slog.Warn("callback queue full, dropping event", "dropped_total", n)
 	}
@@ -93,7 +99,7 @@ func (d *Dispatcher) Start() {
 }
 
 // Stop 关闭队列并等待排空；ctx 到期仍未排空时放行。重复调用为空操作。
-// 排空结束（或 ctx 放行）后调用 p.Close()。
+// 排空结束（或 ctx 放行）后调用 p.Close()（ctx 放行时 Deliver 可能仍在飞行）。
 func (d *Dispatcher) Stop(ctx context.Context) {
 	d.stopOnce.Do(func() {
 		d.mu.Lock()

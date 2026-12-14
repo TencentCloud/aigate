@@ -70,6 +70,7 @@ type Event struct {
 
 // Plugin 是日志回调实现的完整能力：装配期 Init、异步批量投递与关闭。
 // Init 失败时 Open 会调用 Close 回收；实现必须保证 Close 在 Init 未完成的实例上安全（不得依赖 Init 已设置的字段）。
+// Stop 的 ctx 到期时，Close 可能与尚未返回的 Deliver 并发，实现必须保证 Close 并发安全。
 type Plugin interface {
 	Name() string
 	Init(ctx context.Context, raw json.RawMessage) error
