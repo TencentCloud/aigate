@@ -15,6 +15,7 @@ package callback_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -131,6 +132,38 @@ func attrKeys(t *testing.T, p otelPayload, i int) []string {
 	return keys
 }
 
+// attrValue 返回属性实际使用的 AnyValue 类型标签名及值。
+func attrValue(t *testing.T, p otelPayload, i int, key string) (string, string) {
+	t.Helper()
+	for _, a := range p.ResourceSpans[0].ScopeSpans[0].Spans[i].Attributes {
+		if a.Key != key {
+			continue
+		}
+		switch {
+		case a.Value.StringValue != "":
+			return "stringValue", a.Value.StringValue
+		case a.Value.IntValue != "":
+			return "intValue", a.Value.IntValue
+		case a.Value.BoolValue != nil:
+			return "boolValue", strconv.FormatBool(*a.Value.BoolValue)
+		}
+	}
+	t.Fatalf("属性 %s 不存在", key)
+	return "", ""
+}
+
+// recvOTel 带 2s 超时取一次捕获请求，避免投递退化时测试挂死。
+func recvOTel(t *testing.T, ch <-chan otelCapture) otelCapture {
+	t.Helper()
+	select {
+	case c := <-ch:
+		return c
+	case <-time.After(2 * time.Second):
+		t.Fatal("2s 内未收到 OTLP 请求")
+		return otelCapture{}
+	}
+}
+
 func openOTel(t *testing.T, cfg string) callback.Plugin {
 	t.Helper()
 	p, err := callback.Open(context.Background(), "langfuse_otel", json.RawMessage(cfg))
@@ -162,7 +195,7 @@ func TestOTelDeliverShapeAndAuth(t *testing.T) {
 	if err := p.Deliver(context.Background(), []callback.Event{sampleEvent()}); err != nil {
 		t.Fatalf("Deliver 失败：%v", err)
 	}
-	c := <-ch
+	c := recvOTel(t, ch)
 	if c.path != "/api/public/otel/v1/traces" {
 		t.Errorf("path = %q", c.path)
 	}
@@ -240,6 +273,16 @@ func TestOTelDeliverShapeAndAuth(t *testing.T) {
 	if err := json.Unmarshal([]byte(a["langfuse.observation.metadata"]), &meta); err != nil || meta["request_id"] != "req-1" {
 		t.Errorf("metadata.request_id 不符：%v err=%v", meta, err)
 	}
+	var params map[string]any
+	if err := json.Unmarshal([]byte(a["langfuse.observation.model.parameters"]), &params); err != nil {
+		t.Fatalf("model.parameters 解码失败：%v", err)
+	}
+	if params["temperature"] != 0.2 {
+		t.Errorf("model.parameters.temperature = %v，want 0.2", params["temperature"])
+	}
+	if _, ok := params["messages"]; ok {
+		t.Error("model.parameters 不应含 messages")
+	}
 }
 
 func TestOTelHexTraceIDPreserved(t *testing.T) {
@@ -251,7 +294,7 @@ func TestOTelHexTraceIDPreserved(t *testing.T) {
 	if err := p.Deliver(context.Background(), []callback.Event{e}); err != nil {
 		t.Fatalf("Deliver 失败：%v", err)
 	}
-	got := decodeOTel(t, <-ch)
+	got := decodeOTel(t, recvOTel(t, ch))
 	s := got.ResourceSpans[0].ScopeSpans[0].Spans[0]
 	if s.TraceID != id {
 		t.Errorf("32 hex traceId 应原样保留，实得 %q", s.TraceID)
@@ -285,7 +328,7 @@ func TestOTelAnyValueSingleTypeTag(t *testing.T) {
 	if err := p.Deliver(context.Background(), []callback.Event{sampleEvent()}); err != nil {
 		t.Fatalf("Deliver 失败：%v", err)
 	}
-	got := decodeOTel(t, <-ch)
+	got := decodeOTel(t, recvOTel(t, ch))
 	rs := got.ResourceSpans[0]
 	if name := rs.ScopeSpans[0].Scope.Name; name != "aigate.callback" {
 		t.Errorf("scope.name = %q，want aigate.callback", name)
@@ -309,6 +352,25 @@ func TestOTelAnyValueSingleTypeTag(t *testing.T) {
 			}
 		}
 	}
+	for _, a := range rs.ScopeSpans[0].Spans[0].Attributes {
+		tag, _ := attrValue(t, got, 0, a.Key)
+		want := "stringValue"
+		if a.Key == "gen_ai.usage.input_tokens" || a.Key == "gen_ai.usage.output_tokens" {
+			want = "intValue"
+		}
+		if tag != want {
+			t.Errorf("属性 %s 的类型标签 = %q，want %q", a.Key, tag, want)
+		}
+	}
+	for _, tc := range []struct{ key, want string }{
+		{"gen_ai.usage.input_tokens", "1"},
+		{"gen_ai.usage.output_tokens", "5"},
+	} {
+		tag, value := attrValue(t, got, 0, tc.key)
+		if tag != "intValue" || value != tc.want {
+			t.Errorf("属性 %s = (%q, %q)，want (intValue, %q)", tc.key, tag, value, tc.want)
+		}
+	}
 }
 
 func TestOTelNoUsageOmitsTokenAttributes(t *testing.T) {
@@ -319,7 +381,7 @@ func TestOTelNoUsageOmitsTokenAttributes(t *testing.T) {
 	if err := p.Deliver(context.Background(), []callback.Event{e}); err != nil {
 		t.Fatalf("Deliver 失败：%v", err)
 	}
-	got := decodeOTel(t, <-ch)
+	got := decodeOTel(t, recvOTel(t, ch))
 	present := map[string]bool{}
 	for _, k := range attrKeys(t, got, 0) {
 		present[k] = true
@@ -340,7 +402,7 @@ func deliverOTel(t *testing.T, p callback.Plugin, ch <-chan otelCapture, events 
 	if err := p.Deliver(context.Background(), events); err != nil {
 		t.Fatalf("Deliver 失败：%v", err)
 	}
-	c := <-ch
+	c := recvOTel(t, ch)
 	return c, decodeOTel(t, c)
 }
 
@@ -348,11 +410,18 @@ func TestOTelMultipleSpansAndUniqueIDs(t *testing.T) {
 	srv, ch := newOTelServer(t, http.StatusOK)
 	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
 	a, b := sampleEvent(), sampleEvent()
-	a.ID, b.ID = "trace-a", "trace-b"
+	a.ID, b.ID = "0123456789abcdef0123456789abcdef", "client-trace-02"
 	_, got := deliverOTel(t, p, ch, a, b)
 	spans := got.ResourceSpans[0].ScopeSpans[0].Spans
 	if len(spans) != 2 {
 		t.Fatalf("span 数 = %d，want 2", len(spans))
+	}
+	if spans[0].TraceID != a.ID {
+		t.Errorf("生产态 32 hex ID 应原样保留：%q，want %q", spans[0].TraceID, a.ID)
+	}
+	sum := sha256.Sum256([]byte(b.ID))
+	if want := hex.EncodeToString(sum[:16]); spans[1].TraceID != want {
+		t.Errorf("自定义 ID 应派生 traceId：%q，want %q", spans[1].TraceID, want)
 	}
 	for _, s := range spans {
 		if _, err := hex.DecodeString(s.TraceID); err != nil || len(s.TraceID) != 32 {
@@ -393,6 +462,8 @@ func TestOTelRedaction(t *testing.T) {
 	}
 	if s := got.ResourceSpans[0].ScopeSpans[0].Spans[0].Status; s == nil || s.Code != 2 {
 		t.Errorf("span.Status.Code = %+v，want 2", s)
+	} else if s.Message != "redacted-by-aigate" {
+		t.Errorf("span.Status.Message = %q，want redacted-by-aigate", s.Message)
 	}
 }
 
@@ -411,6 +482,14 @@ func TestOTelCustomTraceIDDerived(t *testing.T) {
 	}
 	if s.TraceID == e.ID {
 		t.Errorf("客户端自定义 id 不应原样作为 traceId：%q", s.TraceID)
+	}
+	sum := sha256.Sum256([]byte(e.ID))
+	if want := hex.EncodeToString(sum[:16]); s.TraceID != want {
+		t.Errorf("traceId = %q，want sha256 派生 %q", s.TraceID, want)
+	}
+	_, again := deliverOTel(t, p, ch, e)
+	if id := again.ResourceSpans[0].ScopeSpans[0].Spans[0].TraceID; id != s.TraceID {
+		t.Errorf("同一自定义 ID 两次投递的 traceId 应相同：%q vs %q", id, s.TraceID)
 	}
 	var meta map[string]any
 	a := attrMap(t, got, 0)
@@ -447,7 +526,7 @@ func TestOTelHTTPErrorAndEmptyBatch(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "401") {
 		t.Errorf("错误应含状态码：%v", err)
 	}
-	<-ch // 消费失败请求的捕获，确保后续非阻塞检查只观察空批次
+	recvOTel(t, ch) // 消费失败请求的捕获，确保后续非阻塞检查只观察空批次
 	if err := p.Deliver(context.Background(), nil); err != nil {
 		t.Fatalf("空批次不应报错：%v", err)
 	}
@@ -497,13 +576,15 @@ func TestOTelZeroAndReversedTimes(t *testing.T) {
 
 func TestOTelErrorFallbackChain(t *testing.T) {
 	cases := []struct {
-		name       string
-		statusCode int
-		errText    string
-		wantMsg    string
+		name              string
+		statusCode        int
+		errText           string
+		billingStatusCode int
+		wantMsg           string
 	}{
-		{"unknown status without error", 599, "", "request failed"},
-		{"partial stream failure", 200, "Bad Gateway", "Bad Gateway"},
+		{"unknown status without error", 599, "", 0, "request failed"},
+		{"partial stream failure", 200, "Bad Gateway", 502, "Bad Gateway"},
+		{"known status without error", 429, "", 0, "Too Many Requests"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -511,6 +592,7 @@ func TestOTelErrorFallbackChain(t *testing.T) {
 			p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
 			e := sampleEvent()
 			e.StatusCode, e.Error = tc.statusCode, tc.errText
+			e.BillingStatusCode = tc.billingStatusCode
 			_, got := deliverOTel(t, p, ch, e)
 			a := attrMap(t, got, 0)
 			if a["langfuse.observation.level"] != "ERROR" {
@@ -524,6 +606,15 @@ func TestOTelErrorFallbackChain(t *testing.T) {
 				t.Errorf("status.code = %+v，want 2", s.Status)
 			} else if s.Status.Message != tc.wantMsg {
 				t.Errorf("status.message = %q，want %q", s.Status.Message, tc.wantMsg)
+			}
+			if tc.billingStatusCode != 0 {
+				var meta map[string]any
+				if err := json.Unmarshal([]byte(a["langfuse.observation.metadata"]), &meta); err != nil {
+					t.Fatalf("metadata 解码失败：%v", err)
+				}
+				if meta["billing_status_code"] != float64(tc.billingStatusCode) {
+					t.Errorf("metadata.billing_status_code = %v，want %d", meta["billing_status_code"], tc.billingStatusCode)
+				}
 			}
 		})
 	}
