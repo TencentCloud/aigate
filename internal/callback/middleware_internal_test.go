@@ -1,0 +1,305 @@
+//
+//
+// Tencent is pleased to support the open source community by making Tencent Cloud AIGate available.
+//
+// Copyright (C) 2026 Tencent.
+// All rights reserved.
+//
+// If you have downloaded a copy of the Tencent Cloud AIGate source code from Tencent,
+// please note that Tencent Cloud AIGate source code is licensed under the Apache 2.0 License,
+// A copy of the Apache 2.0 License is included in this file.
+//
+//
+
+package callback
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// captureSink 收集中间件提交的事件。
+type captureSink struct {
+	mu     sync.Mutex
+	events []Event
+}
+
+func (s *captureSink) Submit(e Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, e)
+}
+
+func (s *captureSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.events)
+}
+
+func (s *captureSink) last(t *testing.T) Event {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.events) == 0 {
+		t.Fatal("未收到事件")
+	}
+	return s.events[len(s.events)-1]
+}
+
+func TestMiddlewareCapturesAndSubmits(t *testing.T) {
+	sink := &captureSink{}
+	var gotBody []byte
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		Observe(r.Context(), Facts{
+			APIKeyID: 7, UserID: 3, GroupID: 1,
+			ModelResolved: "ccr/gpt", Provider: "openai",
+			Usage:      &Usage{PromptTokens: 3, CompletionTokens: 5, TotalTokens: 8},
+			StatusCode: 200, LatencyMS: 42,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hi"}}]}`))
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+
+	body := `{"model":"gpt","user":"u-1","messages":[{"role":"user","content":"hello"}]}`
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	if string(gotBody) != body {
+		t.Errorf("handler 应读到完整 body，实得 %q", gotBody)
+	}
+	e := sink.last(t)
+	if e.Path != "/v1/chat/completions" || e.ModelRequested != "gpt" || e.EndUser != "u-1" {
+		t.Errorf("请求元信息不符：%+v", e)
+	}
+	if e.ModelResolved != "ccr/gpt" || e.Provider != "openai" || e.APIKeyID != 7 {
+		t.Errorf("事实注入不符：%+v", e)
+	}
+	if e.Usage == nil || e.Usage.TotalTokens != 8 || e.Attempts != 1 {
+		t.Errorf("usage/attempts 不符：%+v", e)
+	}
+	if !strings.Contains(string(e.Output), `"content":"hi"`) {
+		t.Errorf("output 应取 choices[0].message，实得 %s", e.Output)
+	}
+	if len(e.ID) != 32 {
+		t.Errorf("trace id 应为 32 hex，实得 %q", e.ID)
+	}
+	if e.CompletionAt.IsZero() {
+		t.Error("CompletionAt 应被记录")
+	}
+}
+
+// TestMiddlewareRestoresOversizeRequestBody：采集只保留 1 MiB 前缀，但 handler 仍须读到完整 body，
+// 这样数据面按自身上限判 413 的语义不受采集影响。
+func TestMiddlewareRestoresOversizeRequestBody(t *testing.T) {
+	sink := &captureSink{}
+	body := strings.Repeat("x", MaxCapturedBodyBytes+256)
+	var (
+		gotLen  int
+		readErr error
+	)
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		gotLen, readErr = len(b), err
+		Observe(r.Context(), Facts{APIKeyID: 1})
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	if readErr != nil || gotLen != len(body) {
+		t.Errorf("handler 应读到完整 body（%d 字节），实得 %d 字节 err=%v", len(body), gotLen, readErr)
+	}
+	e := sink.last(t)
+	if !e.Truncated {
+		t.Error("超限请求应标记 Truncated")
+	}
+	if len(e.Input) != MaxCapturedBodyBytes {
+		t.Errorf("Input 应只保留 1 MiB 前缀，实得 %d", len(e.Input))
+	}
+}
+
+func TestMiddlewareNoFactsNoEvent(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"message":"bad key"}}`, http.StatusUnauthorized)
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/messages", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	if sink.count() != 0 {
+		t.Fatalf("未到记账点不应投递，实得 %d 条", sink.count())
+	}
+}
+
+func TestMiddlewareNonCapturedPathPassthrough(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1})
+		_, _ = w.Write([]byte("ok"))
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/v1/models")
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	if sink.count() != 0 {
+		t.Fatal("非推理入口不应采集")
+	}
+}
+
+func TestMiddlewareReusesRequestIDAndTraceHeader(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1})
+		_, _ = w.Write([]byte(`{}`))
+	})
+	// 外层模拟 requestlog 已设置请求 ID 响应头。
+	outer := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(RequestIDHeader, "preset-request-id")
+		Middleware(inner, sink).ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(outer)
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/responses", strings.NewReader(`{}`))
+	req.Header.Set(TraceIDHeader, "client-trace-01")
+	req.Header.Set(SessionIDHeader, "sess-9")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get(RequestIDHeader); got != "preset-request-id" {
+		t.Errorf("应复用已有请求 ID，实得 %q", got)
+	}
+	e := sink.last(t)
+	if e.ID != "client-trace-01" || e.SessionID != "sess-9" {
+		t.Errorf("trace/session 头未生效：%+v", e)
+	}
+}
+
+func TestMiddlewareInvalidTraceHeaderFallsBack(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1})
+		_, _ = w.Write([]byte(`{}`))
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/messages", strings.NewReader(`{}`))
+	req.Header.Set(TraceIDHeader, "bad trace id with spaces")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	e := sink.last(t)
+	if len(e.ID) != 32 {
+		t.Errorf("非法 trace id 应回退 32 hex，实得 %q", e.ID)
+	}
+}
+
+func TestMiddlewareStreamFirstByteAndReconstruct(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{
+			APIKeyID: 1, ModelResolved: "m",
+			Usage: &Usage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}, StatusCode: 200,
+		})
+		f := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n"))
+		f.Flush()
+		time.Sleep(time.Millisecond)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n"))
+		f.Flush()
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+
+	body := `{"model":"m","stream":true,"messages":[]}`
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	e := sink.last(t)
+	if !e.Stream {
+		t.Error("应标记 stream")
+	}
+	if !strings.Contains(string(e.Output), `"content":"Hello"`) {
+		t.Errorf("流式 output 应重建为 Hello，实得 %s", e.Output)
+	}
+	if e.CompletionAt.IsZero() {
+		t.Error("CompletionAt 应记录首字节时间")
+	}
+}
+
+func TestMiddlewareTruncatesOversizeResponse(t *testing.T) {
+	sink := &captureSink{}
+	big := strings.Repeat("a", MaxCapturedBodyBytes+128)
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1})
+		_, _ = w.Write([]byte(big))
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	n, _ := io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if n != int64(len(big)) {
+		t.Errorf("客户端应收到完整响应 %d 字节，实得 %d", len(big), n)
+	}
+	e := sink.last(t)
+	if !e.Truncated {
+		t.Error("超限响应应标记 Truncated")
+	}
+	if len(e.Output) > MaxCapturedBodyBytes {
+		t.Errorf("output 应受上限约束，实得 %d", len(e.Output))
+	}
+}
+
+func TestMiddlewareErrorExtraction(t *testing.T) {
+	sink := &captureSink{}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Observe(r.Context(), Facts{APIKeyID: 1, StatusCode: 429})
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	})
+	srv := httptest.NewServer(Middleware(inner, sink))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	e := sink.last(t)
+	if e.StatusCode != 429 || e.Error != "rate limited" {
+		t.Errorf("状态/错误不符：%+v", e)
+	}
+}
