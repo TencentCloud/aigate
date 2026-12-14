@@ -181,11 +181,9 @@ func (p *langfuseOtelPlugin) span(e Event) otelSpan {
 	}
 
 	attrs := map[string]otelAnyValue{
-		"langfuse.observation.type":  stringAttr("generation"),
-		"langfuse.trace.name":        stringAttr(name),
-		"langfuse.trace.tags":        stringAttr(`["aigate"]`),
-		"gen_ai.usage.input_tokens":  intAttr(0),
-		"gen_ai.usage.output_tokens": intAttr(0),
+		"langfuse.observation.type": stringAttr("generation"),
+		"langfuse.trace.name":       stringAttr(name),
+		"langfuse.trace.tags":       stringAttr(`["aigate"]`),
 	}
 	if p.environment != "" {
 		attrs["langfuse.environment"] = stringAttr(p.environment)
@@ -213,6 +211,8 @@ func (p *langfuseOtelPlugin) span(e Event) otelSpan {
 			attrs["langfuse.observation.model.parameters"] = stringAttr(s)
 		}
 	}
+	// 处理器优先读 langfuse.observation.usage_details，gen_ai.* 仅兜底；
+	// 无 usage 时三个属性都不发，否则处理器会合成 usageDetails {input:0,output:0}。
 	if u := usageDetails(e.Usage); u != nil {
 		if s, ok := jsonString(u); ok {
 			attrs["langfuse.observation.usage_details"] = stringAttr(s)

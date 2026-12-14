@@ -32,6 +32,7 @@ import (
 
 type otelCapture struct {
 	path    string
+	method  string
 	auth    string
 	version string
 	ctype   string
@@ -44,7 +45,7 @@ func newOTelServer(t *testing.T, status int) (*httptest.Server, <-chan otelCaptu
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		ch <- otelCapture{
-			path: r.URL.Path, auth: r.Header.Get("Authorization"),
+			path: r.URL.Path, method: r.Method, auth: r.Header.Get("Authorization"),
 			version: r.Header.Get("x-langfuse-ingestion-version"),
 			ctype:   r.Header.Get("Content-Type"), body: body,
 		}
@@ -62,6 +63,8 @@ type otelPayload struct {
 				Key   string `json:"key"`
 				Value struct {
 					StringValue string `json:"stringValue"`
+					IntValue    string `json:"intValue"`
+					BoolValue   *bool  `json:"boolValue"`
 				} `json:"value"`
 			} `json:"attributes"`
 		} `json:"resource"`
@@ -163,6 +166,9 @@ func TestOTelDeliverShapeAndAuth(t *testing.T) {
 	if c.path != "/api/public/otel/v1/traces" {
 		t.Errorf("path = %q", c.path)
 	}
+	if c.method != http.MethodPost {
+		t.Errorf("method = %q，want POST", c.method)
+	}
 	if c.version != "4" || c.ctype != "application/json" {
 		t.Errorf("头不符：version=%q ctype=%q", c.version, c.ctype)
 	}
@@ -197,6 +203,13 @@ func TestOTelDeliverShapeAndAuth(t *testing.T) {
 	if _, err := strconv.ParseUint(s.EndTimeUnixNano, 10, 64); err != nil {
 		t.Errorf("endTimeUnixNano 不可解析：%q", s.EndTimeUnixNano)
 	}
+	want := sampleEvent()
+	if s.StartTimeUnixNano != strconv.FormatInt(want.Start.UnixNano(), 10) {
+		t.Errorf("startTimeUnixNano = %q，want %d", s.StartTimeUnixNano, want.Start.UnixNano())
+	}
+	if s.EndTimeUnixNano != strconv.FormatInt(want.End.UnixNano(), 10) {
+		t.Errorf("endTimeUnixNano = %q，want %d", s.EndTimeUnixNano, want.End.UnixNano())
+	}
 	a := attrMap(t, got, 0)
 	for k, want := range map[string]string{
 		"langfuse.observation.type":                  "generation",
@@ -226,5 +239,97 @@ func TestOTelDeliverShapeAndAuth(t *testing.T) {
 	var meta map[string]any
 	if err := json.Unmarshal([]byte(a["langfuse.observation.metadata"]), &meta); err != nil || meta["request_id"] != "req-1" {
 		t.Errorf("metadata.request_id 不符：%v err=%v", meta, err)
+	}
+}
+
+func TestOTelHexTraceIDPreserved(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	const id = "0123456789abcdef0123456789abcdef"
+	e := sampleEvent()
+	e.ID = id
+	if err := p.Deliver(context.Background(), []callback.Event{e}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	got := decodeOTel(t, <-ch)
+	s := got.ResourceSpans[0].ScopeSpans[0].Spans[0]
+	if s.TraceID != id {
+		t.Errorf("32 hex traceId 应原样保留，实得 %q", s.TraceID)
+	}
+	if len(s.SpanID) != 16 {
+		t.Errorf("spanId 长度 = %d，want 16：%q", len(s.SpanID), s.SpanID)
+	}
+	if _, err := hex.DecodeString(s.SpanID); err != nil {
+		t.Errorf("spanId 非 hex：%v", err)
+	}
+}
+
+// countTypeTags 统计 AnyValue 中非空的类型标签数量。
+func countTypeTags(stringValue, intValue string, boolValue *bool) int {
+	n := 0
+	if stringValue != "" {
+		n++
+	}
+	if intValue != "" {
+		n++
+	}
+	if boolValue != nil {
+		n++
+	}
+	return n
+}
+
+func TestOTelAnyValueSingleTypeTag(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	if err := p.Deliver(context.Background(), []callback.Event{sampleEvent()}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	got := decodeOTel(t, <-ch)
+	rs := got.ResourceSpans[0]
+	if name := rs.ScopeSpans[0].Scope.Name; name != "aigate.callback" {
+		t.Errorf("scope.name = %q，want aigate.callback", name)
+	}
+	serviceName := ""
+	for _, a := range rs.Resource.Attributes {
+		if n := countTypeTags(a.Value.StringValue, a.Value.IntValue, a.Value.BoolValue); n != 1 {
+			t.Errorf("resource 属性 %s 的类型标签数 = %d，want 1", a.Key, n)
+		}
+		if a.Key == "service.name" {
+			serviceName = a.Value.StringValue
+		}
+	}
+	if serviceName != "aigate" {
+		t.Errorf("service.name = %q，want aigate", serviceName)
+	}
+	for _, s := range rs.ScopeSpans[0].Spans {
+		for _, a := range s.Attributes {
+			if n := countTypeTags(a.Value.StringValue, a.Value.IntValue, a.Value.BoolValue); n != 1 {
+				t.Errorf("span 属性 %s 的类型标签数 = %d，want 1", a.Key, n)
+			}
+		}
+	}
+}
+
+func TestOTelNoUsageOmitsTokenAttributes(t *testing.T) {
+	srv, ch := newOTelServer(t, http.StatusOK)
+	p := openOTel(t, `{"host":"`+srv.URL+`","public_key":"pk","secret_key":"sk"}`)
+	e := sampleEvent()
+	e.Usage = nil
+	if err := p.Deliver(context.Background(), []callback.Event{e}); err != nil {
+		t.Fatalf("Deliver 失败：%v", err)
+	}
+	got := decodeOTel(t, <-ch)
+	present := map[string]bool{}
+	for _, k := range attrKeys(t, got, 0) {
+		present[k] = true
+	}
+	for _, k := range []string{
+		"gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens",
+		"langfuse.observation.usage_details",
+	} {
+		if present[k] {
+			t.Errorf("无 usage 时不应发送属性 %s", k)
+		}
 	}
 }
