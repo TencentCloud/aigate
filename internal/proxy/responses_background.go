@@ -203,6 +203,7 @@ func (h *Handler) abortBackgroundRun(respID string) bool {
 func (h *Handler) runResponseBackground(bg *responsesBackgroundRequest) {
 	// 与原请求脱离：handler 返回后 r.Context() 立刻被取消，这里必须用独立 ctx。
 	// 该 ctx 同时登记到注册表，cancel 端点可以据此中断正在进行的上游请求。
+	// 注意：ctx 脱离请求链，callback 收集器不可达，background 请求按设计不产生 trace。
 	ctx, cancel := context.WithTimeout(context.Background(), h.ResponseBackgroundTimeout())
 	defer cancel()
 	h.registerBackgroundRun(bg.respID, cancel)

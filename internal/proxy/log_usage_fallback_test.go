@@ -54,9 +54,12 @@ func (s *fallbackEventSink) wait(t *testing.T) callback.Event {
 	}
 }
 
-// TestLogUsageFallbackAttempts 验证真实 fallback 循环把每次上游尝试注入 callback 事实：
-// primary 返回 503、backup 成功，客户端看到 200 与 fallback 头，事件里 Attempts >= 2。
-func TestLogUsageFallbackAttempts(t *testing.T) {
+// newFallbackEnv 组装「primary 503 + backup 200」的两上游环境，并用 callback.Middleware 包住数据面。
+//
+// 两个模型都开启 fallback：链的建立由主模型开关决定，而每次尝试能否继续换模型
+// 由当前目标模型的开关决定，两者口径一致才能覆盖「失败一次、成功一次」的完整两跳。
+func newFallbackEnv(t *testing.T) (*httptest.Server, *fallbackEventSink, string) {
+	t.Helper()
 	allowPrivateUpstreams(t)
 	store, _ := newTestStore(t)
 
@@ -77,12 +80,17 @@ func TestLogUsageFallbackAttempts(t *testing.T) {
 
 	pm := mustCreateAIModel(t, store, withCompat(newAIModel("mock-a", primaryUp.URL),
 		compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn})))
-	bm := mustCreateAIModel(t, store, newAIModel("mock-b", backupUp.URL))
+	bm := mustCreateAIModel(t, store, withCompat(newAIModel("mock-b", backupUp.URL),
+		compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn})))
 	user := mustCreateUser(t, store, "tester")
 	_, token := mustCreateKey(t, store, user.ID, 0, primary(pm.ID, 0), fallback(bm.ID, 1))
+	return server, sink, token
+}
 
-	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions",
-		strings.NewReader(reqWithModel("mock-a")))
+// postFallbackJSON 向被测网关发出一次 JSON 请求（三条采集入口共用 Bearer 鉴权）。
+func postFallbackJSON(t *testing.T, server *httptest.Server, path, token, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, server.URL+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("构造请求失败：%v", err)
 	}
@@ -92,19 +100,54 @@ func TestLogUsageFallbackAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("请求失败：%v", err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (body=%s)", resp.StatusCode, readBody(t, resp))
-	}
-	if got := resp.Header.Get("X-AIGate-Fallback-Model"); got != "mock-b" {
-		t.Fatalf("X-AIGate-Fallback-Model = %q, want mock-b", got)
-	}
-	_ = readBody(t, resp)
+	return resp
+}
 
-	e := sink.wait(t)
-	if e.Attempts < 2 {
-		t.Errorf("Attempts = %d, want >= 2（fallback 循环每次尝试都应计数）", e.Attempts)
+// TestLogUsageFallbackAttempts 验证三条采集入口的真实 fallback 链路都把每次上游尝试注入
+// callback 事实，且最终事实来自兜底模型：
+//   - /v1/chat/completions：OpenAI 兼容上游；
+//   - /v1/messages：Anthropic 入口 × OpenAI 兼容上游（转换路径）；
+//   - /v1/responses：Responses 入口走 chat 转换。
+//
+// 每条入口的 primary 返回 503、backup 返回 okChatBody（usage 3/2/5），因此固定断言
+// 两次尝试、最终模型为 mock-b、用量来自兜底响应。
+func TestLogUsageFallbackAttempts(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{name: "chat", path: "/v1/chat/completions", body: reqWithModel("mock-a")},
+		{name: "messages", path: "/v1/messages", body: anthropicReq("mock-a", 64)},
+		{name: "responses", path: "/v1/responses", body: `{"model":"mock-a","input":"hi"}`},
 	}
-	if e.StatusCode != http.StatusOK {
-		t.Errorf("StatusCode = %d, want 200", e.StatusCode)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, sink, token := newFallbackEnv(t)
+
+			resp := postFallbackJSON(t, server, tc.path, token, tc.body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", resp.StatusCode, readBody(t, resp))
+			}
+			if got := resp.Header.Get("X-AIGate-Fallback-Model"); got != "mock-b" {
+				t.Fatalf("X-AIGate-Fallback-Model = %q, want mock-b", got)
+			}
+			_ = readBody(t, resp)
+
+			e := sink.wait(t)
+			if e.Attempts != 2 {
+				t.Errorf("Attempts = %d, want 2（primary 一次失败 + backup 一次成功）", e.Attempts)
+			}
+			if e.ModelResolved != "mock-b" {
+				t.Errorf("ModelResolved = %q, want mock-b（事实来自最后一次成功尝试）", e.ModelResolved)
+			}
+			if e.StatusCode != http.StatusOK {
+				t.Errorf("StatusCode = %d, want 200", e.StatusCode)
+			}
+			if e.Usage == nil || e.Usage.PromptTokens != 3 || e.Usage.CompletionTokens != 2 ||
+				e.Usage.TotalTokens != 5 {
+				t.Errorf("Usage = %+v, want okChatBody 的 3/2/5（来自兜底尝试）", e.Usage)
+			}
+		})
 	}
 }

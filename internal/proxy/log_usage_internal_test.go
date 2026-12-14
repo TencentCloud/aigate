@@ -93,7 +93,7 @@ func TestLogUsageInjectsCallbackFacts(t *testing.T) {
 	}
 }
 
-func TestLogUsageFallbackLastWins(t *testing.T) {
+func TestLogUsageLastObserveWins(t *testing.T) {
 	sink := &eventSink{}
 	h := &Handler{usage: NewUsageWriter(nil, 2, nil)}
 	key := &model.APIKey{ID: 1}
