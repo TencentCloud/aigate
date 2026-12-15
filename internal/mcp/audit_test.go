@@ -283,7 +283,9 @@ func startAuditBlockingUpstream(t *testing.T, started chan<- struct{}, release <
 	return up.URL
 }
 
-// TestCallToolWritesAuditRow 断言 IsError=true 的调用落一行元数据，客户端断连不落行。
+// TestCallToolWritesAuditRow 断言 IsError=true 的调用落一行元数据；ctx 取消（MCP
+// notifications/cancelled）不落行。HTTP 级 TCP 断连是 M1 已知限制（§8.9 step 7 waiver），
+// 本用例不覆盖、也不冒充该场景。
 func TestCallToolWritesAuditRow(t *testing.T) {
 	t.Run("IsError 落审计行", func(t *testing.T) {
 		up := startToolsUpstream(t, []string{"echo", "boom"}, 0, map[string]bool{"boom": true})
@@ -341,7 +343,7 @@ func TestCallToolWritesAuditRow(t *testing.T) {
 		}
 	})
 
-	t.Run("客户端断连不写行", func(t *testing.T) {
+	t.Run("ctx 取消不写行", func(t *testing.T) {
 		started := make(chan struct{}, 4)
 		release := make(chan struct{})
 		defer close(release)
@@ -360,19 +362,21 @@ func TestCallToolWritesAuditRow(t *testing.T) {
 		select {
 		case <-started:
 		case <-time.After(3 * time.Second):
-			t.Fatal("阻塞工具未被调用，无法验证断连路径")
+			t.Fatal("阻塞工具未被调用，无法验证 ctx 取消路径")
 		}
-		// MCP 的 notifications/cancelled 会取消该请求 handler 的 ctx；SDK 对会话
-		// 内的 HTTP 请求会 detach ctx，故这是数据面可观测到的客户端取消信号。
+		// 发的是应用层取消通知 notifications/cancelled（不是 HTTP 级 TCP 断连）：
+		// SDK 的 Preempt/CancelFromPeer 取消该请求 handler 的 ctx。SDK v1.9.1 对
+		// stateful Streamable/SSE 在 connect 里 detach HTTP 请求 ctx，故 HTTP 级断连
+		// 在 M1 不可达，留 M2 重连/续传期评估（§8.9 step 7 waiver）。
 		cancelBody := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}`
 		rec := f.post(t, cancelBody, hdr)
 		if rec.Code != http.StatusAccepted && rec.Code != http.StatusOK {
 			t.Fatalf("notifications/cancelled status = %d (body=%q)", rec.Code, rec.Body.String())
 		}
-		// 给 handler 返回与可能的 Submit 留出窗口；取消后的请求不得落审计行。
+		// 给 handler 返回与可能的 Submit 留出窗口；ctx 取消的请求不得落审计行。
 		time.Sleep(400 * time.Millisecond)
 		if rows := auditRows(t, f.readDB); len(rows) != 0 {
-			t.Fatalf("客户端断连后仍有 %d 行审计记录: %+v", len(rows), rows)
+			t.Fatalf("ctx 取消后仍有 %d 行审计记录: %+v", len(rows), rows)
 		}
 		// SDK 对已取消的请求不写响应，POST 要由客户端 ctx 结束来释放。
 		cancelCall()

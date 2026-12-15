@@ -251,12 +251,17 @@ func (g *Gateway) handleListTools(ctx context.Context, req mcp.Request) (mcp.Res
 }
 
 // handleCallTool 反解前缀、复核范围与过滤，再把调用路由到对应上游（bare 名 + 原始参数）。
-// 审计行只装元数据，由延后的 Submit 非阻塞投递；客户端断连（ctx 取消）不写行。
+// 审计行只装元数据，由延后的 Submit 非阻塞投递；客户端取消（ctx 取消）不写行。
 func (g *Gateway) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Result, error) {
 	started := time.Now()
 	audit := model.MCPToolCall{}
 	auditReady := false
 	defer func() {
+		// 客户端取消（含 notifications/cancelled 与会话取消）时 ctx 已结束，不落审计行。
+		// M1 已知限制：SDK v1.9.1 对 stateful Streamable/SSE 在 connect 里 detach HTTP
+		// 请求 ctx，HTTP 级 TCP 断连不会取消这里的 ctx，调用会在 rpcTimeout 后落一行
+		// upstream_timeout；PropagateRequestCancellation 只覆盖 >=2026-07-28 的
+		// stateless/ephemeral 路径，M1 无可达实现，留 M2 重连/续传期评估（§8.9 step 7 waiver）。
 		if !auditReady || ctx.Err() != nil || g.writer == nil {
 			return
 		}
