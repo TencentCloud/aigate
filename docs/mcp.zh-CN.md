@@ -79,8 +79,9 @@ handler ctx 派生自该 GET），之后每个请求只把该冻结集合与密�
 - 准入后按 `api_key_mcp_servers` 算本次可访问的服务器集合；停用/删除的服务器不在注册表内，
   不会被凭空造出来。单服务器端点还要求 `name` 在授权集合内，否则
   `403 MCP server is not available to this key`。Streamable HTTP 的范围逐请求现算，经内部头
-  交给中间件，不冻结进 SDK 的 handler ctx。旧版 SSE 是例外：建流 GET 的服务器范围放进该 GET
-  的 ctx（SDK handler ctx 由此派生），之后逐请求只与当前授权求交；工具级授权仍每请求重读。
+  交给中间件；SDK handler ctx 派生自建连请求，只承载收窄回落值。旧版 SSE 是例外：建流 GET 的
+  服务器范围放进该 GET 的 ctx（SDK handler ctx 由此派生），之后逐请求只与当前授权求交；
+  工具级授权仍每请求重读，`?servers=` / `x-mcp-servers` 不作用于 SSE POST。
 - 三层工具收窄依次生效：服务器级 `tool_denylist`（优先）→ 服务器级 `tool_allowlist` →
   密钥级 `allowed_tools`。任何一层都不能被下层绕过；`tools/list` 只列最终可见的工具，
   `tools/call` 传未授权工具名返回 JSON-RPC `-32602`。

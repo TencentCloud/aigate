@@ -354,7 +354,8 @@ func (g *Gateway) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Resu
 		audit.ErrorKind = ErrorKindForbidden
 		return nil, invalidParamsError(fmt.Sprintf("tool '%s' is not available to this key", name))
 	}
-	// connectUpstream 不带 deadline（SSE 握手 ctx 被长期监视）；超时只包住单次 RPC。
+	// connectUpstream 对 http 握手按 rpcTimeout 限时（SSE 握手保持无 deadline，
+	// 其 ctx 被长期监视）；单次 RPC 另有 context 超时。
 	_, session, err := connectUpstream(ctx, srv, g.store)
 	if err != nil {
 		slog.Warn("MCP 工具调用上游连接失败", "server_id", srv.ID,

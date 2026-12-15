@@ -2267,8 +2267,9 @@ MCP 端点。**默认关闭**：`-mcp-enabled=false`（默认）时整段不注�
   不会被凭空造出来。聚合端点可用 `?servers=a,b` 或 `x-mcp-servers: a,b`（查询参数优先）
   **收窄**范围，绝不能扩大；`/mcp/{name}` 要求该 name 在授权集合内，否则
   `403 MCP server is not available to this key`。
-  该收窄在每个走 `sk-` 鉴权的 MCP 请求上逐次重算（含带会话 id 的 GET/DELETE 与旧版
-  `/mcp/sse`），但不作用于单服务器端点 `/mcp/{name}`。
+  该收窄在每个走 `sk-` 鉴权的 Streamable HTTP 请求上逐次重算（含带会话 id 的 GET/DELETE）。
+  旧版 `/mcp/sse` 是例外：服务器集合在建流 GET 时确定，之后逐请求与当前授权求交，SSE POST
+  不接受这两个参数；收窄也不作用于单服务器端点 `/mcp/{name}`。
 - 密钥级 `allowed_tools` 再收窄工具：`[]` 表示该服务器全部工具。服务器级
   `tool_denylist` 优先于 `tool_allowlist`，两者对所有密钥生效，不能被密钥授权绕过。
 - 会话与建连时的密钥绑定：旧版 SSE 用别人 `sessionid` POST 返回 `401`；Streamable HTTP

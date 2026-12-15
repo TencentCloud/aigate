@@ -96,10 +96,11 @@ and re-reads per-key `allowed_tools`. Message-return POSTs to `/mcp/sse` do **no
   are absent from the registry and never invented. The single-server endpoint additionally
   requires `name` to be granted, otherwise `403 MCP server is not available to this key`.
   Streamable HTTP computes the scope per request and passes it to the middleware through an
-  internal header, never freezing it into the SDK handler context. Legacy SSE is the exception:
-  the server scope from the stream-opening GET is placed in that GET's context (from which the
-  SDK handler context derives), then intersected with the current grants on every request;
-  tool-level grants are still re-read per request.
+  internal header; the SDK handler context derives from the initialize request and only carries
+  a narrowing fallback. Legacy SSE is the exception: the server scope from the stream-opening
+  GET is placed in that GET's context (from which the SDK handler context derives), then
+  intersected with the current grants on every request; tool-level grants are still re-read
+  per request, and `?servers=` / `x-mcp-servers` do not apply to SSE POST.
 - Three tool-narrowing layers apply in order: server-level `tool_denylist` (wins) →
   server-level `tool_allowlist` → per-key `allowed_tools`. No lower layer can bypass a higher
   one. `tools/list` shows only the final visible tools; `tools/call` with an ungranted tool name

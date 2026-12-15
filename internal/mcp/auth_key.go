@@ -41,7 +41,8 @@ const (
 
 // authKeyMCP 校验 sk- 凭据、算出本次可访问的服务器集合，并复核已知会话绑定。
 // 失败时已写出 JSON 错误响应；第三个返回值为 false 时调用方必须立即返回。
-// Scope 逐请求现算，绝不写进 SDK 的 handler ctx（SDK 的 ctx 派生自建连那次请求）。
+// Scope 逐请求现算；SDK 的 handler ctx 派生自建连那次请求，不能当作身份来源。
+// Streamable 只把本次范围经内部头逐请求传给中间件，SSE 的例外见 server.go。
 func (g *Gateway) authKeyMCP(w http.ResponseWriter, r *http.Request) (*model.APIKey, *Scope, bool) {
 	// 与 requestlog.Middleware 同为 generate-if-empty，外层已写则沿用，保证客户端与审计行对账。
 	requestID := w.Header().Get(requestlog.RequestIDHeader)

@@ -2267,8 +2267,10 @@ URL with `?sessionid=`, and clients POST to that URL.
 - The accessible server set comes from `api_key_mcp_servers`; disabled or deleted servers are
   absent from the registry and are never invented. The aggregate endpoint can **narrow** the set
   with `?servers=a,b` or `x-mcp-servers: a,b` (query parameter first), never widen it;
-  this narrowing is re-evaluated on every `sk-`-authenticated MCP request (including GET/DELETE
-  with a session id and legacy `/mcp/sse`) and does not apply to `/mcp/{name}`;
+  this narrowing is re-evaluated on every `sk-`-authenticated Streamable HTTP request
+  (including GET/DELETE with a session id). Legacy `/mcp/sse` is the exception: the server set
+  is fixed when the GET stream opens and intersected with current grants per request; SSE POST
+  does not accept these parameters. Narrowing does not apply to `/mcp/{name}`;
   `/mcp/{name}` requires the name to be granted, otherwise
   `403 MCP server is not available to this key`.
 - Per-key `allowed_tools` narrows the tool set further: `[]` means all tools of that server.
