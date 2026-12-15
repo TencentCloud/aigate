@@ -85,18 +85,8 @@ paths:
         - apiKeyHeader: []
         - bearerAuth: []
       parameters:
-        - name: servers
-          in: query
-          required: false
-          description: 逗号分隔的服务器名/别名，只收窄本次可见范围，绝不扩大授权集合
-          schema:
-            type: string
-        - name: x-mcp-servers
-          in: header
-          required: false
-          description: '`?servers=` 的等价头；查询参数优先'
-          schema:
-            type: string
+        - $ref: '#/components/parameters/MCPServersFilter'
+        - $ref: '#/components/parameters/MCPServersHeader'
       requestBody:
         required: true
         content:
@@ -136,6 +126,9 @@ paths:
       security:
         - apiKeyHeader: []
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MCPServersFilter'
+        - $ref: '#/components/parameters/MCPServersHeader'
       responses:
         '200':
           description: 服务端事件流
@@ -159,6 +152,9 @@ paths:
       security:
         - apiKeyHeader: []
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MCPServersFilter'
+        - $ref: '#/components/parameters/MCPServersHeader'
       responses:
         '200':
           description: 会话已结束
@@ -197,6 +193,9 @@ paths:
       security:
         - apiKeyHeader: []
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MCPServersFilter'
+        - $ref: '#/components/parameters/MCPServersHeader'
       responses:
         '200':
           description: 服务端事件流
@@ -221,6 +220,8 @@ paths:
           description: 由 SSE `endpoint` 事件给出的会话 id
           schema:
             type: string
+        - $ref: '#/components/parameters/MCPServersFilter'
+        - $ref: '#/components/parameters/MCPServersHeader'
       requestBody:
         required: true
         content:
@@ -246,7 +247,9 @@ paths:
     post:
       tags: [mcp]
       summary: 单服务器 MCP 端点（Streamable HTTP JSON-RPC）
-      description: 仅暴露这一台服务器的工具；该 name 必须在该密钥的授权集合内，否则 403。
+      description: |
+        仅暴露这一台服务器的工具；该 name 必须在该密钥的授权集合内，否则 403。
+        `servers` / `x-mcp-servers` 收窄参数不适用于单服务器端点。
       security:
         - apiKeyHeader: []
         - bearerAuth: []
@@ -1550,6 +1553,7 @@ paths:
       summary: 创建 MCP 服务器
       description: |
         `name` 必填；`prefix` 由服务端按 `alias`（空则 `name`）计算且唯一，不接受入参。
+        请求体复用 `MCPServerInput`（局部更新/探测也用它，故 schema 层不设 `required`）。
         创建后同步重载注册表与工具目录缓存。响应只回 `credential_id`，不回凭据明文。
       security:
         - bearerAuth: []
@@ -2906,6 +2910,23 @@ components:
       description: 单服务器 MCP 端点的服务器名（`mcp_servers.name`）；未在该密钥授权集合内返回 403
       schema:
         type: string
+    MCPServersFilter:
+      name: servers
+      in: query
+      required: false
+      description: |
+        逗号分隔的服务器名/别名，只收窄本次可见范围，绝不扩大授权集合。
+        适用于所有走 `sk-` 鉴权的 MCP 请求（`/mcp`、`/mcp/sse`，含带会话 id 的 GET/POST/DELETE）；
+        单服务器端点 `/mcp/{name}` 不做收窄。
+      schema:
+        type: string
+    MCPServersHeader:
+      name: x-mcp-servers
+      in: header
+      required: false
+      description: '`?servers=` 的等价头；查询参数优先；适用范围同 `servers` 参数'
+      schema:
+        type: string
     GroupBy:
       name: group_by
       in: query
@@ -4247,22 +4268,41 @@ components:
     KeyMCPServerGrant:
       type: object
       description: |
-        密钥级服务器授权。`name` / `prefix` 由服务器配置补出（只读），请求侧只认
-        `server_id` 与 `allowed_tools`；`allowed_tools` 为 `[]` 表示该服务器的全部工具
-        （仍受服务器级白/黑名单约束）。
+        密钥级服务器授权的**响应视图**（`Key.mcp_servers`）。`name` / `prefix` 由服务器配置补出，
+        均为只读；请求侧请用 `KeyMCPServerGrantInput`。`allowed_tools` 为 `[]` 表示该服务器的
+        全部工具（仍受服务器级白/黑名单约束）。
       properties:
         server_id:
           type: integer
           format: uint
         name:
           type: string
+          readOnly: true
         prefix:
           type: string
+          readOnly: true
         allowed_tools:
           type: array
           items:
             type: string
       required: [server_id, name, prefix, allowed_tools]
+
+    KeyMCPServerGrantInput:
+      type: object
+      description: |
+        密钥级服务器授权的**请求项**（`PUT /admin/keys/{id}`、`POST|PUT /api/user/keys` 的
+        `mcp_servers` 数组元素）。只认 `server_id` 与 `allowed_tools`；`name` / `prefix`
+        由服务端按服务器配置补出，传入会被忽略，不出现在响应之外的任何必填约束里。
+      properties:
+        server_id:
+          type: integer
+          format: uint
+        allowed_tools:
+          type: array
+          description: '`[]` = 该服务器全部工具（仍受服务器级白/黑名单约束）'
+          items:
+            type: string
+      required: [server_id, allowed_tools]
 
     KeyList:
       type: object
@@ -4351,7 +4391,7 @@ components:
           type: array
           description: 出现时整体替换密钥的 MCP 服务器授权（`[]` 清空）；省略则不改动
           items:
-            $ref: '#/components/schemas/KeyMCPServerGrant'
+            $ref: '#/components/schemas/KeyMCPServerGrantInput'
 
     # ------------------------------------------------------------------
     # MCP 面与管理面 MCP 服务器
@@ -4429,9 +4469,11 @@ components:
     MCPServerInput:
       type: object
       description: |
-        创建、局部更新与「未保存表单探测」共用的入参。所有字段可选；未传字段按列默认值（创建）
-        或保持原值（更新）。`name` / `alias` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$`
-        且不得是路由保留字（`enabled` / `sse` / `toolsets`）。
+        创建、局部更新与「未保存表单探测」共用的入参，schema 层面没有 `required`（同一份结构
+        要复用于局部更新）。**创建（`POST /admin/mcp/servers`）必须带 `name`**，空值/空白串
+        返回 `400 mcp server name is required`；局部更新与未保存表单探测按「出现的字段」处理，
+        未传字段按列默认值（创建/探测）或保持原值（更新）。`name` / `alias` 必须匹配
+        `^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$` 且不得是路由保留字（`enabled` / `sse` / `toolsets`）。
       properties:
         name:
           type: string
@@ -5381,7 +5423,7 @@ components:
         mcp_servers:
           type: array
           items:
-            $ref: '#/components/schemas/KeyMCPServerGrant'
+            $ref: '#/components/schemas/KeyMCPServerGrantInput'
 
     UserKeyUpdateRequest:
       type: object
@@ -5400,7 +5442,7 @@ components:
         mcp_servers:
           type: array
           items:
-            $ref: '#/components/schemas/KeyMCPServerGrant'
+            $ref: '#/components/schemas/KeyMCPServerGrantInput'
 
     Me:
       type: object

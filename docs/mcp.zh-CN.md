@@ -63,6 +63,8 @@ MCP 网关是**可选开启的能力**（站点级开关，不是插件链）。
 `/mcp/sse/messages` **不注册**：旧版 SSE 的 `endpoint` 事件给出带 `?sessionid=` 的回传
 URL，客户端按该 URL POST 即可。聚合端点可用 `?servers=a,b` 或 `x-mcp-servers: a,b`
 （查询参数优先）**收窄**本次范围，名字按 `name` 或 `alias` 匹配，绝不能扩大授权集合。
+该收窄在**每个**走 `sk-` 鉴权的 MCP 请求上逐次重算（含带会话 id 的 GET/DELETE 与旧版
+`/mcp/sse`），但不作用于单服务器端点 `/mcp/{name}`。
 
 ## 鉴权与授权语义
 

@@ -77,6 +77,8 @@ deleting a credential still referenced by an MCP server returns 409
 return URL with `?sessionid=`, and clients POST to that URL. The aggregate endpoint can
 **narrow** the scope with `?servers=a,b` or `x-mcp-servers: a,b` (query parameter first),
 matching `name` or `alias`; it can never widen the granted set.
+The same narrowing is re-evaluated on every `sk-`-authenticated MCP request (including GET/DELETE
+carrying a session id and legacy `/mcp/sse`); it does not apply to `/mcp/{name}`.
 
 ## Authentication and authorisation
 
