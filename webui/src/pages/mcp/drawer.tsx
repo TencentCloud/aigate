@@ -22,9 +22,13 @@ interface Form {
   auth_mode: string;
   credential_id: number;
   headers: HeaderRow[];
-  tool_allowlist: string[];
-  tool_denylist: string[];
   timeout_seconds: number;
+}
+
+/** 两个工具名单的原始文本草稿；逐字键入时不做归一化，避免吃掉逗号与尾随空格。 */
+interface ToolDrafts {
+  tool_allowlist: string;
+  tool_denylist: string;
 }
 
 function initialForm(server: MCPServer | null): Form {
@@ -37,9 +41,14 @@ function initialForm(server: MCPServer | null): Form {
     auth_mode: server?.auth_mode ?? "none",
     credential_id: server?.credential_id ?? 0,
     headers: Object.entries(server?.custom_headers ?? {}).map(([key, value]) => ({ key, value })),
-    tool_allowlist: server?.tool_allowlist ?? [],
-    tool_denylist: server?.tool_denylist ?? [],
     timeout_seconds: server?.timeout_seconds ?? 60,
+  };
+}
+
+function initialDrafts(server: MCPServer | null): ToolDrafts {
+  return {
+    tool_allowlist: (server?.tool_allowlist ?? []).join(", "),
+    tool_denylist: (server?.tool_denylist ?? []).join(", "),
   };
 }
 
@@ -49,7 +58,7 @@ function parseToolList(raw: string): string[] {
 }
 
 /** 表单转管理面入参：凭据只在 credential 模式下提交，避免服务端拒绝残留的 credential_id。 */
-function toInput(form: Form): MCPServerInput {
+function toInput(form: Form, drafts: ToolDrafts): MCPServerInput {
   const custom_headers: Record<string, string> = {};
   form.headers.forEach((row) => {
     const key = row.key.trim();
@@ -64,8 +73,8 @@ function toInput(form: Form): MCPServerInput {
     auth_mode: form.auth_mode,
     credential_id: form.auth_mode === "credential" ? form.credential_id : 0,
     custom_headers,
-    tool_allowlist: form.tool_allowlist,
-    tool_denylist: form.tool_denylist,
+    tool_allowlist: parseToolList(drafts.tool_allowlist),
+    tool_denylist: parseToolList(drafts.tool_denylist),
     timeout_seconds: form.timeout_seconds,
   };
 }
@@ -73,6 +82,7 @@ function toInput(form: Form): MCPServerInput {
 export function MCPServerDrawer({ server, onClose }: { server: MCPServer | null; onClose: () => void }) {
   const { t } = useI18n();
   const [form, setForm] = useState<Form>(() => initialForm(server));
+  const [drafts, setDrafts] = useState<ToolDrafts>(() => initialDrafts(server));
   const [error, setError] = useState("");
   const [catalog, setCatalog] = useState<MCPTool[] | null>(null);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
@@ -88,15 +98,21 @@ export function MCPServerDrawer({ server, onClose }: { server: MCPServer | null;
   const save = useApiMutation([["mcp-servers"], ["mcp-tools"]], () =>
     api<MCPServer>(server ? "/admin/mcp/servers/" + server.id : "/admin/mcp/servers", {
       method: server ? "PUT" : "POST",
-      body: JSON.stringify(toInput(form)),
+      body: JSON.stringify(toInput(form, drafts)),
     }), { onSuccess: onClose });
 
   const set = <K extends keyof Form>(key: K, value: Form[K]) => setForm((f) => ({ ...f, [key]: value }));
-  const toggleTool = (list: "tool_allowlist" | "tool_denylist", name: string) =>
-    setForm((f) => ({
-      ...f,
-      [list]: f[list].includes(name) ? f[list].filter((v) => v !== name) : [...f[list], name],
-    }));
+  const setDraft = (key: keyof ToolDrafts, value: string) => setDrafts((d) => ({ ...d, [key]: value }));
+  // 只在离开输入框时把草稿归一化成规范文本；提交点 toInput 会再解析一次。
+  const commitDraft = (key: keyof ToolDrafts) =>
+    setDrafts((d) => ({ ...d, [key]: parseToolList(d[key]).join(", ") }));
+  // 目录勾选同步草稿：以解析后的名单为基准增删，再写回可编辑文本。
+  const toggleTool = (list: keyof ToolDrafts, name: string) =>
+    setDrafts((d) => {
+      const current = parseToolList(d[list]);
+      const next = current.includes(name) ? current.filter((v) => v !== name) : [...current, name];
+      return { ...d, [list]: next.join(", ") };
+    });
 
   // 只有已保存的服务器能拉目录；未保存表单的目录要靠「测试连接」的预览。
   async function loadCatalog() {
@@ -122,7 +138,7 @@ export function MCPServerDrawer({ server, onClose }: { server: MCPServer | null;
       const path = server ? "/admin/mcp/servers/" + server.id + "/test" : "/admin/mcp/servers/test";
       const init: RequestInit = server
         ? { method: "POST" }
-        : { method: "POST", body: JSON.stringify(toInput(form)) };
+        : { method: "POST", body: JSON.stringify(toInput(form, drafts)) };
       setTestResult(await api<MCPConnectionTest>(path, init));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -230,10 +246,18 @@ export function MCPServerDrawer({ server, onClose }: { server: MCPServer | null;
           </Button>
         </div>
         <Field label={t("mcp.toolAllowlist")} hint={t("mcp.toolListHint")}>
-          <Input value={form.tool_allowlist.join(", ")} onChange={(e) => set("tool_allowlist", parseToolList(e.target.value))} />
+          <Input
+            value={drafts.tool_allowlist}
+            onChange={(e) => setDraft("tool_allowlist", e.target.value)}
+            onBlur={() => commitDraft("tool_allowlist")}
+          />
         </Field>
         <Field label={t("mcp.toolDenylist")} hint={t("mcp.toolListHint")}>
-          <Input value={form.tool_denylist.join(", ")} onChange={(e) => set("tool_denylist", parseToolList(e.target.value))} />
+          <Input
+            value={drafts.tool_denylist}
+            onChange={(e) => setDraft("tool_denylist", e.target.value)}
+            onBlur={() => commitDraft("tool_denylist")}
+          />
         </Field>
         <div className="space-y-2">
           <Button variant="secondary" onClick={() => void loadCatalog()} disabled={!server || loadingCatalog}>
@@ -252,7 +276,7 @@ export function MCPServerDrawer({ server, onClose }: { server: MCPServer | null;
                       <input
                         type="checkbox"
                         aria-label={tool.name + " allowlist"}
-                        checked={form.tool_allowlist.includes(tool.name)}
+                        checked={parseToolList(drafts.tool_allowlist).includes(tool.name)}
                         onChange={() => toggleTool("tool_allowlist", tool.name)}
                       />
                       {t("mcp.toolAllowlist")}
@@ -261,7 +285,7 @@ export function MCPServerDrawer({ server, onClose }: { server: MCPServer | null;
                       <input
                         type="checkbox"
                         aria-label={tool.name + " denylist"}
-                        checked={form.tool_denylist.includes(tool.name)}
+                        checked={parseToolList(drafts.tool_denylist).includes(tool.name)}
                         onChange={() => toggleTool("tool_denylist", tool.name)}
                       />
                       {t("mcp.toolDenylist")}

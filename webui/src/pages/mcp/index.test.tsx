@@ -211,6 +211,33 @@ describe("MCPPage", () => {
       expect(api).toHaveBeenCalledWith("/admin/mcp/servers/1/test", { method: "POST" });
     });
   });
+
+  it("keeps a typed comma and trailing space while entering two tool names by hand", async () => {
+    renderPage(MCPPage);
+
+    fireEvent.click(screen.getByRole("button", { name: "New MCP server" }));
+    const drawer = await screen.findByRole("dialog", { name: "New MCP server" });
+    const allowlist = within(drawer).getByLabelText(/^Tool allowlist/) as HTMLInputElement;
+    const denylist = within(drawer).getByLabelText(/^Tool denylist/) as HTMLInputElement;
+    // 逐字键入：逗号与尾随空格必须留在受控输入里，否则第二个工具名会粘到第一个上。
+    for (const [input, text] of [[allowlist, "foo, bar"], [denylist, "baz, qux"]] as [HTMLInputElement, string][]) {
+      let typed = "";
+      for (const ch of text) {
+        typed += ch;
+        fireEvent.change(input, { target: { value: typed } });
+        expect(input.value).toBe(typed);
+      }
+    }
+    fireEvent.change(within(drawer).getByLabelText("Name"), { target: { value: "draft" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      const call = vi.mocked(api).mock.calls.find(([path, init]) => path === "/admin/mcp/servers" && init?.method === "POST");
+      const body = JSON.parse(String(call?.[1]?.body)) as { tool_allowlist: string[]; tool_denylist: string[] };
+      expect(body.tool_allowlist).toEqual(["foo", "bar"]);
+      expect(body.tool_denylist).toEqual(["baz", "qux"]);
+    });
+  });
 });
 
 describe("KeysPage MCP grants", () => {
