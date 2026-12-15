@@ -66,6 +66,7 @@ type cachedCatalog struct {
 type catalogCache struct {
 	mu      sync.Mutex
 	entries map[catalogCacheKey]cachedCatalog
+	byBase  map[catalogCacheKey]catalogCacheKey // 去掉协议版本的 base -> 实际完整 key
 }
 
 // gatewayCatalogCaches 按网关隔离缓存；Gateway 的字段由后续任务装配，本任务不改 gateway.go。
@@ -75,7 +76,10 @@ var gatewayCatalogCaches sync.Map // *Gateway -> *catalogCache
 var catalogFetchSem = make(chan struct{}, maxCatalogConcurrency)
 
 func newCatalogCache() *catalogCache {
-	return &catalogCache{entries: make(map[catalogCacheKey]cachedCatalog)}
+	return &catalogCache{
+		entries: make(map[catalogCacheKey]cachedCatalog),
+		byBase:  make(map[catalogCacheKey]catalogCacheKey),
+	}
 }
 
 func (g *Gateway) catalogCache() *catalogCache {
@@ -101,11 +105,27 @@ func (c *catalogCache) get(key catalogCacheKey) (catalogEntry, bool) {
 	}
 	if !time.Now().Before(cached.expiresAt) {
 		delete(c.entries, key)
+		if base := baseOf(key); c.byBase[base] == key {
+			delete(c.byBase, base)
+		}
 		return catalogEntry{}, false
 	}
 	entry := cached.entry
 	entry.tools = slices.Clone(entry.tools)
 	return entry, true
+}
+
+// getByBase 在握手前按 base 查缓存。协议版本只有 connectUpstream 之后才可知；
+// base 索引指向含协议版本的完整 key，让命中路径连握手都省掉。
+func (c *catalogCache) getByBase(base catalogCacheKey) (catalogEntry, bool) {
+	c.mu.Lock()
+	full, ok := c.byBase[base]
+	c.mu.Unlock()
+	if !ok {
+		return catalogEntry{}, false
+	}
+	entry, ok := c.get(full)
+	return entry, ok
 }
 
 func (c *catalogCache) put(key catalogCacheKey, entry catalogEntry) {
@@ -118,39 +138,52 @@ func (c *catalogCache) put(key catalogCacheKey, entry catalogEntry) {
 	entry.tools = slices.Clone(entry.tools)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// 同一 base 的协商协议版本变化时，旧完整 key 的条目立即失效。
+	base := baseOf(key)
+	if old, ok := c.byBase[base]; ok && old != key {
+		delete(c.entries, old)
+	}
+	c.byBase[base] = key
 	c.entries[key] = cachedCatalog{entry: entry, expiresAt: time.Now().Add(ttl)}
+}
+
+func baseOf(key catalogCacheKey) catalogCacheKey {
+	key.protocolVersion = ""
+	return key
 }
 
 // fetchCatalog 取一台上游服务器的完整工具目录：命中缓存则跳过 tools/list，
 // 未命中时按 cursor 翻页取全，只缓存拼成的完整目录。
 func (g *Gateway) fetchCatalog(ctx context.Context, srv *Server, scope *Scope) (catalogEntry, error) {
 	c := g.catalogCache()
-	key := catalogCacheKey{
+	base := catalogCacheKey{
 		registryVersion:       g.registry.Version(),
 		serverID:              srv.ID,
 		credentialFingerprint: credentialFingerprint(ctx, g.store, srv),
 		scope:                 scopeFingerprint(scope),
 	}
-	// connectUpstream 必须收不带 deadline 的 ctx：SSE 握手 ctx 被 context.AfterFunc 长期监视（§8.5）。
-	_, session, err := connectUpstream(ctx, srv, g.store)
-	if err != nil {
-		return catalogFailure(srv, err), fmt.Errorf("connect mcp upstream for catalog: %w", err)
-	}
-	defer func() { _ = session.Close() }()
-	if init := session.InitializeResult(); init != nil {
-		key.protocolVersion = init.ProtocolVersion
-	}
-	if entry, ok := c.get(key); ok {
-		return entry, nil
-	}
-
+	// 并发上限覆盖握手 + 翻页：不让 initialize 在 16 槽之外无限 fan-out（§8.13）。
 	select {
 	case catalogFetchSem <- struct{}{}:
 	case <-ctx.Done():
 		return catalogFailure(srv, ctx.Err()), fmt.Errorf("wait for catalog concurrency: %w", ctx.Err())
 	}
 	defer func() { <-catalogFetchSem }()
-	// 等待信号量期间可能已有同 key 的抓取完成。
+	// 等待信号量期间可能已有同 key 的抓取完成；命中则连握手都不必做。
+	if entry, ok := c.getByBase(base); ok {
+		return entry, nil
+	}
+
+	// connectUpstream 必须收不带 deadline 的 ctx：SSE 握手 ctx 被 context.AfterFunc 长期监视（§8.5）。
+	_, session, err := connectUpstream(ctx, srv, g.store)
+	if err != nil {
+		return catalogFailure(srv, err), fmt.Errorf("connect mcp upstream for catalog: %w", err)
+	}
+	defer func() { _ = session.Close() }()
+	key := base
+	if init := session.InitializeResult(); init != nil {
+		key.protocolVersion = init.ProtocolVersion
+	}
 	if entry, ok := c.get(key); ok {
 		return entry, nil
 	}
@@ -235,8 +268,8 @@ func scopeFingerprint(scope *Scope) string {
 // catalogFailure 构造失败目录：空工具集 + 一台服务器的失败原因，错误由调用方包装上报。
 func catalogFailure(srv *Server, err error) catalogEntry {
 	outcome := catalogOutcome(err)
-	slog.Warn("MCP 上游工具目录拉取失败", "server_id", srv.ID, "server_name", srv.Name,
-		"outcome", outcome, "error", err)
+	// 原始 err 链可能含上游 URL、query token 与响应体：只记结构化字段，err 仅供内部 %w 传播。
+	slog.Warn("MCP 上游工具目录拉取失败", "server_id", srv.ID, "server_name", srv.Name, "outcome", outcome)
 	return catalogEntry{outcomes: map[string]string{srv.Name: outcome}}
 }
 

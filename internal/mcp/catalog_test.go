@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -37,6 +38,7 @@ import (
 type catalogUpstream struct {
 	url         string
 	listCalls   atomic.Int64
+	initCalls   atomic.Int64
 	inFlight    atomic.Int64
 	maxInFlight atomic.Int64
 }
@@ -54,8 +56,15 @@ func startCatalogUpstream(t *testing.T, sdkServer *mcp.Server, delay time.Durati
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		isList := bytes.Contains(body, []byte(`"method":"tools/list"`))
+		isInit := bytes.Contains(body, []byte(`"method":"initialize"`))
 		if isList {
 			up.listCalls.Add(1)
+		}
+		if isInit {
+			up.initCalls.Add(1)
+		}
+		// initialize 与 tools/list 都占用上游 fan-out 槽位，两者一起计入并发观测。
+		if isList || isInit {
 			cur := up.inFlight.Add(1)
 			for {
 				old := up.maxInFlight.Load()
@@ -231,11 +240,14 @@ func TestCatalogConcurrencyAndTTL(t *testing.T) {
 		for err := range errs {
 			t.Errorf("concurrent fetchCatalog: %v", err)
 		}
+		if got := up.initCalls.Load(); got != int64(len(servers)) {
+			t.Errorf("upstream initialize calls = %d, want %d (握手确实被观测)", got, len(servers))
+		}
 		if got, want := up.maxInFlight.Load(), int64(maxCatalogConcurrency); got > want {
-			t.Errorf("max concurrent tools/list = %d, want <= %d", got, want)
+			t.Errorf("max concurrent initialize + tools/list = %d, want <= %d", got, want)
 		}
 		if got := up.maxInFlight.Load(); got < 2 {
-			t.Errorf("max concurrent tools/list = %d, want real fan-out (>= 2)", got)
+			t.Errorf("max concurrent initialize + tools/list = %d, want real fan-out (>= 2)", got)
 		}
 	})
 
@@ -325,6 +337,38 @@ func TestFetchCatalogOutcomeKinds(t *testing.T) {
 			t.Errorf("outcome = %q, want unauthorized", got)
 		}
 	})
+}
+
+// TestCatalogFailureLogDoesNotLeakUpstreamDetails 断言失败日志只有结构化字段，
+// 不落上游 URL/query token/响应体；原始错误仍留给内部 %w 传播。
+func TestCatalogFailureLogDoesNotLeakUpstreamDetails(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	store := newUpstreamTestStore(t)
+	g := NewGateway(store)
+	const secret = "supersecret-token"
+	srv := newCatalogServer(15, "git", "http://127.0.0.1:1/mcp?token="+secret, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	_, err := g.fetchCatalog(ctx, srv, newCatalogScope(srv))
+	if err == nil {
+		t.Fatal("fetchCatalog succeeded against an unreachable upstream")
+	}
+	if !strings.Contains(err.Error(), secret) {
+		t.Fatalf("internal error chain lost the raw detail: %v", err)
+	}
+	logged := buf.String()
+	if strings.Contains(logged, secret) || strings.Contains(logged, "127.0.0.1:1") {
+		t.Errorf("failure log leaked upstream URL/token: %s", logged)
+	}
+	if !strings.Contains(logged, "outcome=unreachable") {
+		t.Errorf("failure log = %q, want a structured outcome field", logged)
+	}
 }
 
 // TestFetchCatalogFailureOutcome 断言单台失败登记 outcome 且不缓存空目录。

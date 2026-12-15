@@ -15,10 +15,13 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -173,6 +176,30 @@ func TestTruncateCatalog(t *testing.T) {
 	}
 	if wire.Meta["aigate/truncated"] != true {
 		t.Errorf("wire _meta = %v, want aigate/truncated=true", wire.Meta)
+	}
+}
+
+// TestAggregateWarningIsStructured 断言本任务另一处 slog 输出也只用结构化字段，不带原始 err/工具名。
+func TestAggregateWarningIsStructured(t *testing.T) {
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	tools := make([]*mcp.Tool, 0, maxCatalogTools+1)
+	for i := 0; i < maxCatalogTools+1; i++ {
+		tools = append(tools, &mcp.Tool{Name: fmt.Sprintf("tool-%04d", i)})
+	}
+	res := buildListToolsResult(tools, nil)
+	if len(res.Tools) != maxCatalogTools {
+		t.Fatalf("result tools = %d, want %d", len(res.Tools), maxCatalogTools)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "limit=2000") || !strings.Contains(logged, "total=2001") {
+		t.Errorf("truncation warning = %q, want structured limit/total fields", logged)
+	}
+	if strings.Contains(logged, "error=") || strings.Contains(logged, "tool-") {
+		t.Errorf("truncation warning logged raw details: %s", logged)
 	}
 }
 
