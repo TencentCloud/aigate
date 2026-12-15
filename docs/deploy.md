@@ -46,9 +46,13 @@ mysql -h 127.0.0.1 -P 3306 -u root aigate < sql/init.sql
 ```
 
 `sql/init.sql` creates every table (`users`, `ai_models`, `api_keys`,
-`api_key_models`, `llm_usage_logs`, `daily_usage_summaries`, `groups`,
-`settings`, `credentials`, `webhooks`, `webhook_deliveries`) and seeds the
+`api_key_models`, `llm_usage_logs`, `daily_usage_summaries`, `user_groups`,
+`settings`, `credentials`, `webhooks`, `webhook_deliveries`, `response_states`,
+`ai_model_prices`, `billing_calendar`, `currency_rates`, `model_routers`,
+`mcp_servers`, `api_key_mcp_servers`, `mcp_tool_calls`) and seeds the
 singleton `settings` row used for global defaults.
+The last three tables are the MCP gateway's
+server registry, per-key grants and tool-call audit (see [docs/mcp.md](mcp.md)).
 
 Then start the gateway against the DSN. The DSN follows the
 `go-sql-driver/mysql` format and must keep `parseTime=True`:
@@ -78,7 +82,8 @@ Configuration is validated at startup; an invalid value (unknown `db-type`,
 bad `timezone`, `usage-buffer < 1`, `webhook-buffer < 1`, a negative
 `webhook-delivery-retention-days`, a negative `response-retention-days` or one
 above 36500, a non-positive `response-background-timeout`, a
-`quota-exceeded-status` other than 429 or 403, empty `addr`/`db-dsn`, or a
+`quota-exceeded-status` other than 429 or 403, a negative
+`mcp-call-retention-days` or one above 36500, empty `addr`/`db-dsn`, or a
 malformed master key) makes the process exit rather than fall back silently.
 
 | Flag | Environment variable | Default | Validation / notes |
@@ -105,6 +110,8 @@ malformed master key) makes the process exit rather than fall back silently.
 | `-callback` | `AIGATE_CALLBACK` | `none` | Log callback implementation: `none` (default, off), `langfuse` or `langfuse_otel`. An unknown name is rejected at startup. |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | (empty) | Inline JSON object handed verbatim to the callback plugin; a non-empty value must be a valid JSON object. |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-callback-config`. **Put Langfuse credentials here**. |
+| `-mcp-enabled` | `AIGATE_MCP_ENABLED` | `false` | Site-level MCP gateway switch. Off by default: none of the `/mcp*` or `/admin/mcp/*` routes are registered (404). See [docs/mcp.md](mcp.md) to enable it. |
+| `-mcp-call-retention-days` | `AIGATE_MCP_CALL_RETENTION_DAYS` | `30` | Days to retain `mcp_tool_calls` audit rows (`0` = keep forever). Pruned at startup and then hourly; must be >= 0 and <= 36500. |
 
 The request-log plugin is **off by default**; the core storage schema is unchanged, so
 enabling it needs **no SQL migration**. Implementation-specific configuration (and ES
@@ -364,6 +371,9 @@ make vet        # go vet
 make test-e2e   # end-to-end smoke test (requires a local MySQL)
 ```
 
+Building from source requires **Go 1.27+** (the Go SDK and Go 1.22 routing patterns used by
+the MCP gateway are pinned to that version).
+
 `make test-e2e` resets a dedicated test database, imports `sql/init.sql`,
 builds the binary, and drives it with a mock upstream. See `test/e2e/README.md`
 for its prerequisites and environment overrides.
@@ -372,22 +382,25 @@ for its prerequisites and environment overrides.
 
 MySQL deployments do **not** auto-migrate; SQLite deployments pick everything up from
 AutoMigrate at startup. On MySQL, run the scripts below **in this order** before
-starting the new binary. Each one is also a no-op for a fresh install that imported
-`sql/init.sql`, but they are not idempotent — a second run fails with
-`Duplicate column name`, which is deliberate.
+starting the new binary. A fresh install only needs `sql/init.sql`. The first four
+are not idempotent — a second run fails with `Duplicate column name`, which is
+deliberate. **The fifth is the exception**: `sql/20261214-mcp-gateway.sql` contains
+only `CREATE TABLE IF NOT EXISTS` and can be re-run.
 
 ```bash
 mysql -u... -p dbname < sql/20261123-cost-billing.sql         # billing_mode + prices/rates
 mysql -u... -p dbname < sql/20261124-auto-routing.sql         # model routers + auto routing
 mysql -u... -p dbname < sql/20261124-model-capabilities.sql   # context_window, max_output_tokens, supports_image, effort_levels
 mysql -u... -p dbname < sql/20261130-model-compat-options.sql # compat_options (backfilled to '{}')
+mysql -u... -p dbname < sql/20261214-mcp-gateway.sql         # MCP tables: mcp_servers / api_key_mcp_servers / mcp_tool_calls
 ```
 
-All four only add columns/tables and rewrite no existing rows, so they can run online
+All five only add columns/tables and rewrite no existing rows, so they can run online
 without downtime; existing models keep their previous behaviour until someone sets the
 new fields. The `response_states` table for stateful Responses calls is created by
 AutoMigrate on SQLite and is part of `sql/init.sql` for MySQL — run that script first if
-the instance predates it.
+the instance predates it. The MCP plane also needs `-mcp-enabled=true` explicitly
+(default `false`); creating the tables alone registers no MCP routes.
 
 The data-plane body limit is a flag rather than a schema change: `-max-request-body-mb`
 defaults to 200 and applies to `/v1/*` only.

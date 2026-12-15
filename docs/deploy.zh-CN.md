@@ -41,8 +41,12 @@ mysql -h 127.0.0.1 -P 3306 -u root aigate < sql/init.sql
 ```
 
 `sql/init.sql` 会创建全部表（`users`、`ai_models`、`api_keys`、`api_key_models`、
-`llm_usage_logs`、`daily_usage_summaries`、`groups`、`settings`、`credentials`、
-`webhooks`、`webhook_deliveries`），并写入单例 `settings` 行，作为全局默认值的承载。
+`llm_usage_logs`、`daily_usage_summaries`、`user_groups`、`settings`、`credentials`、
+`webhooks`、`webhook_deliveries`、`response_states`、`ai_model_prices`、
+`billing_calendar`、`currency_rates`、`model_routers`、`mcp_servers`、
+`api_key_mcp_servers`、`mcp_tool_calls`），并写入单例 `settings` 行，作为全局默认值的承载。
+最后三张是 MCP 网关的服务器注册表、密钥级授权与工具调用审计（见
+[docs/mcp.zh-CN.md](mcp.zh-CN.md)）。
 
 然后用 DSN 启动网关。DSN 采用 `go-sql-driver/mysql` 格式，且必须保留
 `parseTime=True`：
@@ -69,7 +73,7 @@ schema 变更需在 GORM 模型与 `sql/init.sql` 两处同步（`init.sql` 是�
 **flag > 环境变量 > 默认值**。配置在启动阶段校验；非法取值（未知 `db-type`、非法
 `timezone`、`usage-buffer < 1`、`webhook-buffer < 1`、`webhook-delivery-retention-days` 为负、
 `response-retention-days` 为负或超过 36500、`response-background-timeout` 非正数、`quota-exceeded-status` 非
-429/403、`addr`/`db-dsn` 为空、主密钥格式错误）会让进程直接退出，而不是静默兜底。
+429/403、`mcp-call-retention-days` 为负或超过 36500、`addr`/`db-dsn` 为空、主密钥格式错误）会让进程直接退出，而不是静默兜底。
 
 | Flag | 环境变量 | 默认值 | 校验 / 说明 |
 |------|----------|--------|-------------|
@@ -95,6 +99,8 @@ schema 变更需在 GORM 模型与 `sql/init.sql` 两处同步（`init.sql` 是�
 | `-callback` | `AIGATE_CALLBACK` | `none` | 日志回调实现：`none`（默认，关闭）、`langfuse` 或 `langfuse_otel`；未知名字在启动阶段拒绝。 |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | （空） | 内联 JSON 对象，原样交给回调插件；非空时必须是合法 JSON 对象。 |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-callback-config`；**Langfuse 凭据请放这里**。 |
+| `-mcp-enabled` | `AIGATE_MCP_ENABLED` | `false` | MCP 网关站点级开关。默认关闭：整段 `/mcp*` 与 `/admin/mcp/*` 路由都不注册（404）；开启见 [docs/mcp.zh-CN.md](mcp.zh-CN.md)。 |
+| `-mcp-call-retention-days` | `AIGATE_MCP_CALL_RETENTION_DAYS` | `30` | `mcp_tool_calls` 审计行的保留天数（`0` = 永久保留）；启动时清理一次、此后每小时清理；须 >= 0 且 <= 36500。 |
 
 请求日志插件**默认关闭**；核心存储 schema 未变，启用**不需要 SQL 迁移**。实现专属配置
 （含 ES 凭据）放在 `-request-log-config-file` 指向的 JSON 里，避免凭据出现在进程命令行，
@@ -312,24 +318,29 @@ make vet        # go vet
 make test-e2e   # 端到端冒烟（需要本地 MySQL）
 ```
 
+从源码构建需要 **Go 1.27+**（MCP 网关使用的 Go SDK 与 1.22 路由模式以此版本为准）。
+
 `make test-e2e` 会重置专用测试库、导入 `sql/init.sql`、构建二进制，并用 mock 上游
 驱动它。前置条件与环境变量覆盖见 `test/e2e/README.md`。
 
 ### 从 0.1.0 升级到 0.2.0
 
 MySQL 部署**不会**自动迁移；SQLite 部署由 AutoMigrate 在启动时补齐。MySQL 请在启动新版本前
-按下面顺序执行四个增量脚本。全新安装只导入 `sql/init.sql` 就够了；这些脚本不可重复执行，
-第二次会以 `Duplicate column name` 报错，这是刻意为之，避免静默漏建。
+按下面顺序执行五个增量脚本。全新安装只导入 `sql/init.sql` 就够了；前四个脚本不可重复执行，
+第二次会以 `Duplicate column name` 报错，这是刻意为之，避免静默漏建。**第五个是例外**：
+`sql/20261214-mcp-gateway.sql` 只含 `CREATE TABLE IF NOT EXISTS`，可以重复执行。
 
 ```bash
 mysql -u... -p dbname < sql/20261123-cost-billing.sql         # billing_mode 与价格/汇率表
 mysql -u... -p dbname < sql/20261124-auto-routing.sql         # 路由规则与 auto 伪模型
 mysql -u... -p dbname < sql/20261124-model-capabilities.sql   # context_window、max_output_tokens、supports_image、effort_levels
 mysql -u... -p dbname < sql/20261130-model-compat-options.sql # compat_options（存量行回填为 '{}'）
+mysql -u... -p dbname < sql/20261214-mcp-gateway.sql         # MCP 三张表：mcp_servers / api_key_mcp_servers / mcp_tool_calls
 ```
 
-四个脚本都只加列/建表、不重写已有数据，可以在线执行、无需停机；存量模型行为与升级前一致，
+五个脚本都只加列/建表、不重写已有数据，可以在线执行、无需停机；存量模型行为与升级前一致，
 直到有人在管理面配置新字段。Responses 有状态调用所需的 `response_states` 表在 SQLite 由
 AutoMigrate 创建，MySQL 侧已包含在 `sql/init.sql` 中——比它更早的实例请先补导入该脚本。
+MCP 面还需显式开启 `-mcp-enabled=true`（默认 `false`），建表本身不会注册任何 MCP 路由。
 
 数据面请求体上限是启动参数而非表结构：`-max-request-body-mb` 默认 200，只作用于 `/v1/*`。
