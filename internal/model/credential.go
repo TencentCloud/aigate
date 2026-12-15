@@ -230,3 +230,25 @@ func (s *Store) CountModelCredentialRefs(ctx context.Context, credID uint) (int6
 	}
 	return n, nil
 }
+
+// CountMCPCredentialRefs 统计引用该凭据的 MCP 服务器数量（409 文案据此区分引用来源）。
+func (s *Store) CountMCPCredentialRefs(ctx context.Context, credID uint) (int64, error) {
+	var n int64
+	if err := s.db.WithContext(ctx).Model(&MCPServer{}).Where("credential_id = ?", credID).Count(&n).Error; err != nil {
+		return 0, fmt.Errorf("count mcp server credential refs: %w", err)
+	}
+	return n, nil
+}
+
+// CountCredentialRefs 统计引用该凭据的模型与 MCP 服务器总数（删除前的引用保护）。
+func (s *Store) CountCredentialRefs(ctx context.Context, credID uint) (int64, error) {
+	models, err := s.CountModelCredentialRefs(ctx, credID)
+	if err != nil {
+		return 0, fmt.Errorf("count credential refs: %w", err)
+	}
+	servers, err := s.CountMCPCredentialRefs(ctx, credID)
+	if err != nil {
+		return 0, fmt.Errorf("count credential refs: %w", err)
+	}
+	return models + servers, nil
+}
