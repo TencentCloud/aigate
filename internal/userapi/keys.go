@@ -190,6 +190,7 @@ func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// 所有范围/参数校验先完成，再执行任何写操作：403/400 返回时不得留下半更新。
 		if req.Bindings != nil {
 			if ok, msg, err := validateModelScope(r.Context(), store, target.ID, *req.Bindings); err != nil {
 				writeInternalError(w, err)
@@ -198,13 +199,11 @@ func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 				httpx.WriteError(w, http.StatusBadRequest, msg)
 				return
 			}
-			if err := store.ReplaceBindings(r.Context(), key.ID, dto.ToAPIKeyModels(*req.Bindings)); err != nil {
-				writeMutationError(w, err)
-				return
-			}
 		}
+		var grants []model.APIKeyMCPServer
 		if req.MCPServers != nil {
-			grants, err := dto.ToKeyMCPServers(*req.MCPServers)
+			var err error
+			grants, err = dto.ToKeyMCPServers(*req.MCPServers)
 			if err != nil {
 				httpx.WriteError(w, http.StatusBadRequest, err.Error())
 				return
@@ -216,6 +215,14 @@ func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 				httpx.WriteError(w, http.StatusForbidden, msg)
 				return
 			}
+		}
+		if req.Bindings != nil {
+			if err := store.ReplaceBindings(r.Context(), key.ID, dto.ToAPIKeyModels(*req.Bindings)); err != nil {
+				writeMutationError(w, err)
+				return
+			}
+		}
+		if req.MCPServers != nil {
 			if err := store.ReplaceKeyMCPServers(r.Context(), key.ID, grants); err != nil {
 				writeMutationError(w, err)
 				return

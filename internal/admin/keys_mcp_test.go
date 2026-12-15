@@ -153,3 +153,39 @@ func TestAdminKeyMCPGrantsValidation(t *testing.T) {
 		{ServerID: github.ID, Name: "github", Prefix: "github", AllowedTools: []string{"issues"}},
 	})
 }
+
+// TestAdminKeyMCPGrantsScalarValidationNoPartialWrite 覆盖标量参数校验失败时授权不被全量替换。
+func TestAdminKeyMCPGrantsScalarValidationNoPartialWrite(t *testing.T) {
+	f := newMCPFixture(t)
+	github := createMCPServer(t, f, map[string]any{
+		"name": "github", "url": "http://127.0.0.1:1/mcp",
+	})
+	ownerID := seedOwner(t, f.store)
+	key := createKey(t, f.srv, f.token, ownerID, nil)
+	path := "/admin/keys/" + itoa(key.ID)
+
+	status, body := doRequest(t, f.srv, http.MethodPut, path, f.token, map[string]any{
+		"mcp_servers": []map[string]any{{"server_id": github.ID, "allowed_tools": []string{"issues"}}},
+	})
+	assertStatus(t, status, http.StatusOK, body)
+	want := []keyMCPGrantResp{
+		{ServerID: github.ID, Name: "github", Prefix: "github", AllowedTools: []string{"issues"}},
+	}
+
+	cases := []struct {
+		name string
+		body map[string]any
+	}{
+		{"invalid expires_at", map[string]any{"expires_at": "not-a-time", "mcp_servers": []any{}}},
+		{"invalid token_quota_rules", map[string]any{"token_quota_rules": "not-json", "mcp_servers": []any{}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := doRequest(t, f.srv, http.MethodPut, path, f.token, tc.body)
+			assertStatus(t, status, http.StatusBadRequest, body)
+			status, body = doRequest(t, f.srv, http.MethodGet, path, f.token, nil)
+			assertStatus(t, status, http.StatusOK, body)
+			assertKeyMCPGrants(t, mustDecode[keyMCPResp](t, body).MCPServers, want)
+		})
+	}
+}

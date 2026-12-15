@@ -178,37 +178,7 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		// 先做授权的参数校验，再整体替换绑定与 MCP 授权（各自单事务），最后更新标量字段。
-		var grants []model.APIKeyMCPServer
-		if req.MCPServers != nil {
-			var err error
-			grants, err = dto.ToKeyMCPServers(*req.MCPServers)
-			if err != nil {
-				httpx.WriteError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			known, err := keyMCPServersExist(r.Context(), store, grants)
-			if err != nil {
-				writeInternalError(w, err)
-				return
-			}
-			if !known {
-				httpx.WriteError(w, http.StatusBadRequest, "mcp server not found")
-				return
-			}
-		}
-		if req.Bindings != nil {
-			if err := store.ReplaceBindings(r.Context(), id, dto.ToAPIKeyModels(*req.Bindings)); err != nil {
-				writeMutationError(w, err)
-				return
-			}
-		}
-		if req.MCPServers != nil {
-			if err := store.ReplaceKeyMCPServers(r.Context(), id, grants); err != nil {
-				writeMutationError(w, err)
-				return
-			}
-		}
+		// 所有校验/解析先完成，再执行任何写操作：参数错误返回时不得留下半更新。
 		fields := make(map[string]any)
 		if req.Name != nil {
 			fields["name"] = *req.Name
@@ -240,6 +210,37 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 			}
 			// 有效期变更 → 过期观测随生命周期重置（续期后再次过期会重新发出事件）。
 			fields["expired_at"] = nil
+		}
+		var grants []model.APIKeyMCPServer
+		if req.MCPServers != nil {
+			var err error
+			grants, err = dto.ToKeyMCPServers(*req.MCPServers)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			known, err := keyMCPServersExist(r.Context(), store, grants)
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			if !known {
+				httpx.WriteError(w, http.StatusBadRequest, "mcp server not found")
+				return
+			}
+		}
+		// 绑定与 MCP 授权各自单事务，最后更新标量字段。
+		if req.Bindings != nil {
+			if err := store.ReplaceBindings(r.Context(), id, dto.ToAPIKeyModels(*req.Bindings)); err != nil {
+				writeMutationError(w, err)
+				return
+			}
+		}
+		if req.MCPServers != nil {
+			if err := store.ReplaceKeyMCPServers(r.Context(), id, grants); err != nil {
+				writeMutationError(w, err)
+				return
+			}
 		}
 		key, err := store.UpdateAPIKey(r.Context(), id, fields)
 		if err != nil {

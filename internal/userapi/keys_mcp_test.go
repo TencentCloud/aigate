@@ -234,3 +234,38 @@ func TestUserKeyMCPGrantScopeUnion(t *testing.T) {
 		})
 	}
 }
+
+// TestUserKeyUpdateScopeRejectsWithoutPartialWrite 覆盖「bindings + 越权 mcp_servers」组合请求：
+// 403 时既有绑定与授权都不得被替换（范围校验必须先于任何 Replace*）。
+func TestUserKeyUpdateScopeRejectsWithoutPartialWrite(t *testing.T) {
+	f := newKeyMCPScopeFixture(t)
+	// 第二把已有密钥绑定 m2，使 m2 落在用户的模型范围内，bindings 更新本身合法。
+	model2 := seedAIModelViaAPI(t, f.srv, f.adminToken, "uk-mcp-m2")
+	seedAdminKeyForUser(t, f.srv, f.adminToken, f.userID, model2)
+	detail := "/api/user/keys/" + itoa(f.keyID)
+
+	status, body := doRequest(t, f.srv, http.MethodGet, detail, f.userToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	before := mustDecode[userKeyResp](t, body)
+	if len(before.Bindings) != 1 || before.Bindings[0].AIModelID != f.modelID ||
+		before.Bindings[0].Role != model.ModelRolePrimary {
+		t.Fatalf("before bindings = %+v, want single primary on %d", before.Bindings, f.modelID)
+	}
+
+	status, body = doRequest(t, f.srv, http.MethodPut, detail, f.userToken, map[string]any{
+		"bindings":    []map[string]any{{"ai_model_id": model2, "role": model.ModelRolePrimary}},
+		"mcp_servers": []map[string]any{{"server_id": f.beta.ID}},
+	})
+	assertStatus(t, status, http.StatusForbidden, body)
+	if got := mustDecode[errBodyResp](t, body).Error.Message; got != "mcp server not available for this user" {
+		t.Fatalf("error = %q, want mcp server not available for this user", got)
+	}
+
+	status, body = doRequest(t, f.srv, http.MethodGet, detail, f.userToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	after := mustDecode[userKeyResp](t, body)
+	if !reflect.DeepEqual(after.Bindings, before.Bindings) {
+		t.Fatalf("bindings after 403 = %+v, want unchanged %+v", after.Bindings, before.Bindings)
+	}
+	assertUserKeyMCPGrants(t, mustDecode[userKeyMCPResp](t, body).MCPServers, wantAlphaGrant(f))
+}
