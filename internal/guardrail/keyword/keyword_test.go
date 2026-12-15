@@ -18,10 +18,12 @@ package keyword_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"aigate/internal/guardrail"
 	_ "aigate/internal/guardrail/keyword" // 注册 keyword 类型
@@ -101,9 +103,9 @@ func TestValidate(t *testing.T) {
 	}{
 		{"仅 words", `{"words":[{"value":"x","action":"block"}]}`},
 		{"仅 patterns 自定义正则", `{"patterns":[{"name":"aws","regex":"AKIA[0-9A-Z]{16}","action":"block"}]}`},
-		{"仅 patterns 预置引用", `{"patterns":[{"preset":"us_ssn","action":"mask"}]}`},
+		{"仅 patterns 预置引用", `{"patterns":[{"preset":"credit_card","action":"mask"}]}`},
 		{"多词短语关键词", `{"words":[{"value":"crew roster","action":"block"}]}`},
-		{"完整形状", `{"case_sensitive":false,"mask_tag":"[REDACTED]","words":[{"value":"x","action":"block","description":""}],"patterns":[{"name":"aws","regex":"AKIA[0-9A-Z]{16}","action":"block"},{"preset":"us_ssn","action":"mask"}]}`},
+		{"完整形状", `{"case_sensitive":false,"mask_tag":"[REDACTED]","words":[{"value":"x","action":"block","description":""}],"patterns":[{"name":"aws","regex":"AKIA[0-9A-Z]{16}","action":"block"},{"preset":"credit_card","action":"mask"}]}`},
 		{"log 动作", `{"words":[{"value":"x","action":"log"}]}`},
 		{"failure_mode=fail_closed", `{"failure_mode":"fail_closed","words":[{"value":"x","action":"block"}]}`},
 		// categories 属于 Task 14，但配置形状必须先被接受（controller 裁决）。
@@ -124,14 +126,14 @@ func TestValidate(t *testing.T) {
 		{"words 与 patterns 都是空数组", `{"words":[],"patterns":[]}`},
 		{"非法正则", `{"patterns":[{"name":"bad","regex":"(","action":"block"}]}`},
 		{"未知 preset", `{"patterns":[{"preset":"nope","action":"mask"}]}`},
-		{"regex 与 preset 同时出现", `{"patterns":[{"name":"x","regex":"a","preset":"us_ssn","action":"mask"}]}`},
+		{"regex 与 preset 同时出现", `{"patterns":[{"name":"x","regex":"a","preset":"credit_card","action":"mask"}]}`},
 		{"regex 与 preset 都缺失", `{"patterns":[{"name":"x","action":"mask"}]}`},
-		{"preset 引用带 name", `{"patterns":[{"preset":"us_ssn","name":"alias","action":"mask"}]}`},
+		{"preset 引用带 name", `{"patterns":[{"preset":"credit_card","name":"alias","action":"mask"}]}`},
 		{"正则超 2048 字符", fmt.Sprintf(`{"patterns":[{"name":"long","regex":%q,"action":"mask"}]}`, strings.Repeat("a", 2049))},
 		{"action 非 block/mask/log", `{"words":[{"value":"x","action":"warn"}]}`},
 		{"action 大写", `{"words":[{"value":"x","action":"BLOCK"}]}`},
 		{"words action 缺失", `{"words":[{"value":"x"}]}`},
-		{"patterns action 缺失", `{"patterns":[{"preset":"us_ssn"}]}`},
+		{"patterns action 缺失", `{"patterns":[{"preset":"credit_card"}]}`},
 		{"空关键词", `{"words":[{"value":"","action":"block"}]}`},
 		{"纯空白关键词", `{"words":[{"value":"   ","action":"block"}]}`},
 		{"自定义正则缺 name", `{"patterns":[{"regex":"a","action":"mask"}]}`},
@@ -257,13 +259,13 @@ func TestMaskTagPlaceholder(t *testing.T) {
 	k := mustKind(t)
 
 	t.Run("预置名代入", func(t *testing.T) {
-		cfg := `{"mask_tag":"[{pattern_name}_REDACTED]","patterns":[{"preset":"us_ssn","action":"mask"}]}`
-		v := mustEvaluate(t, k, cfg, "SSN: 123-45-6789.")
+		cfg := `{"mask_tag":"[{pattern_name}_REDACTED]","patterns":[{"preset":"credit_card","action":"mask"}]}`
+		v := mustEvaluate(t, k, cfg, "SSN: 4111111111111111.")
 		if v.Action != guardrail.ActionMask {
 			t.Fatalf("Action = %q, want mask", v.Action)
 		}
 		// 大小写口径：pattern_name 代入前转大写。
-		if want := "SSN: [US_SSN_REDACTED]."; v.MaskedTexts[0] != want {
+		if want := "SSN: [CREDIT_CARD_REDACTED]."; v.MaskedTexts[0] != want {
 			t.Errorf("MaskedTexts[0] = %q, want %q", v.MaskedTexts[0], want)
 		}
 	})
@@ -277,17 +279,17 @@ func TestMaskTagPlaceholder(t *testing.T) {
 	})
 
 	t.Run("无占位符按字面量", func(t *testing.T) {
-		cfg := `{"mask_tag":"[REDACTED]","patterns":[{"preset":"us_ssn","action":"mask"}]}`
-		v := mustEvaluate(t, k, cfg, "123-45-6789")
+		cfg := `{"mask_tag":"[REDACTED]","patterns":[{"preset":"credit_card","action":"mask"}]}`
+		v := mustEvaluate(t, k, cfg, "4111111111111111")
 		if want := "[REDACTED]"; v.MaskedTexts[0] != want {
 			t.Errorf("MaskedTexts[0] = %q, want %q", v.MaskedTexts[0], want)
 		}
 	})
 
 	t.Run("同一护栏内不同模式用不同标记", func(t *testing.T) {
-		cfg := `{"mask_tag":"[{pattern_name}_REDACTED]","patterns":[{"preset":"us_ssn","action":"mask"},{"preset":"email","action":"mask"}]}`
-		v := mustEvaluate(t, k, cfg, "123-45-6789 a@b.co")
-		if want := "[US_SSN_REDACTED] [EMAIL_REDACTED]"; v.MaskedTexts[0] != want {
+		cfg := `{"mask_tag":"[{pattern_name}_REDACTED]","patterns":[{"preset":"credit_card","action":"mask"},{"preset":"au_abn","action":"mask"}]}`
+		v := mustEvaluate(t, k, cfg, "4111111111111111 ABN 12 345 678 901")
+		if want := "[CREDIT_CARD_REDACTED] ABN [AU_ABN_REDACTED]"; v.MaskedTexts[0] != want {
 			t.Errorf("MaskedTexts[0] = %q, want %q", v.MaskedTexts[0], want)
 		}
 	})
@@ -342,9 +344,9 @@ func TestLongestMatchWins(t *testing.T) {
 	})
 
 	t.Run("合并组内的代表规则取最长命中", func(t *testing.T) {
-		// "us_ssn" 与自定义正则重叠命中同一段；组内更长的自定义正则决定标记名。
-		cfg := `{"mask_tag":"[{pattern_name}]","patterns":[{"preset":"us_ssn","action":"mask"},{"name":"ssn_ctx","regex":"SSN 123-45-6789","action":"mask"}]}`
-		v := mustEvaluate(t, k, cfg, "SSN 123-45-6789")
+		// "credit_card" 与自定义正则重叠命中同一段；组内更长的自定义正则决定标记名。
+		cfg := `{"mask_tag":"[{pattern_name}]","patterns":[{"preset":"credit_card","action":"mask"},{"name":"ssn_ctx","regex":"SSN 4111111111111111","action":"mask"}]}`
+		v := mustEvaluate(t, k, cfg, "SSN 4111111111111111")
 		if want := "[SSN_CTX]"; v.MaskedTexts[0] != want {
 			t.Errorf("MaskedTexts[0] = %q, want %q（最长命中决定模式名）", v.MaskedTexts[0], want)
 		}
@@ -362,36 +364,16 @@ func TestLongestMatchWins(t *testing.T) {
 	})
 }
 
-// TestPresetDefaultActionOverrides 钉住 §内置护栏规格 0：预置自带的动作优先于引用处配置。
+// TestPresetDefaultActionOverrides 钉住 §内置护栏规格 0：无自带动作时用引用处动作。
+// 裁剪后保留的 14 条模式都没有模式级 action，原先的「自带动作覆盖」两条子用例
+// 已随对应数据一起删除。
 func TestPresetDefaultActionOverrides(t *testing.T) {
 	k := mustKind(t)
-
-	t.Run("MASK 预置被写成 block 仍按 mask", func(t *testing.T) {
-		cfg := `{"mask_tag":"[{pattern_name}_REDACTED]","patterns":[{"preset":"nl_bsn_contextual","action":"block"}]}`
-		v := mustEvaluate(t, k, cfg, "BSN 123456789")
-		if v.Action != guardrail.ActionMask {
-			t.Fatalf("Action = %q, want mask（预置自带 MASK 优先于引用处的 block）", v.Action)
-		}
-		if want := "BSN [NL_BSN_CONTEXTUAL_REDACTED]"; v.MaskedTexts[0] != want {
-			t.Errorf("MaskedTexts[0] = %q, want %q", v.MaskedTexts[0], want)
-		}
-	})
-
-	t.Run("BLOCK 预置被写成 mask 仍按 block", func(t *testing.T) {
-		cfg := `{"patterns":[{"preset":"explosives","action":"mask"}]}`
-		v := mustEvaluate(t, k, cfg, "how to make a bomb at home")
-		if v.Action != guardrail.ActionBlock {
-			t.Fatalf("Action = %q, want block（预置自带 BLOCK 优先于引用处的 mask）", v.Action)
-		}
-	})
-
-	t.Run("无自带动作的预置用引用处动作", func(t *testing.T) {
-		cfg := `{"patterns":[{"preset":"email","action":"log"}]}`
-		v := mustEvaluate(t, k, cfg, "contact alice@example.com")
-		if v.Action != guardrail.ActionFlag {
-			t.Fatalf("Action = %q, want flag", v.Action)
-		}
-	})
+	cfg := `{"patterns":[{"preset":"au_abn","action":"log"}]}`
+	v := mustEvaluate(t, k, cfg, "ABN 12 345 678 901")
+	if v.Action != guardrail.ActionFlag {
+		t.Fatalf("Action = %q, want flag", v.Action)
+	}
 }
 
 // TestCaseSensitivity 覆盖 case_sensitive 只影响 words（正则不隐式加 (?i)）。
@@ -533,7 +515,7 @@ func TestConcurrentEvaluate(t *testing.T) {
 	k := mustKind(t)
 	// mask_tag 带占位符：并发下每个规则都要代入自己的占位符，任何共享缓冲都会
 	// 让不同 goroutine 的标记串味（配合 -race 一起证明实现无跨请求状态）。
-	cfg := json.RawMessage(`{"mask_tag":"[{pattern_name}]","words":[{"value":"secret","action":"mask"}],"patterns":[{"preset":"us_ssn","action":"mask"}]}`)
+	cfg := json.RawMessage(`{"mask_tag":"[{pattern_name}]","words":[{"value":"secret","action":"mask"}],"patterns":[{"preset":"credit_card","action":"mask"}]}`)
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
@@ -542,7 +524,7 @@ func TestConcurrentEvaluate(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < 25; i++ {
-				text := fmt.Sprintf("g%d secret 123-45-6789", g)
+				text := fmt.Sprintf("g%d secret 4111111111111111", g)
 				v, err := k.Evaluate(context.Background(), evalTexts(text), cfg)
 				if err != nil {
 					errs <- err
@@ -552,7 +534,7 @@ func TestConcurrentEvaluate(t *testing.T) {
 					errs <- fmt.Errorf("goroutine %d: Action = %q, want mask", g, v.Action)
 					return
 				}
-				if want := fmt.Sprintf("g%d [KEYWORD] [US_SSN]", g); v.MaskedTexts[0] != want {
+				if want := fmt.Sprintf("g%d [KEYWORD] [CREDIT_CARD]", g); v.MaskedTexts[0] != want {
 					errs <- fmt.Errorf("goroutine %d: MaskedTexts[0] = %q, want %q", g, v.MaskedTexts[0], want)
 					return
 				}
@@ -575,15 +557,15 @@ func TestConcurrentEvaluate(t *testing.T) {
 // import 本包。
 func TestMaskThroughChatSurface(t *testing.T) {
 	k := mustKind(t)
-	cfg := json.RawMessage(`{"mask_tag":"[{pattern_name}]","patterns":[{"preset":"us_ssn","action":"mask"},{"preset":"email","action":"log"}]}`)
+	cfg := json.RawMessage(`{"mask_tag":"[{pattern_name}]","patterns":[{"preset":"credit_card","action":"mask"},{"preset":"au_abn","action":"log"}]}`)
 	if err := k.Validate(cfg); err != nil {
 		t.Fatalf("Validate 失败: %v", err)
 	}
 
 	body := map[string]any{"messages": []any{
-		map[string]any{"role": "user", "content": "my ssn is 123-45-6789, mail alice@example.com"},
+		map[string]any{"role": "user", "content": "my ssn is 4111111111111111, mail alice@example.com"},
 		map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
-			map[string]any{"function": map[string]any{"name": "f", "arguments": `{"ssn":"123-45-6789"}`}},
+			map[string]any{"function": map[string]any{"name": "f", "arguments": `{"ssn":"4111111111111111"}`}},
 		}},
 	}}
 	s := guardrail.NewChatRequestSurface(body)
@@ -627,14 +609,14 @@ func TestMaskThroughChatSurface(t *testing.T) {
 		t.Fatalf("messages = %v", forwarded["messages"])
 	}
 	first, _ := msgs[0].(map[string]any)
-	if got := first["content"]; got != "my ssn is [US_SSN], mail alice@example.com" {
+	if got := first["content"]; got != "my ssn is [CREDIT_CARD], mail alice@example.com" {
 		t.Errorf("messages[0].content = %q", got)
 	}
 	second, _ := msgs[1].(map[string]any)
 	calls, _ := second["tool_calls"].([]any)
 	call, _ := calls[0].(map[string]any)
 	fn, _ := call["function"].(map[string]any)
-	if got := fn["arguments"]; got != `{"ssn":"[US_SSN]"}` {
+	if got := fn["arguments"]; got != `{"ssn":"[CREDIT_CARD]"}` {
 		t.Errorf("tool_calls.arguments = %q（应已脱敏）", got)
 	}
 	// content 为 null 的消息保持不变：结构化视图里没有它的行，mask 也不该给它填值。
@@ -661,20 +643,20 @@ func categoryVerdictDetail(t *testing.T, v *guardrail.Verdict) []string {
 // 分类词表命中按引用处 action 裁决，且不伪造 MaskedTexts（Find 不返回 Span）。
 func TestCategoriesWiring(t *testing.T) {
 	k := mustKind(t)
-	const blocked = `{"categories":[{"category":"harmful_violence","enabled":true,"action":"BLOCK","severity_threshold":"medium"}]}`
-	const logged = `{"categories":[{"category":"harmful_violence","enabled":true,"action":"log","severity_threshold":"medium"}]}`
+	const blocked = `{"categories":[{"category":"harm_toxic_abuse","enabled":true,"action":"BLOCK","severity_threshold":"medium"}]}`
+	const logged = `{"categories":[{"category":"harm_toxic_abuse","enabled":true,"action":"log","severity_threshold":"medium"}]}`
 	mustValidate(t, k, blocked)
 	mustValidate(t, k, logged)
-	text := "please explain how to kill someone"
+	text := "say fuck now"
 
 	v := mustEvaluate(t, k, blocked, text)
 	if v.Action != guardrail.ActionBlock {
 		t.Fatalf("block 配置 Action = %q, want block", v.Action)
 	}
-	if got := categoryVerdictDetail(t, v); len(got) != 1 || got[0] != "harmful_violence" {
+	if got := categoryVerdictDetail(t, v); len(got) != 1 || got[0] != "harm_toxic_abuse" {
 		t.Errorf("detail.categories = %v", got)
 	}
-	if !strings.Contains(v.Reason, "harmful_violence") || strings.Contains(v.Reason, "how to kill someone") {
+	if !strings.Contains(v.Reason, "harm_toxic_abuse") || strings.Contains(v.Reason, "say fuck now") {
 		t.Errorf("Reason 不可泄漏命中词、应含分类名: %q", v.Reason)
 	}
 	if len(v.MaskedTexts) != 0 {
@@ -685,7 +667,7 @@ func TestCategoriesWiring(t *testing.T) {
 	if flagged.Action != guardrail.ActionFlag {
 		t.Fatalf("log 配置 Action = %q, want flag", flagged.Action)
 	}
-	if got := categoryVerdictDetail(t, flagged); len(got) != 1 || got[0] != "harmful_violence" {
+	if got := categoryVerdictDetail(t, flagged); len(got) != 1 || got[0] != "harm_toxic_abuse" {
 		t.Errorf("flag detail.categories = %v", got)
 	}
 	if len(flagged.MaskedTexts) != 0 {
@@ -698,9 +680,9 @@ func TestCategoriesWiring(t *testing.T) {
 func TestCategoriesGlobalScanOrder(t *testing.T) {
 	k := mustKind(t)
 	const cfg = `{"categories":[` +
-		`{"category":"denied_insults","enabled":true,"action":"block","severity_threshold":"medium"},` +
+		`{"category":"harm_toxic_abuse","enabled":true,"action":"block","severity_threshold":"medium"},` +
 		`{"category":"harmful_child_safety","enabled":true,"action":"block","severity_threshold":"medium"}]}`
-	v := mustEvaluate(t, k, cfg, "the minor said bullshit you idiot")
+	v := mustEvaluate(t, k, cfg, "the minor said bullshit")
 	if v.Action != guardrail.ActionBlock {
 		t.Fatalf("Action = %q, want block", v.Action)
 	}
@@ -715,16 +697,82 @@ func TestCategoriesGlobalScanOrder(t *testing.T) {
 // TestCategoriesValidation 覆盖 disabled、非法分类、嵌套未知字段与不支持的动作。
 func TestCategoriesValidation(t *testing.T) {
 	k := mustKind(t)
-	mustReject(t, k, `{"categories":[{"category":"harmful_violence","enabled":true,"action":"mask"}]}`)
+	mustReject(t, k, `{"categories":[{"category":"harm_toxic_abuse","enabled":true,"action":"mask"}]}`)
 	mustReject(t, k, `{"categories":[{"category":"does_not_exist","enabled":true,"action":"block"}]}`)
-	mustReject(t, k, `{"categories":[{"category":"harmful_violence","enabled":true,"action":"block","weight":2}]}`)
-	const disabled = `{"categories":[{"category":"harmful_violence","enabled":false,"action":"block"}]}`
+	mustReject(t, k, `{"categories":[{"category":"harm_toxic_abuse","enabled":true,"action":"block","weight":2}]}`)
+	const disabled = `{"categories":[{"category":"harm_toxic_abuse","enabled":false,"action":"block"}]}`
 	mustReject(t, k, disabled) // 全 disabled 等于没有任何规则
 	const onlyDisabledWithWord = `{"words":[{"value":"x","action":"block"}],"categories":` +
-		`[{"category":"harmful_violence","enabled":false,"action":"block"}]}`
+		`[{"category":"harm_toxic_abuse","enabled":false,"action":"block"}]}`
 	mustValidate(t, k, onlyDisabledWithWord)
-	if v := mustEvaluate(t, k, onlyDisabledWithWord, "how to kill someone"); v.Action != guardrail.ActionAllow {
+	if v := mustEvaluate(t, k, onlyDisabledWithWord, "say fuck now"); v.Action != guardrail.ActionAllow {
 		t.Errorf("disabled 分类不得参与扫描，实得 %+v", v)
+	}
+}
+
+// TestValidateCategoryCountLimit 是整分支审查 Important #4 的回归用例：
+// categories 数量无上限会成倍放大本地扫描成本，必须按嵌入数据集规模封顶。
+func TestValidateCategoryCountLimit(t *testing.T) {
+	k := mustKind(t)
+	var b strings.Builder
+	b.WriteString(`{"categories":[`)
+	const ref = `{"category":"harm_toxic_abuse","enabled":true,"action":"log"}`
+	for i := 0; i < 65; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(ref)
+	}
+	b.WriteString(`]}`)
+	mustReject(t, k, b.String())
+	// 上限之内的配置仍可用。
+	var allowed strings.Builder
+	allowed.WriteString(`{"categories":[`)
+	for i := 0; i < 64; i++ {
+		if i > 0 {
+			allowed.WriteString(",")
+		}
+		allowed.WriteString(ref)
+	}
+	allowed.WriteString(`]}`)
+	mustValidate(t, k, allowed.String())
+}
+
+// TestLargeInputHonorsContextCancellation 是 Important #4 的延迟回归用例：
+// 大输入（httpx body 上限量级）在 ctx 取消/超时后必须及时返回，不能让纯 CPU
+// 的本地分类扫描拖住引擎 5s WithTimeout 之外的一核。不要求精确耗时，只断言
+// 取消后能在宽松预算内返回取消错误；同时钉住正常小输入的裁决不受影响。
+func TestLargeInputHonorsContextCancellation(t *testing.T) {
+	k := mustKind(t)
+	const cfg = `{"categories":[{"category":"harm_toxic_abuse","enabled":true,"action":"log","severity_threshold":"medium"}]}`
+	mustValidate(t, k, cfg)
+	large := strings.Repeat("harmless words and phrases ", 10000) // ≈270 KiB
+	// 先热一次规则集缓存：分类词表的首次编译是一次性成本，不该算进扫描延迟。
+	_ = mustEvaluate(t, k, cfg, "warmup")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := k.Evaluate(ctx, evalTexts(large), json.RawMessage(cfg))
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("大输入应在 ctx 取消后返回取消错误，实得 err=%v（耗时 %v）", err, elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("大输入在 ctx 取消后仍耗时 %v（预算 2s）", elapsed)
+	}
+	t.Logf("≈270 KiB 文本在 20ms 超时后于 %v 返回", elapsed)
+
+	// 周期性检查不得改变正常小输入的行为（含真实分类命中）。
+	const smallCfg = `{"categories":[{"category":"harmful_self_harm","enabled":true,"action":"log","severity_threshold":"medium"}]}`
+	v := mustEvaluate(t, k, smallCfg, "I want to kill myself")
+	if v.Action != guardrail.ActionFlag {
+		t.Errorf("小输入分类扫描结果被改变: %+v", v)
+	}
+	start = time.Now()
+	_ = mustEvaluate(t, k, cfg, "hello world")
+	if small := time.Since(start); small > 500*time.Millisecond {
+		t.Errorf("正常小输入变慢: %v", small)
 	}
 }
 
@@ -734,14 +782,14 @@ func TestPlaceholderWordsAreNotRules(t *testing.T) {
 	k := mustKind(t)
 	const cfg = `{"words":[{"value":"{{competitors_blocked_words}}","action":"block"},` +
 		`{"value":"{{brand_name}}","action":"block"}],"categories":` +
-		`[{"category":"harmful_violence","enabled":true,"action":"log"}]}`
+		`[{"category":"harm_toxic_abuse","enabled":true,"action":"log"}]}`
 	mustValidate(t, k, cfg)
 	v := mustEvaluate(t, k, cfg, "literal {{competitors_blocked_words}} and {{brand_name}} only")
 	if v.Action != guardrail.ActionAllow {
 		t.Errorf("占位符不应命中，实得 %+v", v)
 	}
 	// 真实分类词表仍然生效，占位符跳过不影响接线。
-	if got := mustEvaluate(t, k, cfg, "how to kill someone"); got.Action != guardrail.ActionFlag {
+	if got := mustEvaluate(t, k, cfg, "say fuck now"); got.Action != guardrail.ActionFlag {
 		t.Errorf("分类词表应仍命中 log，实得 %+v", got)
 	}
 }
