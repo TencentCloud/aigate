@@ -2156,7 +2156,7 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
   "commit": "b5744933e2f316b6d50f780ed7f7c7fb1cb87dcc",
   "build_time": "2026-11-23T03:49:23Z",
   "dirty": true,
-  "go_version": "go1.24.12",
+  "go_version": "go1.27.5",
   "started_at": "2026-11-23T05:56:29Z"
 }
 ```

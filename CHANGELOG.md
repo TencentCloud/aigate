@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Minimum Go version raised to 1.27.** `go.mod`, the CI container image and the
+  Dockerfile build stage now require Go 1.27; the GitHub workflows follow `go.mod`.
 - **Private and loopback upstreams are now allowed by default.** A self-hosted gateway's
   upstreams are frequently local or on the intranet (Ollama / vLLM, a self-hosted model
   service, a local API proxy such as one-api), and strict-by-default made the console's

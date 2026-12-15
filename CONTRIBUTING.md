@@ -14,7 +14,7 @@ features.
 
 ## Development
 
-Requirements: Go 1.24+.
+Requirements: Go 1.27+.
 
 ```bash
 make build
