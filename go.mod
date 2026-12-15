@@ -1,12 +1,13 @@
 module aigate
 
-go 1.24.0
+go 1.27.0
 
 require (
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-sql-driver/mysql v1.8.1
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/cls v1.3.228
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common v1.3.228
+	golang.org/x/image v0.36.0
 	gorm.io/driver/mysql v1.6.0
 	gorm.io/gorm v1.31.1
 )
@@ -20,7 +21,6 @@ require (
 	github.com/jinzhu/now v1.1.5 // indirect
 	github.com/mattn/go-isatty v0.0.17 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
-	golang.org/x/image v0.36.0 // indirect
 	golang.org/x/sys v0.41.0 // indirect
 	golang.org/x/text v0.34.0 // indirect
 	modernc.org/libc v1.22.5 // indirect

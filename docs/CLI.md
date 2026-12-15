@@ -11,7 +11,7 @@ can consume the tool directly. Each command maps to one existing HTTP endpoint, 
 
 ## 1. Build and install
 
-Requires Go 1.24+; no new dependencies.
+Requires Go 1.27+; no new dependencies.
 
 ```bash
 make build-cli   # produces bin/aigatectl

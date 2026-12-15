@@ -2,7 +2,7 @@
 
 ## 项目概况
 
-**Tencent Cloud AIGate** 是自托管、单二进制的 LLM 网关。Go 1.24，模块名 `aigate`，无 Web 框架（标准库 `net/http` + Go 1.22 路由模式），存储用 GORM（SQLite 本地 / MySQL 生产）。
+**Tencent Cloud AIGate** 是自托管、单二进制的 LLM 网关。Go 1.27，模块名 `aigate`，无 Web 框架（标准库 `net/http` + Go 1.22 路由模式），存储用 GORM（SQLite 本地 / MySQL 生产）。
 
 三面 API，同一进程：
 

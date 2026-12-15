@@ -9,7 +9,7 @@
 
 ## 1. 构建与安装
 
-需要 Go 1.24+，不引入任何新依赖。
+需要 Go 1.27+，不引入任何新依赖。
 
 ```bash
 make build-cli   # 产出 bin/aigatectl

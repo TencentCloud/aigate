@@ -2726,7 +2726,7 @@ components:
           example: false
         go_version:
           type: string
-          example: go1.24.12
+          example: go1.27.5
         started_at:
           type: string
           description: 进程启动时间，RFC3339 UTC，或 unknown

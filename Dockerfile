@@ -20,7 +20,7 @@ COPY webui/ ./
 RUN pnpm build
 
 # Stage 2: build the Go binary with the real frontend embedded.
-FROM golang:1.24 AS build
+FROM golang:1.27 AS build
 
 WORKDIR /src
 
