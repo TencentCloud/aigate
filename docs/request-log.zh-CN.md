@@ -9,6 +9,8 @@ tee 每个推理入口在客户端侧看到的原始请求/响应对，交给所
 本文是插件契约、各实现配置与「如何新增实现」的事实源。HTTP 契约（端点、报文、错误码）
 见 [API.zh-CN.md](API.zh-CN.md) §3.12 与 [openapi.yaml](openapi.yaml)；英文镜像见
 [API.md](API.md) 与 [request-log.md](request-log.md)。
+MCP 面（`/mcp*`）不走本插件，见「已知差异与限制」；其调用审计由
+[docs/mcp.zh-CN.md](mcp.zh-CN.md) 描述的 `mcp_tool_calls` 承担。
 
 ## 核心配置
 
@@ -292,6 +294,11 @@ protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
 
 ## 已知差异与限制
 
+- **M1 的请求日志插件不覆盖 MCP 路径。** `shouldCapture` 目前对 7 条固定推理入口 POST 路径做
+  精确查表，`/mcp`、`/mcp/{name}`、`/mcp/sse` 都不在其中；M2 要把 MCP 纳入采集时须改成前缀
+  匹配（光加 map 项覆盖不了 `/mcp/{name}`）。MCP 请求自己生成同格式的 32 位十六进制
+  `X-AIGate-Request-Id`，但落的是 `mcp_tool_calls.request_id`，只记元数据、不记正文，
+  保留期由 `-mcp-call-retention-days` 控制，与本插件的 `retention_days` 互不相干。
 - **`q` 的匹配语义不同，不只是打分不同。** sqlite 用字面 `LIKE` 子串匹配，es 用分词的
   `multi_match`（按分析器切词）。同一 `q` 在两种后端可能命中不同的行——这是匹配语义差异，
   不只是上文提到的打分不一致。

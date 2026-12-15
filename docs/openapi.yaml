@@ -2,14 +2,16 @@ openapi: 3.0.3
 
 info:
   title: Tencent Cloud AIGate
-  version: 0.2.1
+  version: 0.2.11
   description: |
-    Tencent Cloud AIGate 是自托管的 LLM API 网关，同一二进制内置 `/ui/` 管理控制台。三个平面：
+    Tencent Cloud AIGate 是自托管的 LLM API 网关，同一二进制内置 `/ui/` 管理控制台。四个平面：
 
     - **数据面** `/v1/*`：以数据面密钥（`sk-…`）经 `Authorization: Bearer` 鉴权；
       `/v1/messages` 额外接受 `x-api-key` 头（二者并存时 `x-api-key` 优先）。
     - **管理面** `/admin/*`：以 `role=admin` 用户的访问 token（`gk-…`）经 `Authorization: Bearer` 鉴权。
     - **用户面** `/api/user/*`：任意启用用户（`user` / `admin`）的访问 token 均可访问，`user` 角色强制行级隔离到本人。
+    - **MCP 面** `/mcp/*`：以数据面密钥（`sk-…`）经 `x-api-key`（优先）或 `Authorization: Bearer` 鉴权；
+      仅在 `-mcp-enabled=true` 时注册，默认关闭时全部 MCP 路径返回 404。工具目录由密钥级授权收窄。
     - **健康检查** `/healthz`：无需鉴权。
     - **构建信息** `/version`：无需鉴权，返回版本号、commit、构建时间与进程启动时间。
 
@@ -17,6 +19,7 @@ info:
 
     - 所有错误（除 Anthropic 风格的 `/v1/messages`）统一为 `ErrorResponse`，`code` 等于 HTTP 状态码。
     - 请求体上限 1 MiB：超限**直接拒绝、不截断**——数据面 413、管理面/用户面 400，文案均为 `request body too large`；空请求体返回 400。
+      MCP 面单独为 8 MiB（SDK 的 `MaxRequestBodyBytes`），不受 `httpx` 的 1 MiB 约束。
     - 数据面 `/v1/*` 的上游成功响应体**原样透传**（本文件中的响应 schema 仅示意），
       上游错误状态码与响应体同样原样透传。
     - 数据面 `/v1/messages` 的错误统一为 Anthropic 风格 `AnthropicErrorResponse`。
@@ -32,6 +35,8 @@ tags:
     description: 管理面（`admin` 角色访问 token）
   - name: user
     description: 用户面（本人身份与用量）
+  - name: mcp
+    description: MCP 面（`sk-` 数据面密钥；`-mcp-enabled=true` 时才注册）
 
 servers:
   - url: http://127.0.0.1:8080
@@ -66,6 +71,260 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BuildInfo'
+
+  /mcp:
+    post:
+      tags: [mcp]
+      summary: 聚合 MCP 端点（Streamable HTTP JSON-RPC）
+      description: |
+        一次请求承载 `initialize` / `tools/list` / `tools/call` 等 JSON-RPC 方法，聚合该密钥被授权的
+        全部启用服务器。工具名形如 `{prefix}-{tool}`，`prefix` 取服务器 `alias`（空则 `name`）。
+        请求体上限 8 MiB；响应带 `X-AIGate-Request-Id`（32 位 hex），与 `mcp_tool_calls.request_id` 一致。
+        带 `Mcp-Session-Id` 复用别人的会话返回 403。
+      security:
+        - apiKeyHeader: []
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MCPServersFilter'
+        - $ref: '#/components/parameters/MCPServersHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: MCP JSON-RPC 请求体（由 MCP SDK 解析）
+      responses:
+        '200':
+          description: JSON-RPC 响应或 SSE 流
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: 凭据缺失、无效、已禁用或已过期（`missing API key` / `invalid API key`）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 会话不属于该密钥（`session does not belong to this key`）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: '`-mcp-enabled=false`（默认）时整段 MCP 路由未注册'
+    get:
+      tags: [mcp]
+      summary: 聚合 MCP 端点的 SSE 流（Streamable HTTP）
+      security:
+        - apiKeyHeader: []
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MCPServersFilter'
+        - $ref: '#/components/parameters/MCPServersHeader'
+      responses:
+        '200':
+          description: 服务端事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 会话不属于该密钥
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: MCP 面未启用
+    delete:
+      tags: [mcp]
+      summary: 结束 Streamable HTTP 会话
+      security:
+        - apiKeyHeader: []
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MCPServersFilter'
+        - $ref: '#/components/parameters/MCPServersHeader'
+      responses:
+        '204':
+          description: 会话已结束
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 会话不属于该密钥
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: MCP 面未启用
+
+  /mcp/enabled:
+    get:
+      tags: [mcp]
+      summary: MCP 面开关探测（免鉴权）
+      description: 只回布尔开关，不含目录或授权信息；`-mcp-enabled=false` 时该路径不存在（404）。
+      security: []
+      responses:
+        '200':
+          description: MCP 面已启用
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPEnabled'
+
+  /mcp/sse:
+    get:
+      tags: [mcp]
+      summary: 旧版 SSE 传输：建立事件流
+      description: |
+        兼容旧版 MCP 客户端。`endpoint` 事件给出消息回传 URL（本端点带 `?sessionid=…`）；
+        `/mcp/sse/messages` 不注册。会话与密钥绑定，换密钥向该 `sessionid` POST 返回 401。
+        `servers` / `x-mcp-servers` 只在这次建流 GET 上决定服务器范围；其后每个请求都
+        与当次密钥授权求交（只收窄不扩大），工具级 `allowed_tools` 每请求重读。
+      security:
+        - apiKeyHeader: []
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MCPServersFilter'
+        - $ref: '#/components/parameters/MCPServersHeader'
+      responses:
+        '200':
+          description: 服务端事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: MCP 面未启用
+    post:
+      tags: [mcp]
+      summary: 旧版 SSE 传输：消息回传
+      description: |
+        不支持 `servers` / `x-mcp-servers` 收窄参数：旧版 SSE 的服务器范围在建流
+        `GET /mcp/sse` 时确定，消息回传只复核会话身份与当次密钥授权。
+      security:
+        - apiKeyHeader: []
+        - bearerAuth: []
+      parameters:
+        - name: sessionid
+          in: query
+          required: true
+          description: 由 SSE `endpoint` 事件给出的会话 id
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: MCP JSON-RPC 请求体
+      responses:
+        '202':
+          description: 已接收（响应经 SSE 流返回）
+        '401':
+          description: 会话所属密钥与本次凭据不符
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: MCP 面未启用
+
+  /mcp/{name}:
+    parameters:
+      - $ref: '#/components/parameters/MCPServerName'
+    post:
+      tags: [mcp]
+      summary: 单服务器 MCP 端点（Streamable HTTP JSON-RPC）
+      description: |
+        仅暴露这一台服务器的工具；该 name 必须在该密钥的授权集合内，否则 403。
+        `servers` / `x-mcp-servers` 收窄参数不适用于单服务器端点。
+      security:
+        - apiKeyHeader: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: MCP JSON-RPC 请求体
+      responses:
+        '200':
+          description: JSON-RPC 响应或 SSE 流
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: '`MCP server is not available to this key` 或会话不属于该密钥'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: MCP 面未启用
+    get:
+      tags: [mcp]
+      summary: 单服务器 MCP 端点的 SSE 流
+      security:
+        - apiKeyHeader: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 服务端事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 服务器未授权或会话不属于该密钥
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: MCP 面未启用
+    delete:
+      tags: [mcp]
+      summary: 结束单服务器 Streamable HTTP 会话
+      security:
+        - apiKeyHeader: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 会话已结束
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 服务器未授权或会话不属于该密钥
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: MCP 面未启用
 
   /v1/chat/completions:
     post:
@@ -1233,7 +1492,11 @@ paths:
     delete:
       tags: [admin]
       summary: 删除凭据
-      description: 仍被模型（`ai_models.credential_id`）引用时返回 409，需先解除引用。
+      description: |
+        仍被 MCP 服务器引用时返回 409，文案
+        `credential is referenced by %d mcp server(s); detach them before deleting`；
+        仍被模型（`ai_models.credential_id`）引用时返回 409
+        `credential is referenced by %d model(s); detach them before deleting`。需先解除引用。
       security:
         - bearerAuth: []
       responses:
@@ -1253,6 +1516,237 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+
+  /admin/mcp/servers:
+    get:
+      tags: [admin]
+      summary: 列出 MCP 服务器（含停用）
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: enabled
+          in: query
+          required: false
+          description: 按启用状态过滤；非 true/false 返回 400 `enabled must be true or false`
+          schema:
+            type: boolean
+        - name: keyword
+          in: query
+          required: false
+          description: 大小写不敏感的名称/别名/前缀/描述子串
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 服务器列表（无记录时 `mcp_servers` 为 `[]`）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPServerList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [admin]
+      summary: 创建 MCP 服务器
+      description: |
+        `name` 必填；`prefix` 由服务端按 `alias`（空则 `name`）计算且唯一，不接受入参。
+        请求体复用 `MCPServerInput`（局部更新/探测也用它，故 schema 层不设 `required`）。
+        创建后同步重载注册表与工具目录缓存。响应只回 `credential_id`，不回凭据明文。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPServerInput'
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPServer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: '`mcp server name or prefix already exists`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/mcp/servers/test:
+    post:
+      tags: [admin]
+      summary: 对未保存的表单做连通性测试
+      description: 连接上游、`initialize`、`tools/list`；成功/失败一律 200 + `ok`，只有凭据解析失败走 500 统一错误体。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPServerInput'
+      responses:
+        '200':
+          description: 探测结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPConnectionTest'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/mcp/servers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [admin]
+      summary: 读取单个 MCP 服务器
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 服务器详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPServer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [admin]
+      summary: 局部更新 MCP 服务器
+      description: 仅出现的字段被修改；改 `name` / `alias` 时服务端重算 `prefix`。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPServerInput'
+      responses:
+        '200':
+          description: 更新后的服务器
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPServer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`mcp server name or prefix already exists`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags: [admin]
+      summary: 删除 MCP 服务器
+      description: 同事务清理引用它的 `api_key_mcp_servers` 授权行；删除后重载注册表。
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 已删除
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ok'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /admin/mcp/servers/{id}/test:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    post:
+      tags: [admin]
+      summary: 对已保存的 MCP 服务器做连通性测试
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 探测结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPConnectionTest'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/mcp/servers/{id}/tools:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [admin]
+      summary: 拉取完整工具目录
+      description: 含被服务器级白/黑名单过滤掉的工具，逐项标注 `allowed`。
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: 工具目录
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPToolList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /admin/keys:
     get:
@@ -1325,7 +1819,7 @@ paths:
     put:
       tags: [admin]
       summary: 局部更新密钥
-      description: '`bindings` 出现时整体替换（`[]` 清空）；`user_id` 与 `group_id` 不可更新。'
+      description: '`bindings` / `mcp_servers` 出现时各自整体替换（`[]` 清空）；`user_id` 与 `group_id` 不可更新。'
       security:
         - bearerAuth: []
       requestBody:
@@ -2221,7 +2715,9 @@ paths:
       description: |
         校验顺序：数量上限（`settings.user_key_limit`，默认 5；`0` = 不限，超限 400
         `key limit reached (limit N)`）→ 模型范围（只能绑定该用户名下任意已有密钥出现过的模型，
-        否则 400）→ 落库。返回 201 与一次性明文 `sk-` token。
+        否则 400）→ MCP 授权范围（只能选该用户名下已有密钥已授予的服务器与工具并集，
+        否则 403 `mcp server not available for this user` / `mcp tool not available for this user`）
+        → 落库。返回 201 与一次性明文 `sk-` token。
       security:
         - bearerAuth: []
       parameters:
@@ -2275,7 +2771,7 @@ paths:
     put:
       tags: [user]
       summary: 局部更新自助密钥
-      description: 仅出现的字段被修改；`bindings` 出现时整体替换并重新做模型范围校验。
+      description: 仅出现的字段被修改；`bindings` / `mcp_servers` 出现时整体替换并重新做模型/MCP 范围校验。
       security:
         - bearerAuth: []
       parameters:
@@ -2381,13 +2877,14 @@ components:
       scheme: bearer
       description: |
         `Authorization: Bearer <token>`。数据面用数据面密钥 `sk-…`；
+        MCP 面同样用 `sk-…`（`x-api-key` 优先）；
         管理面/用户面用访问 token `gk-…`（管理面要求 `role=admin`）。
     apiKeyHeader:
       type: apiKey
       in: header
       name: x-api-key
       description: |
-        仅 `POST /v1/messages` 支持：以 `sk-…` 数据面密钥替代 `Authorization` 头；
+        `POST /v1/messages` 与 MCP 面支持：以 `sk-…` 数据面密钥替代 `Authorization` 头；
         二者并存时 `x-api-key` 优先。
 
   parameters:
@@ -2409,6 +2906,31 @@ components:
         type: integer
         format: uint
         minimum: 1
+    MCPServerName:
+      name: name
+      in: path
+      required: true
+      description: 单服务器 MCP 端点的服务器名（`mcp_servers.name`）；未在该密钥授权集合内返回 403
+      schema:
+        type: string
+    MCPServersFilter:
+      name: servers
+      in: query
+      required: false
+      description: |
+        逗号分隔的服务器名/别名，只收窄本次可见范围，绝不扩大授权集合。
+        适用于 Streamable 聚合端点 `/mcp`（含带会话 id 的 GET/POST/DELETE）与旧版 SSE 建流
+        `GET /mcp/sse`；`/mcp/sse` 消息回传 POST 不支持该收窄参数（范围在建流时确定），
+        单服务器端点 `/mcp/{name}` 不做收窄。
+      schema:
+        type: string
+    MCPServersHeader:
+      name: x-mcp-servers
+      in: header
+      required: false
+      description: '`?servers=` 的等价头；查询参数优先；适用范围同 `servers` 参数'
+      schema:
+        type: string
     GroupBy:
       name: group_by
       in: query
@@ -2598,7 +3120,8 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     Conflict:
-      description: 资源存在引用冲突（如删除仍被模型引用的凭据）
+      description: |
+        资源存在引用冲突（删除仍被模型或 MCP 服务器引用的凭据、名称/前缀重复的 MCP 服务器）
       content:
         application/json:
           schema:
@@ -3736,10 +4259,54 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Binding'
+        mcp_servers:
+          type: array
+          description: 密钥级 MCP 服务器授权（无授权时为 `[]`）
+          items:
+            $ref: '#/components/schemas/KeyMCPServerGrant'
         token:
           type: string
           description: 一次性明文，仅在创建与 rotate 响应中出现
-      required: [id, name, user_id, group_id, proxy_token_prefix, max_tokens, token_quota_rules, enabled, created_at, updated_at, bindings]
+      required: [id, name, user_id, group_id, proxy_token_prefix, max_tokens, token_quota_rules, enabled, created_at, updated_at, bindings, mcp_servers]
+
+    KeyMCPServerGrant:
+      type: object
+      description: |
+        密钥级服务器授权的**响应视图**（`Key.mcp_servers`）。`name` / `prefix` 由服务器配置补出，
+        均为只读；请求侧请用 `KeyMCPServerGrantInput`。`allowed_tools` 为 `[]` 表示该服务器的
+        全部工具（仍受服务器级白/黑名单约束）。
+      properties:
+        server_id:
+          type: integer
+          format: uint
+        name:
+          type: string
+          readOnly: true
+        prefix:
+          type: string
+          readOnly: true
+        allowed_tools:
+          type: array
+          items:
+            type: string
+      required: [server_id, name, prefix, allowed_tools]
+
+    KeyMCPServerGrantInput:
+      type: object
+      description: |
+        密钥级服务器授权的**请求项**（`PUT /admin/keys/{id}`、`POST|PUT /api/user/keys` 的
+        `mcp_servers` 数组元素）。只认 `server_id` 与 `allowed_tools`；`name` / `prefix`
+        由服务端按服务器配置补出，传入会被忽略，不出现在响应之外的任何必填约束里。
+      properties:
+        server_id:
+          type: integer
+          format: uint
+        allowed_tools:
+          type: array
+          description: '`[]` = 该服务器全部工具（仍受服务器级白/黑名单约束）'
+          items:
+            type: string
+      required: [server_id, allowed_tools]
 
     KeyList:
       type: object
@@ -3824,6 +4391,197 @@ components:
           description: 出现时整体替换（`[]` 清空）
           items:
             $ref: '#/components/schemas/BindingRequest'
+        mcp_servers:
+          type: array
+          description: 出现时整体替换密钥的 MCP 服务器授权（`[]` 清空）；省略则不改动
+          items:
+            $ref: '#/components/schemas/KeyMCPServerGrantInput'
+
+    # ------------------------------------------------------------------
+    # MCP 面与管理面 MCP 服务器
+    # ------------------------------------------------------------------
+    MCPEnabled:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          enum: [true]
+      required: [enabled]
+
+    MCPServer:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: uint
+        name:
+          type: string
+          description: 唯一名称，同时是 `/mcp/{name}` 的路径名
+        alias:
+          type: string
+          description: 可选别名；非空时作为工具名前缀
+        prefix:
+          type: string
+          description: 工具名前缀，写入时由服务端计算（`alias` 非空取 `alias`，否则取 `name`），唯一
+        description:
+          type: string
+        transport:
+          type: string
+          enum: [http, sse]
+        url:
+          type: string
+          description: 上游 MCP 服务器地址
+        auth_mode:
+          type: string
+          enum: [none, credential]
+          description: M1 只实现 `none` 与 `credential`；后者必须带 `credential_id`
+        credential_id:
+          type: integer
+          format: uint
+          description: 引用的凭据 ID；只回 ID，绝不回显凭据明文
+        custom_headers:
+          type: object
+          description: |
+            附加到上游请求的自定义头；value 必须是字符串（否则 400），
+            禁止设置 `Authorization` / `x-api-key`（凭据由 `auth_mode` 注入）。
+          additionalProperties:
+            type: string
+        tool_allowlist:
+          type: array
+          description: 服务器级工具白名单；空数组 = 不启用白名单
+          items:
+            type: string
+        tool_denylist:
+          type: array
+          description: 服务器级工具黑名单，优先于白名单
+          items:
+            type: string
+        timeout_seconds:
+          type: integer
+          default: 60
+          description: 单次 RPC 的 context 超时（秒）；不设 client 级超时，SSE 长连接不被截断
+        enabled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required: [id, name, alias, prefix, description, transport, url, auth_mode, credential_id, custom_headers, tool_allowlist, tool_denylist, timeout_seconds, enabled, created_at, updated_at]
+
+    MCPServerInput:
+      type: object
+      description: |
+        创建、局部更新与「未保存表单探测」共用的入参，schema 层面没有 `required`（同一份结构
+        要复用于局部更新）。**创建（`POST /admin/mcp/servers`）必须带 `name`**，空值/空白串
+        返回 `400 mcp server name is required`；局部更新与未保存表单探测按「出现的字段」处理，
+        未传字段按列默认值（创建/探测）或保持原值（更新）。`name` / `alias` 必须匹配
+        `^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$` 且不得是路由保留字（`enabled` / `sse` / `toolsets`）。
+      properties:
+        name:
+          type: string
+        alias:
+          type: string
+        description:
+          type: string
+        transport:
+          type: string
+          enum: [http, sse]
+          default: http
+        url:
+          type: string
+        auth_mode:
+          type: string
+          enum: [none, credential]
+          default: none
+        credential_id:
+          type: integer
+          format: uint
+        custom_headers:
+          type: object
+          additionalProperties:
+            type: string
+        tool_allowlist:
+          type: array
+          items:
+            type: string
+        tool_denylist:
+          type: array
+          items:
+            type: string
+        timeout_seconds:
+          type: integer
+          default: 60
+        enabled:
+          type: boolean
+          default: true
+
+    MCPServerList:
+      type: object
+      properties:
+        mcp_servers:
+          type: array
+          items:
+            $ref: '#/components/schemas/MCPServer'
+      required: [mcp_servers]
+
+    MCPToolPreview:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+      required: [name, description]
+
+    MCPConnectionTest:
+      type: object
+      description: 成功/失败都体现在 `ok`，HTTP 状态一律 200；`tools_preview` 最多 10 项
+      properties:
+        ok:
+          type: boolean
+        latency_ms:
+          type: integer
+          format: int64
+        server_name:
+          type: string
+        server_version:
+          type: string
+        tool_count:
+          type: integer
+        tools_preview:
+          type: array
+          items:
+            $ref: '#/components/schemas/MCPToolPreview'
+        error_kind:
+          type: string
+          description: 失败归类（如 `timeout` / `unauthorized` / `unreachable`）；成功为空串
+        message:
+          type: string
+          description: 不回显原始上游错误链（可能含 URL 与凭据明文）
+      required: [ok, latency_ms, server_name, server_version, tool_count, tools_preview, error_kind, message]
+
+    MCPTool:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        allowed:
+          type: boolean
+          description: 服务器级白/黑名单是否放行该工具
+      required: [name, description, allowed]
+
+    MCPToolList:
+      type: object
+      properties:
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/MCPTool'
+      required: [tools]
 
     # ------------------------------------------------------------------
     # 管理面：用户 / 分组 / 设置
@@ -4653,7 +5411,8 @@ components:
       type: object
       description: |
         自助密钥创建。`bindings` 非空时必须恰好一个 `primary`，且每个模型都必须在
-        「该用户名下任意已有密钥出现过的模型」集合内。
+        「该用户名下任意已有密钥出现过的模型」集合内。`mcp_servers` 同样只能在
+        「该用户名下已有密钥已授予的服务器与工具并集」内，超出即 403。
       properties:
         name:
           type: string
@@ -4665,10 +5424,14 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/BindingRequest'
+        mcp_servers:
+          type: array
+          items:
+            $ref: '#/components/schemas/KeyMCPServerGrantInput'
 
     UserKeyUpdateRequest:
       type: object
-      description: 局部更新；`bindings` 出现时整体替换并重新做模型范围校验。
+      description: 局部更新；`bindings` / `mcp_servers` 出现时整体替换并重新做模型/MCP 范围校验。
       properties:
         name:
           type: string
@@ -4680,6 +5443,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/BindingRequest'
+        mcp_servers:
+          type: array
+          items:
+            $ref: '#/components/schemas/KeyMCPServerGrantInput'
 
     Me:
       type: object

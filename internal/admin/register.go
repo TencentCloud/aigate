@@ -24,6 +24,7 @@ import (
 
 	"aigate/internal/auth"
 	"aigate/internal/billing"
+	"aigate/internal/mcp"
 	"aigate/internal/model"
 	"aigate/internal/requestlog"
 )
@@ -34,7 +35,14 @@ import (
 // 必须经它失效进程内缓存（缓存没有自动失效钩子）。传入 nil 时写操作照常落库、只是不失效
 // 缓存——仅供未装配数据面的纯 HTTP 测试使用；生产装配必须传入真实实例。
 // logs 是请求日志读取器；为 nil 时两个请求日志读接口不注册（未启用该能力 → 404，语义诚实）。
-func Register(mux *http.ServeMux, store *model.Store, src *billing.StoreSource, logs requestlog.Reader) {
+// gw 是 MCP 网关；为 nil 时 MCP 管理路由不注册（未启用该能力 → 404，语义诚实）。
+func Register(
+	mux *http.ServeMux,
+	store *model.Store,
+	src *billing.StoreSource,
+	logs requestlog.Reader,
+	gw *mcp.Gateway,
+) {
 	m := http.NewServeMux()
 
 	m.HandleFunc("POST /admin/models", handleCreateModel(store, src))
@@ -114,6 +122,18 @@ func Register(mux *http.ServeMux, store *model.Store, src *billing.StoreSource, 
 	m.HandleFunc("GET /admin/webhooks/{id}/deliveries", handleListWebhookDeliveries(store))
 
 	m.HandleFunc("POST /admin/import", handleImport(store))
+
+	// MCP 服务器管理：只在装配了 gw 时注册（子树继承 auth.RequireAdmin）。
+	if gw != nil {
+		m.HandleFunc("GET /admin/mcp/servers", handleListMCPServers(store))
+		m.HandleFunc("POST /admin/mcp/servers", handleCreateMCPServer(store, gw))
+		m.HandleFunc("POST /admin/mcp/servers/test", handleTestMCPServerForm(gw))
+		m.HandleFunc("GET /admin/mcp/servers/{id}", handleGetMCPServer(store))
+		m.HandleFunc("PUT /admin/mcp/servers/{id}", handleUpdateMCPServer(store, gw))
+		m.HandleFunc("DELETE /admin/mcp/servers/{id}", handleDeleteMCPServer(store, gw))
+		m.HandleFunc("POST /admin/mcp/servers/{id}/test", handleTestMCPServer(store, gw))
+		m.HandleFunc("GET /admin/mcp/servers/{id}/tools", handleMCPServerTools(store, gw))
+	}
 
 	mux.Handle("/admin/", auth.RequireAdmin(store, m))
 }

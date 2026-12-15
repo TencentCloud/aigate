@@ -2,7 +2,7 @@
 
 [English](API.md) | [简体中文](API.zh-CN.md)
 
-Tencent Cloud AIGate is a self-hosted LLM API gateway. It answers four surfaces — the data plane, the admin plane, the user plane, and an unauthenticated health check — and ships an embedded admin console at `/ui/` in the same binary.
+Tencent Cloud AIGate is a self-hosted LLM API gateway. It answers five surfaces — the data plane, the admin plane, the user plane, the MCP plane, and an unauthenticated health check — and ships an embedded admin console at `/ui/` in the same binary.
 
 All examples below use the base URL `http://127.0.0.1:8080`.
 
@@ -15,10 +15,11 @@ All examples below use the base URL `http://127.0.0.1:8080`.
 | Data plane | `/v1/*` | `Authorization: Bearer <token>`; `/v1/messages` also accepts `x-api-key` | Data-plane key (`sk-…`) |
 | Admin plane | `/admin/*` | `Authorization: Bearer <token>` | Access token of a user with `role=admin` (`gk-…`) |
 | User plane | `/api/user/*` | `Authorization: Bearer <token>` | Access token of any enabled user (`gk-…`) |
+| MCP plane | `/mcp/*` | `x-api-key` (preferred) or `Authorization: Bearer <token>` | Data-plane key (`sk-…`); registered only with `-mcp-enabled=true` |
 | Health check | `/healthz` | none | — |
 | Build info | `/version` | none | — |
 
-The `Authorization` header value must start with `Bearer ` (case-insensitive scheme match on the admin plane; the data plane requires the exact `Bearer ` prefix). The token is trimmed of surrounding whitespace. Tokens are never accepted from query strings or other headers. On `/v1/messages`, an `x-api-key` header takes precedence over `Authorization` when both are present.
+The `Authorization` header value must start with `Bearer ` (case-insensitive scheme match on the admin plane; the data plane requires the exact `Bearer ` prefix). The token is trimmed of surrounding whitespace. Tokens are never accepted from query strings or other headers. On `/v1/messages` and the MCP plane, an `x-api-key` header takes precedence over `Authorization` when both are present.
 
 On the user plane, a `user`-role token is forced to act on its own data; an `admin`-role token may target another user with `?user_id=`.
 
@@ -66,6 +67,7 @@ On startup the gateway ensures that at least one `role=admin` user exists:
 
 - The data plane (`/v1/*`) caps request bodies at **200 MiB** by default, configurable with `-max-request-body-mb` (`AIGATE_MAX_REQUEST_BODY_MB`, 1–1024); the admin and user planes stay at 1 MiB. Larger bodies are rejected outright — never truncated: the data plane returns `413`, the admin and user planes return `400`, all with `request body too large`.
 - Write endpoints require a JSON object body. An empty body yields `400`: the data plane reports `invalid json body`; the admin and user planes append the parser cause, e.g. `invalid json body: EOF`.
+- The MCP plane (`/mcp*`) is capped separately by the MCP SDK at **8 MiB** (`MaxRequestBodyBytes`), outside the 1 MiB `httpx` limit; `tools/call` arguments can be large text.
 
 ## 2. Data plane
 
@@ -746,7 +748,7 @@ Model objects returned by the API:
 | `model_name` | string | Display name. |
 | `url` | string | Upstream base URL. |
 | `credential_id` | integer | Credential referenced for the upstream key; `0` means none (use `api_key`). |
-| `model_type` | string | Upstream protocol: `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone` or `gemini-generate-content`. It also determines how `url` is joined (see "Upstream URL joining" in §6). |
+| `model_type` | string | Upstream protocol: `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone` or `gemini-generate-content`. It also determines how `url` is joined (see "Upstream URL joining" in §8). |
 | `billing_mode` | string | Billing basis: `per_token` (default, recorded as reported) or `input_only` (completion recorded as 0). Decision `model_type`s default to `input_only` on creation. |
 | `custom_http_headers` | object \| null | Allowed headers for passthrough (string values). |
 | `compat_options` | object | Model compatibility options for `/v1/responses` (see "Model compatibility options" in §2 `POST /v1/responses`); `{}` when unset. |
@@ -1075,6 +1077,7 @@ Key objects returned by the API:
 | `expired_at` | string / null | First observed rejection after expiry; `null` = not recorded. |
 | `created_at` / `updated_at` | string | RFC 3339 timestamps. |
 | `bindings` | array | Binding views (`[]` when none). |
+| `mcp_servers` | array | MCP server grants (`[]` when none); see below. |
 | `token` | string | **Only** present in the create and rotate responses. |
 
 Binding view objects:
@@ -1088,6 +1091,15 @@ Binding view objects:
 | `role` | string | `primary` or `fallback`. |
 | `sort_order` | integer | Ordering hint. |
 | `has_key` | bool | Whether a per-binding upstream key is configured (required by `user_key_required` models; the value itself is never returned). |
+
+MCP grant view objects (`mcp_servers[]`):
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `server_id` | integer | Referenced MCP server ID. |
+| `name` | string | Server name; filled in from server configuration, read-only on requests. |
+| `prefix` | string | Tool-name prefix; filled in from server configuration, read-only on requests. |
+| `allowed_tools` | array | Allowed upstream tool names for that server; `[]` = all tools, still bounded by the server-level allow/deny lists. |
 
 #### POST /admin/keys
 
@@ -1165,6 +1177,7 @@ Partial update.
 | `enabled` | bool | |
 | `expires_at` | string / null | An RFC 3339 value sets a new expiry (and clears `expired_at`); an explicit `null` clears both; anything else is `400`. |
 | `bindings` | array | When present, **replaces** all bindings; `[]` clears them. Omit the field to leave bindings untouched. |
+| `mcp_servers` | array | When present, **replaces** all MCP server grants; `[]` clears them. Omit to leave them untouched. Each item needs only `server_id` and `allowed_tools`; `name` / `prefix` are ignored. An unknown server yields `400 mcp server not found`. |
 
 `user_id` and `group_id` are not updatable.
 
@@ -1180,7 +1193,7 @@ Response `200 OK` — the updated key object (no `token`).
 | Status | Condition |
 |--------|-----------|
 | 200 | Updated. |
-| 400 | Invalid JSON; invalid binding set; invalid id. |
+| 400 | Invalid JSON; invalid binding set; invalid MCP grant set or unknown server; invalid id. |
 | 404 | Key not found. |
 
 #### DELETE /admin/keys/{id}
@@ -1981,6 +1994,97 @@ Path parameter `id` — the 32-character hex request ID from `X-AIGate-Request-I
 Errors: `400` (empty id), `401` (missing/invalid token), `403` (not an admin),
 `404` (`request log not found`), `500` (storage error).
 
+### 3.13 MCP servers
+
+The admin plane registers upstream MCP servers, probes connectivity and reads tool catalogs.
+Everything lives under the existing `/admin/` subtree and is registered only when
+`-mcp-enabled=true`; with the switch off, `/admin/mcp/*` and `/mcp*` are all 404. The admin
+plane still uses a `role=admin` `gk-…` token, unrelated to the `sk-…` key authentication of
+the downstream MCP plane.
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/admin/mcp/servers` | List (includes disabled); optional `enabled=true|false`, `keyword` (case-insensitive substring of name/alias/prefix/description) |
+| POST | `/admin/mcp/servers` | Create, 201 |
+| POST | `/admin/mcp/servers/test` | Probe an unsaved form |
+| GET | `/admin/mcp/servers/{id}` | Detail |
+| PUT | `/admin/mcp/servers/{id}` | Partial update |
+| DELETE | `/admin/mcp/servers/{id}` | Delete; also deletes the referencing key grants in one transaction |
+| POST | `/admin/mcp/servers/{id}/test` | Probe a saved server |
+| GET | `/admin/mcp/servers/{id}/tools` | Full tool catalog (including filtered-out tools, each marked `allowed`) |
+
+Server object:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `id` | integer | Server-assigned. |
+| `name` | string | Unique name; also the `/mcp/{name}` path value. |
+| `alias` | string | Optional alias; when non-empty, used as the tool-name prefix. |
+| `prefix` | string | Tool-name prefix computed on write from `alias` (else `name`) and unique; not accepted as input. |
+| `description` | string | Description. |
+| `transport` | string | `http` (Streamable HTTP) or `sse`; defaults to `http`. |
+| `url` | string | Upstream MCP server URL. |
+| `auth_mode` | string | `none` (default) or `credential`; M1 supports only these two. |
+| `credential_id` | integer | Required and `> 0` with `auth_mode=credential`, otherwise must be `0`. Responses return only the ID, never the credential plaintext. |
+| `custom_headers` | object | JSON object of custom headers; values must be strings and `Authorization` / `x-api-key` are forbidden; empty object as `{}`. |
+| `tool_allowlist` / `tool_denylist` | array | Server-level allow/deny lists; the deny list wins. An empty array disables that list. |
+| `timeout_seconds` | integer | Per-RPC context timeout in seconds (default 60); no client-level timeout, so SSE long-lived connections are not cut short. |
+| `enabled` | boolean | Defaults to `true`; disabled servers are absent from the registry and tool catalog. |
+| `created_at` / `updated_at` | string | RFC 3339 timestamps. |
+
+`name` and `alias` must match `^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$` (no `-`, which is the
+tool-name separator) and cannot be a reserved route word (`enabled` / `sse` / `toolsets`);
+violations produce
+`400 prefix must match ^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$ (hyphen is the tool-name separator)`
+or `400 prefix "<name>" is a reserved route word`. A non-string `custom_headers` value yields
+`400 custom headers value for "<key>" must be a string`; a credential header yields
+`400 custom headers must not set credential header "<key>"`. Duplicate name/prefix yields
+`409 mcp server name or prefix already exists`. An invalid path id yields
+`400 invalid mcp server id`.
+
+Create, partial update and "probe an unsaved form" share one input object (all fields above
+except `id` / `prefix` / `created_at` / `updated_at` are optional): creation fills omitted
+fields from column defaults, updates change only present fields, and changing `name` / `alias`
+recomputes `prefix`. Every write reloads the in-process registry and invalidates the tool
+catalog cache immediately.
+
+`GET /admin/mcp/servers` responds `200 OK`:
+
+```json
+{"mcp_servers": [ /* server objects */ ]}
+```
+
+`mcp_servers` is `[]` (never `null`) for an empty list or an empty filter result. An `enabled`
+value other than `true`/`false` yields `400 enabled must be true or false`.
+
+`POST /admin/mcp/servers/test` and `POST /admin/mcp/servers/{id}/test` connect to the upstream,
+complete `initialize` and fetch `tools/list`, following the same convention as §3.1's model
+connectivity probe: **always 200**, with success/failure in `ok`; only "server not found" (404),
+"invalid id" (400) and credential-resolution failures (500) use the unified error envelope:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `ok` | boolean | Whether the probe succeeded. |
+| `latency_ms` | integer | Round-trip time in milliseconds. |
+| `server_name` / `server_version` | string | Server info from the upstream `initialize` result. |
+| `tool_count` | integer | Size of the full upstream tool catalog. |
+| `tools_preview` | array | `[{name, description}]`, at most 10 entries; `[]` on failure. |
+| `error_kind` | string | Failure classification (e.g. `timeout` / `unauthorized` / `unreachable`); `""` on success. |
+| `message` | string | Failure hint; the raw upstream error chain (which may contain URLs and credential plaintext) is never echoed. |
+
+`GET /admin/mcp/servers/{id}/tools` responds `200 OK`, including tools filtered out by the
+server-level allow/deny lists:
+
+```json
+{"tools": [{"name": "echo", "description": "Echo the input", "allowed": true}]}
+```
+
+`DELETE /admin/mcp/servers/{id}` returns the usual `200 OK` `{"ok": true}`.
+
+Deleting a credential still referenced by an MCP server makes `DELETE /admin/credentials/{id}`
+return `409 credential is referenced by %d mcp server(s); detach them before deleting`
+(model references use `... %d model(s) ...`; both are checked, MCP references first).
+
 ## 4. User plane
 
 Prefix `/api/user/*`. Any enabled user token (`user` or `admin`) may authenticate. A `user`-role token is forced to act on its own data (its `user_id` is ignored); an `admin`-role token may target another user with `?user_id=`.
@@ -2031,10 +2135,11 @@ Per-rule view of the target user's effective quota rules (resolved through the g
 
 ### 4.4 Self-service keys
 
-`/api/user/keys` lets a user mint and manage their own data-plane keys. Two guardrails apply:
+`/api/user/keys` lets a user mint and manage their own data-plane keys. Three guardrails apply:
 
 - **Count limit** — `settings.user_key_limit` (default `5`; `0` = unlimited). Exceeding it returns `400 key limit reached (limit N)`.
 - **Model scope** — a new or updated key may only bind models that already appear in **any** of the user's existing keys. Binding a model outside that set returns `400 model not available for this user`; if the user has no bindable models at all, it returns `400 no available models, please contact an administrator`.
+- **MCP grant scope** — `mcp_servers` (§3.3) is readable on the user plane; on create or update it may only select servers and tools already granted to the user's existing keys (a per-user union, not a site-wide one). Exceeding it returns `403 mcp server not available for this user` or `403 mcp tool not available for this user`. The whole request is validated before any write.
 
 Isolation: a key that is missing **or** owned by someone else returns `404 key not found`, so ids cannot be probed.
 
@@ -2049,6 +2154,7 @@ The key object is the same shape as the admin key object (§3.3). `token` is ret
 | `name` | string | no | `""` | |
 | `max_tokens` | integer | no | `0` | `<= 0` means no cap. |
 | `bindings` | array | no | none | `{ai_model_id, role, sort_order, api_key?}`; exactly one `primary` when non-empty, and every model must be within the user's scope. The optional `api_key` is the user's own upstream key for BYOK models (encrypted at rest, never echoed). |
+| `mcp_servers` | array | no | none | `[{server_id, allowed_tools}]`; must stay within the union of the user's existing grants. Empty `allowed_tools` means "all tools of this server" but cannot widen a narrowed tool ceiling. |
 
 `token_quota_rules` is **read-only** on the user plane: the field is returned by the key APIs but attempts to set it are ignored (only administrators can configure key-level quotas).
 
@@ -2066,6 +2172,7 @@ Response `201 Created` — the key object with a one-time `token`.
 |--------|-----------|
 | 201 | Created. |
 | 400 | Invalid JSON; key limit reached; a model outside the allowed scope; no available models; an invalid binding set. |
+| 403 | `mcp_servers` outside the user-level grant union. |
 | 404 | The target user does not exist. |
 
 #### GET /api/user/keys
@@ -2088,6 +2195,7 @@ Partial update.
 | `max_tokens` | integer | |
 | `enabled` | bool | |
 | `bindings` | array | When present, replaces all bindings; re-validated against the model scope. |
+| `mcp_servers` | array | When present, replaces all MCP server grants; re-validated against the user-level union; `[]` clears them. |
 
 #### DELETE /api/user/keys/{id}
 
@@ -2123,7 +2231,72 @@ Per-day usage trend of a single key (the same daily aggregation as `/api/user/us
 }
 ```
 
-## 5. Health check
+## 5. MCP plane
+
+The MCP plane aggregates registered upstream MCP servers into a downstream MCP endpoint with
+authentication, per-key authorisation and tool-call auditing. It is **off by default**: with
+`-mcp-enabled=false` (the default) none of the routes are registered, so `/mcp*` and
+`/admin/mcp/*` are all 404 and the existing LLM data plane is unchanged. Enabling it, the three
+tables and the retention period are covered in [docs/deploy.md](deploy.md); capabilities,
+client setup examples and authorisation semantics are in [docs/mcp.md](mcp.md).
+
+| Method | Path | Notes |
+|--------|------|-------|
+| POST | `/mcp` | Aggregate endpoint, Streamable HTTP JSON-RPC |
+| GET | `/mcp` | SSE stream of the aggregate endpoint |
+| DELETE | `/mcp` | End the session |
+| GET | `/mcp/enabled` | Switch probe, no authentication, returns only `{"enabled": true}` |
+| POST | `/mcp/{name}` | Single-server endpoint (Streamable HTTP JSON-RPC) |
+| GET | `/mcp/{name}` | SSE stream of the single-server endpoint |
+| DELETE | `/mcp/{name}` | End the session |
+| GET | `/mcp/sse` | Legacy SSE: open the stream |
+| POST | `/mcp/sse` | Legacy SSE: message return (with `?sessionid=`) |
+
+Static routes win over `/mcp/{name}`: `/mcp/enabled` and `/mcp/sse` reach their own handlers;
+`/mcp/a/b` is 404. `GET /mcp/enabled` returns only a boolean, never a catalog or grant info.
+`/mcp/sse/messages` is **not registered**: the legacy SSE `endpoint` event supplies the return
+URL with `?sessionid=`, and clients POST to that URL.
+
+### Authentication and authorisation
+
+- Every MCP HTTP request (including GET/POST/DELETE carrying a session id) is authenticated
+  again. `x-api-key` takes precedence over `Authorization: Bearer`; both carry a data-plane
+  `sk-…` key. A missing token yields `401 missing API key`; an unknown, disabled or expired key
+  yields `401 invalid API key` (indistinguishable), and an expired key also emits one
+  `key.expired` event.
+- The accessible server set comes from `api_key_mcp_servers`; disabled or deleted servers are
+  absent from the registry and are never invented. The aggregate endpoint can **narrow** the set
+  with `?servers=a,b` or `x-mcp-servers: a,b` (query parameter first), never widen it;
+  this narrowing is re-evaluated on every `sk-`-authenticated Streamable HTTP request
+  (including GET/DELETE with a session id). Legacy `/mcp/sse` is the exception: the server set
+  is fixed when the GET stream opens and intersected with current grants per request; SSE POST
+  does not accept these parameters. Narrowing does not apply to `/mcp/{name}`;
+  `/mcp/{name}` requires the name to be granted, otherwise
+  `403 MCP server is not available to this key`.
+- Per-key `allowed_tools` narrows the tool set further: `[]` means all tools of that server.
+  Server-level `tool_denylist` wins over `tool_allowlist`; both apply to every key and cannot be
+  bypassed by key grants.
+- Sessions are bound to the key that opened them: POSTing to someone else's legacy SSE
+  `sessionid` returns `401`, and reusing someone else's `Mcp-Session-Id` on Streamable HTTP
+  returns `403 session does not belong to this key`. Neither may reuse another key's tool scope.
+
+Tool names are `{prefix}-{tool}`, with `prefix` taken from the server's `alias` (else `name`);
+the catalog is cached for 60 seconds by default (shorter with an upstream TTL hint) and invalidated after admin writes. `tools/list` shows only
+the tools visible to that key; `tools/call` with an ungranted tool name returns JSON-RPC
+`-32602`, while upstream unavailability, timeouts and disabled credentials return `-32603`
+(without falling back to another credential). Catalogs beyond 2000 tools are truncated and
+marked in `_meta["aigate/truncated"]`.
+
+Every request gets a 32-character hex `X-AIGate-Request-Id` response header that matches
+`mcp_tool_calls.request_id`. The audit table stores metadata only (session id, key/user/group
+ids, server, tool name, request/response byte counts, `is_error`, `error_kind`, `latency_ms`) —
+**no tool call bodies and no credential plaintext**. `error_kind` is a closed enum: `""`,
+`upstream_timeout`, `upstream_unreachable`, `upstream_error`, `invalid_arguments`,
+`tool_not_found`, `forbidden`. Writes are asynchronous; a full queue drops and counts rows rather
+than blocking MCP requests. Retention is controlled by `-mcp-call-retention-days` (default 30,
+`0` = keep forever).
+
+## 6. Health check
 
 ### GET /healthz
 
@@ -2135,7 +2308,7 @@ Response `200 OK`:
 {"status": "ok"}
 ```
 
-## 6. Build info
+## 7. Build info
 
 ### GET /version
 
@@ -2165,19 +2338,19 @@ Response `200 OK`:
 | `go_version` | Go toolchain that compiled the binary. |
 | `started_at` | RFC3339 UTC process start time; `unknown` if the process did not record it. |
 
-## 7. Appendix
+## 8. Appendix
 
 ### Status code summary
 
 | Status | Where | Meaning |
 |--------|-------|---------|
 | 200 | all planes | Success; `DELETE` returns `{"ok": true}`. |
-| 201 | admin writes (models, credentials, keys, users, groups, webhooks); user-plane key creation | Resource created. |
+| 201 | admin writes (models, credentials, keys, users, groups, webhooks, MCP servers); user-plane key creation | Resource created. |
 | 400 | all planes | Malformed body, invalid path id, or a field/business validation failure. |
 | 401 | all planes | Credential missing, malformed, unknown, or disabled. |
-| 403 | admin plane | Credential is valid but the user's role is not `admin`. |
+| 403 | admin / user / MCP planes | Admin: valid credential but not `admin` role; user plane: `mcp_servers` outside the user-level grant union; MCP plane: server not granted or session belongs to another key. |
 | 404 | admin / user planes | Target resource does not exist (or is not owned). |
-| 409 | admin plane | Credential is still referenced by a model and cannot be deleted; a price or currency rate already exists at that `effective_at`. |
+| 409 | admin plane | Credential is still referenced by a model or MCP server and cannot be deleted; duplicate MCP server name/prefix; a price or currency rate already exists at that `effective_at`. |
 | 429 / 403 | data plane | Quota exceeded; the exact status is `-quota-exceeded-status` (default `429`) and a `Retry-After` header is set. The body carries `unit` (`token` / `cost`) and, for cost rules, `currency` (§3.10). |
 | 500 | all planes | Internal error. |
 | 502 | data plane | Upstream connection failure or an untranslatable upstream response. |
@@ -2191,6 +2364,12 @@ Response `200 OK`:
 | Token valid, user enabled, role not permitted | 403 | `insufficient role` |
 
 On the data plane, an absent credential yields `401 missing API key`; an unknown key and a disabled key are indistinguishable and both yield `401 invalid API key`. On `/v1/messages`, the same conditions yield `401` with `error.type = authentication_error`.
+
+The MCP plane uses the same `401 missing API key` / `401 invalid API key` and adds
+`403 MCP server is not available to this key` and `403 session does not belong to this key`;
+user-plane self-grants outside the MCP scope return `403 mcp server not available for this user`
+/ `403 mcp tool not available for this user`. Tool errors inside an MCP session use JSON-RPC
+error codes (`-32602` / `-32603`), not HTTP statuses.
 
 ### Webhook event delivery
 

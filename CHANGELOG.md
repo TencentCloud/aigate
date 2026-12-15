@@ -5,10 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.11] - 2026-12-15
 
 ### Added
 
+- **MCP gateway (M1).** An opt-in `-mcp-enabled` / `AIGATE_MCP_ENABLED` switch (default `false`)
+  registers `/mcp`, `/mcp/{name}`, `/mcp/sse` and `/mcp/enabled`, aggregating registered upstream
+  MCP servers behind `sk-` key authentication with per-key server/tool grants, server-prefixed
+  tool names, Streamable HTTP and legacy SSE, and session-to-key binding. Admin CRUD, connectivity
+  probes and tool catalogs live under `/admin/mcp/servers*`; keys carry a replaceable
+  `mcp_servers: [{server_id, name, prefix, allowed_tools}]` grant view, and the console gains an
+  MCP servers page. Tool calls are audited in `mcp_tool_calls` (metadata only, no bodies or
+  credential plaintext) with `-mcp-call-retention-days` / `AIGATE_MCP_CALL_RETENTION_DAYS`
+  (default 30). MySQL upgrades use the re-runnable `sql/20261214-mcp-gateway.sql`. See
+  `docs/mcp.md` and `docs/API.md` §3.13/§5.
 - **Log callbacks with Langfuse.** A new `-callback` / `AIGATE_CALLBACK` switch selects a
   pluggable log-callback implementation; the first one (`langfuse`) pushes one trace and one
   generation per inference request (chat completions, Anthropic messages and Responses, streamed

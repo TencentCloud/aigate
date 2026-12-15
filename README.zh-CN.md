@@ -22,7 +22,7 @@ BYOK、用量记账、签名 Webhook、SSRF 加固——做成默认行为，而
 - **保留你的 SDK，也保留你的上游。** 客户端可用 OpenAI 或 Anthropic 协议，
   上游同样两种皆可；协议不一致时网关转换，一致时原生直通。
 - **不用平台团队也能管控。** 模型绑定、配额、用量记账、密钥生命周期和事件
-  Webhook 全部内置；不需要维护代理集群或边车。
+  Webhook、MCP 服务器注册与密钥级工具授权全部内置；不需要维护代理集群或边车。
 - **像 CLI 一样运行，而不是像平台。** 单个静态二进制或非 root 容器；笔记本用
   SQLite，生产用 MySQL。
 
@@ -74,7 +74,7 @@ make run
 
 - 需要面向最终用户的门户或 Web 管理后台——AIGate 坚持 API-only。
 - 需要模型市场、转售或客户计费产品。
-- 需要 MCP 代理或 Agent 会话管理——这些属于相邻层。
+- 需要 Agent 编排或工作流引擎——这些属于相邻层；MCP 接入由网关提供。
 - 需要 Python 原生插件生态，且不想运行 Go 服务。
 
 ## 与其它方案的关系
@@ -107,6 +107,7 @@ AIGate 由 [ClawPro](https://cloud.tencent.com/document/product/213/129156)
 - [为什么做 AIGate](docs/why-aigate.zh-CN.md)
 - [API 参考](docs/API.zh-CN.md)
 - [部署](docs/deploy.zh-CN.md)
+- [MCP 网关](docs/mcp.zh-CN.md)
 - [路线图](docs/ROADMAP.zh-CN.md)
 - [贡献指南](CONTRIBUTING.md)
 - [安全策略](SECURITY.md)
@@ -147,6 +148,11 @@ AIGate 由 [ClawPro](https://cloud.tencent.com/document/product/213/129156)
   `-webhook-delivery-retention-days` 的记录会被自动清理，默认 7 天）。
 - **管理面 API** —— `/admin/*` 下提供模型、凭据、密钥、用户、分组、设置、webhook、
   导入与用量查询；仅 Bearer 鉴权，界面在 `/ui/` 管理台。
+- **MCP 网关** —— 可选开启（`-mcp-enabled`，默认关闭）：把上游 MCP 服务器聚合成
+  `/mcp` 与 `/mcp/{name}` 端点，以 `sk-` 密钥鉴权，按密钥授权服务器与工具，工具名带
+  服务器前缀，调用写入 `mcp_tool_calls` 审计表（不记正文与凭据明文）；支持 Streamable
+  HTTP 与旧版 SSE，管理面 `/admin/mcp/servers` 与 WebUI 页维护注册表，见
+  [docs/mcp.zh-CN.md](docs/mcp.zh-CN.md)。
 - **加固的出站链路** —— 所有上游请求（以及每次 webhook 投递）都经过 SSRF 防护：
   URL 校验、拨号时二次解析、重定向校验。
 - **单二进制与容器** —— 静态编译；多阶段 `Dockerfile` 以非 root 用户运行并带健康检查。

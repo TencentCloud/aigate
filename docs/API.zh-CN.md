@@ -2,7 +2,7 @@
 
 [English](API.md) | [简体中文](API.zh-CN.md)
 
-Tencent Cloud AIGate 是自托管的 LLM API 网关。对外提供四个层面——数据面、管理面、用户面，以及一个免鉴权的健康检查；同一个二进制内还内置了 `/ui/` 管理控制台。
+Tencent Cloud AIGate 是自托管的 LLM API 网关。对外提供五个层面——数据面、管理面、用户面、MCP 面，以及一个免鉴权的健康检查；同一个二进制内还内置了 `/ui/` 管理控制台。
 
 下文所有示例使用基础地址 `http://127.0.0.1:8080`。
 
@@ -15,10 +15,11 @@ Tencent Cloud AIGate 是自托管的 LLM API 网关。对外提供四个层面�
 | 数据面 | `/v1/*` | `Authorization: Bearer <token>`；`/v1/messages` 另接受 `x-api-key` | 数据面密钥（`sk-…`） |
 | 管理面 | `/admin/*` | `Authorization: Bearer <token>` | `role=admin` 用户的访问 token（`gk-…`） |
 | 用户面 | `/api/user/*` | `Authorization: Bearer <token>` | 任意启用用户的访问 token（`gk-…`） |
+| MCP 面 | `/mcp/*` | `x-api-key`（优先）或 `Authorization: Bearer <token>` | 数据面密钥（`sk-…`），仅 `-mcp-enabled=true` 时注册 |
 | 健康检查 | `/healthz` | 无 | — |
 | 构建信息 | `/version` | 无 | — |
 
-`Authorization` 头的值必须以 `Bearer ` 开头（管理面对 scheme 大小写不敏感；数据面要求精确的 `Bearer ` 前缀）。token 两端的空白会被去除。不接受来自查询串或其他头的 token。`/v1/messages` 上若同时携带 `x-api-key` 与 `Authorization`，以 `x-api-key` 为准。
+`Authorization` 头的值必须以 `Bearer ` 开头（管理面对 scheme 大小写不敏感；数据面要求精确的 `Bearer ` 前缀）。token 两端的空白会被去除。不接受来自查询串或其他头的 token。`/v1/messages` 与 MCP 面上若同时携带 `x-api-key` 与 `Authorization`，以 `x-api-key` 为准。
 
 用户面上，`user` 角色 token 被强制作用于本人数据；`admin` 角色 token 可用 `?user_id=` 指定其他用户。
 
@@ -67,6 +68,7 @@ Tencent Cloud AIGate 是自托管的 LLM API 网关。对外提供四个层面�
 
 - 数据面（`/v1/*`）请求体默认上限为 **200 MiB**，可用 `-max-request-body-mb`（`AIGATE_MAX_REQUEST_BODY_MB`，1–1024）调整；管理面与用户面仍为 1 MiB。超限**直接拒绝、不做截断**：数据面返回 `413`，管理面与用户面返回 `400`，文案均为 `request body too large`。
 - 写接口要求 JSON 对象请求体；空请求体返回 `400`：数据面文案为 `invalid json body`，管理面与用户面附带解析器原因（如 `invalid json body: EOF`）。
+- MCP 面（`/mcp*`）单独由 MCP SDK 限 **8 MiB**（`MaxRequestBodyBytes`），不受 `httpx` 的 1 MiB 约束；`tools/call` 的 arguments 可能是大段文本。
 
 ## 2. 数据面
 
@@ -758,7 +760,7 @@ OpenAI 入口返回 `{"type":"refusal","name":...}`；System One 上游的 422 `
 | `model_name` | string | 展示名。 |
 | `url` | string | 上游基础地址。 |
 | `credential_id` | integer | 引用的凭据 ID；`0` 表示未引用（使用 `api_key`）。 |
-| `model_type` | string | 上游协议：`openai-completions`、`anthropic-messages`、`openai-responses`、`openai-decisions`、`systemone` 或 `gemini-generate-content`。同时决定 `url` 的拼接方式（见 §6「运行须知」）。 |
+| `model_type` | string | 上游协议：`openai-completions`、`anthropic-messages`、`openai-responses`、`openai-decisions`、`systemone` 或 `gemini-generate-content`。同时决定 `url` 的拼接方式（见 §8「运行须知」）。 |
 | `billing_mode` | string | 计费口径：`per_token`（默认，如实记账）或 `input_only`（completion 记 0）。决策类 `model_type` 创建时缺省为 `input_only`。 |
 | `custom_http_headers` | object \| null | 允许透传的头（字符串值）。 |
 | `compat_options` | object | `/v1/responses` 的模型兼容选项（见 §2 `POST /v1/responses`「模型兼容选项」）；未配置时为 `{}`。 |
@@ -1090,6 +1092,7 @@ curl -X POST http://127.0.0.1:8080/admin/credentials \
 | `expired_at` | string / null | 首次因过期被拒绝的观测时间；`null` = 未发生。 |
 | `created_at` / `updated_at` | string | RFC 3339 时间戳。 |
 | `bindings` | array | 绑定视图（无绑定时为 `[]`）。 |
+| `mcp_servers` | array | MCP 服务器授权视图（无授权时为 `[]`）；见下。 |
 | `token` | string | **仅**在创建与 rotate 响应中出现。 |
 
 绑定视图对象：
@@ -1103,6 +1106,15 @@ curl -X POST http://127.0.0.1:8080/admin/credentials \
 | `role` | string | `primary` 或 `fallback`。 |
 | `sort_order` | integer | 排序提示。 |
 | `has_key` | bool | 是否已配置绑定级上游密钥（`user_key_required` 模型必需；值本身永不返回）。 |
+
+MCP 授权视图对象（`mcp_servers[]`）：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `server_id` | integer | 引用的 MCP 服务器 ID。 |
+| `name` | string | 服务器名；由服务器配置补出，请求侧只读。 |
+| `prefix` | string | 工具名前缀；由服务器配置补出，请求侧只读。 |
+| `allowed_tools` | array | 该服务器下允许的工具（上游原始名）；`[]` = 全部工具，仍受服务器级白/黑名单约束。 |
 
 #### POST /admin/keys
 
@@ -1181,6 +1193,7 @@ curl -X POST http://127.0.0.1:8080/admin/keys \
 | `enabled` | bool | |
 | `expires_at` | string / null | RFC 3339 值 = 设置新有效期（并清空 `expired_at`）；显式 `null` = 两者都清除；其余非法值为 `400`。 |
 | `bindings` | array | 出现时**整体替换**；`[]` 清空。不传则保持原绑定。 |
+| `mcp_servers` | array | 出现时**整体替换**该密钥的 MCP 服务器授权；`[]` 清空。不传则不改动。各项只需 `server_id` 与 `allowed_tools`，`name` / `prefix` 被忽略。引用不存在的服务器返回 `400 mcp server not found`。 |
 
 `user_id` 与 `group_id` 不可更新。
 
@@ -1196,7 +1209,7 @@ curl -X PUT http://127.0.0.1:8080/admin/keys/1 \
 | 状态码 | 条件 |
 |--------|------|
 | 200 | 已更新。 |
-| 400 | JSON 非法；绑定集合非法；id 非法。 |
+| 400 | JSON 非法；绑定集合非法；MCP 授权集合非法或引用不存在的服务器；id 非法。 |
 | 404 | 密钥不存在。 |
 
 #### DELETE /admin/keys/{id}
@@ -1978,6 +1991,89 @@ JSON 对象。凭据类头一律不入库。
 错误码：`400`（id 为空）、`401`（凭据缺失或无效）、`403`（非管理员）、
 `404`（`request log not found`）、`500`（存储错误）。
 
+### 3.13 MCP 服务器
+
+管理面登记上游 MCP 服务器、探测连通性并读取工具目录。全部挂在既有 `/admin/` 子树下，
+只在 `-mcp-enabled=true` 时注册；关闭时 `/admin/mcp/*` 与 `/mcp*` 一律 404。管理面仍用
+`role=admin` 的 `gk-…` token，与下游 MCP 面的 `sk-…` 密钥鉴权互不相干。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/admin/mcp/servers` | 列表（含停用）；可选 `enabled=true|false`、`keyword`（名称/别名/前缀/描述子串，大小写不敏感） |
+| POST | `/admin/mcp/servers` | 创建，201 |
+| POST | `/admin/mcp/servers/test` | 对未保存表单做连通性测试 |
+| GET | `/admin/mcp/servers/{id}` | 详情 |
+| PUT | `/admin/mcp/servers/{id}` | 局部更新 |
+| DELETE | `/admin/mcp/servers/{id}` | 删除，同事务清理引用它的密钥授权行 |
+| POST | `/admin/mcp/servers/{id}/test` | 对已保存服务器做连通性测试 |
+| GET | `/admin/mcp/servers/{id}/tools` | 完整工具目录（含被过滤掉的，逐项标 `allowed`） |
+
+服务器对象：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `id` | integer | 服务端分配。 |
+| `name` | string | 唯一名称，也是 `/mcp/{name}` 的路径名。 |
+| `alias` | string | 可选别名；非空时用作工具名前缀。 |
+| `prefix` | string | 工具名前缀，写入时由 `alias`（空则 `name`）算出并唯一；不接受入参。 |
+| `description` | string | 描述。 |
+| `transport` | string | `http`（Streamable HTTP）或 `sse`；默认 `http`。 |
+| `url` | string | 上游 MCP 服务器地址。 |
+| `auth_mode` | string | `none`（默认）或 `credential`；M1 只支持这两种。 |
+| `credential_id` | integer | `auth_mode=credential` 时必填且 `> 0`，其它模式必须为 `0`。响应只回 ID，绝不回显凭据明文。 |
+| `custom_headers` | object | 自定义头的 JSON 对象；value 必须是字符串，且禁止设置 `Authorization` / `x-api-key`；空对象为 `{}`。 |
+| `tool_allowlist` / `tool_denylist` | array | 服务器级工具白/黑名单，黑名单优先；空数组 = 不启用该名单。 |
+| `timeout_seconds` | integer | 单次 RPC 的 context 超时（秒，默认 60）；不设 client 级超时，SSE 长连接不会被截断。 |
+| `enabled` | bool | 默认 `true`；停用后不出现在注册表与工具目录里。 |
+| `created_at` / `updated_at` | string | RFC 3339 时间戳。 |
+
+`name` 与 `alias` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$`（不允许 `-`，它是工具名分隔符），
+且不能是路由保留字 `enabled` / `sse` / `toolsets`；违规报
+`400 prefix must match ^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$ (hyphen is the tool-name separator)` 或
+`400 prefix "<name>" is a reserved route word`。`custom_headers` 的 value 非字符串报
+`400 custom headers value for "<key>" must be a string`；凭据头冲突报
+`400 custom headers must not set credential header "<key>"`。名称或前缀重复报
+`409 mcp server name or prefix already exists`。路径 `id` 非法报 `400 invalid mcp server id`。
+
+创建、局部更新与「未保存表单探测」共用一份入参对象（字段同上，除 `id` / `prefix` /
+`created_at` / `updated_at` 外全部可选）：创建时未传字段按列默认值补齐，更新时只改出现的字段，
+改 `name` / `alias` 会重算 `prefix`。写操作后立即重载进程内注册表并失效工具目录缓存。
+
+`GET /admin/mcp/servers` 响应 `200 OK`：
+
+```json
+{"mcp_servers": [ /* 服务器对象 */ ]}
+```
+
+无记录、过滤无结果时 `mcp_servers` 为 `[]`（不是 `null`）。`enabled` 非 `true`/`false` 报
+`400 enabled must be true or false`。
+
+`POST /admin/mcp/servers/test` 与 `POST /admin/mcp/servers/{id}/test` 连接上游、完成
+`initialize` 并拉取 `tools/list`，沿用 §3.1「连通性测试」的口径：成功/失败**一律 200**，
+体现在 `ok` 字段，只有「服务器不存在」(404)、「id 非法」(400)、凭据解析失败 (500) 走统一错误体：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `ok` | bool | 是否成功。 |
+| `latency_ms` | integer | 往返耗时（毫秒）。 |
+| `server_name` / `server_version` | string | 上游 `initialize` 返回的服务器信息。 |
+| `tool_count` | integer | 完整上游工具目录数量。 |
+| `tools_preview` | array | `[{name, description}]`，最多 10 项；失败时为 `[]`。 |
+| `error_kind` | string | 失败归类（如 `timeout` / `unauthorized` / `unreachable`）；成功为 `""`。 |
+| `message` | string | 失败提示；不回显原始上游错误链（可能含 URL 与凭据明文）。 |
+
+`GET /admin/mcp/servers/{id}/tools` 响应 `200 OK`，含被服务器级白/黑名单过滤掉的工具：
+
+```json
+{"tools": [{"name": "echo", "description": "Echo the input", "allowed": true}]}
+```
+
+`DELETE /admin/mcp/servers/{id}` 与其余 `DELETE` 一样返回 `200 OK` 的 `{"ok": true}`。
+
+删除仍被 MCP 服务器引用的凭据时，`DELETE /admin/credentials/{id}` 返回
+`409 credential is referenced by %d mcp server(s); detach them before deleting`
+（模型引用则是 `... %d model(s) ...`，两者依次检查，MCP 引用优先）。
+
 ## 4. 用户面
 
 前缀 `/api/user/*`。任意启用用户 token（`user` 或 `admin`）均可访问。`user` 角色 token
@@ -2032,13 +2128,17 @@ JSON 对象。凭据类头一律不入库。
 
 ### 4.4 自助密钥
 
-`/api/user/keys` 让用户自行签发与管理数据面密钥。两条护栏：
+`/api/user/keys` 让用户自行签发与管理数据面密钥。三条护栏：
 
 - **数量上限** —— `settings.user_key_limit`（默认 `5`；`0` = 不限）。超限返回
   `400 key limit reached (limit N)`。
 - **模型范围** —— 新建或更新的密钥只能绑定「该用户名下**任意**已有密钥出现过的模型」。
   绑定集合外模型返回 `400 model not available for this user`；若用户完全没有可绑定模型，
   返回 `400 no available models, please contact an administrator`。
+- **MCP 授权范围** —— 用户面可读 `mcp_servers`（§3.3），新建或更新时也只能选「该用户名下
+  已有密钥已授予的服务器与工具并集」（用户级并集，不是全站级）。超出返回
+  `403 mcp server not available for this user` 或 `403 mcp tool not available for this user`；
+  请求在落库前整体校验，不会留下半更新。
 
 隔离：密钥不存在**或**不属于本人一律返回 `404 key not found`，避免通过 id 探测。
 
@@ -2055,6 +2155,7 @@ JSON 对象。凭据类头一律不入库。
 | `name` | string | 否 | `""` | |
 | `max_tokens` | integer | 否 | `0` | `<= 0` 表示不封顶。 |
 | `bindings` | array | 否 | 无 | `{ai_model_id, role, sort_order, api_key?}`；非空时必须恰好一个 `primary`，且每个模型都在用户范围内。可选 `api_key` 为用户自有上游密钥（自备 Key 模型用；加密落库、不回显）。 |
+| `mcp_servers` | array | 否 | 无 | `[{server_id, allowed_tools}]`；必须在已有密钥的授权并集内，`allowed_tools` 为空表示「该服务器全部工具」，但不得绕开已收窄的工具上限。 |
 
 `token_quota_rules`（密钥级配额）在用户面**只读**：接口会返回该字段，但用户面的写入会被忽略（仅管理员可配置密钥级配额）。
 
@@ -2072,6 +2173,7 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
 |--------|------|
 | 201 | 已创建。 |
 | 400 | JSON 非法；已达数量上限；模型超出允许范围；无可绑定模型；绑定集合非法。 |
+| 403 | `mcp_servers` 超出用户级授权并集。 |
 | 404 | 目标用户不存在。 |
 
 #### GET /api/user/keys
@@ -2094,6 +2196,7 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
 | `max_tokens` | integer | |
 | `enabled` | bool | |
 | `bindings` | array | 出现时整体替换绑定，并重新按模型范围校验。 |
+| `mcp_servers` | array | 出现时整体替换 MCP 服务器授权，并重新按用户级并集校验；`[]` 清空。 |
 
 #### DELETE /api/user/keys/{id}
 
@@ -2129,7 +2232,63 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
 }
 ```
 
-## 5. 健康检查
+## 5. MCP 面
+
+MCP 面把管理面登记的上游 MCP 服务器聚合成带鉴权、密钥级授权与工具调用审计的下游
+MCP 端点。**默认关闭**：`-mcp-enabled=false`（默认）时整段不注册，`/mcp*` 与
+`/admin/mcp/*` 全部 404，既有 LLM 数据面行为不变；启用方式、三张表与保留期见
+[docs/deploy.zh-CN.md](deploy.zh-CN.md)，能力说明、客户端接入示例与授权语义见
+[docs/mcp.zh-CN.md](mcp.zh-CN.md)。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/mcp` | 聚合端点，Streamable HTTP JSON-RPC |
+| GET | `/mcp` | 聚合端点的 SSE 流 |
+| DELETE | `/mcp` | 结束会话 |
+| GET | `/mcp/enabled` | 开关探测，免鉴权，只回 `{"enabled": true}` |
+| POST | `/mcp/{name}` | 单服务器端点（Streamable HTTP JSON-RPC） |
+| GET | `/mcp/{name}` | 单服务器端点的 SSE 流 |
+| DELETE | `/mcp/{name}` | 结束会话 |
+| GET | `/mcp/sse` | 旧版 SSE：建流 |
+| POST | `/mcp/sse` | 旧版 SSE：消息回传（带 `?sessionid=`） |
+
+静态路由比 `/mcp/{name}` 优先：`/mcp/enabled`、`/mcp/sse` 都命中自己的 handler；
+`/mcp/a/b` 为 404。`GET /mcp/enabled` 只能返回布尔开关，不返回目录或授权信息。
+`/mcp/sse/messages` **不注册**：旧版 SSE 的 `endpoint` 事件直接给出带 `?sessionid=` 的
+回传 URL，客户端按该 URL POST 即可。
+
+### 鉴权与授权
+
+- 每个 MCP HTTP 请求（含带 session id 的 GET/POST/DELETE）都重新鉴权一次。取 token 时
+  `x-api-key` 优先，回落 `Authorization: Bearer`；两者都是数据面密钥 `sk-…`。
+  缺失返回 `401 missing API key`，密钥不存在/禁用/过期返回 `401 invalid API key`（不可区分），
+  过期密钥同样发出一次 `key.expired` 事件。
+- 准入后按 `api_key_mcp_servers` 计算本次可访问的服务器集合；停用/删除的服务器不在注册表内，
+  不会被凭空造出来。聚合端点可用 `?servers=a,b` 或 `x-mcp-servers: a,b`（查询参数优先）
+  **收窄**范围，绝不能扩大；`/mcp/{name}` 要求该 name 在授权集合内，否则
+  `403 MCP server is not available to this key`。
+  该收窄在每个走 `sk-` 鉴权的 Streamable HTTP 请求上逐次重算（含带会话 id 的 GET/DELETE）。
+  旧版 `/mcp/sse` 是例外：服务器集合在建流 GET 时确定，之后逐请求与当前授权求交，SSE POST
+  不接受这两个参数；收窄也不作用于单服务器端点 `/mcp/{name}`。
+- 密钥级 `allowed_tools` 再收窄工具：`[]` 表示该服务器全部工具。服务器级
+  `tool_denylist` 优先于 `tool_allowlist`，两者对所有密钥生效，不能被密钥授权绕过。
+- 会话与建连时的密钥绑定：旧版 SSE 用别人 `sessionid` POST 返回 `401`；Streamable HTTP
+  复用别人的 `Mcp-Session-Id` 返回 `403 session does not belong to this key`，都不得复用
+  别人的工具范围。
+
+工具名 = `{prefix}-{tool}`，`prefix` 取服务器 `alias`（空则 `name`），工具目录默认缓存 60 秒（上游 TTL 提示更短时取更短者）并在
+管理面写操作后失效。`tools/list` 只列该密钥可见的工具；`tools/call` 传未授权工具名返回
+JSON-RPC `-32602`，上游不可用/超时/凭据停用返回 `-32603`（不回落到其他凭据）。工具目录总数
+超过 2000 时截断并在 `_meta["aigate/truncated"]` 标记。
+
+每个请求生成一个 32 位十六进制 `X-AIGate-Request-Id` 响应头，与 `mcp_tool_calls.request_id`
+对账。审计表只记元数据（会话 id、密钥/用户/分组 id、服务器、工具名、请求/响应字节数、
+`is_error`、`error_kind`、`latency_ms`），**不记工具调用正文，也不记任何凭据明文**；
+`error_kind` 是封闭枚举：`""`、`upstream_timeout`、`upstream_unreachable`、`upstream_error`、
+`invalid_arguments`、`tool_not_found`、`forbidden`。写入异步、队列满即丢弃计数，绝不阻塞
+MCP 请求；保留期由 `-mcp-call-retention-days`（默认 30，`0` = 永久保留）控制。
+
+## 6. 健康检查
 
 ### GET /healthz
 
@@ -2141,7 +2300,7 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
 {"status": "ok"}
 ```
 
-## 6. 构建信息
+## 7. 构建信息
 
 ### GET /version
 
@@ -2170,19 +2329,19 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
 | `go_version` | 编译所用的 Go 工具链版本。 |
 | `started_at` | 进程启动时间，RFC3339 UTC；未记录时为 `unknown`。 |
 
-## 7. 附录
+## 8. 附录
 
 ### 状态码汇总
 
 | 状态码 | 出现位置 | 含义 |
 |--------|----------|------|
 | 200 | 全部层面 | 成功；`DELETE` 返回 `{"ok": true}`。 |
-| 201 | 管理面写接口（models、credentials、keys、users、groups、webhooks）与用户面密钥创建 | 资源已创建。 |
+| 201 | 管理面写接口（models、credentials、keys、users、groups、webhooks、mcp servers）与用户面密钥创建 | 资源已创建。 |
 | 400 | 全部层面 | 请求体格式错误、路径 id 非法，或字段/业务校验失败。 |
 | 401 | 全部层面 | 凭据缺失、格式错误、不存在或已禁用。 |
-| 403 | 管理面 | 凭据有效但用户角色不是 `admin`。 |
+| 403 | 管理面 / 用户面 / MCP 面 | 管理面：凭据有效但角色不是 `admin`；用户面：`mcp_servers` 超出用户级授权并集；MCP 面：服务器未授权或会话不属于该密钥。 |
 | 404 | 管理面 / 用户面 | 目标资源不存在（或不属于本人）。 |
-| 409 | 管理面 | 凭据仍被模型引用，无法删除；同一 `effective_at` 的价目或汇率已存在。 |
+| 409 | 管理面 | 凭据仍被模型或 MCP 服务器引用，无法删除；MCP 服务器名称/前缀重复；同一 `effective_at` 的价目或汇率已存在。 |
 | 429 / 403 | 数据面 | 配额超限；确切状态码由 `-quota-exceeded-status` 决定（默认 `429`），并带 `Retry-After` 头。响应体带 `unit`（`token` / `cost`），金额规则另带 `currency`（§3.10）。 |
 | 500 | 全部层面 | 内部错误。 |
 | 502 | 数据面 | 上游连接失败，或上游响应无法转换。 |
@@ -2198,6 +2357,12 @@ curl -X POST http://127.0.0.1:8080/api/user/keys \
 数据面上，未携带凭据返回 `401 missing API key`；「密钥不存在」与「密钥被禁用」不可区分，
 均返回 `401 invalid API key`。在 `/v1/messages` 上，同类情形返回 `401` 且
 `error.type = authentication_error`。
+
+MCP 面沿用 `401 missing API key` / `401 invalid API key`，并增加
+`403 MCP server is not available to this key` 与 `403 session does not belong to this key`；
+用户面越权自授 MCP 服务器/工具返回 `403 mcp server not available for this user` /
+`403 mcp tool not available for this user`。MCP 会话内发生的工具错误走 JSON-RPC 错误码
+（`-32602` / `-32603`），不是 HTTP 状态码。
 
 ### webhook 事件交付
 

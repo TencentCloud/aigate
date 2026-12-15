@@ -15,6 +15,7 @@ package userapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,9 +27,11 @@ import (
 
 // 自助密钥的提示文案（与 spec/design 的措辞对齐）。
 const (
-	msgNoAvailableModels = "no available models, please contact an administrator"
-	msgModelNotAvailable = "model not available for this user"
-	msgKeyNotFound       = "key not found"
+	msgNoAvailableModels     = "no available models, please contact an administrator"
+	msgModelNotAvailable     = "model not available for this user"
+	msgKeyNotFound           = "key not found"
+	msgMCPServerNotAvailable = "mcp server not available for this user"
+	msgMCPToolNotAvailable   = "mcp tool not available for this user"
 )
 
 // userKeyResponse 是自助密钥的对外表示：绝不含 token 哈希。
@@ -39,21 +42,23 @@ type userKeyResponse = dto.KeyResponse
 type userKeyBindingRequest = dto.BindingRequest
 
 type userKeyCreateRequest struct {
-	Name      string                  `json:"name"`
-	MaxTokens int                     `json:"max_tokens"`
-	Bindings  []userKeyBindingRequest `json:"bindings"`
+	Name       string                  `json:"name"`
+	MaxTokens  int                     `json:"max_tokens"`
+	Bindings   []userKeyBindingRequest `json:"bindings"`
+	MCPServers []dto.KeyMCPServerGrant `json:"mcp_servers"`
 }
 
 // userKeyUpdateRequest 是局部更新请求：指针字段用于区分「未传」与「零值」；
-// bindings 为指针，非 nil 时整体替换（同样需通过模型范围校验）。
+// bindings、mcp_servers 为指针，非 nil 时整体替换（同样需通过范围校验）。
 type userKeyUpdateRequest struct {
-	Name      *string                  `json:"name"`
-	MaxTokens *int                     `json:"max_tokens"`
-	Enabled   *bool                    `json:"enabled"`
-	Bindings  *[]userKeyBindingRequest `json:"bindings"`
+	Name       *string                  `json:"name"`
+	MaxTokens  *int                     `json:"max_tokens"`
+	Enabled    *bool                    `json:"enabled"`
+	Bindings   *[]userKeyBindingRequest `json:"bindings"`
+	MCPServers *[]dto.KeyMCPServerGrant `json:"mcp_servers"`
 }
 
-// handleCreateUserKey 实现 `POST /api/user/keys`：数量上限 → 模型范围 → 落库的校验顺序。
+// handleCreateUserKey 实现 `POST /api/user/keys`：数量上限 → 模型/MCP 授权范围 → 落库的校验顺序。
 func handleCreateUserKey(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		self, ok := currentUser(w, r)
@@ -84,6 +89,18 @@ func handleCreateUserKey(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, msg)
 			return
 		}
+		grants, err := dto.ToKeyMCPServers(req.MCPServers)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if ok, msg, err := validateMCPGrantScope(r.Context(), store, target.ID, req.MCPServers); err != nil {
+			writeInternalError(w, err)
+			return
+		} else if !ok {
+			httpx.WriteError(w, http.StatusForbidden, msg)
+			return
+		}
 
 		plain, hash, prefix, err := model.GenerateToken(model.TokenPrefixKey)
 		if err != nil {
@@ -103,6 +120,12 @@ func handleCreateUserKey(store *model.Store) http.HandlerFunc {
 		if err := store.CreateAPIKey(r.Context(), key, dto.ToAPIKeyModels(req.Bindings)); err != nil {
 			writeMutationError(w, err)
 			return
+		}
+		if len(grants) > 0 {
+			if err := store.ReplaceKeyMCPServers(r.Context(), key.ID, grants); err != nil {
+				writeMutationError(w, err)
+				return
+			}
 		}
 		resp, err := dto.BuildKeyResponse(r.Context(), store, key)
 		if err != nil {
@@ -155,7 +178,7 @@ func handleGetUserKey(store *model.Store) http.HandlerFunc {
 	}
 }
 
-// handleUpdateUserKey 实现 `PUT /api/user/keys/{id}`：bindings 非 nil 时整体替换（先校验模型范围）。
+// handleUpdateUserKey 实现 `PUT /api/user/keys/{id}`：bindings、mcp_servers 非 nil 时整体替换（先校验范围）。
 func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key, target, ok := loadOwnedKey(w, r, store)
@@ -167,6 +190,7 @@ func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// 所有范围/参数校验先完成，再执行任何写操作：403/400 返回时不得留下半更新。
 		if req.Bindings != nil {
 			if ok, msg, err := validateModelScope(r.Context(), store, target.ID, *req.Bindings); err != nil {
 				writeInternalError(w, err)
@@ -175,7 +199,31 @@ func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 				httpx.WriteError(w, http.StatusBadRequest, msg)
 				return
 			}
+		}
+		var grants []model.APIKeyMCPServer
+		if req.MCPServers != nil {
+			var err error
+			grants, err = dto.ToKeyMCPServers(*req.MCPServers)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if ok, msg, err := validateMCPGrantScope(r.Context(), store, target.ID, *req.MCPServers); err != nil {
+				writeInternalError(w, err)
+				return
+			} else if !ok {
+				httpx.WriteError(w, http.StatusForbidden, msg)
+				return
+			}
+		}
+		if req.Bindings != nil {
 			if err := store.ReplaceBindings(r.Context(), key.ID, dto.ToAPIKeyModels(*req.Bindings)); err != nil {
+				writeMutationError(w, err)
+				return
+			}
+		}
+		if req.MCPServers != nil {
+			if err := store.ReplaceKeyMCPServers(r.Context(), key.ID, grants); err != nil {
 				writeMutationError(w, err)
 				return
 			}
@@ -350,4 +398,85 @@ func allowedModelIDs(ctx context.Context, store *model.Store, ownerID uint) (map
 		allowed[id] = struct{}{}
 	}
 	return allowed, nil
+}
+
+// mcpGrantCeiling 是单台服务器在该用户名下已有密钥的工具上限：
+// unrestricted=true 表示至少一把已有密钥对该服务器不收窄工具（AllowedTools 为空）。
+type mcpGrantCeiling struct {
+	tools        map[string]struct{}
+	unrestricted bool
+}
+
+// validateMCPGrantScope 校验请求授权落在「该用户名下已有 key 已授予的服务器与工具并集」内
+// （用户级上限，不是全站级），否则员工可自建密钥自授任意服务器/工具。
+// 返回 (是否通过, 提示文案, error)；越权由调用方以 403 响应。
+func validateMCPGrantScope(
+	ctx context.Context,
+	store *model.Store,
+	ownerID uint,
+	grants []dto.KeyMCPServerGrant,
+) (bool, string, error) {
+	if len(grants) == 0 {
+		return true, "", nil
+	}
+	allowed, err := allowedMCPGrantScope(ctx, store, ownerID)
+	if err != nil {
+		return false, "", err
+	}
+	for _, g := range grants {
+		ceiling, ok := allowed[g.ServerID]
+		if !ok {
+			return false, msgMCPServerNotAvailable, nil
+		}
+		if ceiling.unrestricted {
+			continue
+		}
+		// 空的 AllowedTools 代表该服务器的全部工具，会突破有收窄的上限。
+		if len(g.AllowedTools) == 0 {
+			return false, msgMCPToolNotAvailable, nil
+		}
+		for _, tool := range g.AllowedTools {
+			if _, ok := ceiling.tools[tool]; !ok {
+				return false, msgMCPToolNotAvailable, nil
+			}
+		}
+	}
+	return true, "", nil
+}
+
+// allowedMCPGrantScope 计算用户级授权上限：该用户名下所有已有密钥的服务器集合，
+// 以及每台服务器各自的工具并集（授权行没有批量查询接口，按密钥逐条取回）。
+func allowedMCPGrantScope(ctx context.Context, store *model.Store, ownerID uint) (map[uint]*mcpGrantCeiling, error) {
+	keys, err := store.ListAPIKeysByOwner(ctx, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[uint]*mcpGrantCeiling)
+	for i := range keys {
+		rows, err := store.ListKeyMCPServers(ctx, keys[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		for j := range rows {
+			ceiling := out[rows[j].MCPServerID]
+			if ceiling == nil {
+				ceiling = &mcpGrantCeiling{tools: map[string]struct{}{}}
+				out[rows[j].MCPServerID] = ceiling
+			}
+			var tools []string
+			if rows[j].AllowedTools != "" {
+				if err := json.Unmarshal([]byte(rows[j].AllowedTools), &tools); err != nil {
+					return nil, fmt.Errorf("decode allowed tools for mcp server %d: %w", rows[j].MCPServerID, err)
+				}
+			}
+			if len(tools) == 0 {
+				ceiling.unrestricted = true
+				continue
+			}
+			for _, tool := range tools {
+				ceiling.tools[tool] = struct{}{}
+			}
+		}
+	}
+	return out, nil
 }

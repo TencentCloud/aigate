@@ -183,6 +183,8 @@ export interface ApiKey {
   created_at: string;
   updated_at: string;
   bindings: Binding[];
+  /** 密钥级 MCP 服务器授权；管理面列表/详情都会返回，旧服务端可能缺省。 */
+  mcp_servers?: KeyMCPServerGrant[];
   token?: string;
 }
 
@@ -201,6 +203,8 @@ export interface KeyInput {
   token_quota_rules?: string;
   expires_at?: string | null;
   bindings: BindingInput[];
+  /** 仅管理面 PUT 接受：非 nil 时全量替换授权（空数组 = 清空）。 */
+  mcp_servers?: KeyMCPServerGrant[];
 }
 
 export interface User {
@@ -494,4 +498,75 @@ export interface RequestLogFilter {
   q?: string;
   page?: string;
   page_size?: string;
+}
+
+/** MCP 服务器的管理面响应；凭据只回 credential_id，绝不回明文。 */
+export interface MCPServer {
+  id: ID;
+  name: string;
+  alias: string;
+  /** 工具名前缀，由服务端按 alias（空则 name）计算。 */
+  prefix: string;
+  description: string;
+  transport: string;
+  url: string;
+  auth_mode: string;
+  credential_id: ID;
+  custom_headers: Record<string, string>;
+  tool_allowlist: string[];
+  tool_denylist: string[];
+  timeout_seconds: number;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 创建/局部更新/未保存表单探测共用的入参；省略字段由服务端按列默认值补齐。 */
+export interface MCPServerInput {
+  name?: string;
+  alias?: string;
+  description?: string;
+  transport?: string;
+  url?: string;
+  auth_mode?: string;
+  credential_id?: ID;
+  custom_headers?: Record<string, string>;
+  tool_allowlist?: string[];
+  tool_denylist?: string[];
+  timeout_seconds?: number;
+  enabled?: boolean;
+}
+
+/** 完整工具目录的一项；allowed 表示服务器级白/黑名单是否放行。 */
+export interface MCPTool {
+  name: string;
+  description: string;
+  allowed: boolean;
+}
+
+/** 工具摘要，出现在连通性探测结果里。 */
+export interface MCPToolPreview {
+  name: string;
+  description: string;
+}
+
+/** 连通性探测结果：成功/失败都体现在 ok，HTTP 状态一律 200。 */
+export interface MCPConnectionTest {
+  ok: boolean;
+  latency_ms: number;
+  server_name: string;
+  server_version: string;
+  tool_count: number;
+  tools_preview: MCPToolPreview[];
+  error_kind: string;
+  message: string;
+}
+
+/** 密钥级 MCP 授权；allowed_tools 为空数组表示该服务器的全部工具。 */
+export interface KeyMCPServerGrant {
+  server_id: ID;
+  /** 服务端补出的只读字段；提交时只需 server_id 与 allowed_tools。 */
+  name?: string;
+  prefix?: string;
+  allowed_tools: string[];
 }

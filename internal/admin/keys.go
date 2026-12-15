@@ -14,6 +14,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -50,15 +51,16 @@ type keyCreateRequest struct {
 }
 
 // keyUpdateRequest 是局部更新请求：指针字段用于区分「未传」与「零值」；
-// bindings 为指针，非 nil 时整体替换（含空数组 → 清空绑定）；
+// bindings、mcp_servers 为指针，非 nil 时整体替换（含空数组 → 清空）；
 // expires_at 为 RawMessage：缺省 = 不变，显式 null = 清除。
 type keyUpdateRequest struct {
-	Name            *string           `json:"name"`
-	MaxTokens       *int              `json:"max_tokens"`
-	TokenQuotaRules *string           `json:"token_quota_rules"`
-	Enabled         *bool             `json:"enabled"`
-	ExpiresAt       json.RawMessage   `json:"expires_at"`
-	Bindings        *[]bindingRequest `json:"bindings"`
+	Name            *string                  `json:"name"`
+	MaxTokens       *int                     `json:"max_tokens"`
+	TokenQuotaRules *string                  `json:"token_quota_rules"`
+	Enabled         *bool                    `json:"enabled"`
+	ExpiresAt       json.RawMessage          `json:"expires_at"`
+	Bindings        *[]bindingRequest        `json:"bindings"`
+	MCPServers      *[]dto.KeyMCPServerGrant `json:"mcp_servers"`
 }
 
 func handleCreateKey(store *model.Store) http.HandlerFunc {
@@ -176,13 +178,7 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		// 先替换绑定（校验失败不留半更新），再更新标量字段。
-		if req.Bindings != nil {
-			if err := store.ReplaceBindings(r.Context(), id, dto.ToAPIKeyModels(*req.Bindings)); err != nil {
-				writeMutationError(w, err)
-				return
-			}
-		}
+		// 所有校验/解析先完成，再执行任何写操作：参数错误返回时不得留下半更新。
 		fields := make(map[string]any)
 		if req.Name != nil {
 			fields["name"] = *req.Name
@@ -214,6 +210,37 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 			}
 			// 有效期变更 → 过期观测随生命周期重置（续期后再次过期会重新发出事件）。
 			fields["expired_at"] = nil
+		}
+		var grants []model.APIKeyMCPServer
+		if req.MCPServers != nil {
+			var err error
+			grants, err = dto.ToKeyMCPServers(*req.MCPServers)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			known, err := keyMCPServersExist(r.Context(), store, grants)
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			if !known {
+				httpx.WriteError(w, http.StatusBadRequest, "mcp server not found")
+				return
+			}
+		}
+		// 绑定与 MCP 授权各自单事务，最后更新标量字段。
+		if req.Bindings != nil {
+			if err := store.ReplaceBindings(r.Context(), id, dto.ToAPIKeyModels(*req.Bindings)); err != nil {
+				writeMutationError(w, err)
+				return
+			}
+		}
+		if req.MCPServers != nil {
+			if err := store.ReplaceKeyMCPServers(r.Context(), id, grants); err != nil {
+				writeMutationError(w, err)
+				return
+			}
 		}
 		key, err := store.UpdateAPIKey(r.Context(), id, fields)
 		if err != nil {
@@ -321,6 +348,27 @@ func parseUpdateExpiresAt(raw json.RawMessage) (val *time.Time, clear bool, err 
 	}
 	utc := t.UTC()
 	return &utc, false, nil
+}
+
+// keyMCPServersExist 校验授权引用的服务器都存在，避免写入幽灵授权行。
+func keyMCPServersExist(ctx context.Context, store *model.Store, grants []model.APIKeyMCPServer) (bool, error) {
+	if len(grants) == 0 {
+		return true, nil
+	}
+	rows, err := store.ListMCPServers(ctx, false)
+	if err != nil {
+		return false, err
+	}
+	known := make(map[uint]struct{}, len(rows))
+	for i := range rows {
+		known[rows[i].ID] = struct{}{}
+	}
+	for i := range grants {
+		if _, ok := known[grants[i].MCPServerID]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // normalizeKeyRules 规范化密钥级配额文本：

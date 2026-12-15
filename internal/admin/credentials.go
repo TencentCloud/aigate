@@ -191,7 +191,7 @@ func handleUpdateCredential(store *model.Store) http.HandlerFunc {
 	}
 }
 
-// handleDeleteCredential 删除凭据；仍被模型引用时拒绝（409），提示先解除引用。
+// handleDeleteCredential 删除凭据；仍被 MCP 服务器或模型引用时拒绝（409），提示先解除引用。
 func handleDeleteCredential(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, ok := httpx.ParseUintID(r, "id")
@@ -203,7 +203,17 @@ func handleDeleteCredential(store *model.Store) http.HandlerFunc {
 			writeLookupError(w, err, "credential")
 			return
 		}
-		refs, err := store.CountModelCredentialRefs(r.Context(), id)
+		mcpRefs, err := store.CountMCPCredentialRefs(r.Context(), id)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		if mcpRefs > 0 {
+			httpx.WriteError(w, http.StatusConflict,
+				fmt.Sprintf("credential is referenced by %d mcp server(s); detach them before deleting", mcpRefs))
+			return
+		}
+		refs, err := store.CountCredentialRefs(r.Context(), id)
 		if err != nil {
 			writeInternalError(w, err)
 			return

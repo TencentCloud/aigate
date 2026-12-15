@@ -399,3 +399,69 @@ func TestLoad_CallbackOptions(t *testing.T) {
 		t.Fatalf("路径未生效：%q", cfg.CallbackConfigFile)
 	}
 }
+
+// MCP 网关的两个配置项默认关闭/30 天（design §8.13）。
+func TestConfigMCPDefaults(t *testing.T) {
+	// 显式清空相关环境变量，避免外部 env 干扰默认值断言。
+	t.Setenv("AIGATE_MCP_ENABLED", "")
+	t.Setenv("AIGATE_MCP_CALL_RETENTION_DAYS", "")
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load(nil) 失败：%v", err)
+	}
+	if cfg.MCPEnabled {
+		t.Fatalf("默认 MCPEnabled = true，want false")
+	}
+	if cfg.MCPCallRetentionDays != 30 {
+		t.Fatalf("默认 MCPCallRetentionDays = %d，want 30", cfg.MCPCallRetentionDays)
+	}
+}
+
+// 两项 MCP 配置遵循 flag > env > 默认（design §8.13）。
+func TestConfigMCPEnvAndFlag(t *testing.T) {
+	t.Setenv("AIGATE_MCP_ENABLED", "true")
+	t.Setenv("AIGATE_MCP_CALL_RETENTION_DAYS", "90")
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load(nil) 失败：%v", err)
+	}
+	if !cfg.MCPEnabled || cfg.MCPCallRetentionDays != 90 {
+		t.Fatalf("env 未生效：enabled=%v retention=%d", cfg.MCPEnabled, cfg.MCPCallRetentionDays)
+	}
+
+	cfg, err = config.Load([]string{"-mcp-enabled=false", "-mcp-call-retention-days", "0"})
+	if err != nil {
+		t.Fatalf("Load(flags) 失败：%v", err)
+	}
+	if cfg.MCPEnabled || cfg.MCPCallRetentionDays != 0 {
+		t.Fatalf("flag 未覆盖 env：enabled=%v retention=%d", cfg.MCPEnabled, cfg.MCPCallRetentionDays)
+	}
+}
+
+// MCP 调用记录保留期复用 maxRetentionDays 的上下界校验（design §8.13）。
+func TestConfigMCPRetentionValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{"negative", []string{"-mcp-call-retention-days", "-1"}, "mcp-call-retention-days must be >= 0"},
+		{"just above bound", []string{"-mcp-call-retention-days", "36501"}, "mcp-call-retention-days must be <= 36500"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Load(%v) err = %v，want 含 %q", tc.args, err, tc.wantSub)
+			}
+		})
+	}
+	// 上界 36500 本身可用（闭区间）。
+	cfg, err := config.Load([]string{"-mcp-call-retention-days", "36500"})
+	if err != nil {
+		t.Fatalf("上界值被拒绝：%v", err)
+	}
+	if cfg.MCPCallRetentionDays != 36500 {
+		t.Fatalf("上界值未生效：retention=%d", cfg.MCPCallRetentionDays)
+	}
+}

@@ -16,8 +16,8 @@ details.
 
 ## Now — v0.2
 
-Three directions for the next release, all about making model calls more
-resilient and the gateway easier to extend:
+Directions for this release, all about making model calls more resilient and
+the gateway easier to extend:
 
 - **Model fallback** — when a call cannot be served by the primary model, the
   gateway falls back to a backup automatically: transient upstream failures no
@@ -28,6 +28,10 @@ resilient and the gateway easier to extend:
 - **Plugin support** — the plugin capability serves auto-routing: routing
   strategies are provided as plugins, so custom selection logic can be added
   without changing the gateway core.
+- **MCP gateway (M1 shipped)** — the same binary aggregates upstream MCP servers
+  into a downstream MCP endpoint with `sk-` authentication, per-key server/tool
+  grants and call auditing; off by default, see [docs/mcp.md](mcp.md). Toolsets,
+  virtual tools, upstream OAuth and the LLM bridge are left to later milestones.
 
 ## Next — candidates
 
@@ -46,7 +50,8 @@ resilient and the gateway easier to extend:
 ## Not planned (for now)
 
 - Server-side rendering — the admin console is a client-side SPA under `/ui/`.
-- MCP proxying and session management — those belong to adjacent layers.
+- Agent orchestration and workflow engines — those belong to adjacent layers;
+  MCP access and session binding are already covered by the MCP gateway.
 
 ## How we plan
 

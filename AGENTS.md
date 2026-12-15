@@ -4,11 +4,12 @@
 
 **Tencent Cloud AIGate** 是自托管、单二进制的 LLM 网关。Go 1.27，模块名 `aigate`，无 Web 框架（标准库 `net/http` + Go 1.22 路由模式），存储用 GORM（SQLite 本地 / MySQL 生产）。
 
-三面 API，同一进程：
+四面 API，同一进程（Go 1.27）：
 
 - 数据面 `internal/proxy`：`POST /v1/chat/completions`、`POST /v1/messages`（Anthropic 入口）、`GET /v1/models`，`sk-` 密钥鉴权。
 - 管理面 `internal/admin`：`/admin/*`，模型、凭据、密钥、用户、分组、用量、设置、webhook、导入。
 - 用户面 `internal/userapi`：`/api/user/*`，本人信息、配额、用量，以及本人密钥的增删改查、rotate 与用量（`/api/user/keys`）。
+- MCP 面 `internal/mcp`：`/mcp`、`/mcp/{name}`、`/mcp/sse`、`/mcp/enabled`，仅 `-mcp-enabled=true` 时注册；`sk-` 密钥鉴权 + 密钥级服务器/工具授权 + 工具调用审计。管理面路由 `/admin/mcp/servers*` 在 `internal/admin` 内。
 - `GET /healthz` 健康检查。
 
 ## 常用命令
@@ -32,6 +33,7 @@ make test-e2e       # 需要本地 MySQL + mysql 客户端：重置 aigate_e2e �
 | --- | --- |
 | `cmd/aigate` | 单二进制入口：配置加载、加密/SSRF 策略装配、DB 打开与迁移、bootstrap 管理员、路由注册、优雅停机 |
 | `internal/proxy` | 数据面管道：鉴权 → 模型解析 → 参数强制 → 上游转发（含流式）→ 用量记账；Anthropic 入口转换与 SSE 事件映射 |
+| `internal/mcp` | MCP 网关：上游注册表与连接、工具目录与前缀、下游服务端与会话绑定、凭据注入、审计写入器与保留期清理；不 import `internal/proxy` / `internal/admin` |
 | `internal/provider` | 上游协议适配（openai-completions / anthropic-messages）、出站 HTTP、SSRF 防护 |
 | `internal/quota` | 多窗口配额引擎：规则解析/校验/规范化、窗口计算、四维检查（global/model/user/key） |
 | `internal/model` | 唯一的数据访问层：GORM 模型与 Store 方法、AutoMigrate（仅 SQLite） |
@@ -92,4 +94,4 @@ make test-e2e       # 需要本地 MySQL + mysql 客户端：重置 aigate_e2e �
 
 ## 版本发布
 
-`cmd/aigate/version.go` 的 `Version` 与 `CHANGELOG.md` 同步递增；CHANGELOG 遵循 Keep a Changelog + SemVer，v0.x 内保持 API/配置向后兼容。
+`internal/version/version.go` 的 `Version` 与 `CHANGELOG.md` 同步递增；CHANGELOG 遵循 Keep a Changelog + SemVer，v0.x 内保持 API/配置向后兼容。

@@ -65,7 +65,7 @@ func Middleware(next http.Handler, sink Sink) http.Handler {
 		// trace 与请求日志可对账。不变量：写入方（当前仅 callback）只允许写 32 位 hex，这里不做 TrimSpace 等净化。
 		id := w.Header().Get(RequestIDHeader)
 		if id == "" {
-			id = newRequestID()
+			id = NewRequestID()
 		}
 		w.Header().Set(RequestIDHeader, id)
 
@@ -128,8 +128,8 @@ func shouldCapture(r *http.Request) bool {
 	return ok
 }
 
-// newRequestID 生成 16 随机字节的 32 位十六进制请求 ID。
-func newRequestID() string {
+// NewRequestID 生成 16 随机字节的 32 位十六进制请求 ID，供 MCP 等非采集路径复用同一格式。
+func NewRequestID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand 在 Go 1.24 下实际不会返回错误；万一发生仍返回合法 32 位 hex。

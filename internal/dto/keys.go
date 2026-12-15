@@ -12,11 +12,14 @@
 //
 
 // Package dto 存放管理面（admin）与用户面（userapi）共用的对外数据结构与组装逻辑，
-// 保证两侧的 JSON 契约（密钥对象、绑定请求）只有一个来源、不会漂移。
+// 保证两侧的 JSON 契约（密钥对象、绑定请求、MCP 授权）只有一个来源、不会漂移。
 package dto
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
 	"aigate/internal/model"
@@ -39,7 +42,18 @@ type KeyResponse struct {
 	CreatedAt       time.Time           `json:"created_at"`
 	UpdatedAt       time.Time           `json:"updated_at"`
 	Bindings        []model.BindingInfo `json:"bindings"`
+	MCPServers      []KeyMCPServerGrant `json:"mcp_servers"`
 	Token           string              `json:"token,omitempty"`
+}
+
+// KeyMCPServerGrant 是密钥级 MCP 服务器授权的对外表示，也用作请求项：
+// Name/Prefix 由服务器配置补出（只读），请求侧只认 ServerID 与 AllowedTools。
+// AllowedTools 为空数组表示该服务器的全部工具（仍受服务器级白/黑名单约束）。
+type KeyMCPServerGrant struct {
+	ServerID     uint     `json:"server_id"`
+	Name         string   `json:"name"`
+	Prefix       string   `json:"prefix"`
+	AllowedTools []string `json:"allowed_tools"`
 }
 
 // BindingRequest 是绑定关系请求体（恰好一个 primary 由 model 层校验）。
@@ -51,11 +65,14 @@ type BindingRequest struct {
 	APIKey    string `json:"api_key"`
 }
 
-// NewKeyResponse 由实体与绑定视图组装响应（列表路径批量取回绑定后复用）；
-// 绑定为空时返回空数组（不是 null）。
-func NewKeyResponse(k *model.APIKey, bindings []model.BindingInfo) KeyResponse {
+// NewKeyResponse 由实体与绑定/授权视图组装响应（列表路径批量取回视图后复用）；
+// 绑定与授权为空时返回空数组（不是 null）。
+func NewKeyResponse(k *model.APIKey, bindings []model.BindingInfo, grants []KeyMCPServerGrant) KeyResponse {
 	if bindings == nil {
 		bindings = []model.BindingInfo{}
+	}
+	if grants == nil {
+		grants = []KeyMCPServerGrant{}
 	}
 	return KeyResponse{
 		ID:               k.ID,
@@ -71,19 +88,29 @@ func NewKeyResponse(k *model.APIKey, bindings []model.BindingInfo) KeyResponse {
 		CreatedAt:        k.CreatedAt,
 		UpdatedAt:        k.UpdatedAt,
 		Bindings:         bindings,
+		MCPServers:       grants,
 	}
 }
 
-// BuildKeyResponse 组装密钥对外表示（含绑定视图；查询失败返回错误）。
+// BuildKeyResponse 组装密钥对外表示（含绑定与 MCP 授权视图；查询失败返回错误）。
 func BuildKeyResponse(ctx context.Context, store *model.Store, k *model.APIKey) (KeyResponse, error) {
 	bindings, err := store.ListKeyModels(ctx, k.ID, false)
 	if err != nil {
 		return KeyResponse{}, err
 	}
-	return NewKeyResponse(k, bindings), nil
+	servers, err := mcpServersByID(ctx, store)
+	if err != nil {
+		return KeyResponse{}, err
+	}
+	grants, err := keyMCPGrants(ctx, store, k.ID, servers)
+	if err != nil {
+		return KeyResponse{}, err
+	}
+	return NewKeyResponse(k, bindings, grants), nil
 }
 
-// ListKeyResponses 批量组装密钥对外表示：一次取回全部绑定视图（避免按密钥逐条查询的 N+1）。
+// ListKeyResponses 批量组装密钥对外表示：一次取回全部绑定视图与服务器目录
+// （避免按密钥逐条查询绑定的 N+1；授权行没有批量查询接口，仍需按密钥取回）。
 func ListKeyResponses(ctx context.Context, store *model.Store, keys []model.APIKey) ([]KeyResponse, error) {
 	ids := make([]uint, 0, len(keys))
 	for i := range keys {
@@ -93,9 +120,61 @@ func ListKeyResponses(ctx context.Context, store *model.Store, keys []model.APIK
 	if err != nil {
 		return nil, err
 	}
+	servers, err := mcpServersByID(ctx, store)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]KeyResponse, 0, len(keys))
 	for i := range keys {
-		out = append(out, NewKeyResponse(&keys[i], bindingsByKey[keys[i].ID]))
+		grants, err := keyMCPGrants(ctx, store, keys[i].ID, servers)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, NewKeyResponse(&keys[i], bindingsByKey[keys[i].ID], grants))
+	}
+	return out, nil
+}
+
+// mcpServersByID 一次取回服务器目录，供授权视图补出 name/prefix。
+func mcpServersByID(ctx context.Context, store *model.Store) (map[uint]model.MCPServer, error) {
+	rows, err := store.ListMCPServers(ctx, false)
+	if err != nil {
+		return nil, fmt.Errorf("list mcp servers: %w", err)
+	}
+	out := make(map[uint]model.MCPServer, len(rows))
+	for i := range rows {
+		out[rows[i].ID] = rows[i]
+	}
+	return out, nil
+}
+
+// keyMCPGrants 组装一把密钥的授权视图；授权行指向已删除服务器时与数据面一致跳过。
+func keyMCPGrants(
+	ctx context.Context,
+	store *model.Store,
+	keyID uint,
+	servers map[uint]model.MCPServer,
+) ([]KeyMCPServerGrant, error) {
+	rows, err := store.ListKeyMCPServers(ctx, keyID)
+	if err != nil {
+		return nil, fmt.Errorf("list key mcp servers: %w", err)
+	}
+	out := make([]KeyMCPServerGrant, 0, len(rows))
+	for i := range rows {
+		srv, ok := servers[rows[i].MCPServerID]
+		if !ok {
+			continue
+		}
+		allowed, err := decodeMCPStrings(rows[i].AllowedTools)
+		if err != nil {
+			return nil, fmt.Errorf("decode allowed tools for mcp server %d: %w", srv.ID, err)
+		}
+		out = append(out, KeyMCPServerGrant{
+			ServerID:     srv.ID,
+			Name:         srv.Name,
+			Prefix:       srv.Prefix,
+			AllowedTools: allowed,
+		})
 	}
 	return out, nil
 }
@@ -112,4 +191,30 @@ func ToAPIKeyModels(reqs []BindingRequest) []model.APIKeyModel {
 		})
 	}
 	return out
+}
+
+// ToKeyMCPServers 将请求授权转为存储层实体：AllowedTools 编码为 JSON 数组文本
+// （空数组存空串 = 不收窄工具），并拒绝零值 id 与重复授权。
+func ToKeyMCPServers(reqs []KeyMCPServerGrant) ([]model.APIKeyMCPServer, error) {
+	out := make([]model.APIKeyMCPServer, 0, len(reqs))
+	seen := make(map[uint]struct{}, len(reqs))
+	for _, g := range reqs {
+		if g.ServerID == 0 {
+			return nil, errors.New("mcp server id must be > 0")
+		}
+		if _, ok := seen[g.ServerID]; ok {
+			return nil, errors.New("duplicate mcp server grant")
+		}
+		seen[g.ServerID] = struct{}{}
+		allowed := ""
+		if len(g.AllowedTools) > 0 {
+			raw, err := json.Marshal(g.AllowedTools)
+			if err != nil {
+				return nil, fmt.Errorf("encode allowed tools: %w", err)
+			}
+			allowed = string(raw)
+		}
+		out = append(out, model.APIKeyMCPServer{MCPServerID: g.ServerID, AllowedTools: allowed})
+	}
+	return out, nil
 }

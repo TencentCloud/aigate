@@ -552,3 +552,19 @@ func TestCapture_ReusesPresetRequestID(t *testing.T) {
 		})
 	}
 }
+
+// TestNewRequestID：导出的请求 ID 生成器仍是 16 随机字节的 32 位 hex，且两次调用不重复。
+func TestNewRequestID(t *testing.T) {
+	first, second := NewRequestID(), NewRequestID()
+	for _, id := range []string{first, second} {
+		if len(id) != 32 {
+			t.Errorf("NewRequestID() 长度 = %d，want 32（%q）", len(id), id)
+		}
+		if !isHex32(id) {
+			t.Errorf("NewRequestID() 应只含 hex，实得 %q", id)
+		}
+	}
+	if first == second {
+		t.Fatalf("两次 NewRequestID() 返回相同值 %q", first)
+	}
+}

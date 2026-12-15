@@ -260,6 +260,19 @@ func readUpstreamErrorBody(r io.Reader) []byte {
 // 避免每个请求都新建 Transport（重复 TCP/TLS 握手、空闲连接无法回收）。
 var sharedClients sync.Map // time.Duration -> *http.Client
 
+// sharedSSRFSafeTransport 是进程内唯一的 SSRF 安全 Transport；按超时缓存的 client
+// 与 MCP 侧导出的 client 共享同一份连接池与拨号校验逻辑。
+var sharedSSRFSafeTransport = sync.OnceValue(func() *http.Transport {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Transport{
+		// 不使用环境变量代理（HTTP_PROXY/HTTPS_PROXY）：
+		// 若走代理，拨号目标是代理地址，拨号层的 SSRF 校验将退化为「只校验代理」，
+		// 与「SSRF 全链硬化」冲突；需要代理出口的部署请使用透明代理或在路线图中跟踪。
+		Proxy:       nil,
+		DialContext: ssrfSafeDialContext(dialer, true),
+	}
+})
+
 // httpClientForTimeout 返回指定超时的 SSRF 安全客户端（进程内按超时共享）。
 func httpClientForTimeout(timeout time.Duration) *http.Client {
 	if c, ok := sharedClients.Load(timeout); ok {
@@ -277,6 +290,22 @@ func DoSSRFProtectedRequest(req *http.Request, timeout time.Duration) (*http.Res
 		return nil, err
 	}
 	return httpClientForTimeout(timeout).Do(req)
+}
+
+// SSRFSafeTransport 返回拨号层 SSRF 防护的 http.RoundTripper：
+// 拨号时重解析并校验每个 IP（含永久拒绝集）。
+// 注意：URL 级校验与「跨主机重定向剥鉴权头」属于 http.Client.CheckRedirect，
+// 不属于 RoundTripper，只导出 Transport 拿不到这部分防护。
+// 需要自己持有 *http.Client 的调用方（如 MCP SDK 的 transport）用它。
+func SSRFSafeTransport() http.RoundTripper {
+	return sharedSSRFSafeTransport()
+}
+
+// SSRFSafeHTTPClient 返回 Timeout 为 0 的 SSRF 安全 client。
+// 超时由调用方按请求用 context 控制（长连接的 SSE 不能被 client 级 Timeout 截断）。
+// CheckRedirect 保留 provider 的重定向 URL 校验与跨主机剥头。
+func SSRFSafeHTTPClient() *http.Client {
+	return newSSRFSafeHTTPClient(0, true)
 }
 
 var errSSRFBlocked = errors.New("target address not allowed")
@@ -551,17 +580,9 @@ func ssrfSafeDialContext(
 }
 
 func newSSRFSafeHTTPClient(timeout time.Duration, enableSSRF bool) *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	transport := &http.Transport{
-		// 不使用环境变量代理（HTTP_PROXY/HTTPS_PROXY）：
-		// 若走代理，拨号目标是代理地址，拨号层的 SSRF 校验将退化为「只校验代理」，
-		// 与「SSRF 全链硬化」冲突；需要代理出口的部署请使用透明代理或在路线图中跟踪。
-		Proxy:       nil,
-		DialContext: ssrfSafeDialContext(dialer, enableSSRF),
-	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: sharedSSRFSafeTransport(),
 		// 检查重定向后的目标 URL 是否合法；跨主机跳转时剥离自定义鉴权头
 		// （Go 只自动剥离 Authorization/Cookie 等标准头，x-api-key 类需显式处理）。
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

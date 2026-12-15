@@ -24,8 +24,8 @@ webhooks, SSRF-hardened egress — default behavior instead of add-ons.
   upstreams can be either protocol. AIGate translates when they differ and
   passes through natively when they match.
 - **Govern without a platform team.** Model bindings, quotas, usage accounting,
-  key lifecycle and event webhooks are built in. There is no proxy fleet or
-  sidecar to operate.
+  key lifecycle, event webhooks, MCP server registration and per-key tool grants
+  are built in. There is no proxy fleet or sidecar to operate.
 - **Run it like a CLI, not a platform.** One static binary or a non-root
   container; SQLite for a laptop, MySQL for production.
 
@@ -80,8 +80,8 @@ For the `aigatectl` management CLI, see [docs/CLI.md](docs/CLI.md).
 
 - You need an end-user portal or a web admin UI — AIGate is an API-only service.
 - You need a model marketplace, resale or customer billing product.
-- You need MCP proxying or agent session management — those belong to adjacent
-  layers.
+- You need agent orchestration or a workflow engine — those belong to adjacent
+  layers; MCP access is provided by the gateway.
 - You need a Python-native plugin ecosystem and do not want a Go service.
 
 ## How it compares
@@ -116,6 +116,7 @@ access are defaults, not add-ons. The full story is in
 - [Why AIGate](docs/why-aigate.md)
 - [API reference](docs/API.md)
 - [Deployment](docs/deploy.md)
+- [MCP gateway](docs/mcp.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
@@ -168,6 +169,12 @@ access are defaults, not add-ons. The full story is in
   after `-webhook-delivery-retention-days`, default 7 days).
 - **Admin API** — models, credentials, keys, users, groups, settings, webhooks,
   import, and usage queries under `/admin/*`; Bearer-only, no frontend.
+- **MCP gateway** — opt-in (`-mcp-enabled`, off by default): aggregates upstream
+  MCP servers into `/mcp` and `/mcp/{name}` endpoints, authenticated with `sk-`
+  keys and scoped by per-key server/tool grants, with server-prefixed tool names
+  and an `mcp_tool_calls` audit table that stores no bodies or credential
+  plaintext. Supports Streamable HTTP and legacy SSE; the registry is managed via
+  `/admin/mcp/servers` and the WebUI page. See [docs/mcp.md](docs/mcp.md).
 - **Hardened outbound path** — every upstream request (and every webhook
   delivery) passes through SSRF protection: URL validation, dial-time
   re-resolution, and redirect checks.
