@@ -17,14 +17,20 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"sync"
+	"sync/atomic"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"aigate/internal/httpx"
+	"aigate/internal/requestlog"
 	"aigate/internal/version"
 )
 
@@ -33,7 +39,22 @@ const (
 	maxMCPBodyBytes = 8 << 20
 	// maxSSEProbeBytes 是捕获 SSE endpoint 事件时最多缓存的字节数。
 	maxSSEProbeBytes = 1024
+	// 对外 API 错误文案统一用英文；固定文案绝不拼接上游错误链（可能含 URL/响应体/token）。
+	msgMCPScopeUnavailable  = "request scope unavailable"
+	msgMCPAllCatalogsFailed = "every MCP server in scope failed to list tools"
+	msgMCPCredentialMissing = "upstream credential unavailable"
+	msgMCPAggregateFailed   = "failed to aggregate tool catalog"
 )
+
+// errScopeUnavailable 是中间件内部哨兵；固定文案由 internalRPCError 给出。
+var errScopeUnavailable = errors.New("mcp request scope unavailable")
+
+// scopeContextKey 是中间件派生给 handleListTools/handleCallTool 的本次范围；绝不写入 SDK 的 next ctx。
+type scopeContextKey struct{}
+
+// sseScopeContextKey 是 wrapSSE 建流时注入 GET 请求 ctx 的范围：SSE 不填 RequestExtra.Header，
+// 而 SDK 的 jsonrpc handler ctx 派生自该 GET 请求。
+type sseScopeContextKey struct{}
 
 // newMCPServer 构造全进程唯一一份 SDK server：显式声明 tools 能力，但不注册任何静态工具。
 func (g *Gateway) newMCPServer() *mcp.Server {
@@ -44,12 +65,221 @@ func (g *Gateway) newMCPServer() *mcp.Server {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			switch method {
 			case "tools/list", "tools/call":
-				// Task 9 在此短路到 g.handleListTools / g.handleCallTool；本任务不实现业务逻辑。
+				// 每次请求现算范围，派生 ctx 给自己的 handler；不调 next，短路 SDK 的静态注册。
+				scope, err := g.requestScope(ctx, req)
+				if err != nil {
+					return nil, internalRPCError(msgMCPScopeUnavailable)
+				}
+				derived := context.WithValue(ctx, scopeContextKey{}, scope)
+				if method == "tools/list" {
+					return g.handleListTools(derived, req)
+				}
+				return g.handleCallTool(derived, req)
 			}
 			return next(ctx, method, req)
 		}
 	})
 	return server
+}
+
+// requestScope 从本次请求头现算范围；SSE 无 Extra.Header 时读建流 GET 注入 ctx 的范围，缺失一律失败。
+func (g *Gateway) requestScope(ctx context.Context, req mcp.Request) (*Scope, error) {
+	scope, err := g.scopeFromRequest(req)
+	if err == nil {
+		return scope, nil
+	}
+	if extra := req.GetExtra(); extra == nil || extra.Header == nil {
+		if s, ok := ctx.Value(sseScopeContextKey{}).(*Scope); ok && s != nil {
+			return s, nil
+		}
+	}
+	return nil, err
+}
+
+// scopeFromRequest 用 req.GetExtra().Header 现算本次范围：复原最小 HTTP 请求后复用
+// authKeyMCP 的密钥校验、范围求值与会话复核，不把 Scope 写进 SDK 的 handler ctx。
+func (g *Gateway) scopeFromRequest(req mcp.Request) (*Scope, error) {
+	extra := req.GetExtra()
+	if extra == nil || extra.Header == nil || g.store == nil {
+		return nil, errScopeUnavailable
+	}
+	r := &http.Request{
+		Method: http.MethodPost,
+		URL:    &url.URL{Path: "/mcp"},
+		Header: extra.Header.Clone(),
+	}
+	capture := &authCaptureWriter{header: make(http.Header)}
+	// 外层包装已生成请求 ID 并回写响应头；沿用同一 ID，供后续审计行对账。
+	if id := extra.Header.Get(requestlog.RequestIDHeader); id != "" {
+		capture.header.Set(requestlog.RequestIDHeader, id)
+	}
+	_, scope, ok := g.authKeyMCP(capture, r)
+	if !ok {
+		return nil, errScopeUnavailable
+	}
+	return g.narrowToSessionScope(req, scope), nil
+}
+
+// narrowToSessionScope 只收窄不扩大：SDK 不暴露请求 URL/PathValue，
+// /mcp/{name} 与 ?servers= 的收窄条件从建连时绑定的范围快照取；授权集合仍逐请求现算。
+func (g *Gateway) narrowToSessionScope(req mcp.Request, scope *Scope) *Scope {
+	session := req.GetSession()
+	if session == nil || scope == nil {
+		return scope
+	}
+	v, ok := g.sessions.Load(session.ID())
+	if !ok {
+		return scope
+	}
+	binding, ok := v.(sessionBinding)
+	if !ok || binding.Scope == nil || len(binding.Scope.Servers) == 0 {
+		return scope
+	}
+	allowed := make(map[uint]bool, len(binding.Scope.Servers))
+	for _, srv := range binding.Scope.Servers {
+		if srv != nil {
+			allowed[srv.ID] = true
+		}
+	}
+	out := make([]*Server, 0, len(scope.Servers))
+	for _, srv := range scope.Servers {
+		if srv != nil && allowed[srv.ID] {
+			out = append(out, srv)
+		}
+	}
+	scope.Servers = out
+	return scope
+}
+
+// handleListTools 并发拉各台上游目录、三级过滤、加前缀、截断，并汇总失败 outcomes。
+func (g *Gateway) handleListTools(ctx context.Context, req mcp.Request) (mcp.Result, error) {
+	scope, ok := scopeFromContext(ctx)
+	if !ok || scope == nil {
+		return nil, internalRPCError(msgMCPScopeUnavailable)
+	}
+	if _, ok := req.GetParams().(*mcp.ListToolsParams); !ok {
+		return nil, invalidParamsError("invalid tools/list params")
+	}
+	entries := make(map[uint]catalogEntry, len(scope.Servers))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var failures atomic.Int64
+	attempts := 0
+	for _, srv := range scope.Servers {
+		if srv == nil {
+			continue
+		}
+		attempts++
+		wg.Add(1)
+		go func(srv *Server) {
+			defer wg.Done()
+			// fetchCatalog 的 %w 链含上游 URL/响应体：只登记结构化 outcome，不外传 err。
+			entry, err := g.fetchCatalog(ctx, srv, scope)
+			if err != nil {
+				failures.Add(1)
+			}
+			mu.Lock()
+			entries[srv.ID] = entry
+			mu.Unlock()
+		}(srv)
+	}
+	wg.Wait()
+	if attempts > 0 && failures.Load() == int64(attempts) {
+		return nil, internalRPCError(msgMCPAllCatalogsFailed)
+	}
+	res, err := g.aggregateCatalog(ctx, scope, entries)
+	if err != nil {
+		// 只记结构化字段，不记原始 err（数据库错误也不进客户端文案）。
+		slog.Warn("MCP 工具目录聚合失败", "key_id", scope.KeyID, "outcome", catalogOutcome(err))
+		return nil, internalRPCError(msgMCPAggregateFailed)
+	}
+	return res, nil
+}
+
+// handleCallTool 反解前缀、复核范围与过滤，再把调用路由到对应上游（bare 名 + 原始参数）。
+func (g *Gateway) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Result, error) {
+	scope, ok := scopeFromContext(ctx)
+	if !ok || scope == nil {
+		return nil, internalRPCError(msgMCPScopeUnavailable)
+	}
+	params, ok := req.GetParams().(*mcp.CallToolParamsRaw)
+	if !ok || params == nil {
+		return nil, invalidParamsError("invalid tools/call params")
+	}
+	name := params.Name
+	prefix, bare, ok := splitToolName(name, g.registry.Prefixes())
+	if !ok || bare == "" {
+		return nil, invalidParamsError(fmt.Sprintf("unknown tool '%s'", name))
+	}
+	srv := g.registry.ByPrefix(prefix)
+	if srv == nil {
+		return nil, invalidParamsError(fmt.Sprintf("unknown tool '%s'", name))
+	}
+	if !scopeHasServer(scope, srv.ID) {
+		return nil, invalidParamsError(fmt.Sprintf("tool '%s' is not available to this key", name))
+	}
+	grants, err := g.keyToolGrants(ctx, scope)
+	if err != nil {
+		slog.Warn("MCP 密钥工具授权读取失败", "key_id", scope.KeyID, "outcome", catalogOutcome(err))
+		return nil, internalRPCError(msgMCPAggregateFailed)
+	}
+	// 列举期过滤过，调用期再复核一次，防目录缓存陈旧造成越权调用。
+	if len(filterTools([]*mcp.Tool{{Name: bare}}, srv, grants[srv.ID])) == 0 {
+		return nil, invalidParamsError(fmt.Sprintf("tool '%s' is not available to this key", name))
+	}
+	// connectUpstream 不带 deadline（SSE 握手 ctx 被长期监视）；超时只包住单次 RPC。
+	_, session, err := connectUpstream(ctx, srv, g.store)
+	if err != nil {
+		slog.Warn("MCP 工具调用上游连接失败", "server_id", srv.ID,
+			"server_name", srv.Name, "outcome", catalogOutcome(err))
+		return nil, callUpstreamError(srv, err)
+	}
+	defer func() { _ = session.Close() }()
+	rpcCtx, cancel := context.WithTimeout(ctx, rpcTimeout(srv))
+	defer cancel()
+	var args any
+	if len(params.Arguments) > 0 {
+		args = params.Arguments
+	}
+	res, err := session.CallTool(rpcCtx, &mcp.CallToolParams{Name: bare, Arguments: args})
+	if err != nil {
+		slog.Warn("MCP 工具调用上游失败", "server_id", srv.ID,
+			"server_name", srv.Name, "outcome", catalogOutcome(err))
+		return nil, callUpstreamError(srv, err)
+	}
+	return res, nil
+}
+
+func scopeHasServer(scope *Scope, id uint) bool {
+	for _, srv := range scope.Servers {
+		if srv != nil && srv.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// scopeFromContext 取中间件派生给 handler 的本次范围（后续任务的审计字段也由此取）。
+func scopeFromContext(ctx context.Context) (*Scope, bool) {
+	scope, ok := ctx.Value(scopeContextKey{}).(*Scope)
+	return scope, ok && scope != nil
+}
+
+// callUpstreamError 把上游错误归类成固定文案；凭据类失败优先，绝不回落或透传错误链。
+func callUpstreamError(srv *Server, err error) error {
+	if errors.Is(err, errUpstreamCredential) {
+		return internalRPCError(msgMCPCredentialMissing)
+	}
+	return internalRPCError(fmt.Sprintf("failed to reach MCP server '%s'", srv.Name))
+}
+
+// 普通 error 只会被 SDK 包成 -32603；显式给 jsonrpc.Error 才能控制码与文案。
+func invalidParamsError(message string) error {
+	return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: message}
+}
+
+func internalRPCError(message string) error {
+	return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: message}
 }
 
 // Close 在停机预算内关闭所有下游 SDK 会话，并清空会话绑定表。
@@ -88,6 +318,10 @@ func (g *Gateway) wrapStreamable(next http.Handler) http.Handler {
 		_, scope, ok := g.authKeyMCP(w, r)
 		if !ok {
 			return
+		}
+		// SDK 把入站请求头放进 RequestExtra.Header；沿用外层生成的请求 ID 供中间件现算范围时对账。
+		if rid := w.Header().Get(requestlog.RequestIDHeader); rid != "" {
+			r.Header.Set(requestlog.RequestIDHeader, rid)
 		}
 		// 每个带会话 id 的 GET/POST/DELETE 都先复核；未绑定 id 一律 fail-closed 得 403。
 		if id != "" && !g.checkSession(id, scope) {
@@ -166,8 +400,11 @@ func (g *Gateway) wrapSSE(next http.Handler) http.Handler {
 			return
 		}
 		if id == "" && r.Method == http.MethodGet {
-			// GET 建连：SDK 把新 session id 写进首个 endpoint 事件，捕获后绑定身份。
+			// GET 建流：SDK 把新 session id 写进首个 endpoint 事件，捕获后绑定身份。
 			w = &sseSessionWriter{ResponseWriter: w, gateway: g, scope: scope}
+			// SSE 不填 RequestExtra.Header，且其 jsonrpc handler ctx 派生自本次 GET；
+			// 逐请求 checkSession 已保证会话身份不变，把本次范围放进 ctx 供中间件读取。
+			r = r.WithContext(context.WithValue(r.Context(), sseScopeContextKey{}, scope))
 		}
 		next.ServeHTTP(w, r)
 	})
