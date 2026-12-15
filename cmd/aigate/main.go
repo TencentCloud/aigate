@@ -33,6 +33,7 @@ import (
 	"aigate/internal/crypto"
 	"aigate/internal/event"
 	"aigate/internal/httpx"
+	"aigate/internal/mcp"
 	"aigate/internal/model"
 	"aigate/internal/provider"
 	"aigate/internal/proxy"
@@ -204,7 +205,12 @@ func run() error {
 	if cfg.RequestLog != "none" {
 		reader = plugin
 	}
-	admin.Register(mux, store, billingSource, reader, nil)
+	// MCP 网关：在 proxy.NewHandler 之后装配，骨架始终构造以便停机路径统一排空；
+	// 仅启用时装载注册表、注册下游路由并启动审计写入器（装配期设参数、运行期只读、不加锁）。
+	gw, err := registerMCPGateway(context.Background(), mux, store, billingSource, reader, cfg)
+	if err != nil {
+		return err
+	}
 	userapi.Register(mux, store)
 
 	// 管控 WebUI：静态资源挂在 /ui/，根路径跳转过去；其余未匹配路径保持 404。
@@ -278,6 +284,11 @@ func run() error {
 		// 仍有在途请求（如长流式连接）未结束：超时后放行，由进程退出终止。
 		slog.Warn("http server shutdown incomplete", "error", err)
 	}
+	// 关闭 MCP 下游会话并排空审计队列：与其余 Stop 共用同一 10s 停机预算；
+	// 未启用时只构造了空骨架，仍走同一条排空路径。
+	if err := gw.Close(shutdownCtx); err != nil {
+		slog.Warn("mcp gateway close incomplete", "error", err)
+	}
 	// 排空请求日志：与其余 Stop 共用同一 10s 停机预算；plugin.Close() 由 writer.Stop 负责。
 	writer.Stop(shutdownCtx)
 	// 排空回调事件：callbackDispatcher.Stop 负责 Close 插件，同样受停机预算约束。
@@ -290,8 +301,35 @@ func run() error {
 		"webhook_dropped", dispatcher.Dropped(),
 		"request_log_dropped", writer.Dropped(),
 		"callback_dropped", callbackDispatcher.Dropped(),
+		"mcp_dropped", gw.Dropped(),
 	)
 	return nil
+}
+
+// registerMCPGateway 按站点开关装配 MCP 网关与管理面路由，返回 Gateway 供停机排空。
+//
+// 未启用时 admin.Register 收到 nil，MCP 管理与下游路由一律 404；返回的 Gateway 始终非空，
+// 只是注册表为空，停机路径无需区分开关。启用失败时拒绝启动，避免暴露空注册表路由。
+func registerMCPGateway(
+	ctx context.Context,
+	mux *http.ServeMux,
+	store *model.Store,
+	src *billing.StoreSource,
+	logs requestlog.Reader,
+	cfg *config.Config,
+) (*mcp.Gateway, error) {
+	gw := mcp.NewGateway(store)
+	var adminGW *mcp.Gateway
+	if cfg.MCPEnabled {
+		if err := gw.ReloadRegistry(ctx); err != nil {
+			return nil, fmt.Errorf("initialize mcp gateway: %w", err)
+		}
+		gw.Register(mux)
+		gw.Start(cfg.MCPCallRetentionDays)
+		adminGW = gw
+	}
+	admin.Register(mux, store, src, logs, adminGW)
+	return gw, nil
 }
 
 // bootstrapAdmin 确保存在初始管理员：
