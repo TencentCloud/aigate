@@ -27,11 +27,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"aigate/internal/httpx"
+	"aigate/internal/model"
 	"aigate/internal/requestlog"
 	"aigate/internal/version"
 )
@@ -249,34 +251,67 @@ func (g *Gateway) handleListTools(ctx context.Context, req mcp.Request) (mcp.Res
 }
 
 // handleCallTool 反解前缀、复核范围与过滤，再把调用路由到对应上游（bare 名 + 原始参数）。
+// 审计行只装元数据，由延后的 Submit 非阻塞投递；客户端断连（ctx 取消）不写行。
 func (g *Gateway) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Result, error) {
+	started := time.Now()
+	audit := model.MCPToolCall{}
+	auditReady := false
+	defer func() {
+		if !auditReady || ctx.Err() != nil || g.writer == nil {
+			return
+		}
+		audit.LatencyMS = int(time.Since(started).Milliseconds())
+		audit.CreatedAt = time.Now().UTC()
+		// 队列满只由 Submit 计数并告警，绝不影响响应。
+		g.writer.Submit(audit)
+	}()
 	scope, ok := scopeFromContext(ctx)
 	if !ok || scope == nil {
 		return nil, internalRPCError(msgMCPScopeUnavailable)
 	}
+	// SSE 的 ctx scope 携带建流 GET 的 RequestID；Streamable 的 scope 逐请求现算，同样用它对账。
+	audit.RequestID = scope.RequestID
+	audit.APIKeyID = scope.KeyID
+	audit.UserID = scope.UserID
+	audit.GroupID = scope.GroupID
+	if extra := req.GetExtra(); extra != nil && extra.Header != nil {
+		audit.SessionID = extra.Header.Get(streamableSessionHeader)
+	}
+	auditReady = true
 	params, ok := req.GetParams().(*mcp.CallToolParamsRaw)
 	if !ok || params == nil {
+		audit.ErrorKind = ErrorKindInvalidArguments
 		return nil, invalidParamsError("invalid tools/call params")
 	}
 	name := params.Name
+	audit.NamespacedToolName = name
 	prefix, bare, ok := splitToolName(name, g.registry.Prefixes())
 	if !ok || bare == "" {
+		audit.ErrorKind = ErrorKindToolNotFound
 		return nil, invalidParamsError(fmt.Sprintf("unknown tool '%s'", name))
 	}
 	srv := g.registry.ByPrefix(prefix)
 	if srv == nil {
+		audit.ErrorKind = ErrorKindToolNotFound
 		return nil, invalidParamsError(fmt.Sprintf("unknown tool '%s'", name))
 	}
+	audit.MCPServerID = srv.ID
+	audit.MCPServerName = srv.Name
+	audit.ToolName = bare
+	audit.ArgumentsBytes = len(params.Arguments)
 	if !scopeHasServer(scope, srv.ID) {
+		audit.ErrorKind = ErrorKindForbidden
 		return nil, invalidParamsError(fmt.Sprintf("tool '%s' is not available to this key", name))
 	}
 	grants, err := g.keyToolGrants(ctx, scope)
 	if err != nil {
 		slog.Warn("MCP 密钥工具授权读取失败", "key_id", scope.KeyID, "outcome", catalogOutcome(err))
+		audit.ErrorKind = ErrorKindUpstreamError
 		return nil, internalRPCError(msgMCPAggregateFailed)
 	}
 	// 列举期过滤过，调用期再复核一次，防目录缓存陈旧造成越权调用。
 	if len(filterTools([]*mcp.Tool{{Name: bare}}, srv, grants[srv.ID])) == 0 {
+		audit.ErrorKind = ErrorKindForbidden
 		return nil, invalidParamsError(fmt.Sprintf("tool '%s' is not available to this key", name))
 	}
 	// connectUpstream 不带 deadline（SSE 握手 ctx 被长期监视）；超时只包住单次 RPC。
@@ -284,6 +319,7 @@ func (g *Gateway) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Resu
 	if err != nil {
 		slog.Warn("MCP 工具调用上游连接失败", "server_id", srv.ID,
 			"server_name", srv.Name, "outcome", catalogOutcome(err))
+		audit.ErrorKind = ErrorKindUpstreamUnreachable
 		return nil, callUpstreamError(srv, err)
 	}
 	defer func() { _ = session.Close() }()
@@ -297,7 +333,12 @@ func (g *Gateway) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Resu
 	if err != nil {
 		slog.Warn("MCP 工具调用上游失败", "server_id", srv.ID,
 			"server_name", srv.Name, "outcome", catalogOutcome(err))
+		audit.ErrorKind = callErrorKind(err)
 		return nil, callUpstreamError(srv, err)
+	}
+	if res != nil {
+		audit.IsError = res.IsError
+		audit.ResultBytes = callResultBytes(res)
 	}
 	return res, nil
 }
@@ -360,6 +401,8 @@ func (g *Gateway) Close(ctx context.Context) error {
 		g.sessions.Delete(key)
 		return true
 	})
+	// 最后排空审计队列：与其余 Stop 共用同一停机预算，不延长停机。
+	g.writer.Stop(ctx)
 	return closeErr
 }
 

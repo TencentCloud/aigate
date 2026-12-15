@@ -37,19 +37,32 @@ type Scope struct {
 	RequestID string
 }
 
-// Gateway 持有数据层、服务器注册表与下游会话绑定表；审计写入器由后续任务补齐。
+// Gateway 持有数据层、服务器注册表、审计写入器与下游会话绑定表。
 type Gateway struct {
 	store    *model.Store
 	registry *Registry
 	server   *mcp.Server // 一份进程级 SDK server，两种传输的 getServer 共用
+	writer   *CallWriter // 非阻塞工具调用审计
 	sessions sync.Map    // sessionID -> sessionBinding；建连时绑定，逐请求复核身份
 }
 
 // NewGateway 创建网关骨架；注册表为空，需显式调用 ReloadRegistry 加载。
 func NewGateway(store *model.Store) *Gateway {
-	g := &Gateway{store: store, registry: NewRegistry()}
+	g := &Gateway{store: store, registry: NewRegistry(), writer: NewCallWriter(store, defaultCallBuffer)}
 	g.server = g.newMCPServer()
 	return g
+}
+
+// Start 启动审计写入器与保留期清理循环（retentionDays <= 0 表示永久保留）。
+// 写入器的 Start/清理循环各用 sync.Once，重复调用为空操作。
+func (g *Gateway) Start(retentionDays int) {
+	g.writer.Start()
+	g.writer.StartPruneLoop(context.Background(), retentionDays)
+}
+
+// Dropped 返回累计丢弃的审计行数，供装配点的停机 slog.Info 打印。
+func (g *Gateway) Dropped() int {
+	return g.writer.Dropped()
 }
 
 // ReloadRegistry 同步重载注册表；管理面写操作后调用，失败回传给调用方。
