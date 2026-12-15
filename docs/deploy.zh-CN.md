@@ -343,4 +343,10 @@ mysql -u... -p dbname < sql/20261214-mcp-gateway.sql         # MCP 三张表：m
 AutoMigrate 创建，MySQL 侧已包含在 `sql/init.sql` 中——比它更早的实例请先补导入该脚本。
 MCP 面还需显式开启 `-mcp-enabled=true`（默认 `false`），建表本身不会注册任何 MCP 路由。
 
+**即使保持 `-mcp-enabled=false`，升级也必须先执行第 5 个增量脚本。** 本版本的既有密钥管理
+接口会读 `api_key_mcp_servers`：`dto.BuildKeyResponse` / `ListKeyResponses` 调
+`ListMCPServers`，凭据删除调 `CountMCPCredentialRefs`。存量 MySQL 未执行
+`sql/20261214-mcp-gateway.sql` 时，既有密钥 CRUD/列表与凭据删除接口会直接 500。
+启动新二进制前请按顺序执行完五个脚本；开关只控制 MCP 路由是否注册。
+
 数据面请求体上限是启动参数而非表结构：`-max-request-body-mb` 默认 200，只作用于 `/v1/*`。

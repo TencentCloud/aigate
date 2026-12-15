@@ -77,8 +77,12 @@ deleting a credential still referenced by an MCP server returns 409
 return URL with `?sessionid=`, and clients POST to that URL. The aggregate endpoint can
 **narrow** the scope with `?servers=a,b` or `x-mcp-servers: a,b` (query parameter first),
 matching `name` or `alias`; it can never widen the granted set.
-The same narrowing is re-evaluated on every `sk-`-authenticated MCP request (including GET/DELETE
-carrying a session id and legacy `/mcp/sse`); it does not apply to `/mcp/{name}`.
+The narrowing is re-evaluated on every `sk-`-authenticated Streamable HTTP request (including
+GET/DELETE carrying a session id). For legacy `/mcp/sse`, the server scope is fixed when the
+`GET /mcp/sse` stream is opened (the SDK handler context derives from that GET); every later
+request intersects that frozen set with the key's current grants — it can shrink, never grow —
+and re-reads per-key `allowed_tools`. Message-return POSTs to `/mcp/sse` do **not** accept
+`?servers=` / `x-mcp-servers`; `/mcp/{name}` has no narrowing.
 
 ## Authentication and authorisation
 
@@ -90,8 +94,12 @@ carrying a session id and legacy `/mcp/sse`); it does not apply to `/mcp/{name}`
   expired keys all yield `401 invalid API key`, so the reason cannot be distinguished.
 - The accessible server set then comes from `api_key_mcp_servers`. Disabled or deleted servers
   are absent from the registry and never invented. The single-server endpoint additionally
-  requires `name` to be granted, otherwise `403 MCP server is not available to this key`. The
-  scope is computed per request, never stored in the SDK handler context.
+  requires `name` to be granted, otherwise `403 MCP server is not available to this key`.
+  Streamable HTTP computes the scope per request and passes it to the middleware through an
+  internal header, never freezing it into the SDK handler context. Legacy SSE is the exception:
+  the server scope from the stream-opening GET is placed in that GET's context (from which the
+  SDK handler context derives), then intersected with the current grants on every request;
+  tool-level grants are still re-read per request.
 - Three tool-narrowing layers apply in order: server-level `tool_denylist` (wins) →
   server-level `tool_allowlist` → per-key `allowed_tools`. No lower layer can bypass a higher
   one. `tools/list` shows only the final visible tools; `tools/call` with an ungranted tool name
@@ -239,3 +247,9 @@ message}`); failures never echo the raw upstream error chain.
   `/v1/chat/completions` belong to M4.
 - Upstream SSE reconnect/resume is disabled in M1; `protocol_version` is negotiated by the SDK
   and is not configurable by administrators.
+- M1 creates a fresh upstream client/session for every `tools/call` and every catalog-cache miss —
+  no connection reuse or idle reclamation (the §8.3 upstream session pool is M2 work). The cost is
+  one extra `initialize` and credential read per call; M2 adds the session pool.
+- Under stateful Streamable HTTP / SSE, a client's raw TCP disconnect is not observable inside the
+  SDK handler (§8.9 step 7 M1 waiver): it can leave a spurious `upstream_timeout` audit row after
+  the per-RPC timeout. M2 evaluates this together with reconnect/resume semantics.

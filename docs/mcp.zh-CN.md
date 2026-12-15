@@ -63,8 +63,11 @@ MCP 网关是**可选开启的能力**（站点级开关，不是插件链）。
 `/mcp/sse/messages` **不注册**：旧版 SSE 的 `endpoint` 事件给出带 `?sessionid=` 的回传
 URL，客户端按该 URL POST 即可。聚合端点可用 `?servers=a,b` 或 `x-mcp-servers: a,b`
 （查询参数优先）**收窄**本次范围，名字按 `name` 或 `alias` 匹配，绝不能扩大授权集合。
-该收窄在**每个**走 `sk-` 鉴权的 MCP 请求上逐次重算（含带会话 id 的 GET/DELETE 与旧版
-`/mcp/sse`），但不作用于单服务器端点 `/mcp/{name}`。
+该收窄在**每个**走 `sk-` 鉴权的 Streamable HTTP 请求上逐次重算（含带会话 id 的
+GET/DELETE）。旧版 `/mcp/sse` 不同：服务器范围在 `GET /mcp/sse` 建流时确定（SDK 的
+handler ctx 派生自该 GET），之后每个请求只把该冻结集合与密钥当前授权求交（只收窄不扩大），
+密钥级 `allowed_tools` 每请求重读。`/mcp/sse` 的消息回传 POST **不支持** `?servers=` /
+`x-mcp-servers` 收窄参数；单服务器端点 `/mcp/{name}` 不做收窄。
 
 ## 鉴权与授权语义
 
@@ -75,7 +78,9 @@ URL，客户端按该 URL POST 即可。聚合端点可用 `?servers=a,b` 或 `x
   `401 invalid API key`，不区分具体原因。
 - 准入后按 `api_key_mcp_servers` 算本次可访问的服务器集合；停用/删除的服务器不在注册表内，
   不会被凭空造出来。单服务器端点还要求 `name` 在授权集合内，否则
-  `403 MCP server is not available to this key`。范围逐请求现算，绝不写进 SDK 的 handler ctx。
+  `403 MCP server is not available to this key`。Streamable HTTP 的范围逐请求现算，经内部头
+  交给中间件，不冻结进 SDK 的 handler ctx。旧版 SSE 是例外：建流 GET 的服务器范围放进该 GET
+  的 ctx（SDK handler ctx 由此派生），之后逐请求只与当前授权求交；工具级授权仍每请求重读。
 - 三层工具收窄依次生效：服务器级 `tool_denylist`（优先）→ 服务器级 `tool_allowlist` →
   密钥级 `allowed_tools`。任何一层都不能被下层绕过；`tools/list` 只列最终可见的工具，
   `tools/call` 传未授权工具名返回 JSON-RPC `-32602`。
@@ -210,3 +215,8 @@ error_kind, message}`），失败不回显原始上游错误链。
 - toolset、`/mcp-rest/*`、虚拟工具、按次计价与请求日志插件覆盖 MCP 路径属 M2；
   `/v1/responses` / `/v1/chat/completions` 的内嵌工具循环与护栏属 M4。
 - 上游 SSE 重连/续传在 M1 关闭；`protocol_version` 由 SDK 协商，不由管理员配置。
+- M1 每次 `tools/call` 与目录缓存 miss 都新建上游 client/session，无连接复用与空闲回收
+  （§8.3 的上游会话池属 M2）；代价是每次调用多一次 `initialize` 与凭据读，M2 补会话池。
+- stateful Streamable/SSE 下客户端直接 TCP 断连在 SDK handler 内不可观测（§8.9 step 7 的
+  M1 waiver）：可能在单次 RPC 超时后留下一行虚假的 `upstream_timeout` 审计记录，
+  M2 在重连/续传语义期评估。

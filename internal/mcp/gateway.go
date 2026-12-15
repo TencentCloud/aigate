@@ -21,12 +21,17 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"aigate/internal/httpx"
 	"aigate/internal/model"
 )
+
+// streamableSessionTimeout 是下游 Streamable HTTP 会话的空闲关闭时长：
+// SDK 的 SessionTimeout 零值表示永不关闭，会话与绑定表条目会一直留在内存里。
+const streamableSessionTimeout = 30 * time.Minute
 
 // Scope 是单次 MCP 请求可访问的服务器集合与会话绑定所需身份。
 type Scope struct {
@@ -77,8 +82,7 @@ func (g *Gateway) ReloadRegistry(ctx context.Context) error {
 // /mcp/enabled 与 /mcp/sse 是字面量模式，比 /mcp/{name} 优先；未启用时全部路径保持 404。
 func (g *Gateway) Register(mux *http.ServeMux) {
 	getServer := func(*http.Request) *mcp.Server { return g.server }
-	streamable := g.wrapStreamable(mcp.NewStreamableHTTPHandler(getServer,
-		&mcp.StreamableHTTPOptions{MaxRequestBodyBytes: maxMCPBodyBytes}))
+	streamable := g.wrapStreamable(mcp.NewStreamableHTTPHandler(getServer, streamableHTTPOptions()))
 	sse := g.wrapSSE(mcp.NewSSEHandler(getServer,
 		&mcp.SSEOptions{MaxRequestBodyBytes: maxMCPBodyBytes}))
 
@@ -94,4 +98,12 @@ func (g *Gateway) Register(mux *http.ServeMux) {
 		// 只回布尔开关，绝不返回目录或授权信息。
 		httpx.WriteJSON(w, http.StatusOK, map[string]bool{"enabled": true})
 	})
+}
+
+// streamableHTTPOptions 装配下游 SDK 选项：请求体上限与空闲会话关闭时长。
+func streamableHTTPOptions() *mcp.StreamableHTTPOptions {
+	return &mcp.StreamableHTTPOptions{
+		MaxRequestBodyBytes: maxMCPBodyBytes,
+		SessionTimeout:      streamableSessionTimeout,
+	}
 }

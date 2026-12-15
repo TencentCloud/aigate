@@ -26,7 +26,9 @@ import (
 	"aigate/internal/version"
 )
 
-// clientKey 是上游连接缓存键：server_id + 凭据指纹（M3 按人凭据也走这一维度）。
+// clientKey 是上游连接缓存键：server_id + 凭据指纹。M1 每次调用新建上游 client/session、
+// 不复用连接（会话池属 M2）；本类型保留给 M2 的 sync.Map[clientKey]*clientEntry
+// 惰性连接与空闲回收使用，M3 的按人凭据也走这一维度。
 type clientKey struct {
 	ServerID              uint
 	CredentialFingerprint string
@@ -58,16 +60,26 @@ func upstreamTransport(srv *Server, client *http.Client) (mcp.Transport, error) 
 	}
 }
 
+// connectContext 给握手 ctx 加 timeout_seconds 限时（§8.5 要求 initialize 也受该超时约束）。
+// SSE 传输用 context.AfterFunc(ctx, cancel) 长期监视握手 ctx，带 deadline 会掐断长流，
+// 故该传输必须保持无 deadline 握手，超时仍只由每次 RPC 的 context 承担。
+func connectContext(ctx context.Context, srv *Server) (context.Context, context.CancelFunc) {
+	if srv.Transport == "sse" {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, rpcTimeout(srv))
+}
+
 // connectUpstream 连接一台上游 MCP 服务器并完成握手；调用方负责关闭返回的会话。
-// 不在此处按 TimeoutSeconds 设超时：SSE 传输用 context.AfterFunc(ctx, cancel) 监视握手 ctx，
-// 传带 deadline 且随后 cancel 的 ctx 会掐断长连接；超时由每次 RPC 的 context 承担。
 func connectUpstream(ctx context.Context, srv *Server, store *model.Store) (*mcp.Client, *mcp.ClientSession, error) {
 	transport, err := upstreamTransport(srv, newUpstreamHTTPClient(srv, store))
 	if err != nil {
 		return nil, nil, fmt.Errorf("build mcp upstream transport: %w", err)
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "aigate-mcp", Version: version.Version}, nil)
-	session, err := client.Connect(ctx, transport, nil)
+	connectCtx, cancel := connectContext(ctx, srv)
+	defer cancel()
+	session, err := client.Connect(connectCtx, transport, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect mcp upstream %q: %w", srv.Name, err)
 	}

@@ -402,5 +402,12 @@ AutoMigrate on SQLite and is part of `sql/init.sql` for MySQL — run that scrip
 the instance predates it. The MCP plane also needs `-mcp-enabled=true` explicitly
 (default `false`); creating the tables alone registers no MCP routes.
 
+**Run the fifth script even when staying on `-mcp-enabled=false`.** Existing key-management
+endpoints read `api_key_mcp_servers` on this version: `BuildKeyResponse` / `ListKeyResponses`
+call `ListMCPServers` and credential deletion calls `CountMCPCredentialRefs`. On a MySQL
+instance where `sql/20261214-mcp-gateway.sql` has not been applied, those pre-existing key
+CRUD/list and credential-delete requests fail with 500. The upgrade must apply all five
+scripts before starting the new binary; the switch only controls MCP routes.
+
 The data-plane body limit is a flag rather than a schema change: `-max-request-body-mb`
 defaults to 200 and applies to `/v1/*` only.

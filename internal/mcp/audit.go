@@ -184,6 +184,19 @@ func callErrorKind(err error) string {
 	return ErrorKindUpstreamError
 }
 
+// connectErrorKind 把连接期失败归类进封闭枚举，与 catalogOutcome / RPC 文案保持一致：
+// 凭据不可用不是「上游不可达」，握手超时单独成类。
+func connectErrorKind(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrorKindUpstreamTimeout
+	case errors.Is(err, errUpstreamCredential):
+		return ErrorKindUpstreamError
+	default:
+		return ErrorKindUpstreamUnreachable
+	}
+}
+
 // callResultBytes 只统计结果的字节数，正文绝不写进审计行。
 func callResultBytes(res *mcp.CallToolResult) int {
 	data, err := json.Marshal(res)

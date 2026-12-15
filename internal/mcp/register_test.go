@@ -419,3 +419,68 @@ func TestCloseReleasesSessions(t *testing.T) {
 	// Close 不注销路由，探测端点仍可用。
 	assertRouteHit(t, f.request(t, http.MethodGet, "/mcp/enabled", "", nil, nil), http.StatusOK)
 }
+
+// readSSEEndpointID 读 SSE 建流的首个 endpoint 事件并取出 sessionid。
+func readSSEEndpointID(t *testing.T, reader *bufio.Reader) string {
+	t.Helper()
+	for i := 0; i < 10; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE endpoint: %v", err)
+		}
+		data, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "data: ")
+		if !ok {
+			continue
+		}
+		u, err := url.Parse(data)
+		if err == nil && u.Query().Get("sessionid") != "" {
+			return u.Query().Get("sessionid")
+		}
+	}
+	t.Fatal("SSE 建流未给出 sessionid")
+	return ""
+}
+
+// TestSSESessionUnboundWhenStreamEnds 断言 SSE GET 结束时网关按捕获的 session id 解绑，
+// 不把 sync.Map 条目与 *Scope 留在内存里（final review I3）。
+func TestSSESessionUnboundWhenStreamEnds(t *testing.T) {
+	f := newRegisterFixture(t)
+	server := httptest.NewServer(f.mux)
+	t.Cleanup(server.Close)
+
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/mcp/sse", nil)
+	if err != nil {
+		t.Fatalf("new SSE GET: %v", err)
+	}
+	req.Header.Set("x-api-key", f.tokenA)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("SSE GET: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Fatalf("SSE GET status = %d", resp.StatusCode)
+	}
+	id := readSSEEndpointID(t, bufio.NewReader(resp.Body))
+	target := "/mcp/sse?sessionid=" + url.QueryEscape(id)
+
+	// 建流期间绑定有效；同一把 key 的回传被 SDK 接收。
+	rec := f.request(t, http.MethodPost, target, f.tokenA, strings.NewReader(jsonRPCNotification), nil)
+	assertRouteHit(t, rec, http.StatusAccepted)
+
+	// 结束 GET（等价于客户端断流）：包装层返回时应立刻解绑。
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("close SSE body: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rec = f.request(t, http.MethodPost, target, f.tokenA, strings.NewReader(jsonRPCNotification), nil)
+		if rec.Code == http.StatusUnauthorized {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SSE 流结束后会话仍未解绑，最后一次 status=%d (body=%q)", rec.Code, rec.Body.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

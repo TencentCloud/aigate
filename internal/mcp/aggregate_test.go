@@ -105,6 +105,32 @@ func TestNamespaceAndFilter(t *testing.T) {
 	if got, want := catalogToolNames(res.Tools), []string{"git-alpha", "git-gamma", "git-delta"}; !slices.Equal(got, want) {
 		t.Errorf("namespaced tools with empty grant = %v, want %v", got, want)
 	}
+
+	// 空串不是工具名：AllowedTools [""] 不得把整台服务器的工具全隐藏。
+	mustReplaceToolGrants(t, store, scope.KeyID, `[""]`)
+	res, err = g.aggregateCatalog(context.Background(), scope, entries)
+	if err != nil {
+		t.Fatalf("aggregateCatalog (empty-string grant): %v", err)
+	}
+	if got, want := catalogToolNames(res.Tools), []string{"git-alpha", "git-gamma", "git-delta"}; !slices.Equal(got, want) {
+		t.Errorf("namespaced tools with [\"\"] grant = %v, want %v", got, want)
+	}
+}
+
+// TestStringSetSkipsEmptyValues 断言三层过滤的集合构造丢弃空串（final review Minor 5）。
+func TestStringSetSkipsEmptyValues(t *testing.T) {
+	set := stringSet([]string{"", "alpha", "", " "})
+	if len(set) != 2 || !set["alpha"] || !set[" "] || set[""] {
+		t.Errorf("stringSet = %v, want {alpha, \" \"} 且无空串", set)
+	}
+	if got := stringSet([]string{""}); len(got) != 0 {
+		t.Errorf("stringSet([]string{\"\"}) = %v, want 空集合", got)
+	}
+	srv := &Server{ID: 7, Name: "git", Prefix: "git"}
+	tools := []*mcp.Tool{{Name: "alpha"}}
+	if got := filterTools(tools, srv, []string{""}); len(got) != 1 || got[0].Name != "alpha" {
+		t.Errorf("filterTools with [\"\"] = %v, want [alpha]", catalogToolNames(got))
+	}
 }
 
 // TestAggregateCatalogOutcomes 断言单台失败的原因会汇入结果级 _meta，其余服务器照常列举。

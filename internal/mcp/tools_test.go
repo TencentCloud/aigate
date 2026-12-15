@@ -514,6 +514,13 @@ func TestStreamableQueryNarrowing(t *testing.T) {
 	if got := toolNames(t, res); !slices.Equal(got, []string{"alpha-echo"}) {
 		t.Fatalf("x-mcp-servers=alpha tools = %v, want [alpha-echo]", got)
 	}
+	// §8.8 取其一（query 优先）：两者同时给出时不能把两条收窄求交成空范围。
+	both := `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`
+	res = decodeListTools(t, f.rpcTo(t, "/mcp?servers=beta", toolsTokenA, both,
+		map[string]string{toolsSessionHdr: id, "x-mcp-servers": "alpha"}))
+	if got := toolNames(t, res); !slices.Equal(got, []string{"beta-ping"}) {
+		t.Fatalf("?servers=beta + x-mcp-servers: alpha tools = %v, want [beta-ping]", got)
+	}
 }
 
 // TestClientCannotForgeScopeHeader 断言客户端伪造内部收窄头不能扩大本次范围。
@@ -728,5 +735,54 @@ func TestSSEListToolsUsesSessionScope(t *testing.T) {
 	// 换 key 复用同一 SSE 会话发 tools/list：包装层必须先给 401。
 	if status := ss.post(t, server.URL, toolsTokenB, toolsListID3Body); status != http.StatusUnauthorized {
 		t.Fatalf("跨 key SSE POST status = %d, want 401", status)
+	}
+}
+
+// TestSSERevokedGrantsDoNotExposeTools 断言 SSE 存活会话中途撤销全部授权后，
+// 工具级授权与服务器范围都按当次授权重算，不因建流时冻结的范围放开工具（final review C1）。
+func TestSSERevokedGrantsDoNotExposeTools(t *testing.T) {
+	alpha := startToolsUpstream(t, []string{"echo", "secret"}, 0, nil)
+	f := newToolsFixture(t, toolsServerSpec{name: "alpha", url: alpha})
+	f.grant(t, toolsTokenA, map[string]string{"alpha": `["echo"]`})
+	server := httptest.NewServer(f.mux)
+	t.Cleanup(server.Close)
+	ss := openToolsSSE(t, server.URL, toolsTokenA, nil)
+
+	if status := ss.post(t, server.URL, toolsTokenA, toolsInitBody); status != http.StatusAccepted {
+		t.Fatalf("SSE initialize POST status = %d, want 202", status)
+	}
+	_ = ss.readMessage(t)
+	if status := ss.post(t, server.URL, toolsTokenA, toolsInitialized); status != http.StatusAccepted {
+		t.Fatalf("SSE initialized POST status = %d, want 202", status)
+	}
+	if status := ss.post(t, server.URL, toolsTokenA, toolsListBody); status != http.StatusAccepted {
+		t.Fatalf("SSE tools/list POST status = %d, want 202", status)
+	}
+	res := decodeListTools(t, decodeRPC(t, ss.readMessage(t)))
+	if got := toolNames(t, res); !slices.Equal(got, []string{"alpha-echo"}) {
+		t.Fatalf("建流时 tools = %v, want [alpha-echo]", got)
+	}
+
+	// 会话仍存活，撤销该密钥的全部服务器授权。
+	f.grant(t, toolsTokenA, map[string]string{})
+	listAgain := `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`
+	if status := ss.post(t, server.URL, toolsTokenA, listAgain); status != http.StatusAccepted {
+		t.Fatalf("撤销后 SSE tools/list POST status = %d, want 202", status)
+	}
+	res = decodeListTools(t, decodeRPC(t, ss.readMessage(t)))
+	if got := toolNames(t, res); len(got) != 0 {
+		t.Fatalf("撤销后 tools = %v, want []（不得出现 alpha-echo / alpha-secret）", got)
+	}
+
+	for i, tool := range []string{"alpha-secret", "alpha-echo"} {
+		body := callToolBody(4+i, tool, `{}`)
+		if status := ss.post(t, server.URL, toolsTokenA, body); status != http.StatusAccepted {
+			t.Fatalf("撤销后 SSE tools/call POST status = %d, want 202", status)
+		}
+		resp := decodeRPC(t, ss.readMessage(t))
+		if resp.Error == nil || resp.Error.Code != -32602 ||
+			resp.Error.Message != "tool '"+tool+"' is not available to this key" {
+			t.Fatalf("撤销后调用 %s 的结果 = %+v, want -32602 未授权", tool, resp.Error)
+		}
 	}
 }

@@ -387,3 +387,55 @@ func TestCallToolWritesAuditRow(t *testing.T) {
 		}
 	})
 }
+
+// TestCallToolConnectErrorKinds 断言连接期失败的 error_kind 与 RPC 文案 / 目录 outcome
+// 归类一致：凭据不可用不是 upstream_unreachable（final review Minor 3）。
+func TestCallToolConnectErrorKinds(t *testing.T) {
+	up := startToolsUpstream(t, []string{"echo"}, 0, nil)
+	f := newAuditFixture(t, up)
+	disabled := newToolsCredential(t, f.store, false)
+	gamma := mustCreateMCPServer(t, f.store, func() *model.MCPServer {
+		row := newMCPServer("gamma")
+		row.AuthMode = "credential"
+		row.CredentialID = disabled
+		return row
+	}())
+	dead := httptest.NewServer(http.NotFoundHandler())
+	badURL := dead.URL + "/mcp"
+	dead.Close()
+	delta := mustCreateMCPServer(t, f.store, func() *model.MCPServer {
+		row := newMCPServer("delta")
+		row.URL = badURL
+		return row
+	}())
+	if err := f.store.ReplaceKeyMCPServers(context.Background(), f.keyID, []model.APIKeyMCPServer{
+		{MCPServerID: f.server.ID, AllowedTools: "[]"},
+		{MCPServerID: gamma.ID, AllowedTools: "[]"},
+		{MCPServerID: delta.ID, AllowedTools: "[]"},
+	}); err != nil {
+		t.Fatalf("ReplaceKeyMCPServers: %v", err)
+	}
+	if err := f.gateway.ReloadRegistry(context.Background()); err != nil {
+		t.Fatalf("ReloadRegistry: %v", err)
+	}
+	id := f.initialize(t)
+	hdr := map[string]string{toolsSessionHdr: id}
+
+	resp := decodeRPC(t, f.post(t, callToolBody(2, "gamma-echo", `{}`), hdr).Body.String())
+	if resp.Error == nil || resp.Error.Message != msgCredentialGone {
+		t.Fatalf("凭据不可用响应 = %+v, want -32603 %q", resp.Error, msgCredentialGone)
+	}
+	rows := waitAuditRows(t, f.readDB, 1)
+	if got := rows[0].ErrorKind; got != mcp.ErrorKindUpstreamError {
+		t.Errorf("凭据不可用 error_kind = %q, want %q", got, mcp.ErrorKindUpstreamError)
+	}
+
+	resp = decodeRPC(t, f.post(t, callToolBody(3, "delta-echo", `{}`), hdr).Body.String())
+	if resp.Error == nil {
+		t.Fatal("上游连接失败应返回 -32603")
+	}
+	rows = waitAuditRows(t, f.readDB, 2)
+	if got := rows[1].ErrorKind; got != mcp.ErrorKindUpstreamUnreachable {
+		t.Errorf("上游连接失败 error_kind = %q, want %q", got, mcp.ErrorKindUpstreamUnreachable)
+	}
+}

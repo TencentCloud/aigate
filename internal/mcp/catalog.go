@@ -162,6 +162,10 @@ func (g *Gateway) fetchCatalog(ctx context.Context, srv *Server, scope *Scope) (
 		credentialFingerprint: credentialFingerprint(ctx, g.store, srv),
 		scope:                 scopeFingerprint(scope),
 	}
+	// 缓存命中连槽位都不占用：16 个卡住的 initialize 不得阻塞纯缓存命中的 tools/list。
+	if entry, ok := c.getByBase(base); ok {
+		return entry, nil
+	}
 	// 并发上限覆盖握手 + 翻页：不让 initialize 在 16 槽之外无限 fan-out（§8.13）。
 	select {
 	case catalogFetchSem <- struct{}{}:
@@ -174,7 +178,7 @@ func (g *Gateway) fetchCatalog(ctx context.Context, srv *Server, scope *Scope) (
 		return entry, nil
 	}
 
-	// connectUpstream 必须收不带 deadline 的 ctx：SSE 握手 ctx 被 context.AfterFunc 长期监视（§8.5）。
+	// http 握手的超时由 connectContext 按 timeout_seconds 施加；SSE 握手保持无 deadline（§8.5）。
 	_, session, err := connectUpstream(ctx, srv, g.store)
 	if err != nil {
 		return catalogFailure(srv, err), fmt.Errorf("connect mcp upstream for catalog: %w", err)

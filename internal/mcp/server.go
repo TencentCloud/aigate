@@ -96,7 +96,8 @@ func (g *Gateway) newMCPServer() *mcp.Server {
 	return server
 }
 
-// requestScope 从本次请求头现算范围；SSE 无 Extra.Header 时读建流 GET 注入 ctx 的范围，缺失一律失败。
+// requestScope 从本次请求头现算范围；SSE 无 Extra.Header 时按建流 GET 的冻结集合与
+// 当次授权求交现算，缺失一律失败。
 func (g *Gateway) requestScope(ctx context.Context, req mcp.Request) (*Scope, error) {
 	scope, err := g.scopeFromRequest(req)
 	if err == nil {
@@ -115,7 +116,7 @@ func (g *Gateway) requestScope(ctx context.Context, req mcp.Request) (*Scope, er
 	}
 	if extra := req.GetExtra(); extra == nil || extra.Header == nil {
 		if s, ok := ctx.Value(sseScopeContextKey{}).(*Scope); ok && s != nil {
-			return s, nil
+			return g.sseRequestScope(ctx, s)
 		}
 	}
 	return nil, err
@@ -128,10 +129,14 @@ func (g *Gateway) scopeFromRequest(req mcp.Request) (*Scope, error) {
 	if extra == nil || extra.Header == nil || g.store == nil {
 		return nil, errScopeUnavailable
 	}
+	headers := extra.Header.Clone()
+	// 复原请求没有 URL 查询与 PathValue：客户端自带的 x-mcp-servers 会与内部头二次求交，
+	// 与 §8.8「取其一（query 优先）」冲突。内部头由 wrapStreamable 逐请求覆盖，是唯一收窄通道。
+	headers.Del(mcpServersHeader)
 	r := &http.Request{
 		Method: http.MethodPost,
 		URL:    &url.URL{Path: "/mcp"},
-		Header: extra.Header.Clone(),
+		Header: headers,
 	}
 	capture := &authCaptureWriter{header: make(http.Header)}
 	// 外层包装已生成请求 ID 并回写响应头；沿用同一 ID，供后续审计行对账。
@@ -143,6 +148,36 @@ func (g *Gateway) scopeFromRequest(req mcp.Request) (*Scope, error) {
 		return nil, errScopeUnavailable
 	}
 	return scope, nil
+}
+
+// sseRequestScope 逐请求按 s.KeyID 重读服务器授权，与建流 GET 冻结的服务器集合求交，
+// 再用注册表丢掉已停用/删除的服务器。SSE 的 SDK handler ctx 派生自该 GET，收窄条件
+// 只在建流时可见；但撤销授权必须立刻生效，且不能被后续授权扩大（只收窄不扩大）。
+// 工具级 AllowedTools 仍由 keyToolGrants 每请求重读，作用在正确的服务器集合上。
+func (g *Gateway) sseRequestScope(ctx context.Context, frozen *Scope) (*Scope, error) {
+	if frozen == nil || g.store == nil {
+		return nil, errScopeUnavailable
+	}
+	rows, err := g.store.ListKeyMCPServers(ctx, frozen.KeyID)
+	if err != nil {
+		return nil, fmt.Errorf("list key mcp servers for sse: %w", err)
+	}
+	granted := make(map[uint]bool, len(rows))
+	for i := range rows {
+		granted[rows[i].MCPServerID] = true
+	}
+	servers := make([]*Server, 0, len(frozen.Servers))
+	for _, srv := range frozen.Servers {
+		if srv == nil || !granted[srv.ID] {
+			continue
+		}
+		if current := g.registry.ByID(srv.ID); current != nil {
+			servers = append(servers, current)
+		}
+	}
+	scope := *frozen
+	scope.Servers = servers
+	return &scope, nil
 }
 
 // serverIDSet 把服务器集合规范化成 ID 集合，供范围求交。
@@ -324,7 +359,7 @@ func (g *Gateway) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Resu
 	if err != nil {
 		slog.Warn("MCP 工具调用上游连接失败", "server_id", srv.ID,
 			"server_name", srv.Name, "outcome", catalogOutcome(err))
-		audit.ErrorKind = ErrorKindUpstreamUnreachable
+		audit.ErrorKind = connectErrorKind(err)
 		return nil, callUpstreamError(srv, err)
 	}
 	defer func() { _ = session.Close() }()
@@ -507,9 +542,12 @@ func (g *Gateway) wrapSSE(next http.Handler) http.Handler {
 		}
 		if id == "" && r.Method == http.MethodGet {
 			// GET 建流：SDK 把新 session id 写进首个 endpoint 事件，捕获后绑定身份。
-			w = &sseSessionWriter{ResponseWriter: w, gateway: g, scope: scope}
+			writer := &sseSessionWriter{ResponseWriter: w, gateway: g, scope: scope}
+			w = writer
+			// GET 退出时 SDK 会删掉自己的 SSE 会话；网关绑定表同步解绑，避免条目与 *Scope 泄漏。
+			defer func() { g.unbindSession(writer.sessionID) }()
 			// SSE 不填 RequestExtra.Header，且其 jsonrpc handler ctx 派生自本次 GET；
-			// 逐请求 checkSession 已保证会话身份不变，把本次范围放进 ctx 供中间件读取。
+			// 逐请求 checkSession 已保证会话身份不变，把本次范围放进 ctx 供中间件求交。
 			r = r.WithContext(context.WithValue(r.Context(), sseScopeContextKey{}, scope))
 		}
 		next.ServeHTTP(w, r)
@@ -548,6 +586,8 @@ type sseSessionWriter struct {
 	scope   *Scope
 	buf     []byte
 	bound   bool
+	// sessionID 是 capture 从 endpoint 事件里捕获的会话 id，供 GET 返回时解绑。
+	sessionID string
 }
 
 func (w *sseSessionWriter) Write(p []byte) (int, error) {
@@ -577,6 +617,7 @@ func (w *sseSessionWriter) capture(p []byte) {
 		if id == "" {
 			continue
 		}
+		w.sessionID = id
 		w.gateway.bindSession(id, w.scope)
 		w.bound = true
 		return

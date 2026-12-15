@@ -156,7 +156,7 @@ paths:
         - $ref: '#/components/parameters/MCPServersFilter'
         - $ref: '#/components/parameters/MCPServersHeader'
       responses:
-        '200':
+        '204':
           description: 会话已结束
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -190,6 +190,8 @@ paths:
       description: |
         兼容旧版 MCP 客户端。`endpoint` 事件给出消息回传 URL（本端点带 `?sessionid=…`）；
         `/mcp/sse/messages` 不注册。会话与密钥绑定，换密钥向该 `sessionid` POST 返回 401。
+        `servers` / `x-mcp-servers` 只在这次建流 GET 上决定服务器范围；其后每个请求都
+        与当次密钥授权求交（只收窄不扩大），工具级 `allowed_tools` 每请求重读。
       security:
         - apiKeyHeader: []
         - bearerAuth: []
@@ -210,6 +212,9 @@ paths:
     post:
       tags: [mcp]
       summary: 旧版 SSE 传输：消息回传
+      description: |
+        不支持 `servers` / `x-mcp-servers` 收窄参数：旧版 SSE 的服务器范围在建流
+        `GET /mcp/sse` 时确定，消息回传只复核会话身份与当次密钥授权。
       security:
         - apiKeyHeader: []
         - bearerAuth: []
@@ -220,8 +225,6 @@ paths:
           description: 由 SSE `endpoint` 事件给出的会话 id
           schema:
             type: string
-        - $ref: '#/components/parameters/MCPServersFilter'
-        - $ref: '#/components/parameters/MCPServersHeader'
       requestBody:
         required: true
         content:
@@ -230,7 +233,7 @@ paths:
               type: object
               description: MCP JSON-RPC 请求体
       responses:
-        '200':
+        '202':
           description: 已接收（响应经 SSE 流返回）
         '401':
           description: 会话所属密钥与本次凭据不符
@@ -2916,7 +2919,8 @@ components:
       required: false
       description: |
         逗号分隔的服务器名/别名，只收窄本次可见范围，绝不扩大授权集合。
-        适用于所有走 `sk-` 鉴权的 MCP 请求（`/mcp`、`/mcp/sse`，含带会话 id 的 GET/POST/DELETE）；
+        适用于 Streamable 聚合端点 `/mcp`（含带会话 id 的 GET/POST/DELETE）与旧版 SSE 建流
+        `GET /mcp/sse`；`/mcp/sse` 消息回传 POST 不支持该收窄参数（范围在建流时确定），
         单服务器端点 `/mcp/{name}` 不做收窄。
       schema:
         type: string

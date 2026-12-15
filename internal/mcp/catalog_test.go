@@ -396,3 +396,81 @@ func TestFetchCatalogFailureOutcome(t *testing.T) {
 		t.Errorf("err = %q, want it to name the server", err.Error())
 	}
 }
+
+// TestFetchCatalogCacheHitWithoutConcurrencySlot 断言纯缓存命中不占用 16 槽全局并发上限，
+// 16 个卡住的 initialize 不会阻塞后续 tools/list（§8.5 / final review I2）。
+func TestFetchCatalogCacheHitWithoutConcurrencySlot(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	store := newUpstreamTestStore(t)
+	up := startCatalogUpstream(t, newPagedSDKUpstream([]string{"alpha"}, 1000, 0), 0)
+	g := NewGateway(store)
+	srv := newCatalogServer(91, "git", up.url, 0)
+	scope := newCatalogScope(srv)
+	entry, err := g.fetchCatalog(context.Background(), srv, scope)
+	if err != nil {
+		t.Fatalf("fetchCatalog: %v", err)
+	}
+	if got, want := catalogToolNames(entry.tools), []string{"alpha"}; !slices.Equal(got, want) {
+		t.Fatalf("catalog tools = %v, want %v", got, want)
+	}
+
+	// 占满全局槽位：模拟 16 个卡住的 initialize；纯缓存命中必须立即返回。
+	for i := 0; i < maxCatalogConcurrency; i++ {
+		catalogFetchSem <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for i := 0; i < maxCatalogConcurrency; i++ {
+			<-catalogFetchSem
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	cached, err := g.fetchCatalog(ctx, srv, scope)
+	if err != nil {
+		t.Fatalf("缓存命中被并发槽阻塞: %v", err)
+	}
+	if got, want := catalogToolNames(cached.tools), []string{"alpha"}; !slices.Equal(got, want) {
+		t.Fatalf("cached catalog tools = %v, want %v", got, want)
+	}
+	if got := up.listCalls.Load(); got != 1 {
+		t.Errorf("upstream tools/list calls = %d, want 1（缓存命中不再拉上游）", got)
+	}
+}
+
+// TestFetchCatalogHTTPHandshakeTimeout 断言 timeout_seconds 作用于 http 传输的 initialize 握手。
+func TestFetchCatalogHTTPHandshakeTimeout(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	store := newUpstreamTestStore(t)
+	handler := mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return newPagedSDKUpstream([]string{"alpha"}, 1000, 0) }, nil)
+	// initialize 卡住 2.5 秒后放行；客户端按 timeout_seconds 取消握手时立即退出。
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read upstream request: %v", err)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"method":"initialize"`)) {
+			select {
+			case <-time.After(2500 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	})
+	up := httptest.NewServer(wrapped)
+	t.Cleanup(up.Close)
+
+	g := NewGateway(store)
+	srv := newCatalogServer(92, "git", up.URL, 0)
+	srv.TimeoutSeconds = 1
+	entry, err := g.fetchCatalog(context.Background(), srv, newCatalogScope(srv))
+	if err == nil {
+		t.Fatal("timeout_seconds=1 的 http 握手未被限时，fetchCatalog 仍然成功")
+	}
+	if got := entry.outcomes[srv.Name]; got != "timeout" {
+		t.Errorf("outcome = %q, want timeout", got)
+	}
+}

@@ -163,6 +163,10 @@ func buildListToolsResult(tools []*mcp.Tool, outcomes map[string]string) *mcp.Li
 func stringSet(values []string) map[string]bool {
 	out := make(map[string]bool, len(values))
 	for _, value := range values {
+		// 空串不是工具名；白名单 [""] 会被误判成「非空收窄」而隐藏全部工具。
+		if value == "" {
+			continue
+		}
 		out[value] = true
 	}
 	return out
