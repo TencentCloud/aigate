@@ -19,6 +19,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"aigate/internal/model"
 )
@@ -32,10 +33,11 @@ type Scope struct {
 	RequestID string
 }
 
-// Gateway 持有数据层与服务器注册表；会话池、审计写入器由后续任务补齐。
+// Gateway 持有数据层、服务器注册表与下游会话绑定表；审计写入器由后续任务补齐。
 type Gateway struct {
 	store    *model.Store
 	registry *Registry
+	sessions sync.Map // sessionID -> sessionBinding；建连时绑定，逐请求复核身份
 }
 
 // NewGateway 创建网关骨架；注册表为空，需显式调用 ReloadRegistry 加载。
