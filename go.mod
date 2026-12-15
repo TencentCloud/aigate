@@ -5,6 +5,7 @@ go 1.27.0
 require (
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-sql-driver/mysql v1.8.1
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/cls v1.3.228
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common v1.3.228
 	golang.org/x/image v0.36.0
