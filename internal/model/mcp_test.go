@@ -166,6 +166,45 @@ func TestMCPServerCRUDAndPrefix(t *testing.T) {
 	}
 }
 
+// TestMCPServerRejectsNonStringCustomHeaders 覆盖 custom_headers 的 value 类型与 null 校验。
+func TestMCPServerRejectsNonStringCustomHeaders(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+	// 合法字符串值仍可入库；注册表侧才能解码成 map[string]string。
+	valid := newMCPServer("validhdr")
+	valid.CustomHeaders = `{"X-Retry":"3"}`
+	if err := store.CreateMCPServer(ctx, valid); err != nil {
+		t.Fatalf("CreateMCPServer(string header value): %v", err)
+	}
+
+	for i, raw := range []string{
+		`{"X-Retry":3}`,
+		`{"X-Flag":true}`,
+		`{"X-Retry":null}`,
+		`{"X-Retry":{"n":1}}`,
+		`null`,
+	} {
+		srv := newMCPServer("badhdr" + string(rune('a'+i)))
+		srv.CustomHeaders = raw
+		if err := store.CreateMCPServer(ctx, srv); !model.IsValidationError(err) {
+			t.Errorf("CreateMCPServer(custom_headers=%s) = %v, want validation error", raw, err)
+		}
+		if _, err := store.UpdateMCPServer(ctx, valid.ID, map[string]any{"custom_headers": raw}); !model.IsValidationError(err) {
+			t.Errorf("UpdateMCPServer(custom_headers=%s) = %v, want validation error", raw, err)
+		}
+	}
+	got, err := store.GetMCPServer(ctx, valid.ID)
+	if err != nil {
+		t.Fatalf("GetMCPServer: %v", err)
+	}
+	if got.CustomHeaders != `{"X-Retry":"3"}` {
+		t.Fatalf("rejected updates changed stored headers = %q, want %q", got.CustomHeaders, `{"X-Retry":"3"}`)
+	}
+	if _, err := store.UpdateMCPServer(ctx, valid.ID, map[string]any{"custom_headers": `{"X-Flag":"yes"}`}); err != nil {
+		t.Fatalf("UpdateMCPServer(valid custom headers): %v", err)
+	}
+}
+
 // TestMCPKeyGrants 覆盖密钥级服务器授权的整体替换与读取。
 func TestMCPKeyGrants(t *testing.T) {
 	store := newTestStore(t)

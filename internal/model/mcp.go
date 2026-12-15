@@ -131,14 +131,19 @@ func validateMCPServer(srv *MCPServer) error {
 		return invalidInput("credential id must be 0 when auth mode is %q", srv.AuthMode)
 	}
 	if strings.TrimSpace(srv.CustomHeaders) != "" {
+		// value 只允许字符串：注册表把该列解码成 map[string]string，
+		// 非字符串值会让合法配置在加载时被整台跳过。null 同样不是对象。
 		var headers map[string]any
-		if err := json.Unmarshal([]byte(srv.CustomHeaders), &headers); err != nil {
+		if err := json.Unmarshal([]byte(srv.CustomHeaders), &headers); err != nil || headers == nil {
 			return invalidInput("custom headers must be a json object")
 		}
-		for key := range headers {
+		for key, value := range headers {
 			lower := strings.ToLower(key)
 			if lower == "authorization" || lower == "x-api-key" {
 				return invalidInput("custom headers must not set credential header %q", key)
+			}
+			if _, ok := value.(string); !ok {
+				return invalidInput("custom headers value for %q must be a string", key)
 			}
 		}
 	}
