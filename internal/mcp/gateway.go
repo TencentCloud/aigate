@@ -19,8 +19,12 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"aigate/internal/httpx"
 	"aigate/internal/model"
 )
 
@@ -37,12 +41,15 @@ type Scope struct {
 type Gateway struct {
 	store    *model.Store
 	registry *Registry
-	sessions sync.Map // sessionID -> sessionBinding；建连时绑定，逐请求复核身份
+	server   *mcp.Server // 一份进程级 SDK server，两种传输的 getServer 共用
+	sessions sync.Map    // sessionID -> sessionBinding；建连时绑定，逐请求复核身份
 }
 
 // NewGateway 创建网关骨架；注册表为空，需显式调用 ReloadRegistry 加载。
 func NewGateway(store *model.Store) *Gateway {
-	return &Gateway{store: store, registry: NewRegistry()}
+	g := &Gateway{store: store, registry: NewRegistry()}
+	g.server = g.newMCPServer()
+	return g
 }
 
 // ReloadRegistry 同步重载注册表；管理面写操作后调用，失败回传给调用方。
@@ -51,4 +58,27 @@ func (g *Gateway) ReloadRegistry(ctx context.Context) error {
 		return fmt.Errorf("reload mcp registry: %w", err)
 	}
 	return nil
+}
+
+// Register 在 mux 上注册 §8.8 的下游路由；调用方只在 -mcp-enabled=true 时调用本方法。
+// /mcp/enabled 与 /mcp/sse 是字面量模式，比 /mcp/{name} 优先；未启用时全部路径保持 404。
+func (g *Gateway) Register(mux *http.ServeMux) {
+	getServer := func(*http.Request) *mcp.Server { return g.server }
+	streamable := g.wrapStreamable(mcp.NewStreamableHTTPHandler(getServer,
+		&mcp.StreamableHTTPOptions{MaxRequestBodyBytes: maxMCPBodyBytes}))
+	sse := g.wrapSSE(mcp.NewSSEHandler(getServer,
+		&mcp.SSEOptions{MaxRequestBodyBytes: maxMCPBodyBytes}))
+
+	mux.Handle("POST /mcp", streamable)
+	mux.Handle("GET /mcp", streamable)
+	mux.Handle("DELETE /mcp", streamable)
+	mux.Handle("POST /mcp/{name}", streamable)
+	mux.Handle("GET /mcp/{name}", streamable)
+	mux.Handle("DELETE /mcp/{name}", streamable)
+	mux.Handle("GET /mcp/sse", sse)
+	mux.Handle("POST /mcp/sse", sse)
+	mux.HandleFunc("GET /mcp/enabled", func(w http.ResponseWriter, _ *http.Request) {
+		// 只回布尔开关，绝不返回目录或授权信息。
+		httpx.WriteJSON(w, http.StatusOK, map[string]bool{"enabled": true})
+	})
 }
