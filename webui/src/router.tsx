@@ -19,6 +19,9 @@ const RequestLogsPage = lazy(() =>
 const ProvidersPage = lazy(() =>
   import("./pages/providers").then((m) => ({ default: m.ProvidersPage })),
 );
+const MCPPage = lazy(() =>
+  import("./pages/mcp").then((m) => ({ default: m.MCPPage })),
+);
 const KeysPage = lazy(() =>
   import("./pages/keys").then((m) => ({ default: m.KeysPage })),
 );
@@ -70,6 +73,7 @@ export const router = createBrowserRouter(
             { path: "usage", element: page(UsagePage) },
             { path: "request-logs", element: page(RequestLogsPage) },
             { path: "providers", element: page(ProvidersPage) },
+            { path: "mcp", element: page(MCPPage) },
             { path: "model-routers", element: page(ModelRouterPage) },
             { path: "billing-calendar", element: page(BillingCalendarPage) },
             { path: "currency-rates", element: page(CurrencyRatePage) },

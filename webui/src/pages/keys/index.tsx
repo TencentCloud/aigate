@@ -1,7 +1,7 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
-import type { AIGateModel, ApiKey, Binding, BindingInput, KeyInput, User, UserGroup } from "@/api/types";
+import type { AIGateModel, ApiKey, Binding, BindingInput, KeyInput, KeyMCPServerGrant, MCPServer, MCPTool, User, UserGroup } from "@/api/types";
 import { QuotaRuleEditor } from "@/components/QuotaRuleEditor";
 import { TokenDialog } from "@/components/TokenDialog";
 import { ConfirmDialog, Drawer } from "@/components/ui/Overlay";
@@ -154,6 +154,7 @@ function KeyDrawer({
       role: b.role,
       sort_order: b.sort_order,
     })),
+    mcp_servers: (apiKey?.mcp_servers ?? []).map((g) => ({ server_id: g.server_id, allowed_tools: [...g.allowed_tools] })),
   });
 
   const save = useApiMutation([["keys"], ["usage-summary"]], () => {
@@ -162,6 +163,15 @@ function KeyDrawer({
       expires_at: form.expires_at ? new Date(form.expires_at).toISOString() : null,
       bindings: form.bindings.filter((b) => b.ai_model_id > 0),
     };
+    // mcp_servers 是全量替换且只在编辑态接受：只提交 server_id 与 allowed_tools。
+    if (apiKey) {
+      payload.mcp_servers = (form.mcp_servers ?? []).map((g) => ({
+        server_id: g.server_id,
+        allowed_tools: g.allowed_tools,
+      }));
+    } else {
+      delete payload.mcp_servers;
+    }
     return api<ApiKey>(apiKey ? "/admin/keys/" + apiKey.id : "/admin/keys", {
       method: apiKey ? "PUT" : "POST",
       body: JSON.stringify(payload),
@@ -279,7 +289,101 @@ function KeyDrawer({
             {t("key.addBinding")}
           </Button>
         </div>
+        {apiKey ? (
+          <MCPGrantEditor
+            value={form.mcp_servers ?? []}
+            onChange={(next) => set("mcp_servers", next)}
+          />
+        ) : null}
       </div>
     </Drawer>
+  );
+}
+
+// 与服务端目录缓存 TTL 一致，避免展开授权时反复触发上游 tools/list。
+const TOOL_CATALOG_STALE_MS = 60_000;
+
+/** MCPGrantEditor 选服务器并逐台勾选工具；空 allowed_tools 表示该服务器全部工具。 */
+function MCPGrantEditor({ value, onChange }: { value: KeyMCPServerGrant[]; onChange: (next: KeyMCPServerGrant[]) => void }) {
+  const { t } = useI18n();
+  const servers = useQuery({
+    queryKey: ["mcp-servers"],
+    queryFn: () => api<{ mcp_servers: MCPServer[] }>("/admin/mcp/servers"),
+  });
+  const catalogs = useQueries({
+    queries: value.map((grant) => ({
+      queryKey: ["mcp-tools", grant.server_id],
+      queryFn: () => api<{ tools: MCPTool[] }>("/admin/mcp/servers/" + grant.server_id + "/tools"),
+      staleTime: TOOL_CATALOG_STALE_MS,
+      retry: false,
+    })),
+  });
+
+  const toggleServer = (id: number) =>
+    onChange(
+      value.some((g) => g.server_id === id)
+        ? value.filter((g) => g.server_id !== id)
+        : [...value, { server_id: id, allowed_tools: [] }],
+    );
+  const toggleTool = (id: number, name: string) =>
+    onChange(
+      value.map((g) =>
+        g.server_id === id
+          ? {
+              ...g,
+              allowed_tools: g.allowed_tools.includes(name)
+                ? g.allowed_tools.filter((v) => v !== name)
+                : [...g.allowed_tools, name],
+            }
+          : g,
+      ),
+    );
+
+  return (
+    <div className="space-y-2">
+      <div className="text-sm font-medium text-slate-700">{t("key.mcpServers")}</div>
+      {servers.isError ? <p className="text-xs text-red-600">{t("key.mcpToolsFailed")}</p> : null}
+      {servers.isSuccess && (servers.data?.mcp_servers ?? []).length === 0 ? (
+        <p className="text-xs text-slate-500">{t("key.mcpNoServers")}</p>
+      ) : null}
+      {(servers.data?.mcp_servers ?? []).map((srv) => {
+        const index = value.findIndex((g) => g.server_id === srv.id);
+        const grant = value[index];
+        const catalog = catalogs[index];
+        const tools = (catalog?.data?.tools ?? []).filter((tool) => tool.allowed);
+        return (
+          <div key={srv.id} className="rounded-md border border-slate-200 p-2">
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" aria-label={srv.name} checked={grant !== undefined} onChange={() => toggleServer(srv.id)} />
+              <span>{srv.name}</span>
+              <span className="font-mono text-xs text-slate-500">{srv.prefix}</span>
+            </label>
+            {grant ? (
+              <div className="mt-2 pl-6">
+                <div className="mb-1 text-xs text-slate-500">{t("key.mcpToolsHint")}</div>
+                {catalog?.isError ? <p className="text-xs text-red-600">{t("key.mcpToolsFailed")}</p> : null}
+                {catalog?.isLoading ? <p className="text-xs text-slate-500">{t("key.mcpToolsLoading")}</p> : null}
+                {catalog?.isSuccess && tools.length === 0 ? (
+                  <p className="text-xs text-slate-500">{t("mcp.noTools")}</p>
+                ) : null}
+                <div className="space-y-1">
+                  {tools.map((tool) => (
+                    <label key={tool.name} className="flex items-center gap-2 text-sm" title={tool.description}>
+                      <input
+                        type="checkbox"
+                        aria-label={tool.name}
+                        checked={grant.allowed_tools.includes(tool.name)}
+                        onChange={() => toggleTool(srv.id, tool.name)}
+                      />
+                      {tool.name}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
   );
 }
