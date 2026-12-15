@@ -64,6 +64,10 @@ func (g *Gateway) Registry() *Registry { return g.registry }
 // InvalidateCatalog 失效目录缓存，供管理面写操作调用。
 func (g *Gateway) InvalidateCatalog() { g.invalidateCatalog() }
 
+// ClassifyUpstreamError 把上游错误归类成 §8.9 的封闭枚举，供管理面写结构化日志。
+// 只返回枚举，不带上游 URL、query token、凭据明文或响应体。
+func ClassifyUpstreamError(err error) string { return catalogOutcome(err) }
+
 // ProbeUpstream 连接一台上游、完成 initialize 并拉完整 tools/list；
 // 探测失败不是接口调用失败，除凭据解析失败外一律以结果形式返回。
 func (g *Gateway) ProbeUpstream(ctx context.Context, srv *Server) (ProbeResult, error) {

@@ -14,7 +14,9 @@
 package admin_test
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -384,8 +386,16 @@ func TestMCPServerListFilters(t *testing.T) {
 	assertStatus(t, status, http.StatusBadRequest, raw)
 }
 
-// TestMCPServerTestConnectionCredentialFailure 断言凭据解析失败走统一 500 错误体。
+// TestMCPServerTestConnectionCredentialFailure 断言凭据解析失败走统一 500 错误体，
+// 且日志只含归类后的结构化字段、绝不回显上游 URL / 凭据明文 / 响应体。
 func TestMCPServerTestConnectionCredentialFailure(t *testing.T) {
+	provider.SetAllowPrivateUpstreams(true)
+	t.Cleanup(func() { provider.SetAllowPrivateUpstreams(false) })
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
 	f := newMCPFixture(t)
 	cred := createCredential(t, f.srv, f.token, "disabled-cred",
 		[]map[string]any{headerSecret("Authorization", "Bearer sk-disabled")},
@@ -399,5 +409,31 @@ func TestMCPServerTestConnectionCredentialFailure(t *testing.T) {
 	assertStatus(t, status, http.StatusInternalServerError, raw)
 	if got := decodeError(t, raw).Error.Message; got != "internal server error" {
 		t.Errorf("error message = %q, want generic internal server error", got)
+	}
+	assertMCPLogsRedacted(t, &logs)
+	if !strings.Contains(logs.String(), "outcome=unauthorized") {
+		t.Errorf("log missing classified outcome: %s", logs.String())
+	}
+
+	// /tools 上游失败同样不得把原始错误链交给 writeInternalError 的 slog。
+	status, raw = doRequest(t, f.srv, http.MethodGet,
+		"/admin/mcp/servers/"+itoa(created.ID)+"/tools", f.token, nil)
+	assertStatus(t, status, http.StatusInternalServerError, raw)
+	if got := decodeError(t, raw).Error.Message; got != "internal server error" {
+		t.Errorf("tools error message = %q, want generic internal server error", got)
+	}
+	assertMCPLogsRedacted(t, &logs)
+}
+
+// assertMCPLogsRedacted 断言管理面日志没有上游 URL、凭据明文、SDK 传输链或响应体片段。
+func assertMCPLogsRedacted(t *testing.T, logs *bytes.Buffer) {
+	t.Helper()
+	out := logs.String()
+	for _, leak := range []string{
+		"http://127.0.0.1:1/mcp", "sk-disabled", "Bearer", `Post "`, "initialize", "rejected by transport",
+	} {
+		if strings.Contains(out, leak) {
+			t.Errorf("log leaked %q: %s", leak, out)
+		}
 	}
 }

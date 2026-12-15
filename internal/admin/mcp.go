@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -234,15 +235,24 @@ func handleTestMCPServer(store *model.Store, gw *mcp.Gateway) http.HandlerFunc {
 func testMCPUpstream(w http.ResponseWriter, r *http.Request, gw *mcp.Gateway, row *model.MCPServer) {
 	srv, err := mcp.ServerFromModel(row)
 	if err != nil {
-		writeInternalError(w, err)
+		writeMCPUpstreamFailure(w, row, "invalid_config")
 		return
 	}
 	result, err := gw.ProbeUpstream(r.Context(), srv)
 	if err != nil {
-		writeInternalError(w, err)
+		writeMCPUpstreamFailure(w, row, mcp.ClassifyUpstreamError(err))
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toMCPConnectionTest(result))
+}
+
+// writeMCPUpstreamFailure 以统一 500 响应上游/凭据类失败，只记归类后的结构化字段。
+// 原始 err 链可能含上游 URL、query token、凭据明文与响应体（见 catalog.go 的 catalogFailure），
+// 因此绝不把它交给 writeInternalError 的 slog；%w 传播只留在 mcp 包内部。
+func writeMCPUpstreamFailure(w http.ResponseWriter, row *model.MCPServer, outcome string) {
+	slog.Error("mcp 管理面上游失败", "server_id", row.ID, "server_name", row.Name,
+		"credential_id", row.CredentialID, "outcome", outcome)
+	httpx.WriteError(w, http.StatusInternalServerError, "internal server error")
 }
 
 // toMCPConnectionTest 把探测结果映射成对外结构；失败时 tools_preview 为空数组（不是 null）。
@@ -278,12 +288,12 @@ func handleMCPServerTools(store *model.Store, gw *mcp.Gateway) http.HandlerFunc 
 		}
 		srv, err := mcp.ServerFromModel(row)
 		if err != nil {
-			writeInternalError(w, err)
+			writeMCPUpstreamFailure(w, row, "invalid_config")
 			return
 		}
 		catalog, err := gw.ToolCatalog(r.Context(), srv)
 		if err != nil {
-			writeInternalError(w, err)
+			writeMCPUpstreamFailure(w, row, mcp.ClassifyUpstreamError(err))
 			return
 		}
 		out := make([]dto.MCPTool, 0, len(catalog))
