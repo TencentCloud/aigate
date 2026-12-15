@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"aigate/internal/model"
 )
@@ -39,6 +40,11 @@ type authTransport struct {
 	base  http.RoundTripper // provider.SSRFSafeHTTPClient().Transport
 	srv   *Server
 	store *model.Store
+
+	// injectedMu 保护 injected：本连接曾注入过的头名集合（只存头名，不存明文）。
+	// 累积不删除，凭据轮换改头名后旧头名仍能被跨源分支剥掉。
+	injectedMu sync.RWMutex
+	injected   map[string]struct{}
 }
 
 // RoundTrip 解析凭据（每请求实时，不缓存明文）→ 克隆请求避免污染 → 注入 header → 交 base。
@@ -55,7 +61,20 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	for key, value := range headers {
 		clone.Header.Set(key, value)
 	}
+	t.rememberHeaders(headers)
 	return t.base.RoundTrip(clone)
+}
+
+// rememberHeaders 记录本次注入的头名，供后续跨源请求剥头；不记录值，不缓存明文凭据。
+func (t *authTransport) rememberHeaders(headers map[string]string) {
+	t.injectedMu.Lock()
+	defer t.injectedMu.Unlock()
+	if t.injected == nil {
+		t.injected = make(map[string]struct{}, len(headers))
+	}
+	for key := range headers {
+		t.injected[http.CanonicalHeaderKey(key)] = struct{}{}
+	}
 }
 
 // resolveHeaders 汇总自定义头与 header 位置的密钥项；密钥项覆盖同名自定义头。
@@ -102,24 +121,16 @@ func (t *authTransport) secretItems(ctx context.Context) ([]model.SecretItem, er
 	return items, nil
 }
 
-// stripInjectedHeaders 剥掉跨源请求上已注入的头，补上 provider.CheckRedirect
+// stripInjectedHeaders 无条件剥掉本连接曾注入过的头名，补上 provider.CheckRedirect
 // 只剥三个标准鉴权头的缺口（SecretItem.Key 可以是任意头名）。
+// 只查内存集合、不二次读凭据表：凭据停用/删除/密文损坏/DB 抖动/轮换改头名
+// 都不会留下漏剥的头，也不存在「解析失败后继续发请求」的 fail-open 分支。
 func (t *authTransport) stripInjectedHeaders(req *http.Request) *http.Request {
 	clone := req.Clone(req.Context())
-	for key := range t.srv.CustomHeaders {
+	t.injectedMu.RLock()
+	defer t.injectedMu.RUnlock()
+	for key := range t.injected {
 		clone.Header.Del(key)
-	}
-	if t.srv.AuthMode == upstreamCredentialMode {
-		items, err := t.secretItems(req.Context())
-		if err != nil {
-			// 凭据不可用时同源请求本就不会放行，因此不存在已注入的凭据头。
-			return clone
-		}
-		for _, it := range items {
-			if isHeaderSecret(it) && strings.TrimSpace(it.Key) != "" {
-				clone.Header.Del(it.Key)
-			}
-		}
 	}
 	return clone
 }

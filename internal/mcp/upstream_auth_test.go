@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -235,4 +236,210 @@ func TestCrossOriginRedirectNoReinject(t *testing.T) {
 			t.Errorf("redirect target received leaked %s = %q", key, v)
 		}
 	}
+}
+
+// headerRecorder 以互斥量记录上游收到的请求头与命中次数，避免 handler 与测试 goroutine 竞态。
+type headerRecorder struct {
+	mu     sync.Mutex
+	header http.Header
+	hits   int
+}
+
+func (rec *headerRecorder) record(r *http.Request) {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	rec.header = r.Header.Clone()
+	rec.hits++
+}
+
+func (rec *headerRecorder) snapshot() (http.Header, int) {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return rec.header.Clone(), rec.hits
+}
+
+// assertNoLeakedHeaders 断言跨源目标没有收到任何凭据头或自定义头。
+func assertNoLeakedHeaders(t *testing.T, got http.Header, keys ...string) {
+	t.Helper()
+	if got == nil {
+		t.Fatal("redirect target did not receive the request")
+	}
+	for _, key := range keys {
+		if v := got.Get(key); v != "" {
+			t.Errorf("redirect target received leaked %s = %q", key, v)
+		}
+	}
+}
+
+// TestCrossOriginRedirectAfterCredentialDisabled 是评审 Important 的回归用例：
+// origin handler 在重定向前停用凭据，跨源分支不得因二次读凭据失败而 fail-open。
+func TestCrossOriginRedirectAfterCredentialDisabled(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	store := newUpstreamTestStore(t)
+	credID := mustCreateUpstreamCredential(t, store, true,
+		model.SecretItem{Key: "X-Api-Key", Value: "secret", Location: model.SecretLocationHeader},
+		model.SecretItem{Key: "X-Token", Value: "arbitrary-secret", Location: model.SecretLocationHeader},
+	)
+
+	targetRec := &headerRecorder{}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetRec.record(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	originRec := &headerRecorder{}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originRec.record(r)
+		// 首跳已注入凭据、重定向前停用：模拟停用/删除/密文损坏/DB 瞬时错误。
+		if _, err := store.UpdateCredential(context.Background(), credID, map[string]any{"enabled": false}); err != nil {
+			t.Errorf("disable credential in origin handler: %v", err)
+		}
+		http.Redirect(w, r, target.URL+"/landed", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	srv := &Server{
+		ID: 9, Transport: "http", URL: origin.URL,
+		AuthMode: "credential", CredentialID: credID,
+		CustomHeaders: map[string]string{"X-Custom": "v"},
+	}
+	client := newUpstreamHTTPClient(srv, store)
+	resp, err := client.Get(origin.URL)
+	if err != nil {
+		t.Fatalf("follow cross-origin redirect: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (redirect should be followed)", resp.StatusCode)
+	}
+	originHeader, _ := originRec.snapshot()
+	if originHeader.Get("X-Token") != "arbitrary-secret" {
+		t.Fatalf("first hop did not inject credentials, test premise broken: %v", originHeader)
+	}
+	targetHeader, hits := targetRec.snapshot()
+	if hits != 1 {
+		t.Fatalf("target hits = %d, want 1 (redirect should be followed)", hits)
+	}
+	assertNoLeakedHeaders(t, targetHeader, "X-Api-Key", "X-Token", "X-Custom")
+
+	// 同源分支仍 fail-closed：停用后新的同源请求返回哨兵错误，且不再向上游发请求。
+	tr := client.Transport.(*authTransport)
+	_, before := originRec.snapshot()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, origin.URL, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	got, err := tr.RoundTrip(req)
+	if got != nil {
+		_ = got.Body.Close()
+	}
+	if !errors.Is(err, errUpstreamCredential) {
+		t.Fatalf("RoundTrip after disable err = %v, want errUpstreamCredential", err)
+	}
+	_, after := originRec.snapshot()
+	if after != before {
+		t.Error("disabled credential still produced an upstream request")
+	}
+
+	// 直接驱动跨源分支：模拟首跳投放的头被带到跨源 hop，且此时凭据已停用。
+	// 旧实现二次读凭据失败会直接放行 clone，X-Token 会泄漏；新实现按缓存头名无条件剥除。
+	cross, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target.URL+"/after-disable", nil)
+	if err != nil {
+		t.Fatalf("new cross-origin request: %v", err)
+	}
+	cross.Header.Set("X-Token", "arbitrary-secret")
+	cross.Header.Set("X-Custom", "v")
+	stripped, err := tr.RoundTrip(cross)
+	if err != nil {
+		t.Fatalf("cross-origin RoundTrip: %v", err)
+	}
+	_ = stripped.Body.Close()
+	lastHeader, lastHits := targetRec.snapshot()
+	if lastHits != 2 {
+		t.Fatalf("target hits = %d, want 2", lastHits)
+	}
+	assertNoLeakedHeaders(t, lastHeader, "X-Token", "X-Custom")
+}
+
+// TestInjectedHeaderNamesSurviveCredentialRotation 覆盖「轮换改头名」竞态：
+// 旧头名必须仍留在内存集合里被剥掉，新头名在同源注入后同样被剥掉。
+func TestInjectedHeaderNamesSurviveCredentialRotation(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	store := newUpstreamTestStore(t)
+	credID := mustCreateUpstreamCredential(t, store, true,
+		model.SecretItem{Key: "X-Token", Value: "old-secret", Location: model.SecretLocationHeader},
+	)
+	sealed, err := model.SealSecrets([]model.SecretItem{
+		{Key: "X-Rotated", Value: "new-secret", Location: model.SecretLocationHeader},
+	})
+	if err != nil {
+		t.Fatalf("seal rotated secrets: %v", err)
+	}
+	rotate := func() error {
+		_, err := store.UpdateCredential(context.Background(), credID, map[string]any{"secrets_json": sealed})
+		return err
+	}
+
+	targetRec := &headerRecorder{}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetRec.record(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	originRec := &headerRecorder{}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originRec.record(r)
+		if err := rotate(); err != nil {
+			t.Errorf("rotate credential in origin handler: %v", err)
+		}
+		http.Redirect(w, r, target.URL+"/landed", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	srv := &Server{
+		ID: 10, Transport: "http", URL: origin.URL,
+		AuthMode: "credential", CredentialID: credID,
+		CustomHeaders: map[string]string{"X-Custom": "v"},
+	}
+	client := newUpstreamHTTPClient(srv, store)
+	resp, err := client.Get(origin.URL)
+	if err != nil {
+		t.Fatalf("follow cross-origin redirect: %v", err)
+	}
+	_ = resp.Body.Close()
+	targetHeader, hits := targetRec.snapshot()
+	if hits != 1 {
+		t.Fatalf("target hits = %d, want 1", hits)
+	}
+	assertNoLeakedHeaders(t, targetHeader, "X-Token", "X-Rotated", "X-Custom")
+
+	// 轮换后的同源请求注入新头名，集合应累积（旧头名不删除）。
+	tr := client.Transport.(*authTransport)
+	sameOrigin, err := http.NewRequestWithContext(context.Background(), http.MethodGet, origin.URL, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	rotated, err := tr.RoundTrip(sameOrigin)
+	if err != nil {
+		t.Fatalf("RoundTrip after rotation: %v", err)
+	}
+	_ = rotated.Body.Close()
+	// 手工构造一个同时带旧头名、新头名与自定义头的跨源请求，模拟重定向携带的头。
+	cross, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target.URL+"/rotated", nil)
+	if err != nil {
+		t.Fatalf("new cross-origin request: %v", err)
+	}
+	cross.Header.Set("X-Token", "old-secret")
+	cross.Header.Set("X-Rotated", "new-secret")
+	cross.Header.Set("X-Custom", "v")
+	stripped, err := tr.RoundTrip(cross)
+	if err != nil {
+		t.Fatalf("cross-origin RoundTrip: %v", err)
+	}
+	_ = stripped.Body.Close()
+	lastHeader, lastHits := targetRec.snapshot()
+	if lastHits != 2 {
+		t.Fatalf("target hits = %d, want 2", lastHits)
+	}
+	assertNoLeakedHeaders(t, lastHeader, "X-Token", "X-Rotated", "X-Custom")
 }
