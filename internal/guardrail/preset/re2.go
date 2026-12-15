@@ -36,8 +36,8 @@ package preset
 //     再在扫描期用 Unicode 语义在每个命中的起止位置重放边界判定；结尾边界不成立时
 //     按 Python 的回溯语义枚举更短的结尾（见 boundaryPattern.FindAll）。
 //
-//     该做法的前提是「模式里所有 `\b` 都只出现在最外层分支的首/尾」——这正是这 85 条
-//     数据的形状（credit_card 的 8 个与 nl_bsn_contextual keyword 的 2 个都位于交替分支
+//     该做法的前提是「模式里所有 `\b` 都只出现在最外层分支的首/尾」——这正是保留的 14 条
+//     数据的形状（credit_card 的分支都位于交替分支
 //     两端）。newBoundaryPattern 在加载期逐分支校验这个不变式，不满足就 panic，
 //     因此上游数据变化时不会静默退化。
 
@@ -54,6 +54,7 @@ import (
 type regexMatcher struct {
 	name          string
 	category      string
+	description   string
 	defaultAction string
 	re            *boundaryPattern
 }
@@ -66,6 +67,12 @@ func (m *regexMatcher) Category() string { return m.category }
 
 // DefaultAction 见 Matcher。
 func (m *regexMatcher) DefaultAction() string { return m.defaultAction }
+
+// Description 见 Matcher。三类 Matcher 都内嵌本类型，复用同一份数据。
+func (m *regexMatcher) Description() string { return m.description }
+
+// Contextual 见 Matcher。纯正则型（含断言型）没有上下文约束。
+func (m *regexMatcher) Contextual() bool { return false }
 
 // FindAll 见 Matcher。纯正则型直接返回全部命中；上下文型与断言型在各自的文件里覆写。
 func (m *regexMatcher) FindAll(text string) []Span {
@@ -121,7 +128,7 @@ func unwrapOuterGroup(pattern string) string {
 			return pattern
 		}
 		// 去掉 "(?:)" 或 "()" 包装；开括号内部若带 (?i) 这类全局标志则不能剥，
-		// 这 85 条数据里没有出现，直接保留（保守处理：只有 `(?:` 或 `(` 开头才剥）。
+		// 这 14 条数据里没有出现，直接保留（保守处理：只有 `(?:` 或 `(` 开头才剥）。
 		inner := pattern[1:end]
 		switch {
 		case strings.HasPrefix(inner, "?:"):
@@ -233,7 +240,7 @@ func translatePythonClasses(pattern string) string {
 			}
 			if inClass {
 				// 字符类内部要用不含方括号的形式；反义写在类里没有意义，
-				// 这 85 条数据里也没有出现，遇到时保持原样交给 RE2 报错。
+				// 这 14 条数据里也没有出现，遇到时保持原样交给 RE2 报错。
 				switch esc {
 				case 'd':
 					out.WriteString(`\p{Nd}`)
@@ -592,24 +599,16 @@ func compileRegex(name, pattern string) *regexp.Regexp {
 	return re
 }
 
-// compileCoarseRegex 编译断言型模式的粗定位正则：先做 Python 类转义替换
-// （\d / \s / \w 的 Unicode 语义），再按 (?i) 编译——上游对这些正则同样用
-// re.IGNORECASE，粗定位必须保留同样的字符类语义才能与上游同源。
-func compileCoarseRegex(name, pattern string) *regexp.Regexp {
-	return compileRegex(name, "(?i)"+translatePythonClasses(pattern))
-}
-
-// newMatcher 按模式定义构造对应的 Matcher：断言型 → 上下文型 → 纯正则型。
+// newMatcher 按模式定义构造对应的 Matcher：上下文型或纯正则型。
 func newMatcher(e patternEntry) (Matcher, error) {
 	switch {
-	case isLookaroundPattern(e.Name):
-		return newLookaroundMatcher(e)
 	case e.KeywordPattern != "":
 		return newContextualMatcher(e)
 	default:
 		return &regexMatcher{
 			name:          e.Name,
 			category:      e.Category,
+			description:   e.Description,
 			defaultAction: e.Action,
 			re:            newBoundaryPattern(e.Name, e.Pattern),
 		}, nil
