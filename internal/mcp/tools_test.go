@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -73,6 +74,13 @@ func allowToolsLoopback(t *testing.T) {
 // startToolsUpstream 用同一 SDK 起真的 Streamable HTTP 上游；pageSize 制造 cursor 分页。
 func startToolsUpstream(t *testing.T, names []string, pageSize int, errorTools map[string]bool) string {
 	t.Helper()
+	handler := newToolsUpstreamHandler(names, pageSize, errorTools)
+	up := httptest.NewServer(handler)
+	t.Cleanup(up.Close)
+	return up.URL
+}
+
+func newToolsUpstreamHandler(names []string, pageSize int, errorTools map[string]bool) http.Handler {
 	opts := &sdkmcp.ServerOptions{}
 	if pageSize > 0 {
 		opts.PageSize = pageSize
@@ -90,10 +98,28 @@ func startToolsUpstream(t *testing.T, names []string, pageSize int, errorTools m
 				}, nil, nil
 			})
 	}
-	handler := sdkmcp.NewStreamableHTTPHandler(func(*http.Request) *sdkmcp.Server { return sdk }, nil)
-	up := httptest.NewServer(handler)
+	return sdkmcp.NewStreamableHTTPHandler(func(*http.Request) *sdkmcp.Server { return sdk }, nil)
+}
+
+// startToolsUpstreamCapturing 记录上游每次请求收到的内部收窄头（应恒为空）。
+func startToolsUpstreamCapturing(t *testing.T, names []string) (string, func() []string) {
+	t.Helper()
+	handler := newToolsUpstreamHandler(names, 0, nil)
+	var mu sync.Mutex
+	var seen []string
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("X-Aigate-Mcp-Scope"))
+		mu.Unlock()
+		handler.ServeHTTP(w, r)
+	})
+	up := httptest.NewServer(wrapped)
 	t.Cleanup(up.Close)
-	return up.URL
+	return up.URL, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(seen)
+	}
 }
 
 // newToolsCredential 入库一条凭据（enabled=false 用在凭据不可用用例）。
@@ -183,7 +209,12 @@ func (f *toolsFixture) grant(t *testing.T, token string, allowed map[string]stri
 
 func (f *toolsFixture) post(t *testing.T, token, body string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	return f.postTo(t, "/mcp", token, body, headers)
+}
+
+func (f *toolsFixture) postTo(t *testing.T, target, token, body string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
 	if token != "" {
 		r.Header.Set("x-api-key", token)
 	}
@@ -221,7 +252,12 @@ func decodeRPC(t *testing.T, body string) rpcResponse {
 
 func (f *toolsFixture) rpc(t *testing.T, token, body string, headers map[string]string) rpcResponse {
 	t.Helper()
-	rec := f.post(t, token, body, headers)
+	return f.rpcTo(t, "/mcp", token, body, headers)
+}
+
+func (f *toolsFixture) rpcTo(t *testing.T, target, token, body string, headers map[string]string) rpcResponse {
+	t.Helper()
+	rec := f.postTo(t, target, token, body, headers)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
 	}
@@ -428,6 +464,94 @@ func TestListToolsScopeRecomputedEachRequest(t *testing.T) {
 	}
 }
 
+// TestStreamablePathNarrowing 断言会话在 /mcp 建立后，发往 /mcp/{name} 的请求只按该服务器范围聚合/路由。
+func TestStreamablePathNarrowing(t *testing.T) {
+	alpha := startToolsUpstream(t, []string{"echo"}, 0, nil)
+	beta := startToolsUpstream(t, []string{"ping"}, 0, nil)
+	f := newToolsFixture(t,
+		toolsServerSpec{name: "alpha", url: alpha},
+		toolsServerSpec{name: "beta", url: beta})
+	id := f.initialize(t, toolsTokenA)
+	hdr := map[string]string{toolsSessionHdr: id}
+
+	res := decodeListTools(t, f.rpcTo(t, "/mcp/alpha", toolsTokenA, toolsListBody, hdr))
+	if got := toolNames(t, res); !slices.Equal(got, []string{"alpha-echo"}) {
+		t.Fatalf("/mcp/alpha tools = %v, want [alpha-echo]", got)
+	}
+	resp := f.rpcTo(t, "/mcp/alpha", toolsTokenA, callToolBody(3, "beta-ping", `{}`), hdr)
+	if resp.Error == nil || resp.Error.Code != -32602 ||
+		resp.Error.Message != "tool 'beta-ping' is not available to this key" {
+		t.Fatalf("/mcp/alpha 调 beta-ping = %+v, want -32602 未授权", resp.Error)
+	}
+	// 同一会话回到聚合端点仍应看到全部授权服务器（收窄只作用于当次请求）。
+	res = decodeListTools(t, f.rpc(t, toolsTokenA, toolsListID3Body, hdr))
+	if got := toolNames(t, res); !slices.Equal(got, []string{"alpha-echo", "beta-ping"}) {
+		t.Fatalf("/mcp tools = %v, want 两台（收窄不得粘在会话上）", got)
+	}
+}
+
+// TestStreamableQueryNarrowing 断言 ?servers= 与 x-mcp-servers 逐请求收窄 tools/list、tools/call。
+func TestStreamableQueryNarrowing(t *testing.T) {
+	alpha := startToolsUpstream(t, []string{"echo"}, 0, nil)
+	beta := startToolsUpstream(t, []string{"ping"}, 0, nil)
+	f := newToolsFixture(t,
+		toolsServerSpec{name: "alpha", url: alpha},
+		toolsServerSpec{name: "beta", url: beta})
+	id := f.initialize(t, toolsTokenA)
+	hdr := map[string]string{toolsSessionHdr: id}
+
+	res := decodeListTools(t, f.rpcTo(t, "/mcp?servers=beta", toolsTokenA, toolsListBody, hdr))
+	if got := toolNames(t, res); !slices.Equal(got, []string{"beta-ping"}) {
+		t.Fatalf("?servers=beta tools = %v, want [beta-ping]", got)
+	}
+	resp := f.rpcTo(t, "/mcp?servers=beta", toolsTokenA, callToolBody(3, "alpha-echo", `{}`), hdr)
+	if resp.Error == nil || resp.Error.Code != -32602 ||
+		resp.Error.Message != "tool 'alpha-echo' is not available to this key" {
+		t.Fatalf("?servers=beta 调 alpha-echo = %+v, want -32602 未授权", resp.Error)
+	}
+	res = decodeListTools(t, f.rpc(t, toolsTokenA, toolsListID3Body,
+		map[string]string{toolsSessionHdr: id, "x-mcp-servers": "alpha"}))
+	if got := toolNames(t, res); !slices.Equal(got, []string{"alpha-echo"}) {
+		t.Fatalf("x-mcp-servers=alpha tools = %v, want [alpha-echo]", got)
+	}
+}
+
+// TestClientCannotForgeScopeHeader 断言客户端伪造内部收窄头不能扩大本次范围。
+func TestClientCannotForgeScopeHeader(t *testing.T) {
+	alpha, seen := startToolsUpstreamCapturing(t, []string{"echo"})
+	beta := startToolsUpstream(t, []string{"ping"}, 0, nil)
+	f := newToolsFixture(t,
+		toolsServerSpec{name: "alpha", url: alpha},
+		toolsServerSpec{name: "beta", url: beta})
+	id := f.initialize(t, toolsTokenA)
+	forged := strconv.FormatUint(uint64(f.servers["alpha"].ID), 10) + "," +
+		strconv.FormatUint(uint64(f.servers["beta"].ID), 10)
+	hdr := map[string]string{
+		toolsSessionHdr:      id,
+		"X-AIGate-MCP-Scope": forged,
+	}
+
+	res := decodeListTools(t, f.rpcTo(t, "/mcp/alpha", toolsTokenA, toolsListBody, hdr))
+	if got := toolNames(t, res); !slices.Equal(got, []string{"alpha-echo"}) {
+		t.Fatalf("伪造头后 /mcp/alpha tools = %v, want [alpha-echo]", got)
+	}
+	resp := f.rpcTo(t, "/mcp/alpha", toolsTokenA, callToolBody(3, "beta-ping", `{}`), hdr)
+	if resp.Error == nil || resp.Error.Code != -32602 ||
+		resp.Error.Message != "tool 'beta-ping' is not available to this key" {
+		t.Fatalf("伪造头后调 beta-ping = %+v, want -32602 未授权", resp.Error)
+	}
+	// 内部头只服务于入站 SDK handler，不得随 connectUpstream / authTransport 转发到上游。
+	if got := seen(); len(got) == 0 {
+		t.Fatal("上游未收到任何请求，无法验证内部头未外传")
+	} else {
+		for _, value := range got {
+			if value != "" {
+				t.Fatalf("上游请求带上了内部收窄头: %q", value)
+			}
+		}
+	}
+}
+
 // TestCallToolPassesIsError 断言上游 IsError=true 原样透传且 JSON-RPC 层仍是成功响应。
 func TestCallToolPassesIsError(t *testing.T) {
 	up := startToolsUpstream(t, []string{"echo", "boom"}, 0, map[string]bool{"boom": true})
@@ -570,7 +694,6 @@ func TestSSEListToolsUsesSessionScope(t *testing.T) {
 	f := newToolsFixture(t,
 		toolsServerSpec{name: "alpha", url: alpha},
 		toolsServerSpec{name: "beta", url: beta})
-	f.grant(t, toolsTokenA, map[string]string{"alpha": "[]"})
 	server := httptest.NewServer(f.mux)
 	t.Cleanup(server.Close)
 
@@ -590,7 +713,16 @@ func TestSSEListToolsUsesSessionScope(t *testing.T) {
 	list := decodeRPC(t, ss.readMessage(t))
 	res := decodeListTools(t, list)
 	if got := toolNames(t, res); !slices.Equal(got, []string{"alpha-echo"}) {
-		t.Fatalf("SSE tools = %v, want [alpha-echo]（不得带出未授权的 beta）", got)
+		t.Fatalf("SSE tools = %v, want [alpha-echo]（不得带出被收窄掉的 beta）", got)
+	}
+	// 同一 SSE 会话的 tools/call 也服从建流时的收窄范围。
+	if status := ss.post(t, server.URL, toolsTokenA, callToolBody(4, "beta-ping", `{}`)); status != http.StatusAccepted {
+		t.Fatalf("SSE tools/call POST status = %d, want 202", status)
+	}
+	call := decodeRPC(t, ss.readMessage(t))
+	if call.Error == nil || call.Error.Code != -32602 ||
+		call.Error.Message != "tool 'beta-ping' is not available to this key" {
+		t.Fatalf("SSE tools/call 结果 = %+v, want -32602 未授权", call.Error)
 	}
 
 	// 换 key 复用同一 SSE 会话发 tools/list：包装层必须先给 401。

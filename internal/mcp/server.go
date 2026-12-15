@@ -23,6 +23,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -39,6 +41,11 @@ const (
 	maxMCPBodyBytes = 8 << 20
 	// maxSSEProbeBytes 是捕获 SSE endpoint 事件时最多缓存的字节数。
 	maxSSEProbeBytes = 1024
+	// mcpScopeHeader 是 wrapStreamable 逐请求覆盖的内部收窄头：本次范围的 server_id 逗号分隔。
+	// SDK 不把 URL/PathValue 交给中间件，只把入站 Header 放进 RequestExtra.Header。
+	mcpScopeHeader = "x-aigate-mcp-scope"
+	// emptyScopeHeaderValue 表示本次范围为空；与「未提供收窄通道」的空串区分。
+	emptyScopeHeaderValue = "-"
 	// 对外 API 错误文案统一用英文；固定文案绝不拼接上游错误链（可能含 URL/响应体/token）。
 	msgMCPScopeUnavailable  = "request scope unavailable"
 	msgMCPAllCatalogsFailed = "every MCP server in scope failed to list tools"
@@ -55,6 +62,11 @@ type scopeContextKey struct{}
 // sseScopeContextKey 是 wrapSSE 建流时注入 GET 请求 ctx 的范围：SSE 不填 RequestExtra.Header，
 // 而 SDK 的 jsonrpc handler ctx 派生自该 GET 请求。
 type sseScopeContextKey struct{}
+
+// streamableScopeContextKey 是 wrapStreamable 注入 r.WithContext 的本次范围（§8.8）。
+// SDK 只在建连时把 req.Context() 交给 jsonrpc handler，故仅建连那次请求的中间件可见；
+// 后续消息的逐请求通道是 mcpScopeHeader，本 key 只作回落。
+type streamableScopeContextKey struct{}
 
 // newMCPServer 构造全进程唯一一份 SDK server：显式声明 tools 能力，但不注册任何静态工具。
 func (g *Gateway) newMCPServer() *mcp.Server {
@@ -86,6 +98,17 @@ func (g *Gateway) newMCPServer() *mcp.Server {
 func (g *Gateway) requestScope(ctx context.Context, req mcp.Request) (*Scope, error) {
 	scope, err := g.scopeFromRequest(req)
 	if err == nil {
+		// 优先与本次请求的收窄范围求交：内部头由 wrapStreamable 逐请求覆盖，SDK 会把
+		// 入站 Header 原样放进 RequestExtra.Header，因此 PathValue/?servers= 求值结果可达。
+		// handler ctx 只在建连那次请求里派生自当次 req.Context()，故 ctx 值仅作回落。
+		if extra := req.GetExtra(); extra != nil && extra.Header != nil {
+			if ids := parseScopeHeader(extra.Header.Get(mcpScopeHeader)); ids != nil {
+				return narrowScope(scope, ids), nil
+			}
+		}
+		if s, ok := ctx.Value(streamableScopeContextKey{}).(*Scope); ok && s != nil {
+			scope = narrowScope(scope, serverIDSet(s.Servers))
+		}
 		return scope, nil
 	}
 	if extra := req.GetExtra(); extra == nil || extra.Header == nil {
@@ -117,33 +140,62 @@ func (g *Gateway) scopeFromRequest(req mcp.Request) (*Scope, error) {
 	if !ok {
 		return nil, errScopeUnavailable
 	}
-	return g.narrowToSessionScope(req, scope), nil
+	return scope, nil
 }
 
-// narrowToSessionScope 只收窄不扩大：SDK 不暴露请求 URL/PathValue，
-// /mcp/{name} 与 ?servers= 的收窄条件从建连时绑定的范围快照取；授权集合仍逐请求现算。
-func (g *Gateway) narrowToSessionScope(req mcp.Request, scope *Scope) *Scope {
-	session := req.GetSession()
-	if session == nil || scope == nil {
-		return scope
-	}
-	v, ok := g.sessions.Load(session.ID())
-	if !ok {
-		return scope
-	}
-	binding, ok := v.(sessionBinding)
-	if !ok || binding.Scope == nil || len(binding.Scope.Servers) == 0 {
-		return scope
-	}
-	allowed := make(map[uint]bool, len(binding.Scope.Servers))
-	for _, srv := range binding.Scope.Servers {
+// serverIDSet 把服务器集合规范化成 ID 集合，供范围求交。
+func serverIDSet(servers []*Server) map[uint]bool {
+	ids := make(map[uint]bool, len(servers))
+	for _, srv := range servers {
 		if srv != nil {
-			allowed[srv.ID] = true
+			ids[srv.ID] = true
 		}
+	}
+	return ids
+}
+
+// scopeHeaderValue 把本次范围编码成内部头值：只含数字 ID，不含 URL 或明文凭据。
+func scopeHeaderValue(scope *Scope) string {
+	if scope == nil {
+		return emptyScopeHeaderValue
+	}
+	ids := make([]string, 0, len(scope.Servers))
+	for _, srv := range scope.Servers {
+		if srv != nil {
+			ids = append(ids, strconv.FormatUint(uint64(srv.ID), 10))
+		}
+	}
+	if len(ids) == 0 {
+		return emptyScopeHeaderValue
+	}
+	return strings.Join(ids, ",")
+}
+
+// parseScopeHeader 解析内部头；空串表示本次请求没有收窄通道，返回 nil。
+func parseScopeHeader(raw string) map[uint]bool {
+	if raw == "" {
+		return nil
+	}
+	ids := map[uint]bool{}
+	if raw == emptyScopeHeaderValue {
+		return ids
+	}
+	for _, part := range strings.Split(raw, ",") {
+		if id, err := strconv.ParseUint(part, 10, 64); err == nil {
+			ids[uint(id)] = true
+		}
+	}
+	return ids
+}
+
+// narrowScope 只收窄不扩大：逐请求现算的授权集合与本次请求的服务器 ID 集合求交。
+func narrowScope(scope *Scope, ids map[uint]bool) *Scope {
+	if scope == nil || ids == nil {
+		return scope
 	}
 	out := make([]*Server, 0, len(scope.Servers))
 	for _, srv := range scope.Servers {
-		if srv != nil && allowed[srv.ID] {
+		if srv != nil && ids[srv.ID] {
 			out = append(out, srv)
 		}
 	}
@@ -314,6 +366,8 @@ func (g *Gateway) Close(ctx context.Context) error {
 // wrapStreamable 逐请求鉴权与会话复核，并在 initialize 响应写出前绑定新会话。
 func (g *Gateway) wrapStreamable(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 先清掉客户端自带的同名值：内部收窄头只能由本层生成，且随后用 Set 覆盖。
+		r.Header.Del(mcpScopeHeader)
 		id := r.Header.Get(streamableSessionHeader)
 		_, scope, ok := g.authKeyMCP(w, r)
 		if !ok {
@@ -323,6 +377,10 @@ func (g *Gateway) wrapStreamable(next http.Handler) http.Handler {
 		if rid := w.Header().Get(requestlog.RequestIDHeader); rid != "" {
 			r.Header.Set(requestlog.RequestIDHeader, rid)
 		}
+		// 逐请求覆盖内部头：客户端伪造也只会被服务端值覆盖，且中间件只用它求交（只收窄不扩大）。
+		r.Header.Set(mcpScopeHeader, scopeHeaderValue(scope))
+		// 注入本次请求算出的范围（含 PathValue 与 ?servers= 收窄），供中间件求交（§8.8）。
+		r = r.WithContext(context.WithValue(r.Context(), streamableScopeContextKey{}, scope))
 		// 每个带会话 id 的 GET/POST/DELETE 都先复核；未绑定 id 一律 fail-closed 得 403。
 		if id != "" && !g.checkSession(id, scope) {
 			httpx.WriteError(w, http.StatusForbidden, msgMCPSessionForbidden)
