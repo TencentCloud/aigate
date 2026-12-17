@@ -11,7 +11,7 @@
 //
 //
 
-// Package template 把内嵌的 16 个预置策略模板映射成 AIGate 的 keyword 护栏。
+// Package template 把内嵌的 3 个预置策略模板映射成 AIGate 的 keyword 护栏。
 //
 // 边界（设计 §内置护栏规格 5、§6.3 模板路由）：
 //   - 模板数据由 preset.PolicyTemplates() 提供原始字节，本包负责全部字段解释；
@@ -80,7 +80,8 @@ func load() ([]policyTemplate, error) {
 	return loaded, loadErr
 }
 
-// loadTranslations 按语言读取并缓存展示字段覆盖（模板 id → 译文）；无覆盖语言返回空 map。
+// loadTranslations 按语言读取并缓存展示字段覆盖（模板 id → 译文）。
+// 没有覆盖文件的语言不进入缓存，避免按请求里的任意 lang 值无限增长。
 func loadTranslations(lang string) (map[string]templateTranslation, error) {
 	translationsMu.Lock()
 	defer translationsMu.Unlock()
@@ -91,15 +92,16 @@ func loadTranslations(lang string) (map[string]templateTranslation, error) {
 	if err != nil {
 		return nil, err
 	}
-	byID := map[string]templateTranslation{}
-	if ok {
-		var list []templateTranslation
-		if err := json.Unmarshal(raw, &list); err != nil {
-			return nil, fmt.Errorf("parse policy template translations for %s: %w", lang, err)
-		}
-		for _, tr := range list {
-			byID[tr.ID] = tr
-		}
+	if !ok {
+		return nil, nil
+	}
+	var list []templateTranslation
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("parse policy template translations for %s: %w", lang, err)
+	}
+	byID := make(map[string]templateTranslation, len(list))
+	for _, tr := range list {
+		byID[tr.ID] = tr
 	}
 	translations[lang] = byID
 	return byID, nil
@@ -408,7 +410,7 @@ func instantiate(
 		if err != nil {
 			return nil, fmt.Errorf("%w: definition %q: %v", ErrInstantiate, name, err)
 		}
-		// 所有配置都过一次 Kind.Validate：纯分类定义（46 处）由 fix-wiring 的
+		// 所有配置都过一次 Kind.Validate：纯分类定义（12 处）由 fix-wiring 的
 		// categories 分支接线（keyword.compileCategories + preset.ScanCategories）
 		// 支持，Validate 已能接受 categories 作为唯一规则来源。跳过它只会让非法
 		// 配置落库，等管理员启用后在 buildEntry 变 invalid → 全站 503。
