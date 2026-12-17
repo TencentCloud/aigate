@@ -1,0 +1,29 @@
+[
+  {
+    "id": "baseline-pii-protection",
+    "title": "基础 PII 保护",
+    "description": "面向内部工具与测试的基础 PII 保护。只聚焦凭据与高风险身份标识，适合非敏感的内部使用场景。",
+    "complexity": "低",
+    "tags": [
+      "PII 保护"
+    ]
+  },
+  {
+    "id": "nsfw-content-filter-basic",
+    "title": "NSFW 内容过滤（基础版）",
+    "description": "仅针对英语的基础 NSFW 内容过滤。拦截脏话、色情内容、歧视性称呼、性招揽、露骨请求、自残内容与危害儿童安全的内容，适合大多数需要内容审核的应用。",
+    "complexity": "低",
+    "tags": [
+      "内容安全"
+    ]
+  },
+  {
+    "id": "nsfw-content-filter-all-regions",
+    "title": "NSFW 内容过滤（全区域）",
+    "description": "覆盖多语言的全面 NSFW 内容过滤。以英语、西班牙语、法语、德语和澳大利亚英语拦截脏话、色情内容、不当请求、自残内容与危害儿童安全的内容，最适合面向全球的应用。",
+    "complexity": "高",
+    "tags": [
+      "内容安全"
+    ]
+  }
+]
