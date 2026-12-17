@@ -15,10 +15,9 @@ package preset
 
 // 本文件实现分类数据集（设计 §前置调研结论 19、§内置护栏规格 1）。
 //
-// 数据是两处共 60 个 JSON 文件：categories/（32 个，含 5 个上游原生的
-// harm_toxic_abuse 式数组）与 policy_categories/（28 个，上游
-// content_filter_data/policy_templates/*.yaml 转 JSON）。三种数据形态统一成
-// categoryMatcher：普通 keywords / always_block_keywords、条件式分类、phrase_patterns。
+// 数据是 categories/ 下 8 个 JSON 文件（含 5 个上游原生的 harm_toxic_abuse 式数组）。
+// 三种数据形态统一成 categoryMatcher：普通 keywords / always_block_keywords、
+// 条件式分类、phrase_patterns。
 //
 // 语义逐条按预置数据口径：
 //   - severity_threshold（high/medium/low）在加载期过滤词条，数字 severity 4/3→high、2→medium、1→low；
@@ -84,8 +83,8 @@ var (
 	// categoryNamePattern 与上游 _load_categories 的防穿越校验一致。
 	categoryNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-	// categoryRegexpCache 缓存原样转义后的词表正则。60 个分类文件里词表大量重复
-	// （inherit_from 尤其明显），重复编译会让 46 处模板引用的加载变慢。
+	// categoryRegexpCache 缓存逐字转义后的词表正则。分类文件里词表大量重复
+	// （inherit_from 尤其明显），重复编译会让 12 处模板引用的加载变慢。
 	// regexp.Regexp 并发只读安全，与 Matcher.FindAll 的并发要求一致。
 	categoryRegexpCache sync.Map // map[string]*regexp.Regexp
 )
@@ -124,7 +123,7 @@ type Category struct {
 }
 
 // CategoryTier 是上游全局扫描顺序的一档（设计 §内置护栏规格 1）。
-// 46 处模板引用里 32 个是条件式文件，按分类逐个扫会把这些档位的优先级打乱。
+// 模板引用里的条件式分类按分类逐个扫会把这些档位的优先级打乱。
 type CategoryTier int
 
 const (
@@ -392,7 +391,7 @@ func (m *phraseMatcher) find(text string, check scanCheck) (hit, severity string
 
 func (m *phraseMatcher) words() []string { return nil }
 
-// keywordPatternSource 实现上游 _keyword_to_regex_pattern：
+// keywordPatternSource 复刻上游 _keyword_to_regex_pattern：
 // re.escape(keyword).replace(r"\*", ".?")。
 // Python 的 re.escape 只转义 ASCII 特殊字符，字母/数字/下划线保持字面量；
 // 因此 '_' 是普通字符，'*' 才是匹配 0 或 1 个字符的通配。
@@ -441,7 +440,7 @@ func isPlaceholderWord(word string) bool {
 	return strings.HasPrefix(w, "{{") && strings.Contains(w, "}}")
 }
 
-// severityRank / thresholdRank 实现上游 _should_apply_severity 的
+// severityRank / thresholdRank 复刻上游 _should_apply_severity 的
 // severity_order = {"low": 0, "medium": 1, "high": 2}：未知 severity 视为 low，
 // 未知 threshold 视为 medium。
 func severityRank(severity string) int {
@@ -626,7 +625,7 @@ func filterKeywords(words []categoryKeyword, threshold string) []categoryKeyword
 	return out
 }
 
-// inheritedBlockWords 实现 _load_conditional_category 的 inherit_from：
+// inheritedBlockWords 复刻 _load_conditional_category 的 inherit_from：
 // 去扩展名后用 find_category_file（只搜 categories/）定位，取满足阈值的 keywords。
 func inheritedBlockWords(inheritFrom, threshold string) []string {
 	base := strings.TrimSuffix(strings.TrimSuffix(inheritFrom, ".json"), ".yaml")
@@ -702,7 +701,7 @@ func resolveCategoryConfigFile(cfg CategoryConfig) (string, bool) {
 }
 
 // resolveCategoryFilePath 先按归一化后的相对路径精确查找；找不到时按上游
-// _resolve_category_file_path 的「逐步缩短后缀」思路，用文件名在两处目录里找
+// _resolve_category_file_path 的「逐步缩短后缀」思路，用文件名在 categories/ 里找
 // 同名 .json，兼容模板原始长路径与 .yaml 后缀。路径始终限制在嵌入 FS 内。
 func resolveCategoryFilePath(file string) (string, bool) {
 	if !safeCategoryFilePath(file) {
@@ -715,11 +714,9 @@ func resolveCategoryFilePath(file string) (string, bool) {
 	if !fs.ValidPath(base) {
 		return "", false
 	}
-	for _, dir := range []string{policyCategoriesDir, categoriesDir} {
-		rel := dir + "/" + base
-		if _, err := fs.Stat(categoryData, dataDir+"/"+rel); err == nil {
-			return rel, true
-		}
+	rel := categoriesDir + "/" + base
+	if _, err := fs.Stat(categoryData, dataDir+"/"+rel); err == nil {
+		return rel, true
 	}
 	return "", false
 }
@@ -765,7 +762,7 @@ var (
 	sortedCategoryNamesList []string
 )
 
-// categoryRegistry 首次调用时解析两处全部 60 个分类文件；数据缺陷 panic，
+// categoryRegistry 首次调用时解析全部 8 个分类文件；数据缺陷 panic，
 // 与 load() 的构建期数据校验口径一致。
 func categoryRegistry() (map[string]Category, []string) {
 	categoryRegistryOnce.Do(func() {
@@ -778,27 +775,22 @@ func categoryRegistry() (map[string]Category, []string) {
 }
 
 func buildCategoryRegistry() (map[string]Category, []string, error) {
-	categories, policyCategories, err := loadCategoryNames()
+	categories, err := loadCategoryNames()
 	if err != nil {
 		return nil, nil, err
 	}
-	byName := make(map[string]Category, len(categories)+len(policyCategories))
-	var names []string
-	for _, group := range []struct {
-		dir   string
-		names []string
-	}{{categoriesDir, categories}, {policyCategoriesDir, policyCategories}} {
-		for _, name := range group.names {
-			rel := group.dir + "/" + name + ".json"
-			cat, _, err := buildCategory(CategoryConfig{
-				Category: name, Enabled: true, SeverityThreshold: defaultSeverityThreshold,
-			}, rel)
-			if err != nil {
-				return nil, nil, fmt.Errorf("parse %q: %w", rel, err)
-			}
-			byName[name] = cat
-			names = append(names, name)
+	byName := make(map[string]Category, len(categories))
+	names := make([]string, 0, len(categories))
+	for _, name := range categories {
+		rel := categoriesDir + "/" + name + ".json"
+		cat, _, err := buildCategory(CategoryConfig{
+			Category: name, Enabled: true, SeverityThreshold: defaultSeverityThreshold,
+		}, rel)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse %q: %w", rel, err)
 		}
+		byName[name] = cat
+		names = append(names, name)
 	}
 	sort.Strings(names)
 	return byName, names, nil
@@ -825,12 +817,7 @@ func categoryWordsFor(nameOrFile string) ([]string, error) {
 		}
 		file, ok := resolveCategoryFile(categoryRef{Category: name})
 		if !ok {
-			// 便捷接口额外兼容 policy_categories/ 下的同名文件；
-			// LoadCategories 的默认回退仍严格只搜 categories/。
-			file = policyCategoriesDir + "/" + name + ".json"
-			if _, err := fs.Stat(categoryData, dataDir+"/"+file); err != nil {
-				return nil, fmt.Errorf("category file not found for %q", nameOrFile)
-			}
+			return nil, fmt.Errorf("category file not found for %q", nameOrFile)
 		}
 		rel = file
 	}

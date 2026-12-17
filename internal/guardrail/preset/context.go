@@ -13,7 +13,7 @@
 
 package preset
 
-// 本文件实现 21 条上下文约束型模式的 Matcher。
+// 本文件实现唯一的上下文约束型模式 au_tfn 的 Matcher。
 //
 // 这些模式的 pattern 单独看是「任意 8-9 位数字」这类大面积误报的正则，设计是
 // 「模式只负责定位，命中还必须靠近某个上下文关键词」。判定逻辑见
@@ -104,10 +104,10 @@ func newContextualMatcher(e patternEntry) (Matcher, error) {
 	}, nil
 }
 
-// Contextual 见 Matcher：21 条上下文约束型恒为 true。
+// Contextual 见 Matcher：上下文约束型恒为 true。
 func (*contextualMatcher) Contextual() bool { return true }
 
-// FindAll 实现上游 _find_pattern_spans：先用 pattern 定位，再对每个命中做邻近校验；
+// FindAll 复刻上游 _find_pattern_spans：先用 pattern 定位，再对每个命中做邻近校验；
 // allow_word_numbers 时额外扫拼写数字串；最后合并重叠区间。
 func (m *contextualMatcher) FindAll(text string) []Span {
 	if text == "" {
@@ -147,7 +147,7 @@ func (m *contextualMatcher) FindAll(text string) []Span {
 	return mergeSpans(spans)
 }
 
-// scanWordNumberSequences 返回拼写数字串的全部命中区间，实现上游
+// scanWordNumberSequences 返回拼写数字串的全部命中区间，复刻上游
 // WORD_NUMBER_SEQUENCE_PATTERN.finditer 的行为（含两侧「不得贴字母」断言与尾部回溯）。
 func scanWordNumberSequences(text string) [][2]int {
 	var out [][2]int
@@ -223,7 +223,7 @@ func wordNumberTokenAt(text string, i int) (int, bool) {
 	return 0, false
 }
 
-// matchNearKeyword 实现上游 _match_near_keyword：
+// matchNearKeyword 复刻上游 _match_near_keyword：
 // 任一关键词与值区间重叠即通过；否则取两者之间的间隔文本交给 gapTextAllowed。
 func matchNearKeyword(valueStart, valueEnd int, keywordMatches []Span, text string) bool {
 	for _, kw := range keywordMatches {
@@ -246,7 +246,7 @@ func matchNearKeyword(valueStart, valueEnd int, keywordMatches []Span, text stri
 	return false
 }
 
-// gapTextAllowed 实现上游 _gap_text_allowed：
+// gapTextAllowed 复刻上游 _gap_text_allowed：
 // 间隔为空（或仅空白）→ 通过；间隔含任意数字 → 否决；否则词数 <= 1 通过。
 //
 // 两处 Unicode 语义：
@@ -285,7 +285,7 @@ func isBlank(s string) bool {
 	return true
 }
 
-// convertWordNumberSequence 实现上游 _convert_word_number_sequence：
+// convertWordNumberSequence 复刻上游 _convert_word_number_sequence：
 // 取序列里的全部数字词元转成数字串；任一词元未知则失败。
 func convertWordNumberSequence(sequence string) (string, bool) {
 	tokens := wordNumberTokenFinder.FindAllString(sequence, -1)
@@ -318,4 +318,25 @@ func lowerASCII(s string) string {
 		}
 	}
 	return string(out)
+}
+
+// equalFoldASCII 做 ASCII 大小写无关比较：上游正则整体按 re.IGNORECASE 编译。
+func equalFoldASCII(s, want string) bool {
+	if len(s) != len(want) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if lowerASCIICase(s[i]) != lowerASCIICase(want[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// lowerASCIICase 把 ASCII 大写字母转成小写，其余字节原样返回。
+func lowerASCIICase(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
 }

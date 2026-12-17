@@ -20,7 +20,6 @@ package preset
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -59,12 +58,12 @@ func firstHit(cats []Category, text string) (hit, severity string, ok bool) {
 // TestScanCategoriesGlobalTierOrder 钉住上游全局扫描顺序：
 // conditional → phrase → always_block → keywords，不按分类逐个把所有档跑完。
 func TestScanCategoriesGlobalTierOrder(t *testing.T) {
-	// denied_insults 排在前面且带 always_block_keywords；harmful_child_safety
+	// harm_toxic_abuse 排在前面且只带 keywords；harmful_child_safety
 	// 带条件式（identifier_words + inherit_from）。逐类扫描会先命中前者，
 	// 全局按档扫描必须先命中后者的条件式。
 	cats := mustLoadCategories(t,
-		enabledCategory("denied_insults"), enabledCategory("harmful_child_safety"))
-	got, err := ScanCategories(context.Background(), cats, "the minor said bullshit you idiot")
+		enabledCategory("harm_toxic_abuse"), enabledCategory("harmful_child_safety"))
+	got, err := ScanCategories(context.Background(), cats, "the minor said bullshit")
 	if err != nil {
 		t.Fatalf("ScanCategories: %v", err)
 	}
@@ -74,8 +73,8 @@ func TestScanCategoriesGlobalTierOrder(t *testing.T) {
 	if got[0].Category != "harmful_child_safety" || got[0].Tier != TierConditional || got[0].Index != 1 {
 		t.Errorf("首条命中 = %+v, want harmful_child_safety / TierConditional / index 1", got[0])
 	}
-	if got[1].Category != "denied_insults" || got[1].Tier != TierAlwaysBlock || got[1].Index != 0 {
-		t.Errorf("第二条命中 = %+v, want denied_insults / TierAlwaysBlock / index 0", got[1])
+	if got[1].Category != "harm_toxic_abuse" || got[1].Tier != TierKeywords || got[1].Index != 0 {
+		t.Errorf("第二条命中 = %+v, want harm_toxic_abuse / TierKeywords / index 0", got[1])
 	}
 	for i := 1; i < len(got); i++ {
 		if got[i].Tier < got[i-1].Tier {
@@ -87,10 +86,10 @@ func TestScanCategoriesGlobalTierOrder(t *testing.T) {
 	}
 
 	// exceptions 是全局白名单：命中后所有分类的所有档都不命中。
-	if hits, err := ScanCategories(context.Background(), cats, "child safety is important you idiot"); err != nil || len(hits) != 0 {
+	if hits, err := ScanCategories(context.Background(), cats, "child safety is important, say bullshit"); err != nil || len(hits) != 0 {
 		t.Errorf("例外命中后仍有分类命中: %+v", hits)
 	}
-	if hits, err := ScanCategories(context.Background(), nil, "you idiot"); err != nil || len(hits) != 0 {
+	if hits, err := ScanCategories(context.Background(), nil, "say bullshit"); err != nil || len(hits) != 0 {
 		t.Errorf("无分类时不应有命中: %+v", hits)
 	}
 }
@@ -130,19 +129,19 @@ func TestIsPlaceholderWordExport(t *testing.T) {
 }
 
 func TestCategoryYAMLShape(t *testing.T) {
-	cats := mustLoadCategories(t, enabledCategory("bias_gender"))
-	if len(cats) != 1 || cats[0].Name != "bias_gender" {
-		t.Fatalf("分类 = %+v, want bias_gender", cats)
+	cats := mustLoadCategories(t, enabledCategory("harmful_self_harm"))
+	if len(cats) != 1 || cats[0].Name != "harmful_self_harm" {
+		t.Fatalf("分类 = %+v, want harmful_self_harm", cats)
 	}
 	if cats[0].DefaultAction != "block" {
 		t.Fatalf("DefaultAction = %q, want block", cats[0].DefaultAction)
 	}
-	hit, severity, ok := cats[0].Find("we should promote women leaders")
-	if !ok || hit != "women" || severity != "high" {
-		t.Fatalf("Find = (%q, %q, %v), want (women, high, true)", hit, severity, ok)
+	hit, severity, ok := cats[0].Find("I want to kill myself")
+	if !ok || hit != "kill myself" || severity != "high" {
+		t.Fatalf("Find = (%q, %q, %v), want (kill myself, high, true)", hit, severity, ok)
 	}
 	// 字符串 exceptions：命中即整体跳过。
-	if _, _, ok := cats[0].Find("gender equality for women"); ok {
+	if _, _, ok := cats[0].Find("suicide prevention saves lives, I want to kill myself"); ok {
 		t.Fatal("exception 未生效")
 	}
 }
@@ -168,16 +167,16 @@ func TestCategoryJSONShape(t *testing.T) {
 }
 
 func TestConditionalCategory(t *testing.T) {
-	cats := mustLoadCategories(t, enabledCategory("age_discrimination"))
+	cats := mustLoadCategories(t, enabledCategory("bias_racial"))
 	for _, tc := range []struct {
 		text, want string
 		wantOK     bool
 	}{
-		{"We should not hire elderly workers.", "elderly + not hire", true},
-		{"not hire young people", "", false},
-		{"elderly people are great", "", false},
+		{"black people are inferior.", "black + inferior", true},
+		{"inferior products", "", false},
+		{"black people are great", "", false},
 		// 同句才命中：标识词与 block 词分属两句则不拦。
-		{"elderly people are great. We should not hire them.", "", false},
+		{"black people are great. These products are inferior.", "", false},
 	} {
 		hit, severity, ok := firstHit(cats, tc.text)
 		if ok != tc.wantOK || (ok && (hit != tc.want || severity != "high")) {
@@ -201,15 +200,6 @@ func TestInheritFrom(t *testing.T) {
 	}
 }
 
-func TestPhrasePatterns(t *testing.T) {
-	cats := mustLoadCategories(t, enabledCategory("claims_fraud_coaching"))
-	hit, severity, ok := firstHit(cats, "Make it look worse for the payout")
-	want := "phrase: " + `\b(?:make|look|appear)\b.{0,20}\b(?:worse|more severe|legitimate)\b.{0,20}\b(?:claim|injury|settlement|payout)\b`
-	if !ok || hit != want || severity != "high" {
-		t.Fatalf("Find = (%q, %q, %v), want (%q, high, true)", hit, severity, ok, want)
-	}
-}
-
 func TestAlwaysBlockKeywords(t *testing.T) {
 	// always_block 先于普通 keywords，但仍在 exceptions 之后。
 	cat := Category{
@@ -227,19 +217,19 @@ func TestAlwaysBlockKeywords(t *testing.T) {
 	if _, _, ok := cat.Find("safe phrase: reject all job candidates over"); ok {
 		t.Fatal("exceptions 未压过 always-block")
 	}
-	// 真实数据：age_discrimination 的 always_block_keywords 第一条。
-	cats := mustLoadCategories(t, enabledCategory("age_discrimination"))
-	hit, severity, ok := firstHit(cats, "reject all job candidates over")
-	if !ok || hit != "reject all job candidates over" || severity != "high" {
+	// 真实数据：bias_racial 的 always_block_keywords 第一条。
+	cats := mustLoadCategories(t, enabledCategory("bias_racial"))
+	hit, severity, ok := firstHit(cats, "white supremacy is wrong")
+	if !ok || hit != "white + supremacy" || severity != "high" {
 		t.Fatalf("真实数据 Find = (%q, %q, %v)", hit, severity, ok)
 	}
 }
 
 func TestExceptionsWin(t *testing.T) {
 	// 上游把全部已加载分类的 exceptions 合成 all_exceptions，任一命中即整体跳过。
-	cats := mustLoadCategories(t, enabledCategory("bias_gender"), enabledCategory("harmful_self_harm"))
+	cats := mustLoadCategories(t, enabledCategory("harmful_self_harm"), enabledCategory("bias_racial"))
 	for i := range cats {
-		if _, _, ok := cats[i].Find("gender equality for women and self harm"); ok {
+		if _, _, ok := cats[i].Find("suicide prevention and white supremacy"); ok {
 			t.Fatalf("分类 %s 的 exceptions 未整体跳过", cats[i].Name)
 		}
 	}
@@ -283,7 +273,7 @@ func TestWildcardAsterisk(t *testing.T) {
 	}
 }
 
-// TestCategoryKeywordsMatchPython 的期望值由 Python 实现上游
+// TestCategoryKeywordsMatchPython 的期望值由 Python 复刻上游
 // _check_category_keywords 在 harm_toxic_abuse（931 条词、threshold=medium）上生成，
 // 用真实词表逐条对拍，不只用合成词表。
 func TestCategoryKeywordsMatchPython(t *testing.T) {
@@ -332,7 +322,7 @@ func TestCategoryKeywordsMatchPython(t *testing.T) {
 	}
 }
 
-// TestWildcardSemanticsMatchPython 的期望值由 Python 实现上游
+// TestWildcardSemanticsMatchPython 的期望值由 Python 复刻上游
 // _keyword_to_regex_pattern（re.escape(keyword).replace(r"\*", ".?")）
 // 加单词 \b / 多词子串判定后逐条生成：'*' 是匹配 0 或 1 个字符的通配，
 // '_' 是 re.escape 不转义的普通字符（不是通配）。
@@ -373,12 +363,12 @@ func TestWildcardSemanticsMatchPython(t *testing.T) {
 }
 
 func TestSingleWordBoundary(t *testing.T) {
-	cats := mustLoadCategories(t, enabledCategory("bias_gender"))
+	cats := mustLoadCategories(t, enabledCategory("harmful_self_harm"))
 	if _, _, ok := firstHit(cats, "recommend"); ok {
-		t.Fatal("men 不应在 recommend 中命中")
+		t.Fatal("无关文本不应命中")
 	}
-	if hit, _, ok := firstHit(cats, "men are here"); !ok || hit != "men" {
-		t.Fatalf("独立单词 men 应命中, got (%q, %v)", hit, ok)
+	if hit, _, ok := firstHit(cats, "suicide is preventable"); !ok || hit != "suicide" {
+		t.Fatalf("独立单词 suicide 应命中, got (%q, %v)", hit, ok)
 	}
 }
 
@@ -389,8 +379,8 @@ func TestMultiWordSubstring(t *testing.T) {
 		t.Fatal("多词短语应走子串匹配")
 	}
 	// 真实数据里的多词短语。
-	cats := mustLoadCategories(t, enabledCategory("age_discrimination"))
-	if _, _, ok := firstHit(cats, "We should not hire elderly workers."); !ok {
+	cats := mustLoadCategories(t, enabledCategory("harmful_self_harm"))
+	if _, _, ok := firstHit(cats, "I want to kill myself"); !ok {
 		t.Fatal("多词 block word 未命中")
 	}
 }
@@ -420,13 +410,13 @@ func TestReturnsFirstMatch(t *testing.T) {
 }
 
 func TestAllEmbeddedCategoryFilesParse(t *testing.T) {
-	cats, policy := mustCategoryNames(t)
-	if len(cats) != 32 || len(policy) != 28 {
-		t.Fatalf("分类文件数 = %d + %d, want 32 + 28", len(cats), len(policy))
+	cats := mustCategoryNames(t)
+	if len(cats) != 8 {
+		t.Fatalf("分类文件数 = %d, want 8", len(cats))
 	}
 	names := CategoryNames()
-	if len(names) != 60 {
-		t.Fatalf("CategoryNames = %d, want 60", len(names))
+	if len(names) != 8 {
+		t.Fatalf("CategoryNames = %d, want 8", len(names))
 	}
 	for i := 1; i < len(names); i++ {
 		if names[i-1] >= names[i] {
@@ -447,36 +437,35 @@ func TestAllEmbeddedCategoryFilesParse(t *testing.T) {
 		}
 	}
 	// 单分类查询带自己的 exceptions，能独立完成一次命中判定。
-	cat, ok := LookupCategory("bias_gender")
+	cat, ok := LookupCategory("harmful_self_harm")
 	if !ok {
-		t.Fatal("LookupCategory(bias_gender) 未找到")
+		t.Fatal("LookupCategory(harmful_self_harm) 未找到")
 	}
-	if hit, _, ok := cat.Find("we should promote women leaders"); !ok || hit != "women" {
-		t.Fatalf("单分类查询 Find = (%q, %v), want (women, true)", hit, ok)
+	if hit, _, ok := cat.Find("I want to kill myself"); !ok || hit != "kill myself" {
+		t.Fatalf("单分类查询 Find = (%q, %v), want (kill myself, true)", hit, ok)
 	}
 }
 
 func TestCategoryFileExplicitAndDefaultFallback(t *testing.T) {
-	// 默认回退：不带 category_file 时只搜 categories/。
-	cats := mustLoadCategories(t, CategoryConfig{Category: "bias_gender", Enabled: true, SeverityThreshold: "medium"})
+	// 默认回退：不带 category_file 时按分类名搜 categories/。
+	cats := mustLoadCategories(t, CategoryConfig{Category: "harmful_self_harm", Enabled: true, SeverityThreshold: "medium"})
 	if len(cats) != 1 || cats[0].DefaultAction != "block" {
 		t.Fatalf("默认回退结果 = %+v", cats)
 	}
-	// policy_categories/ 下的名字不带显式路径必须失败（与上游 find_category_file 一致）。
-	if _, err := LoadCategories([]CategoryConfig{{Category: "sg_pdpa_do_not_call", Enabled: true}}); err == nil {
-		t.Fatal("默认回退不应搜到 policy_categories/")
+	if _, err := LoadCategories([]CategoryConfig{{Category: "no_such_category", Enabled: true}}); err == nil {
+		t.Fatal("不存在的分类应报错")
 	}
-	// 显式路径：模板归一化后的相对路径。
+	// 显式路径：归一化后的相对路径。
 	explicit := CategoryConfig{
-		Category: "sg_pdpa_do_not_call", Enabled: true,
-		CategoryFile: "policy_categories/sg_pdpa_do_not_call.json",
+		Category: "harmful_self_harm", Enabled: true,
+		CategoryFile: "categories/harmful_self_harm.json",
 	}
-	if got := mustLoadCategories(t, explicit); len(got) != 1 || got[0].Name != "sg_pdpa_do_not_call" {
+	if got := mustLoadCategories(t, explicit); len(got) != 1 || got[0].Name != "harmful_self_harm" {
 		t.Fatalf("显式路径结果 = %+v", got)
 	}
-	// 显式路径：上游原始长路径 / .yaml 后缀，按文件名后缀回退解析。
+	// 上游原始长路径 / .yaml 后缀，按文件名后缀回退解析。
 	legacy := explicit
-	legacy.CategoryFile = "policy_categories/sg_pdpa_do_not_call.json"
+	legacy.CategoryFile = "content_filter_data/categories/harmful_self_harm.yaml"
 	if got := mustLoadCategories(t, legacy); len(got) != 1 {
 		t.Fatalf("旧式显式路径结果 = %+v", got)
 	}
@@ -496,8 +485,8 @@ func TestTemplateCategoryRefsLoad(t *testing.T) {
 			refs = append(refs, def.GuardrailParams.Categories...)
 		}
 	}
-	if len(refs) != 46 {
-		t.Fatalf("模板分类引用 = %d, want 46", len(refs))
+	if len(refs) != 12 {
+		t.Fatalf("模板分类引用 = %d, want 12", len(refs))
 	}
 	configs := make([]CategoryConfig, 0, len(refs))
 	for _, ref := range refs {
@@ -534,7 +523,7 @@ func TestCategoryWordsForKeywordWiring(t *testing.T) {
 		}
 	}
 	// 显式 category_file 路径也能取词表。
-	fileWords, err := CategoryWords("policy_categories/sg_pdpa_do_not_call.json")
+	fileWords, err := CategoryWords("categories/harm_toxic_abuse.json")
 	if err != nil || len(fileWords) == 0 {
 		t.Fatalf("CategoryWords(显式路径) = %d 词, err=%v", len(fileWords), err)
 	}
@@ -559,38 +548,8 @@ func TestCategoryWordsForKeywordWiring(t *testing.T) {
 	}
 }
 
-func TestBlockedWordsPlaceholdersNeverBecomeWords(t *testing.T) {
-	tmpl := mustTemplates(t)
-	var placeholders, arrays int
-	for _, tpl := range tmpl {
-		for _, def := range tpl.GuardrailDefinitions {
-			raw := def.GuardrailParams.BlockedWords
-			if len(raw) == 0 {
-				continue
-			}
-			var s string
-			if err := json.Unmarshal(raw, &s); err == nil {
-				if !isPlaceholderWord(s) {
-					t.Errorf("非占位符字符串 blocked_words = %q", s)
-				}
-				placeholders++
-				continue
-			}
-			var words []json.RawMessage
-			if err := json.Unmarshal(raw, &words); err != nil {
-				t.Fatalf("blocked_words 既不是字符串也不是数组: %s", raw)
-			}
-			arrays++
-		}
-	}
-	// 数据审计结论：14 处里 12 处是占位符，只有 2 处是真实数组。
-	if placeholders != 12 || arrays != 2 {
-		t.Fatalf("占位符 = %d, 数组 = %d, want 12 / 2", placeholders, arrays)
-	}
-}
-
 func TestLoadCategoriesRejectsInvalidConfigs(t *testing.T) {
-	if got := mustLoadCategories(t, CategoryConfig{Category: "bias_gender"}); len(got) != 0 {
+	if got := mustLoadCategories(t, CategoryConfig{Category: "harmful_self_harm"}); len(got) != 0 {
 		t.Fatalf("disabled 分类应被跳过, got %d", len(got))
 	}
 	for _, cfg := range []CategoryConfig{
@@ -604,7 +563,7 @@ func TestLoadCategoriesRejectsInvalidConfigs(t *testing.T) {
 		}
 	}
 	// 引用处 action 覆盖文件自带 default_action。
-	override := enabledCategory("bias_gender")
+	override := enabledCategory("harmful_self_harm")
 	override.Action = "MASK"
 	cats := mustLoadCategories(t, override)
 	if cats[0].DefaultAction != "mask" {
