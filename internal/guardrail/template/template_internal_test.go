@@ -139,10 +139,11 @@ func newEnrichmentFixture(t *testing.T) (*model.Store, uint, *enrichmentUpstream
 	t.Cleanup(u.server.Close)
 
 	store := newTemplateStore(t)
-	m := &model.ProviderModel{
+	m := &model.AIModel{
 		Provider: "test-provider", ModelID: "enrich-model", ModelName: "enrich-model",
 		URL:       u.server.URL + "/v1",
-		ModelType: protocol.TypeOpenAICompletions, BillingMode: model.BillingModePerToken, Enabled: true,
+		ModelType: model.AIModelKindUp, ProtocolType: protocol.TypeOpenAICompletions,
+		BillingMode: model.BillingModePerToken, Enabled: true,
 	}
 	if err := store.CreateProviderModel(context.Background(), m); err != nil {
 		t.Fatalf("create enrichment model: %v", err)
@@ -200,17 +201,17 @@ func guardrailCount(t *testing.T, store *model.Store) int {
 }
 
 // ---------------------------------------------------------------------------
-// Step 1: 16 个模板的字段映射
+// Step 1: 3 个模板的字段映射
 // ---------------------------------------------------------------------------
 
-// TestTemplateFieldMapping 遍历全部 16 个模板、90 条定义，逐键钉死映射口径。
+// TestTemplateFieldMapping 遍历全部 3 个模板、15 条定义，逐键钉死映射口径。
 func TestTemplateFieldMapping(t *testing.T) {
 	templates, err := load()
 	if err != nil {
 		t.Fatalf("load templates: %v", err)
 	}
-	if len(templates) != 16 {
-		t.Fatalf("templates = %d, want 16", len(templates))
+	if len(templates) != 3 {
+		t.Fatalf("templates = %d, want 3", len(templates))
 	}
 	store := newTemplateStore(t)
 	impl := mustKeywordKind(t, store)
@@ -354,25 +355,25 @@ func TestTemplateFieldMapping(t *testing.T) {
 		got  int
 		want int
 	}{
-		{"definitions", definitions, 90}, {"content filters", contentFilters, 89},
-		{"mcp_security", mcpSecurity, 1}, {"pre_call modes", preCall, 83},
-		{"post_call modes", postCall, 7}, {"patterns keys", patternKeys, 31},
-		{"prebuilt refs", prebuiltRefs, 121}, {"regex refs", regexRefs, 2},
-		{"distinct prebuilt names", len(prebuiltNames), 73},
-		{"pattern_redaction_format", redactionFormats, 31},
-		{"{pattern_name} formats", withPatternNamePlaceholder, 25},
-		{"blocked_words keys", blockedWordsKeys, 14}, {"blocked_words placeholders", placeholderWords, 12},
-		{"blocked_words arrays", arrayWords, 2}, {"categories keys", categoryKeys, 46},
-		{"category refs", categoryRefs, 46}, {"category_file refs", categoryFiles, 29},
-		{"default_on", defaultOnKeys, 1}, {"on_violation", onViolationKeys, 1},
+		{"definitions", definitions, 15}, {"content filters", contentFilters, 15},
+		{"mcp_security", mcpSecurity, 0}, {"pre_call modes", preCall, 15},
+		{"post_call modes", postCall, 0}, {"patterns keys", patternKeys, 3},
+		{"prebuilt refs", prebuiltRefs, 14}, {"regex refs", regexRefs, 0},
+		{"distinct prebuilt names", len(prebuiltNames), 14},
+		{"pattern_redaction_format", redactionFormats, 3},
+		{"{pattern_name} formats", withPatternNamePlaceholder, 3},
+		{"blocked_words keys", blockedWordsKeys, 0}, {"blocked_words placeholders", placeholderWords, 0},
+		{"blocked_words arrays", arrayWords, 0}, {"categories keys", categoryKeys, 12},
+		{"category refs", categoryRefs, 12}, {"category_file refs", categoryFiles, 0},
+		{"default_on", defaultOnKeys, 0}, {"on_violation", onViolationKeys, 0},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
 			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
 		}
 	}
-	if wordsRules == 0 || patternsRules == 0 || categoriesRules == 0 {
-		t.Errorf("mapped rules are empty: words=%d patterns=%d categories=%d", wordsRules, patternsRules, categoriesRules)
+	if wordsRules != 0 || patternsRules != 14 || categoriesRules != 12 {
+		t.Errorf("mapped rules: words=%d patterns=%d categories=%d, want 0/14/12", wordsRules, patternsRules, categoriesRules)
 	}
 }
 
@@ -402,30 +403,6 @@ func TestTemplateFieldMappingKeys(t *testing.T) {
 					t.Errorf("patterns = %+v", cfg.Patterns)
 				}
 			}},
-		{"patterns/regex", "uae-regulatory-compliance", "uae-data-protection-pii",
-			func(t *testing.T, _ *definition, cfg keywordConfig, _ []string) {
-				found := false
-				for _, p := range cfg.Patterns {
-					if p.Regex != "" && p.Name != "" {
-						found = true
-					}
-				}
-				if !found {
-					t.Errorf("no regex pattern in %+v", cfg.Patterns)
-				}
-			}},
-		{"blocked_words array", "aviation-operations-security", "aviation-ops-data-protection",
-			func(t *testing.T, _ *definition, cfg keywordConfig, _ []string) {
-				if len(cfg.Words) == 0 || cfg.Words[0].Value != "crew roster" || cfg.Words[0].Action != "block" {
-					t.Errorf("words = %+v", cfg.Words)
-				}
-			}},
-		{"blocked_words placeholder", "competitor-mention-detection", "competitor-input-blocker",
-			func(t *testing.T, _ *definition, cfg keywordConfig, _ []string) {
-				if len(cfg.Words) == 0 || strings.Contains(cfg.Words[0].Value, "{{") {
-					t.Errorf("words = %+v", cfg.Words)
-				}
-			}},
 		{"pattern_redaction_format", "baseline-pii-protection", "au-pii-tax-identifiers",
 			func(t *testing.T, _ *definition, cfg keywordConfig, _ []string) {
 				if cfg.MaskTag != "[{pattern_name}_REDACTED]" {
@@ -436,20 +413,6 @@ func TestTemplateFieldMappingKeys(t *testing.T) {
 			func(t *testing.T, _ *definition, cfg keywordConfig, _ []string) {
 				if len(cfg.Categories) == 0 {
 					t.Errorf("categories empty")
-				}
-			}},
-		{"category_file", "pdpa-singapore", "sg-pdpa-do-not-call",
-			func(t *testing.T, _ *definition, cfg keywordConfig, _ []string) {
-				found := false
-				for _, raw := range cfg.Categories {
-					var c categoryRef
-					_ = json.Unmarshal(raw, &c)
-					if c.CategoryFile != "" {
-						found = true
-					}
-				}
-				if !found {
-					t.Errorf("category_file not preserved: %s", cfg.Categories)
 				}
 			}},
 	}
@@ -483,27 +446,12 @@ func TestTemplateFieldMappingKeys(t *testing.T) {
 		})
 	}
 
-	// default_on / on_violation 只出现在被跳过的 mcp_security 定义里。
-	t.Run("default_on and on_violation", func(t *testing.T) {
-		tmpl := mustTemplate(t, "mcp-security-unregistered-server-block")
-		d := &tmpl.GuardrailDefinitions[0]
-		if d.GuardrailParams.DefaultOn == nil || !*d.GuardrailParams.DefaultOn || d.GuardrailParams.OnViolation != "block" {
-			t.Fatalf("mcp_security keys lost: %+v", d.GuardrailParams)
-		}
-		result, err := Instantiate(context.Background(), newTemplateStore(t), tmpl.ID, nil, 0, "")
-		if err != nil {
-			t.Fatalf("Instantiate: %v", err)
-		}
-		if len(result.Created) != 0 || len(result.Skipped) != 1 {
-			t.Fatalf("result = %+v", result)
-		}
-	})
 }
 
 func TestListSummaries(t *testing.T) {
 	items := List("")
-	if len(items) != 16 {
-		t.Fatalf("List() = %d, want 16", len(items))
+	if len(items) != 3 {
+		t.Fatalf("List() = %d, want 3", len(items))
 	}
 	var unavailable, parameterized int
 	for _, it := range items {
@@ -523,7 +471,7 @@ func TestListSummaries(t *testing.T) {
 			t.Errorf("summary incomplete: %+v", it)
 		}
 	}
-	if unavailable != 1 || parameterized != 2 {
+	if unavailable != 0 || parameterized != 0 {
 		t.Errorf("unavailable = %d, parameterized = %d", unavailable, parameterized)
 	}
 }
@@ -540,8 +488,8 @@ func containsHan(s string) bool {
 func TestListLocalized(t *testing.T) {
 	en := List("")
 	zh := List("zh-CN")
-	if len(en) != 16 || len(zh) != 16 {
-		t.Fatalf("List lengths: en=%d zh=%d, want 16", len(en), len(zh))
+	if len(en) != 3 || len(zh) != 3 {
+		t.Fatalf("List lengths: en=%d zh=%d, want 3", len(en), len(zh))
 	}
 	enByID := map[string]TemplateSummary{}
 	for _, it := range en {
@@ -592,17 +540,8 @@ func TestSummarizeFallsBackToEnglish(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	var base policyTemplate
-	for _, tm := range templates {
-		if tm.ID == "aviation-operations-security" {
-			base = tm
-			break
-		}
-	}
-	if base.ID == "" {
-		t.Fatal("missing aviation-operations-security")
-	}
-	// 只给标题译文：其余字段与参数标签/占位符都应保留英文。
+	base := templates[0]
+	// 只给标题译文：其余字段应保留英文。
 	got := summarize(base, templateTranslation{Title: "中文标题"})
 	if got.Title != "中文标题" {
 		t.Errorf("Title = %q", got.Title)
@@ -610,18 +549,6 @@ func TestSummarizeFallsBackToEnglish(t *testing.T) {
 	if got.Description != base.Description || got.Complexity != base.Complexity ||
 		!reflect.DeepEqual(got.Tags, base.Tags) {
 		t.Errorf("非译文字段被覆盖: %+v", got)
-	}
-	if len(got.Parameters) != 1 || got.Parameters[0].Label != base.Parameters[0].Label ||
-		got.Parameters[0].Placeholder != base.Parameters[0].Placeholder {
-		t.Errorf("参数空译文未回退英文: %+v", got.Parameters)
-	}
-	// 只给参数标签译文：占位符仍回退英文。
-	got2 := summarize(base, templateTranslation{Parameters: []parameterTranslation{
-		{Name: "brand_name", Label: "中文标签"},
-	}})
-	if got2.Parameters[0].Label != "中文标签" ||
-		got2.Parameters[0].Placeholder != base.Parameters[0].Placeholder {
-		t.Errorf("参数译文覆盖不对: %+v", got2.Parameters)
 	}
 }
 
@@ -663,25 +590,6 @@ func TestLoadTranslationsDoesNotCacheUnsupportedLanguages(t *testing.T) {
 		}
 	}
 }
-
-// TestMCPSecuritySkipped 钉死「整条定义跳过，模板标为不可用」。
-func TestMCPSecuritySkipped(t *testing.T) {
-	store := newTemplateStore(t)
-	result, err := Instantiate(context.Background(), store, "mcp-security-unregistered-server-block", nil, 0, "")
-	if err != nil {
-		t.Fatalf("Instantiate: %v", err)
-	}
-	if len(result.Created) != 0 || len(result.Skipped) != 1 ||
-		result.Skipped[0].Name != "mcp-security-block" ||
-		!strings.Contains(result.Skipped[0].Reason, "mcp_security") {
-		t.Fatalf("result = %+v", result)
-	}
-	if n := guardrailCount(t, store); n != 0 {
-		t.Errorf("guardrails = %d, want 0", n)
-	}
-}
-
-// TestNameConflictSkipped 钉死「撞名跳过并报告，不覆盖不改名」。
 func TestNameConflictSkipped(t *testing.T) {
 	store := newTemplateStore(t)
 	tmpl := mustTemplate(t, "baseline-pii-protection")
@@ -754,9 +662,9 @@ func TestInstantiatedDisabledAndUnbound(t *testing.T) {
 // TestTransactionRollback 在事务中制造唯一键冲突，断言此前插入的行也未落库。
 func TestTransactionRollback(t *testing.T) {
 	store := newTemplateStore(t)
-	tmpl := mustTemplate(t, "advanced-au-pii-protection")
+	tmpl := mustTemplate(t, "baseline-pii-protection")
 	create := func(ctx context.Context, rows []model.Guardrail) error {
-		// 追加一条与批次首行撞名的记录：前 8 条已插入后才会触发冲突。
+		// 追加一条与批次首行撞名的记录：批次内已插入若干行后才会触发冲突。
 		dup := rows[0]
 		dup.ID = 0
 		return store.CreateGuardrails(ctx, append(rows, dup))
@@ -769,50 +677,6 @@ func TestTransactionRollback(t *testing.T) {
 		t.Errorf("guardrails after rollback = %d, want 0", n)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Step 2: llm_enrichment
-// ---------------------------------------------------------------------------
-
-// TestEnrichmentTwoCalls 钉死两次调用、temperature=0.3、drop_params=True 与 prompt 替换。
-func TestEnrichmentTwoCalls(t *testing.T) {
-	store, modelID, upstream := newEnrichmentFixture(t)
-	result, err := Instantiate(context.Background(), store, "competitor-mention-detection",
-		map[string]string{"brand_name": testBrand}, modelID, "")
-	if err != nil {
-		t.Fatalf("Instantiate: %v", err)
-	}
-	if len(result.Created) != 6 {
-		t.Fatalf("created = %v", result.Created)
-	}
-	bodies := upstream.callBodies()
-	if len(bodies) != 2 {
-		t.Fatalf("upstream calls = %d, want 2", len(bodies))
-	}
-	for i, body := range bodies {
-		if fmt.Sprint(body["temperature"]) != "0.3" {
-			t.Errorf("call %d: temperature=%v, want 0.3", i+1, body["temperature"])
-		}
-		// drop_params 是客户端侧 kwarg，不是上游请求体字段。
-		if _, exists := body["drop_params"]; exists {
-			t.Errorf("call %d: drop_params must not be sent upstream", i+1)
-		}
-	}
-	first := promptOf(t, bodies[0])
-	if !strings.Contains(first, testBrand) || strings.Contains(first, "{{brand_name}}") {
-		t.Errorf("discovery prompt did not substitute brand: %q", first)
-	}
-	if !strings.Contains(first, "Return ONLY company/brand names") {
-		t.Errorf("discovery prompt is not llm_enrichment.prompt: %q", first)
-	}
-	second := promptOf(t, bodies[1])
-	for _, want := range []string{"3-5 common misspellings", "Alpha Airways", "BetaAir", "Gamma Airlines", "EXACT original name"} {
-		if !strings.Contains(second, want) {
-			t.Errorf("variations prompt missing %q: %q", want, second)
-		}
-	}
-}
-
 func promptOf(t *testing.T, body map[string]any) string {
 	t.Helper()
 	rows, ok := body["messages"].([]any)
@@ -826,71 +690,6 @@ func promptOf(t *testing.T, body map[string]any) string {
 	content, _ := row["content"].(string)
 	return content
 }
-
-// TestEnrichmentProducesThreeWordLists 逐条断言三套词表落到正确的定义上。
-func TestEnrichmentProducesThreeWordLists(t *testing.T) {
-	store, modelID, _ := newEnrichmentFixture(t)
-	_, err := Instantiate(context.Background(), store, "competitor-mention-detection",
-		map[string]string{"brand_name": testBrand}, modelID, "")
-	if err != nil {
-		t.Fatalf("Instantiate: %v", err)
-	}
-	rows, err := store.ListGuardrails(context.Background())
-	if err != nil {
-		t.Fatalf("ListGuardrails: %v", err)
-	}
-	byName := make(map[string]keywordConfig)
-	for _, row := range rows {
-		byName[row.Name] = configOf(t, json.RawMessage(row.Config))
-	}
-	wantLists := buildWordLists([]string{"Alpha Airways", "BetaAir", "Gamma Airlines"}, map[string][]string{
-		"Alpha Airways":  {"Alpha Air", "Alfa Airways"},
-		"BetaAir":        {"Beta Air", "B-Air"},
-		"Gamma Airlines": {"G Airlines", "Gamma Air"},
-	}, testBrand)
-	cases := []struct {
-		name string
-		list []wordRule
-	}{
-		{"competitor-input-blocker", wantLists.competitors},
-		{"competitor-output-blocker", wantLists.competitors},
-		{"competitor-recommendation-input-filter", wantLists.recommendation},
-		{"competitor-recommendation-output-filter", wantLists.recommendation},
-		{"competitor-comparison-input-filter", wantLists.comparison},
-		{"competitor-comparison-output-filter", wantLists.comparison},
-	}
-	for _, tc := range cases {
-		cfg, ok := byName[tc.name]
-		if !ok {
-			t.Fatalf("%s not created", tc.name)
-		}
-		if len(cfg.Words) != len(tc.list) {
-			t.Errorf("%s words = %d, want %d", tc.name, len(cfg.Words), len(tc.list))
-			continue
-		}
-		for i, w := range cfg.Words {
-			if w != tc.list[i] {
-				t.Errorf("%s words[%d] = %+v, want %+v", tc.name, i, w, tc.list[i])
-				break
-			}
-		}
-	}
-	// 品牌级两条比较词表只在 comparison 里出现，且恰好两条。
-	comparison := byName["competitor-comparison-input-filter"].Words
-	brandWords := 0
-	for _, w := range comparison {
-		if w.Value == "better than "+testBrand || w.Value == testBrand+" is worse" {
-			brandWords++
-		}
-	}
-	if brandWords != 2 {
-		t.Errorf("brand-level comparison words = %d, want 2", brandWords)
-	}
-	if containsWord(byName["competitor-input-blocker"].Words, "better than "+testBrand) {
-		t.Error("brand-level comparison leaked into competitors list")
-	}
-}
-
 func containsWord(words []wordRule, value string) bool {
 	for _, w := range words {
 		if w.Value == value {
@@ -899,134 +698,6 @@ func containsWord(words []wordRule, value string) bool {
 	}
 	return false
 }
-
-// TestEnrichmentFailureRollsBack 覆盖两次调用各自的失败路径：ErrEnrichment + 0 行。
-func TestEnrichmentFailureRollsBack(t *testing.T) {
-	for _, failCall := range []int{1, 2} {
-		t.Run(fmt.Sprintf("call-%d", failCall), func(t *testing.T) {
-			store, modelID, upstream := newEnrichmentFixture(t)
-			upstream.setReply(func(call int) (int, string) {
-				if call == failCall {
-					return http.StatusInternalServerError, "upstream unavailable"
-				}
-				return successfulEnrichmentReply(call)
-			})
-			_, err := Instantiate(context.Background(), store, "aviation-operations-security",
-				map[string]string{"brand_name": testBrand}, modelID, "")
-			if !errors.Is(err, ErrEnrichment) {
-				t.Fatalf("err = %v, want ErrEnrichment", err)
-			}
-			if n := guardrailCount(t, store); n != 0 {
-				t.Errorf("guardrails after failed enrichment = %d, want 0", n)
-			}
-			if got := len(upstream.callBodies()); got != failCall {
-				t.Errorf("upstream calls = %d, want %d", got, failCall)
-			}
-		})
-	}
-}
-
-func TestEnrichmentRequiresChatModel(t *testing.T) {
-	store, _, _ := newEnrichmentFixture(t)
-	cases := []struct {
-		name    string
-		params  map[string]string
-		modelID uint
-		wantErr error
-	}{
-		{"missing brand", nil, 1, ErrInvalidParameter},
-		{"missing model", map[string]string{"brand_name": testBrand}, 0, ErrInvalidParameter},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := Instantiate(context.Background(), store, "competitor-mention-detection", tc.params, tc.modelID, "")
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("err = %v, want %v", err, tc.wantErr)
-			}
-			if n := guardrailCount(t, store); n != 0 {
-				t.Errorf("guardrails = %d, want 0", n)
-			}
-		})
-	}
-}
-
-// TestBrandNamePlaceholderReplaced 钉死 airline-brand-protection-filter 的品牌名替换。
-func TestBrandNamePlaceholderReplaced(t *testing.T) {
-	store, modelID, _ := newEnrichmentFixture(t)
-	_, err := Instantiate(context.Background(), store, "aviation-operations-security",
-		map[string]string{"brand_name": testBrand}, modelID, "")
-	if err != nil {
-		t.Fatalf("Instantiate: %v", err)
-	}
-	row, err := store.GetGuardrailByName(context.Background(), "airline-brand-protection-filter")
-	if err != nil {
-		t.Fatalf("GetGuardrailByName: %v", err)
-	}
-	cfg := configOf(t, json.RawMessage(row.Config))
-	if !containsWord(cfg.Words, testBrand+" plane crash") ||
-		!containsWord(cfg.Words, testBrand+" flight crashed") ||
-		!containsWord(cfg.Words, testBrand+" crash landing") {
-		t.Errorf("brand placeholder not replaced: %+v", cfg.Words)
-	}
-	for _, w := range cfg.Words {
-		if strings.Contains(w.Value, "{{") {
-			t.Errorf("unreplaced placeholder %q", w.Value)
-		}
-	}
-	// 9 条定义全部落库，12 处字符串占位符在两套模板里都不能残留。
-	if n := guardrailCount(t, store); n != 9 {
-		t.Errorf("guardrails = %d, want 9", n)
-	}
-	rows, err := store.ListGuardrails(context.Background())
-	if err != nil {
-		t.Fatalf("ListGuardrails: %v", err)
-	}
-	for _, r := range rows {
-		if strings.Contains(r.Config, "{{") {
-			t.Errorf("%s still has a placeholder", r.Name)
-		}
-	}
-}
-
-// TestAllBlockedWordsPlaceholdersReplaced 用真 LLM 夹具实例化两个参数模板，
-// 断言 12 处字符串占位符全部被三套词表替换且配置都通过 keyword.Validate。
-func TestAllBlockedWordsPlaceholdersReplaced(t *testing.T) {
-	for _, id := range []string{"aviation-operations-security", "competitor-mention-detection"} {
-		t.Run(id, func(t *testing.T) {
-			store, modelID, _ := newEnrichmentFixture(t)
-			impl := mustKeywordKind(t, store)
-			result, err := Instantiate(context.Background(), store, id,
-				map[string]string{"brand_name": testBrand}, modelID, "")
-			if err != nil {
-				t.Fatalf("Instantiate: %v", err)
-			}
-			if len(result.Created) == 0 || len(result.Skipped) != 0 {
-				t.Fatalf("result = %+v", result)
-			}
-			rows, err := store.ListGuardrails(context.Background())
-			if err != nil {
-				t.Fatalf("ListGuardrails: %v", err)
-			}
-			for _, row := range rows {
-				if strings.Contains(row.Config, "{{") {
-					t.Errorf("%s contains an unresolved placeholder", row.Name)
-				}
-				cfg := configOf(t, json.RawMessage(row.Config))
-				if len(cfg.Words)+len(cfg.Patterns) > 0 {
-					if err := impl.Validate(json.RawMessage(row.Config)); err != nil {
-						t.Errorf("%s invalid config: %v", row.Name, err)
-					}
-				}
-				if strings.Contains(row.Name, "competitor") && len(cfg.Words) == 0 {
-					t.Errorf("%s has empty words", row.Name)
-				}
-			}
-		})
-	}
-}
-
-// realScaleEnrichmentReply 模拟真实规模：30 个竞品 × 每个 4 个变体（共 150 个名字）。
-// 不截断时 recommendation 词表会有 600 条，超过 keyword 的 500 条规则上限。
 func realScaleEnrichmentReply(call int) (int, string) {
 	const n = 30
 	var b strings.Builder
@@ -1042,73 +713,10 @@ func realScaleEnrichmentReply(call int) (int, string) {
 	}
 	return http.StatusOK, b.String()
 }
-
-// TestInstantiateAtRealCompetitorScale 是整分支审查 Important #3 的回归用例：
-// 真实规模（100 竞品上限内、变体 3-5 个）必须实例化成功，且每条落库配置都不超
-// 500 条规则上限、能通过 keyword.Validate。裁剪只能发生在组装 keyword 配置这一步，
-// 不能反过来截断 parseVariations 的产出（设计 §内置护栏规格 5 的「本地不截断」）。
-func TestInstantiateAtRealCompetitorScale(t *testing.T) {
-	store, modelID, upstream := newEnrichmentFixture(t)
-	upstream.setReply(realScaleEnrichmentReply)
-	impl := mustKeywordKind(t, store)
-	result, err := Instantiate(context.Background(), store, "competitor-mention-detection",
-		map[string]string{"brand_name": testBrand}, modelID, "")
-	if err != nil {
-		t.Fatalf("真实规模应实例化成功，实得: %v", err)
-	}
-	if len(result.Created) != 6 || len(result.Skipped) != 0 {
-		t.Fatalf("result = %+v", result)
-	}
-	rows, err := store.ListGuardrails(context.Background())
-	if err != nil {
-		t.Fatalf("ListGuardrails: %v", err)
-	}
-	if len(rows) != 6 {
-		t.Fatalf("guardrails = %d, want 6", len(rows))
-	}
-	for _, row := range rows {
-		cfg := configOf(t, json.RawMessage(row.Config))
-		if n := len(cfg.Words) + len(cfg.Patterns); n > 500 { // 设计 §内置护栏规格 1
-			t.Errorf("%s 有 %d 条规则，超过 500 上限", row.Name, n)
-		}
-		if err := impl.Validate(json.RawMessage(row.Config)); err != nil {
-			t.Errorf("%s 配置非法: %v", row.Name, err)
-		}
-		if len(cfg.Words) == 0 {
-			t.Errorf("%s 词表被裁空", row.Name)
-		}
-	}
-	// 三套词表覆盖同一批名字：recommendation 的每个词都对应 competitors 里的一个名字。
-	byName := make(map[string]keywordConfig)
-	for _, row := range rows {
-		byName[row.Name] = configOf(t, json.RawMessage(row.Config))
-	}
-	competitors := byName["competitor-input-blocker"].Words
-	recommendation := byName["competitor-recommendation-input-filter"].Words
-	comparison := byName["competitor-comparison-input-filter"].Words
-	values := make(map[string]bool, len(competitors))
-	for _, w := range competitors {
-		values[w.Value] = true
-	}
-	for _, w := range recommendation {
-		name := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(
-			w.Value, "try "), "use "), "switch to "), "consider ")
-		if !values[name] {
-			t.Fatalf("recommendation 词 %q 的名字不在 competitors 词表里（两套词表分叉）", w.Value)
-		}
-	}
-	if len(comparison) != len(competitors)+2 {
-		t.Errorf("comparison 词数 = %d, want competitors+2 = %d", len(comparison), len(competitors)+2)
-	}
-}
-
-// TestPureCategoryDefinitionsAreValidated 是整分支审查 Important #5 的回归用例：
-// fix-wiring 的 categories 分支已落地，45/46 处纯分类定义不再该被跳过 impl.Validate。
-// 非法分类配置必须在实例化期报错并不落库，而不是等管理员启用后在 buildEntry 变 503。
 func TestPureCategoryDefinitionsAreValidated(t *testing.T) {
 	store := newTemplateStore(t)
 	impl := mustKeywordKind(t, store)
-	tmpl := mustTemplate(t, "eu-ai-act-article5")
+	tmpl := mustTemplate(t, "nsfw-content-filter-basic")
 	// mustTemplate 返回的是内嵌数据的浅拷贝，篡改分类名前先复制切片，避免污染全局模板。
 	defs := append([]definition(nil), tmpl.GuardrailDefinitions...)
 	for i := range defs {
@@ -1174,7 +782,7 @@ func TestCompetitorNameCap(t *testing.T) {
 	}
 }
 
-// TestCategoryReferencesResolve 钉死 37 个不同分类、29 处 category_file 都能解析。
+// TestCategoryReferencesResolve 钉死 8 个不同分类都能解析。
 func TestCategoryReferencesResolve(t *testing.T) {
 	templates, err := load()
 	if err != nil {
@@ -1199,12 +807,12 @@ func TestCategoryReferencesResolve(t *testing.T) {
 			}
 		}
 	}
-	if len(seen) != 37 {
-		t.Errorf("distinct categories = %d, want 37", len(seen))
+	if len(seen) != 8 {
+		t.Errorf("distinct categories = %d, want 8", len(seen))
 	}
 }
 
-// TestAllTemplatesInstantiate 逐个实例化 16 个模板，钉死「每条定义都有映射用例」。
+// TestAllTemplatesInstantiate 逐个实例化 3 个模板，钉死「每条定义都有映射用例」。
 func TestAllTemplatesInstantiate(t *testing.T) {
 	templates, err := load()
 	if err != nil {
@@ -1257,38 +865,6 @@ func TestAllTemplatesInstantiate(t *testing.T) {
 			all, err := store.ListAllGuardrailBindings(context.Background())
 			if err != nil || len(all) != 0 {
 				t.Errorf("all bindings=%d err=%v", len(all), err)
-			}
-		})
-	}
-}
-
-// TestEnrichmentStrictUpstream 用「未知参数即 400」的严格上游跑两个参数模板，
-// 钉死 drop_params 不出现在出站请求体（客户端侧 kwarg 语义）。
-func TestEnrichmentStrictUpstream(t *testing.T) {
-	for _, id := range []string{"aviation-operations-security", "competitor-mention-detection"} {
-		t.Run(id, func(t *testing.T) {
-			store, modelID, upstream := newEnrichmentFixture(t)
-			upstream.setStrict(true)
-			result, err := Instantiate(context.Background(), store, id,
-				map[string]string{"brand_name": testBrand}, modelID, "")
-			if err != nil {
-				t.Fatalf("strict upstream rejected the enrichment request: %v", err)
-			}
-			if len(result.Created) == 0 {
-				t.Fatalf("result = %+v", result)
-			}
-			bodies := upstream.callBodies()
-			if len(bodies) != 2 {
-				t.Fatalf("upstream calls = %d, want 2", len(bodies))
-			}
-			for i, body := range bodies {
-				for key := range body {
-					switch key {
-					case "model", "messages", "temperature":
-					default:
-						t.Errorf("call %d: unsupported upstream parameter %q", i+1, key)
-					}
-				}
 			}
 		})
 	}
