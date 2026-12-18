@@ -1568,7 +1568,8 @@ paths:
       summary: 列出全部下游服务模型
       description: |
         列表响应的每个 ServiceModel 额外带只读派生字段 `mode`（只由**直接指向 `up` 行**的候选协议族
-        推导；递归 `down` 目标、disabled 目标与作用域过滤不参与）。单资源响应省略 `mode`。
+        推导；递归 `down` 目标不参与；disabled 标记与作用域**不作为过滤条件**，不会把候选排除在推导之外）。
+        单资源响应省略 `mode`。
       security:
         - bearerAuth: []
       responses:
@@ -7045,9 +7046,9 @@ components:
           readOnly: true
           description: |
             只读模型类型，由 `ai_model_targets` 中**直接指向 up 行**的候选协议族派生，与 `GET /v1/models` 的
-            `mode` 同源同值：任一嵌入候选 → `embedding`；否则任一决策候选 → `decisions`；
-            其余（含无候选、只有递归 down 候选、混合 chat+decision）→ `chat`。递归 down 候选不参与，
-            disabled 边/上游与作用域不参与过滤；混合候选按优先级只给单一值。
+            `mode` 同源同值：任一嵌入候选 → `embedding`；否则任一决策候选（含 chat+decision 混合）→ `decisions`；
+            其余（含无候选、只有递归 down 候选）→ `chat`。递归 down 候选不参与，
+            disabled 标记与作用域**不作为过滤条件**（不排除候选）；混合候选按优先级只给单一值。
             **仅 `GET /admin/service-models` 列表响应返回**，单资源响应省略该字段。
         name:
           type: string

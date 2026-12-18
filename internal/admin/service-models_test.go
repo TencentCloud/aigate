@@ -219,11 +219,13 @@ func TestListServiceModelsMode(t *testing.T) {
 	emb := createModel(t, srv, adminToken, "mode-svc-emb", model.ModelTypeEmbeddings)
 	dec := createModel(t, srv, adminToken, "mode-svc-dec", model.ModelTypeDecisions)
 	// createModel 会为每个上游自动创建一个 mock/<model_id> 下游模型；这些自动行不在
-	// want 里，不能按列表总行数断言，只核对手工创建的五个名字。
+	// want 里，不能按列表总行数断言，只核对手工创建的七个名字。
 	chatSvc := createServiceModel(t, srv, adminToken, "svc-chat", chat)
 	createServiceModel(t, srv, adminToken, "svc-emb", emb)
 	createServiceModel(t, srv, adminToken, "svc-dec", dec)
 	createServiceModel(t, srv, adminToken, "svc-mixed", chat, emb)
+	createServiceModel(t, srv, adminToken, "svc-mixed-dec", dec, emb)
+	createServiceModel(t, srv, adminToken, "svc-mixed-chat-dec", chat, dec)
 	createServiceModel(t, srv, adminToken, "svc-empty")
 
 	status, body := doRequest(t, srv, http.MethodGet, "/admin/service-models", adminToken, nil)
@@ -231,7 +233,8 @@ func TestListServiceModelsMode(t *testing.T) {
 	list := mustDecode[serviceModelListResp](t, body)
 	want := map[string]string{
 		"svc-chat": "chat", "svc-emb": "embedding", "svc-dec": "decisions",
-		"svc-mixed": "embedding", "svc-empty": "chat",
+		"svc-mixed": "embedding", "svc-mixed-dec": "embedding",
+		"svc-mixed-chat-dec": "decisions", "svc-empty": "chat",
 	}
 	seen := map[string]bool{}
 	for _, row := range list.ServiceModels {

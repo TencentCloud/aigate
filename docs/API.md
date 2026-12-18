@@ -2598,7 +2598,7 @@ routing, §2).
 | `id` | integer | Server-assigned. |
 | `kind` | string | Read-only. Always `"down"` on this resource (upstream model responses return `"up"`). |
 | `protocol_type` | string | Always the empty string for a `down` row (`protocol_type` carries the protocol value only on `up` rows). |
-| `mode` | string | Read-only model type derived from the protocol families of **direct `up` targets** in `ai_model_targets`; same value domain and rules as `GET /v1/models.mode` (embedding wins over decisions, otherwise chat; recursive `down` candidates, disabled targets and scope filtering are not considered). Returned **only** by the list response `GET /admin/service-models`; omitted from single-resource responses. |
+| `mode` | string | Read-only model type derived from the protocol families of **direct `up` targets** in `ai_model_targets`; same value domain and rules as `GET /v1/models.mode` (embedding wins over decisions, otherwise chat; mixed chat+decision yields `decisions`; recursive `down` candidates are ignored; disabled flags and scope are **not applied as filters** — candidates are not excluded from derivation on those grounds). Returned **only** by the list response `GET /admin/service-models`; omitted from single-resource responses. |
 | `name` | string | Public name; echoed back to clients. `name_key` is derived from it. |
 | `name_key` | string | Read-only normalised match key (`name` lower-cased, trimmed, `/` and `:` → `-`), globally unique. The data plane matches only on it. |
 | `display_name` / `description` | string | Optional. |
