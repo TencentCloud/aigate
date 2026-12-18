@@ -835,6 +835,20 @@ describe("service model page", () => {
     expect(order.indexOf("preview-strategy")).toBeLessThan(order.indexOf("preview-downstream"));
   });
 
+  it("shows the display name for a candidate edge pointing at a downstream model row", async () => {
+    // 候选边可以指向 down 行；provider-models 只返回 up 行，展示名要从服务模型列表取。
+    SERVICE_MODELS = [
+      SERVICE_MODEL,
+      { ...SERVICE_MODEL, id: 20, name: "nested-down", name_key: "nested-down", display_name: "Nested Down" },
+    ];
+    TARGETS = [{ ...TARGETS[0], provider_model_id: 20 }];
+    renderPage();
+    fireEvent.click(await screen.findByTestId("service-model-preview-5"));
+    const dialog = await screen.findByRole("dialog", { name: "Preview routing" });
+    const card = await within(dialog).findByTestId("preview-upstream-20");
+    expect(card.textContent).toContain("Nested Down");
+  });
+
   it("falls back to default_weight and dedupes repeated candidate edges", async () => {
     SERVICE_MODELS = [
       {

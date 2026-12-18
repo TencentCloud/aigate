@@ -401,7 +401,7 @@ export function ServiceModelPage() {
         />
       ) : null}
 
-      <PreviewDrawer model={previewing} strategies={strategies} onClose={() => setPreviewing(null)} />
+      <PreviewDrawer model={previewing} strategies={strategies} serviceModels={serviceModels} onClose={() => setPreviewing(null)} />
 
       <ConfirmDialog
         open={deleting !== null}
@@ -1904,10 +1904,12 @@ function RoutingDrawer({
 function PreviewDrawer({
   model,
   strategies,
+  serviceModels,
   onClose,
 }: {
   model: ServiceModel | null;
   strategies: RouterStrategy[];
+  serviceModels: ServiceModel[];
   onClose: () => void;
 }) {
   const { t } = useI18n();
@@ -1941,6 +1943,7 @@ function PreviewDrawer({
           targetsLoading={targets.isLoading}
           targetsError={targets.isError}
           catalog={catalog}
+          serviceModels={serviceModels}
         />
       ) : null}
     </Drawer>
@@ -1985,6 +1988,7 @@ function RouteDefinitionDiagram({
   targetsLoading,
   targetsError,
   catalog,
+  serviceModels,
 }: {
   model: ServiceModel;
   strategies: RouterStrategy[];
@@ -1992,6 +1996,7 @@ function RouteDefinitionDiagram({
   targetsLoading: boolean;
   targetsError: boolean;
   catalog: ReturnType<typeof useUpstreamCatalog>;
+  serviceModels: ServiceModel[];
 }) {
   const { t } = useI18n();
   // 权重配置只属于已保存策略；其他策略（如 decision）没有权重语义。
@@ -2011,9 +2016,15 @@ function RouteDefinitionDiagram({
     })
     .map((edge) => {
       const upstream = catalog.models.find((m) => m.id === edge.provider_model_id);
+      // 候选边可能指向 down 行（下游模型）；provider-models 只返回 up 行，此时从服务模型列表取展示名。
+      const downstream = serviceModels.find((s) => s.id === edge.provider_model_id);
       return {
         id: edge.provider_model_id,
-        name: upstream ? upstream.model_name || upstream.model_id : "#" + edge.provider_model_id,
+        name: upstream
+          ? upstream.model_name || upstream.model_id
+          : downstream
+            ? downstream.display_name || downstream.name
+            : "#" + edge.provider_model_id,
         credential: upstream ? catalog.credentialLabel.get(edge.provider_model_id) ?? "" : "",
         weight: weights[String(edge.provider_model_id)] ?? defaultWeight,
       };
