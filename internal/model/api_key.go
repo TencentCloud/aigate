@@ -382,7 +382,7 @@ func (s *Store) ListKeyServiceModelBindings(
 	onlyEnabled bool,
 ) ([]ServiceModelBindingInfo, error) {
 	q := s.db.WithContext(ctx).Model(&AIModel{}).
-		Joins("JOIN api_key_service_models ON api_key_service_models.model_id = ai_model.id AND ai_model.model_type = ? AND api_key_service_models.model_id > 0", AIModelKindDown).
+		Joins("JOIN api_key_service_models ON api_key_service_models.model_id = ai_model.id AND ai_model.model_type = ? AND api_key_service_models.model_id > 0 AND api_key_service_models.deleted_at = '1970-01-01 00:00:00'", AIModelKindDown).
 		Where("api_key_service_models.api_key_id = ?", keyID)
 	if onlyEnabled {
 		q = q.Where("ai_model.enabled = ?", true)
@@ -465,7 +465,7 @@ func (s *Store) LookupServiceModel(
 // ListKeyServiceModels 列出密钥绑定的下游模型；onlyEnabled=true 时排除停用的下游名。
 func (s *Store) ListKeyServiceModels(ctx context.Context, keyID uint, onlyEnabled bool) ([]AIModel, error) {
 	q := s.db.WithContext(ctx).Model(&AIModel{}).
-		Joins("JOIN api_key_service_models ON api_key_service_models.model_id = ai_model.id AND ai_model.model_type = ? AND api_key_service_models.model_id > 0", AIModelKindDown).
+		Joins("JOIN api_key_service_models ON api_key_service_models.model_id = ai_model.id AND ai_model.model_type = ? AND api_key_service_models.model_id > 0 AND api_key_service_models.deleted_at = '1970-01-01 00:00:00'", AIModelKindDown).
 		Where("api_key_service_models.api_key_id = ?", keyID)
 	if onlyEnabled {
 		q = q.Where("ai_model.enabled = ?", true)
@@ -523,7 +523,7 @@ func (s *Store) ListKeyServiceModelBindingsByKeyIDs(
 		return out, nil
 	}
 	q := s.db.WithContext(ctx).Model(&AIModel{}).
-		Joins("JOIN api_key_service_models ON api_key_service_models.model_id = ai_model.id AND ai_model.model_type = ? AND api_key_service_models.model_id > 0", AIModelKindDown).
+		Joins("JOIN api_key_service_models ON api_key_service_models.model_id = ai_model.id AND ai_model.model_type = ? AND api_key_service_models.model_id > 0 AND api_key_service_models.deleted_at = '1970-01-01 00:00:00'", AIModelKindDown).
 		Where("api_key_service_models.api_key_id IN ?", keyIDs)
 	if onlyEnabled {
 		q = q.Where("ai_model.enabled = ?", true)
@@ -556,7 +556,7 @@ func (s *Store) ListKeyServiceModelBindingsByKeyIDs(
 func (s *Store) ListServiceModelIDsByOwner(ctx context.Context, ownerID uint) ([]uint, error) {
 	var ids []uint
 	err := s.db.WithContext(ctx).Model(&APIKeyServiceModel{}).
-		Joins("JOIN api_keys ON api_keys.id = api_key_service_models.api_key_id").
+		Joins("JOIN api_keys ON api_keys.id = api_key_service_models.api_key_id AND api_keys.deleted_at = '1970-01-01 00:00:00'").
 		Where("api_keys.user_id = ?", ownerID).
 		Where("api_key_service_models.model_id > ?", 0).
 		Distinct().

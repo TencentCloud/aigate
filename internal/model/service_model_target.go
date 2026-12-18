@@ -206,6 +206,7 @@ func (s *Store) ListAIModelTargets(ctx context.Context, routerID uint) ([]AIMode
 // 只沿 ai_model_targets 的一条边取 up 行的 protocol_type：down 候选（递归路由）不承载协议族，
 // 不计入；没有候选边或候选全部为 down 行的下游模型对应空切片（调用方按 chat 兜底）。
 // 一次查询完成，不按行 N+1。
+// 软删过滤：手写 JOIN 不经过 GORM 的 deleted_at 注入，ON 子句里排除已软删的上游行。
 func (s *Store) ServiceModelProtocols(ctx context.Context, serviceModelIDs []uint) (map[uint][]string, error) {
 	out := make(map[uint][]string, len(serviceModelIDs))
 	if len(serviceModelIDs) == 0 {
@@ -217,10 +218,11 @@ func (s *Store) ServiceModelProtocols(ctx context.Context, serviceModelIDs []uin
 	}
 	var rows []row
 	if err := s.db.WithContext(ctx).
-		Table("ai_model_targets").
-		Joins("JOIN ai_model ON ai_model.id = ai_model_targets.upstream_id").
+		Model(&AIModelTarget{}).
+		Joins("JOIN ai_model ON ai_model.id = ai_model_targets.upstream_id AND ai_model.deleted_at = '1970-01-01 00:00:00'").
 		Where("ai_model_targets.router_id IN ? AND ai_model.model_type = ?", serviceModelIDs, AIModelKindUp).
-		Distinct("ai_model_targets.router_id", "ai_model.protocol_type").
+		Select("ai_model_targets.router_id, ai_model.protocol_type").
+		Distinct().
 		Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("list service model protocols: %w", err)
 	}
@@ -288,6 +290,7 @@ func (s *Store) matchTargets(ctx context.Context, routerID uint, key *APIKey, gl
 			Joins("JOIN ai_model ON ai_model.id = ai_model_targets.upstream_id").
 			Where("ai_model_targets.id IN ?", ids).
 			Where("ai_model_targets.enabled = ? AND ai_model.enabled = ?", true, true).
+			Where("ai_model.deleted_at = ?", "1970-01-01 00:00:00").
 			Select(matchTargetsSelect).
 			Order("ai_model_targets.priority ASC, ai_model_targets.upstream_id ASC").
 			Scan(&out).Error
