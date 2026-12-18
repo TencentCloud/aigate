@@ -799,6 +799,7 @@ curl http://127.0.0.1:8080/v1/embeddings \
 - **限流、熔断与降级**：与 `/v1/chat/completions` 同一套 60 秒窗口桶（密钥整体、密钥 × 下游模型、选中的上游模型）；生图请求没有输出 token，TPM 预留只按 `prompt` 估算输入（UTF-8 字符数 / 4，向上取整，至少 1；不叠加默认输出预留）。fallback 候选只保留 `openai-images` 协议族。
 - **计费**：生图模型默认 `billing_mode: input_only`；仅 2xx 时用量行记 `completion_tokens = 0`、`total_tokens = prompt_tokens`。上游 `usage.input_tokens` 映射 `prompt_tokens`，`output_tokens` / `total_tokens` 丢弃，`usage.cost` 存在时仍优先（上游自报成本）；上游未回 `usage`（含只回非 token 字段）时按 `prompt` 估算兜底。
 - **大响应**：上游响应经 `ReadUpstreamBody`，**64 MiB** 上限；超限返回明确错误而非静默截断（多图 base64 可能触达）。`url` 与 `b64_json` 由上游决定：网关不做 URL 代理、不落盘、不续期、不做格式转换；上游返回签名 URL 时有效期由上游决定，并把 URL 当作秘密对待。
+- **请求体**：默认 200 MiB（`-max-request-body-mb`）；超限返回 `413 request body too large`（不截断）。
 - **不采集**：请求日志与 callback 不采集 `/v1/images/generations`（与 `/v1/embeddings` 同口径）。
 
 ```bash
@@ -1170,7 +1171,9 @@ OpenAI / Anthropic / Gemini 的老形状，把各路别名归一到这一套字�
 
 `mode` 取自上游模型项的 `mode`（别名优先级 `mode` > `model_info.mode` > `architecture.mode`），
 只保留 `chat` / `embedding` / `decisions` 三种；上游的 `evaluation` 归一为 `decisions`，
-缺失或未知值省略该字段（如上游未返回 `mode` 的模型）。新建供应商时，控制台按此字段自动
+缺失或未知值省略该字段（如上游未返回 `mode` 的模型）。**discover 的 `mode` 不会返回
+`image`**（上游声明的 `mode` 归一化只有这三种，与 `/v1/models` 的 `mode` 枚举不同）；
+生图模型需在控制台手动选择 `openai-images` 协议。新建供应商时，控制台按此字段自动
 选择模型协议：`embedding` → `openai-embeddings`，`decisions` → `openai-decisions`，其余沿用
 表单选择的协议。
 
@@ -2918,7 +2921,7 @@ MySQL 表（`guardrails`、`guardrail_bindings`、`guardrail_runs`）；部署�
 | `failure_mode` | string | 否 | 按类型默认值 | `keyword` 只接受 `fail_closed`；`decision_model` / `http` 接受 `fail_open` / `fail_closed`；`llm_judge` **写了即拒绝**（恒 fail-open）。 |
 | `stream_mode` | string | 否 | `observe` | `off` / `observe` / `buffer`。 |
 | `timeout_ms` | integer | 否 | `5000` | 100–60000；类型自带的 `config.timeout` 优先。 |
-| `config` | object | **是** | — | 由对应 Kind 校验，未知键被拒。`http` 额外拒绝指向 `/v1/*` 的 `url` 与不存在的 `credential_id`。 |
+| `config` | object | **是** | — | 由对应 Kind 校验，未知键被拒。`http` 额外拒绝指向 `/v1/*` 的 `url` 与不存在的 `credential_id`。`llm_judge` / `decision_model` 的 `config.model_id` 必须是 `up` 行且协议族匹配：`llm_judge` 必须是 chat 族模型（image / embedding / 决策模型作为 chat 模型一律被拒），`decision_model` 必须是决策协议模型。 |
 | `bindings` | array | 否 | — | 整体替换绑定；每项 `{scope, target_id, enabled}`。 |
 
 ```bash
@@ -2972,12 +2975,12 @@ curl -X POST http://127.0.0.1:8080/admin/guardrails \
 #### GET /admin/guardrails/presets
 
 ```json
-{"items": [{"name": "us_ssn", "category": "PII", "description": "…",
-            "embedded": true, "contextual": false, "default_action": "block"}]}
+{"items": [{"name": "credit_card", "category": "Payment Card Patterns", "description": "…",
+            "embedded": true, "contextual": false, "default_action": ""}]}
 ```
 
 内嵌预置模式库；`embedded` 表示网关内嵌实现，`contextual` 表示带邻近关键词约束，
-`default_action` 是预置自带的默认动作（9 条自带）。
+`default_action` 是预置自带的默认动作（保留的 14 条均不带）。
 
 #### GET /admin/guardrails/templates
 
@@ -2985,14 +2988,14 @@ curl -X POST http://127.0.0.1:8080/admin/guardrails \
 {"items": [ /* 模板摘要：id、title、description、complexity、tags、定义条数、参数、是否可用 */ ]}
 ```
 
-列出 16 个内嵌策略模板。可选查询参数 `lang` 选择模板卡片展示字段（`title`、`description`、
+列出 3 个内嵌策略模板。可选查询参数 `lang` 选择模板卡片展示字段（`title`、`description`、
 `complexity`、`tags` 与参数 `label`/`placeholder`）的语言：`zh-CN` 返回内嵌中文覆盖后的值；
 `en`、缺省或未知值返回英文；缺译字段回退英文。状态码：`401`、`403`、`503`（内嵌模板数据加载失败）。
 
 #### POST /admin/guardrails/templates/{id}/instantiate
 
 单事务实例化一个模板。请求体字段均可省略：`parameters`（字符串 map）、`model_id`
-（`llm_enrichment` 使用的 chat 模型）、`name_prefix`。
+（`llm_enrichment` 使用的 chat 模型，必须是 chat 族模型——image / embedding / 决策模型一律被拒）、`name_prefix`。
 
 ```json
 {"created": [ /* 新建护栏的名字列表 */ ],

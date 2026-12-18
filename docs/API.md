@@ -861,6 +861,7 @@ Forward an OpenAI-compatible images request (`prompt` required; `size`, `quality
 - **Rate limit, circuit breaker and fallback**: the same 60 s window buckets as `/v1/chat/completions` (key overall, key × service model, upstream model) apply; an image request has no output tokens, so the TPM reservation is the estimated input size only (UTF-8 chars of `prompt` / 4, rounded up, at least 1; no default output reserve). Fallback candidates are limited to the `openai-images` protocol family.
 - **Billing**: image models default to `billing_mode: input_only`; for a 200 response usage rows record `completion_tokens = 0` and `total_tokens = prompt_tokens`. Upstream `usage.input_tokens` maps to `prompt_tokens`; `output_tokens` / `total_tokens` are dropped; `usage.cost` keeps priority when present (upstream-reported cost). If the upstream omits `usage` (or returns only non-token fields), the provider estimates it from `prompt`.
 - **Large responses**: the upstream response goes through `ReadUpstreamBody` with a **64 MiB** cap; over the cap returns an explicit error rather than silent truncation (multi-image base64 can reach it). The `url` or `b64_json` carrier is decided by the upstream: the gateway performs no URL proxying, no persistence, no URL renewal and no format conversion. Signed URLs expire on the upstream's schedule, and a returned URL should be treated as a secret.
+- **Request body**: 200 MiB default (`-max-request-body-mb`); a larger body is rejected with `413 request body too large` (never truncated).
 - **Not captured**: request log and callback capture do not include `/v1/images/generations` (same policy as `/v1/embeddings`).
 
 ```bash
@@ -1210,9 +1211,11 @@ their aliases into this shape.
 `mode` comes from the upstream model entry's `mode` (alias priority `mode` > `model_info.mode` >
 `architecture.mode`) and is normalised to `chat` / `embedding` / `decisions`: upstream
 `evaluation` maps to `decisions`, and missing or unknown values omit the field (e.g. upstream
-entries without a `mode`). When creating a provider in the console, this field selects the model
-protocol automatically: `embedding` → `openai-embeddings`, `decisions` → `openai-decisions`, and
-anything else keeps the protocol chosen in the form.
+entries without a `mode`). **Discovery `mode` never returns `image`** (the normalisation covers
+only those three values, unlike the `/v1/models` `mode` enum); pick `openai-images` manually in
+the console for an image model. When creating a provider in the console, this field selects the
+model protocol automatically: `embedding` → `openai-embeddings`, `decisions` → `openai-decisions`,
+and anything else keeps the protocol chosen in the form.
 
 Outbound requests use the data-plane SSRF protection: private/loopback targets are allowed by default; with `-allow-private-upstreams=false` they are blocked and reported as `network_unreachable`.
 
@@ -3122,7 +3125,7 @@ deployment a downgrade seen here is not a cluster-wide fact.
 | `failure_mode` | string | no | kind default | `keyword` only `fail_closed`; `decision_model` / `http` accept `fail_open` / `fail_closed`; `llm_judge` **rejects the field when present** (always fail-open). |
 | `stream_mode` | string | no | `observe` | `off` / `observe` / `buffer`. |
 | `timeout_ms` | integer | no | `5000` | 100–60000; a kind-specific `config.timeout` takes precedence. |
-| `config` | object | **yes** | — | Validated by the kind; unknown keys are rejected. `http` also rejects a `url` pointing at `/v1/*` and an unknown `credential_id`. |
+| `config` | object | **yes** | — | Validated by the kind; unknown keys are rejected. `http` also rejects a `url` pointing at `/v1/*` and an unknown `credential_id`. `llm_judge` / `decision_model` configs require `model_id` to be an `up` row of the matching protocol family: `llm_judge` must be a chat-family model (image / embedding / decision models are rejected as chat models), `decision_model` must be a decision-protocol model. |
 | `bindings` | array | no | — | Whole-set binding replacement; each item is `{scope, target_id, enabled}`. |
 
 ```bash
@@ -3180,13 +3183,13 @@ allowed `failure_modes`, `default_failure_mode` and whether the kind may run wit
 #### GET /admin/guardrails/presets
 
 ```json
-{"items": [{"name": "us_ssn", "category": "PII", "description": "…",
-            "embedded": true, "contextual": false, "default_action": "block"}]}
+{"items": [{"name": "credit_card", "category": "Payment Card Patterns", "description": "…",
+            "embedded": true, "contextual": false, "default_action": ""}]}
 ```
 
 The embedded preset pattern library; `embedded` marks an in-gateway implementation,
 `contextual` a pattern with a nearby-keyword constraint, and `default_action` a preset's
-built-in action (9 presets carry one).
+built-in action (none of the 14 retained presets carries one).
 
 #### GET /admin/guardrails/templates
 
@@ -3195,7 +3198,7 @@ built-in action (9 presets carry one).
               definition count, parameters, availability */ ]}
 ```
 
-Lists the 16 embedded policy templates. The optional `lang` query parameter selects the language
+Lists the 3 embedded policy templates. The optional `lang` query parameter selects the language
 of the card display fields (`title`, `description`, `complexity`, `tags`, and parameter
 `label`/`placeholder`): `zh-CN` serves Chinese from the embedded Chinese overlay; any other value
 (including `en`, absent, or unknown) serves English. Missing translations fall back to English.
@@ -3204,7 +3207,8 @@ Statuses: `401`, `403`, `503` (embedded template data could not be loaded).
 #### POST /admin/guardrails/templates/{id}/instantiate
 
 Instantiates one template in a single transaction. Body (all fields optional):
-`parameters` (string map), `model_id` (chat model used by `llm_enrichment`), `name_prefix`.
+`parameters` (string map), `model_id` (chat model used by `llm_enrichment`; must be a chat-family
+model — image / embedding / decision models are rejected), `name_prefix`.
 
 ```json
 {"created": [ /* names of the created guardrails */ ],

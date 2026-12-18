@@ -8278,7 +8278,7 @@ components:
           maximum: 60000
         config:
           type: object
-          description: 类型专属配置；`http` 的 url 不得指向 `/v1/*`
+          description: 类型专属配置；`http` 的 url 不得指向 `/v1/*`；`llm_judge` / `decision_model` 的 `model_id` 必须是协议族匹配的 `up` 行（`llm_judge` 必须是 chat 族，image / embedding / 决策模型被拒）
         bindings:
           type: array
           description: 出现时整体替换绑定
@@ -8323,7 +8323,7 @@ components:
           default: 5000
         config:
           type: object
-          description: 类型专属配置；`http` 的 url 不得指向 `/v1/*`
+          description: 类型专属配置；`http` 的 url 不得指向 `/v1/*`；`llm_judge` / `decision_model` 的 `model_id` 必须是协议族匹配的 `up` 行（`llm_judge` 必须是 chat 族，image / embedding / 决策模型被拒）
         bindings:
           type: array
           description: 出现时整体替换绑定
