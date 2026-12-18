@@ -34,7 +34,39 @@ const (
 	// AutoServiceModelStrategyArgs 是自动创建的路由实例的默认策略参数（JSON）。
 	AutoServiceModelStrategyArgs = "{}"
 	serviceModelNameMaxRunes     = 191
+	// deletedAtSentinel 是软删列的「活跃」哨兵文本，必须与模型 tag 的 default/zerovalue
+	// 以及库级列默认值完全一致（文本形态才与软删查询条件相等）。
+	deletedAtSentinel = "1970-01-01 00:00:00"
 )
+
+// reviveHiddenRowsTx 把「占着唯一键、但对 GORM 软删查询不可见」的行恢复为活跃文本哨兵。
+//
+// 场景：唯一键现在包含 deleted_at，而 GORM 的软删查询只认 deleted_at = '1970-01-01 00:00:00'
+// 这个文本。若某行被以「时间值」形式写进 deleted_at（SQLite 序列化成
+// "1970-01-01 00:00:00+00:00"），它既查不到、又占着 (key, sentinel) 的唯一键，
+// 随后的 INSERT ... ON CONFLICT DO NOTHING 会被静默跳过：RowsAffected 为 0 却返回成功，
+// 结果是没有可用的活跃行。这里用 Unscoped 把这些行改回纯文本哨兵，使其重新可见。
+//
+// 只有 SQLite 会出现这种行：MySQL 的 DATETIME 按值比较，哨兵时间的行本就可见，
+// 不存在「查不到又占键」的隐藏行，因此该恢复只对 SQLite 执行。
+//
+// where 为唯一键其余列的条件与参数；返回恢复的行数。
+func reviveHiddenRowsTx(tx *gorm.DB, model any, where string, args ...any) (int64, error) {
+	if tx.Dialector.Name() != "sqlite" {
+		return 0, nil
+	}
+	// SQLite 文本比较不做时间归一化：用 datetime() 按值匹配，并用 CAST 排除
+	// 已经是纯文本哨兵的可见行（它们本就可见，无需恢复）。
+	q := tx.Unscoped().Model(model).
+		Where(where, args...).
+		Where("datetime(deleted_at) = datetime(?)", deletedAtSentinel).
+		Where("CAST(deleted_at AS TEXT) <> ?", deletedAtSentinel)
+	res := q.Update("deleted_at", deletedAtSentinel)
+	if res.Error != nil {
+		return 0, res.Error
+	}
+	return res.RowsAffected, nil
+}
 
 // AutoServiceModelKey 返回模型组到自动路由实例的归属键：sha256(trim(provider) + "\x00" + trim(model_id)) 的十六进制。
 func AutoServiceModelKey(provider, modelID string) string {
@@ -134,9 +166,22 @@ func ensureAutoServiceModelsTx(tx *gorm.DB, rows []AIModel) (AutoEnsureResult, e
 			// 唯一的最终仲裁是 auto_key 唯一索引（name_key 已无库级唯一约束，见
 			// AIModel.NameKey 注释）：ON CONFLICT DO NOTHING 只会在同一 auto_key 已被
 			// 并发插入时跳过本次插入，此时回读必能读到竞争行；回读不到说明竞争行已回滚，
-			// 异常按跳过处理。
+			// 异常按跳过处理。也可能被一条「不可见但仍占键」的自动实例占住（见
+			// reviveHiddenRowsTx）：恢复该行为活跃哨兵文本后回读，避免直接跳过而组无可用路由实例。
 			var reloaded AIModel
-			if rerr := currentRead(tx.Where("auto_key = ?", key)).First(&reloaded).Error; rerr != nil {
+			rerr := currentRead(tx.Where("auto_key = ?", key)).First(&reloaded).Error
+			revived := int64(0)
+			if errors.Is(rerr, gorm.ErrRecordNotFound) {
+				var verr error
+				revived, verr = reviveHiddenRowsTx(tx, &AIModel{}, "auto_key = ?", key)
+				if verr != nil {
+					return out, fmt.Errorf("revive auto service model: %w", verr)
+				}
+				if revived > 0 {
+					rerr = currentRead(tx.Where("auto_key = ?", key)).First(&reloaded).Error
+				}
+			}
+			if rerr != nil {
 				if errors.Is(rerr, gorm.ErrRecordNotFound) {
 					out.Skipped = true
 					return out, nil
@@ -144,6 +189,9 @@ func ensureAutoServiceModelsTx(tx *gorm.DB, rows []AIModel) (AutoEnsureResult, e
 				return out, fmt.Errorf("reload auto service model: %w", rerr)
 			}
 			svc = reloaded
+			if revived > 0 {
+				out.Created = true
+			}
 		} else {
 			out.Created = true
 		}
@@ -161,6 +209,28 @@ func ensureAutoServiceModelsTx(tx *gorm.DB, rows []AIModel) (AutoEnsureResult, e
 			return out, fmt.Errorf("create auto service model target: %w", res.Error)
 		}
 		if res.RowsAffected > 0 {
+			out.CreatedTargets = append(out.CreatedTargets, row.ID)
+			continue
+		}
+		// 插入被 ON CONFLICT DO NOTHING 跳过：多半是活跃边已存在（幂等），但唯一键现在包含
+		// deleted_at，也可能被一条「不可见但仍占键」的行占住（见 reviveHiddenRowsTx）。
+		// 此时恢复该行为活跃文本哨兵，让 ensure 结果仍然产出可用的活跃候选边。
+		var active int64
+		if err := tx.Model(&AIModelTarget{}).
+			Where("router_id = ? AND upstream_id = ? AND scope = ? AND scope_id = 0",
+				svc.ID, row.ID, RouterScopeGlobal).Count(&active).Error; err != nil {
+			return out, fmt.Errorf("count auto service model target: %w", err)
+		}
+		if active > 0 {
+			continue
+		}
+		revived, err := reviveHiddenRowsTx(tx, &AIModelTarget{},
+			"router_id = ? AND upstream_id = ? AND scope = ? AND scope_id = 0",
+			svc.ID, row.ID, RouterScopeGlobal)
+		if err != nil {
+			return out, fmt.Errorf("revive auto service model target: %w", err)
+		}
+		if revived > 0 {
 			out.CreatedTargets = append(out.CreatedTargets, row.ID)
 		}
 	}
