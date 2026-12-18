@@ -46,6 +46,7 @@ import (
 	"aigate/internal/proxy"
 	"aigate/internal/ratelimit"
 	"aigate/internal/requestlog"
+	"aigate/internal/routecache"
 	"aigate/internal/routemetrics"
 	"aigate/internal/tokenvault"
 	"aigate/internal/userapi"
@@ -263,6 +264,11 @@ func run() error {
 	}
 	defer metrics.Close()
 	proxyHandler.SetRouterMetrics(metrics)
+	// 路由决策缓存：按分类频率复用上次选中的候选。nil client 时返回内存实现，
+	// Close 不关闭借用的 client（与 metrics 同口径）。
+	routeCache := routecache.NewWithClient(redisClient)
+	defer routeCache.Close()
+	proxyHandler.SetRouteCache(routeCache)
 	proxyHandler.SetGuardrailEngine(eng)
 	// auto 伪模型路由取价目：与记账共用同一个 billingSource，复用其缓存与失效机制。
 	proxyHandler.SetAutoPriceSource(billingSource)

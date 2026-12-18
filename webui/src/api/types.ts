@@ -527,6 +527,8 @@ export interface ServiceModel {
   routing_strategy: string;
   /** 策略私有配置 JSON 原文，形状由策略的 Describe/ValidateConfig 决定。 */
   routing_strategy_args: string;
+  /** 路由决策频率：every_request / per_message / per_session；空值按 every_request。 */
+  classification_frequency?: string;
   context_window: number;
   max_output_tokens: number;
   supports_image: boolean;
@@ -543,6 +545,7 @@ export interface ServiceModelInput {
   enabled?: boolean;
   routing_strategy: string;
   routing_strategy_args: string;
+  classification_frequency?: string;
   context_window?: number;
   max_output_tokens?: number;
   supports_image?: boolean;

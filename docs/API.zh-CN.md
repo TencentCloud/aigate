@@ -2061,6 +2061,7 @@ payload 的分节名（`provider_models[]`、`service_models[]`、`targets[]`、
 | `service_models[].enabled` | bool | 可选；默认 `true`。 |
 | `service_models[].routing_strategy` | string | 必填；必须是已注册策略（见 `GET /admin/service-models/strategies`）。 |
 | `service_models[].routing_strategy_args` | string | 策略私有配置 JSON；校验与规范化同 `POST /admin/service-models`。 |
+| `service_models[].classification_frequency` | string | 可选；`every_request`（默认）、`per_message` 或 `per_session`，校验同 `POST /admin/service-models`。 |
 | `service_models[].context_window` / `max_output_tokens` / `supports_image` / `effort_levels` | integer / integer / bool / array | 可选能力声明；仅供 `/v1/models` 展示，不参与网关强制。 |
 | `targets[].service_model` | string | 下游**名**；必填且必须能解析。 |
 | `targets[].provider` / `model_id` | string | 上游模型引用；必填且必须解析到库中/本次计划的上游行（`model_type='up'` 的 `ai_model`）。 |
@@ -2467,6 +2468,7 @@ curl -X POST http://127.0.0.1:8080/admin/currency-rates \
 | `enabled` | bool | 停用的服务模型解析为 `unknown model`。 |
 | `routing_strategy` | string | 已注册策略名：`decision`、`simple-shuffle`、`least-busy`、`latency-based`、`usage-based` 或 `cost-based`。 |
 | `routing_strategy_args` | string | 策略私有配置 JSON 字符串。写入时由策略解析、校验并规范化；未知字段会被拒绝。各策略接受的字段见下文「策略」。 |
+| `classification_frequency` | string | 同一会话内策略的判定频率：`every_request`（默认）、`per_message` 或 `per_session`，见下文「路由决策频率」。空值/未知值按 `every_request`。 |
 | `context_window` / `max_output_tokens` / `supports_image` / `effort_levels` | int / int / bool / string[] | 能力声明，仅由 `/v1/models` 展示，不参与强制。 |
 | `created_at` / `updated_at` | string | RFC 3339 时间戳。 |
 
@@ -2496,7 +2498,7 @@ curl -X POST http://127.0.0.1:8080/admin/currency-rates \
 | 路由 | 说明 |
 |------|------|
 | `GET /admin/service-models` | 列出服务模型：`{"service_models": [...]}`。 |
-| `POST /admin/service-models` | 新建：`{"name", "display_name", "description", "enabled", "routing_strategy", "routing_strategy_args", "context_window", "max_output_tokens", "supports_image", "effort_levels"}` → `201`。`enabled` 缺省为 `true`。`name_key` 重复 → `409 a service model with the same name already exists`。 |
+| `POST /admin/service-models` | 新建：`{"name", "display_name", "description", "enabled", "routing_strategy", "routing_strategy_args", "classification_frequency", "context_window", "max_output_tokens", "supports_image", "effort_levels"}` → `201`。`enabled` 缺省为 `true`，`classification_frequency` 缺省为 `every_request`。`name_key` 重复 → `409 a service model with the same name already exists`。 |
 | `GET /admin/service-models/{id}` | 读取单个服务模型。 |
 | `PUT /admin/service-models/{id}` | 局部更新；未出现字段不变。策略配置重新校验，规范化结果写回。 |
 | `DELETE /admin/service-models/{id}` | 删除：`204`。同一事务内清掉它的关联边、密钥绑定与 `guardrail_bindings.scope=model` 绑定。 |
@@ -2513,8 +2515,20 @@ curl -X POST http://127.0.0.1:8080/admin/currency-rates \
 `enum`、`min`、`max`、`required`。
 
 **校验。** 管理面做结构性校验——名称必填、策略必填且已注册（`400 unknown routing strategy: <名>`）、
+`classification_frequency` 为 `every_request` / `per_message` / `per_session` 之一
+（`400 classification_frequency must be one of every_request, per_message, per_session`）、
 能力取值非负、作用域合法——再加上策略自身的校验器（必填、未知与越界字段）；两者都在写库前执行，
 因此配错的服务模型是 `400`，而不是运行期意外。`routing_strategy_args` 由策略在写入时规范化。
+
+**路由决策频率。** `classification_frequency` 决定同一会话内路由策略多久跑一次。数据面用
+`X-Conversation-ID` 头识别会话，缺失时退到 `x-deepseek-harness-session-id`；两个头都没有的
+请求按 `every_request` 处理。`every_request` 每次请求都跑策略；`per_session` 每个会话只跑一次，
+后续请求复用缓存的候选；`per_message` 在同一轮次内复用缓存——轮次由
+`X-Conversation-Request-ID` 识别，该头缺失时看请求体最新一条非 system 消息是否新的真人提问
+（新一轮会重判并覆盖缓存）。复用的候选必须仍在当前健康候选集内，否则重新跑策略并刷新缓存。
+决策缓存是进程内的；配置 `-redis-url` 时使用共享 Redis，空闲 TTL 一小时；读写一律 fail-open。
+只有数据面读取缓存：命中时日志记 `cause = cache_replay`。预览接口
+（`POST /admin/service-models/{id}/preview`）总是跑策略、不读缓存。
 
 **策略。** 内置六种策略。策略名与 `routing_strategy_args` 字段名是 AIGate 自己的命名；
 选择语义沿用常见路由策略，配置自成体系：没有 `ttl` / `ttft_percentile` 参数，

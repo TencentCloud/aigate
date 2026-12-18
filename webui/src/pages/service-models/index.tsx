@@ -44,6 +44,16 @@ const SCOPE_LABEL = {
 // EFFORT_OPTIONS 是 reasoning_effort 的可选等级（升序）；与后端 model.effortLevelLadder 同口径。
 const EFFORT_OPTIONS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+// CLASSIFICATION_FREQUENCIES 与后端 model.ClassificationFrequency* 对齐，顺序即下拉顺序。
+const CLASSIFICATION_FREQUENCIES = ["every_request", "per_message", "per_session"] as const;
+
+// CLASSIFICATION_FREQUENCY_LABEL 是频率到文案 key 的显式映射：t() 只接受字面量 key。
+const CLASSIFICATION_FREQUENCY_LABEL = {
+  every_request: "serviceModels.classificationFrequency.every_request",
+  per_message: "serviceModels.classificationFrequency.per_message",
+  per_session: "serviceModels.classificationFrequency.per_session",
+} as const;
+
 // DEFAULT_STRATEGY 是新建下游名时的首选策略。策略目录按名字排序下发，
 // 不能无脑取数组第一项，否则新增策略名排在 simple-shuffle 之前就会悄悄改掉默认值。
 const DEFAULT_STRATEGY = "simple-shuffle";
@@ -176,6 +186,7 @@ function emptyForm(strategies: RouterStrategy[]): ServiceModelInput {
     enabled: true,
     routing_strategy: strategy?.name ?? "",
     routing_strategy_args: JSON.stringify(defaultConfig(strategy)),
+    classification_frequency: "every_request",
     context_window: 0,
     max_output_tokens: 0,
     supports_image: false,
@@ -191,6 +202,7 @@ function formFrom(model: ServiceModel): ServiceModelInput {
     enabled: model.enabled,
     routing_strategy: model.routing_strategy,
     routing_strategy_args: model.routing_strategy_args,
+    classification_frequency: model.classification_frequency,
     context_window: model.context_window,
     max_output_tokens: model.max_output_tokens,
     supports_image: model.supports_image,
@@ -464,14 +476,19 @@ function StrategyEditor({
   strategies,
   strategyName,
   config,
+  frequency,
   onStrategyChange,
   onConfigChange,
+  onFrequencyChange,
 }: {
   strategies: RouterStrategy[];
   strategyName: string;
   config: Record<string, unknown>;
+  /** frequency 是路由决策频率（every_request / per_message / per_session）。 */
+  frequency: string;
   onStrategyChange: (name: string) => void;
   onConfigChange: (next: Record<string, unknown>) => void;
+  onFrequencyChange: (name: string) => void;
 }) {
   const { t } = useI18n();
   const activeStrategy = strategies.find((s) => s.name === strategyName);
@@ -494,6 +511,23 @@ function StrategyEditor({
           {strategies.map((s) => (
             <option key={s.name} value={s.name}>
               {strategyTitle(t, s.name, s.title || s.name)}
+            </option>
+          ))}
+        </Select>
+      </Field>
+
+      <Field
+        label={t("serviceModels.classificationFrequency")}
+        hint={t("serviceModels.classificationFrequencyHint")}
+      >
+        <Select
+          value={frequency}
+          data-testid="service-model-classification-frequency"
+          onChange={(e) => onFrequencyChange(e.target.value)}
+        >
+          {CLASSIFICATION_FREQUENCIES.map((value) => (
+            <option key={value} value={value}>
+              {t(CLASSIFICATION_FREQUENCY_LABEL[value])}
             </option>
           ))}
         </Select>
@@ -1009,8 +1043,10 @@ function NewServiceDrawer({
           strategies={strategies}
           strategyName={form.routing_strategy}
           config={config}
+          frequency={form.classification_frequency ?? "every_request"}
           onStrategyChange={switchStrategy}
           onConfigChange={setConfig}
+          onFrequencyChange={(next) => set("classification_frequency", next)}
         />
 
         <div className="border-t border-line pt-4">
@@ -1465,6 +1501,8 @@ function RoutingDrawer({
   const [saving, setSaving] = useState(false);
   const [strategyError, setStrategyError] = useState<string | null>(null);
   const [strategyName, setStrategyName] = useState(model.routing_strategy);
+  // 分类频率与策略同属路由配置：随底部「保存」一起 PUT。
+  const [frequency, setFrequency] = useState(model.classification_frequency ?? "every_request");
   const [config, setConfig] = useState<Record<string, unknown>>(() =>
     formConfig(
       model.routing_strategy_args,
@@ -1542,7 +1580,11 @@ function RoutingDrawer({
     try {
       await api("/admin/service-models/" + model.id, {
         method: "PUT",
-        body: JSON.stringify({ routing_strategy: strategyName, routing_strategy_args: JSON.stringify(args) }),
+        body: JSON.stringify({
+          routing_strategy: strategyName,
+          routing_strategy_args: JSON.stringify(args),
+          classification_frequency: frequency,
+        }),
       });
       toast(t("common.saved"), "success");
       await onSaved();
@@ -1825,8 +1867,10 @@ function RoutingDrawer({
           strategies={strategies}
           strategyName={strategyName}
           config={config}
+          frequency={frequency}
           onStrategyChange={switchStrategy}
           onConfigChange={setConfig}
+          onFrequencyChange={setFrequency}
         />
 
         <div className="border-t border-line pt-4">

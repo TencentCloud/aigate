@@ -2158,6 +2158,7 @@ name-key clash records a `service_model` `skipped` warning with message
 | `service_models[].enabled` | bool | Optional; default `true`. |
 | `service_models[].routing_strategy` | string | Required; must be a registered strategy (see `GET /admin/service-models/strategies`). |
 | `service_models[].routing_strategy_args` | string | Strategy-private config JSON; validated and normalized like `POST /admin/service-models`. |
+| `service_models[].classification_frequency` | string | Optional; `every_request` (default), `per_message` or `per_session`, validated like `POST /admin/service-models`. |
 | `service_models[].context_window` / `max_output_tokens` / `supports_image` / `effort_levels` | integer / integer / bool / array | Optional capability declarations; only surfaced by `/v1/models`, never enforced. |
 | `targets[].service_model` | string | Downstream **name**; required and must resolve. |
 | `targets[].provider` / `model_id` | string | Upstream model reference; required and must resolve to an existing/planned upstream row (`ai_model` with `model_type='up'`). |
@@ -2607,6 +2608,7 @@ routing, §2).
 | `enabled` | bool | Disabled service models resolve to `unknown model`. |
 | `routing_strategy` | string | Registered strategy name: `decision`, `simple-shuffle`, `least-busy`, `latency-based`, `usage-based` or `cost-based`. |
 | `routing_strategy_args` | string | Strategy-private config JSON string. Parsed, validated and normalised by the strategy on write; unknown fields are rejected. Accepted fields per strategy are listed under "Strategies" below. |
+| `classification_frequency` | string | How often the strategy runs for one session: `every_request` (default), `per_message` or `per_session`. See "Routing decision frequency" below. Empty / unknown → `every_request`. |
 | `context_window` / `max_output_tokens` / `supports_image` / `effort_levels` | int / int / bool / string[] | Capability declarations, shown by `/v1/models` only, never enforced. |
 | `created_at` / `updated_at` | string | RFC 3339 timestamps. |
 
@@ -2637,7 +2639,7 @@ auto-created instances look like ordinary service models in the response.
 | Route | Purpose |
 |-------|---------|
 | `GET /admin/service-models` | List service models: `{"service_models": [...]}`. |
-| `POST /admin/service-models` | Create: `{"name", "display_name", "description", "enabled", "routing_strategy", "routing_strategy_args", "context_window", "max_output_tokens", "supports_image", "effort_levels"}` → `201`. `enabled` defaults to `true`. Duplicate `name_key` → `409 a service model with the same name already exists`. |
+| `POST /admin/service-models` | Create: `{"name", "display_name", "description", "enabled", "routing_strategy", "routing_strategy_args", "classification_frequency", "context_window", "max_output_tokens", "supports_image", "effort_levels"}` → `201`. `enabled` defaults to `true`; `classification_frequency` defaults to `every_request`. Duplicate `name_key` → `409 a service model with the same name already exists`. |
 | `GET /admin/service-models/{id}` | One service model. |
 | `PUT /admin/service-models/{id}` | Partial update; absent fields unchanged. Strategy config is re-validated; normalised config is written back. |
 | `DELETE /admin/service-models/{id}` | Delete: `204`. In the same transaction clears its target edges, key bindings and `guardrail_bindings.scope=model` bindings. |
@@ -2654,10 +2656,27 @@ config field list so a client can render a form without hardcoding any strategy.
 `default`, `enum`, `min`, `max` and `required`.
 
 **Validation.** Structural checks in the admin plane — name required, strategy required and
-registered (`400 unknown routing strategy: <name>`), capability values non-negative, scope
-legal — plus the strategy's own validator (required, unknown and out-of-range fields) both run
-before writing, so a misconfigured service model is a `400` rather than a runtime surprise.
+registered (`400 unknown routing strategy: <name>`), `classification_frequency` one of
+`every_request` / `per_message` / `per_session` (`400 classification_frequency must be one of
+every_request, per_message, per_session`), capability values non-negative, scope legal — plus
+the strategy's own validator (required, unknown and out-of-range fields) both run before
+writing, so a misconfigured service model is a `400` rather than a runtime surprise.
 `routing_strategy_args` is normalised by the strategy on write.
+
+**Routing decision frequency.** `classification_frequency` decides how often the routing
+strategy runs for one conversation. The data plane identifies the conversation from the
+`X-Conversation-ID` header, falling back to `x-deepseek-harness-session-id`; a request without
+either header is routed as `every_request`. `every_request` runs the strategy on every request;
+`per_session` runs it once per session and replays the cached candidate on later requests;
+`per_message` replays the cached candidate while the same turn is continuing — a turn is
+identified by `X-Conversation-Request-ID`, or, when that header is absent, by the newest
+non-system message in the request body being a new human user message (a new turn re-runs the
+strategy and overwrites the cache). A replayed candidate must still be in the current healthy
+candidate set, otherwise the strategy runs again and refreshes the cache. The decision cache
+lives in-process and, with `-redis-url`, in the shared Redis with a one-hour idle TTL; reads and
+writes are fail-open. Only the data plane reads the cache: a replay is logged with
+`cause = cache_replay`. The preview endpoint (`POST /admin/service-models/{id}/preview`) always
+runs the strategy and ignores the cache.
 
 **Strategies.** Six strategies are built in. Strategy names and `routing_strategy_args` field
 names are AIGate's own; the selection semantics follow common routing practice, and the

@@ -7079,6 +7079,15 @@ components:
             `latency-based` 接受 `max_samples`（1..50，默认 10）与 `buffer_percent`（0..100，默认 0）。
             `least-busy` / `usage-based` / `cost-based` 只接受 `{}`。
             `decision` 的字段见 API 文档 §3.11。
+        classification_frequency:
+          type: string
+          enum: [every_request, per_message, per_session]
+          default: every_request
+          description: |
+            同一会话内路由策略的判定频率：`every_request` 每次请求都跑策略；`per_message`
+            同一轮次内复用缓存（`X-Conversation-Request-ID`，或最新活动消息为新的真人提问时的
+            新轮次）；`per_session` 每个会话只判定一次。空值/未知值按 `every_request`。
+            会话由 `X-Conversation-ID`（其次 `x-deepseek-harness-session-id`）识别。
         context_window:
           type: integer
         max_output_tokens:
@@ -7124,6 +7133,11 @@ components:
           description: 必填；须为已注册策略
         routing_strategy_args:
           type: string
+        classification_frequency:
+          type: string
+          enum: [every_request, per_message, per_session]
+          default: every_request
+          description: 路由决策频率；缺省 `every_request`。非法值返回 400。
         context_window:
           type: integer
           minimum: 0
@@ -7155,6 +7169,10 @@ components:
           type: string
         routing_strategy_args:
           type: string
+        classification_frequency:
+          type: string
+          enum: [every_request, per_message, per_session]
+          description: 路由决策频率；缺省不变。
         context_window:
           type: integer
           minimum: 0
@@ -7663,6 +7681,11 @@ components:
         routing_strategy_args:
           type: string
           description: 策略私有配置 JSON；与 `POST /admin/service-models` 同一校验口径
+        classification_frequency:
+          type: string
+          enum: [every_request, per_message, per_session]
+          default: every_request
+          description: 路由决策频率；校验与缺省同 `POST /admin/service-models`
         context_window:
           type: integer
         max_output_tokens:

@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Multi-segment paths use global `--id` and the new `--sub-id`; `request-logs get --id`
   and `guardrails instantiate --id` take string path segments. A new
   `TestOpenAPICoverage` fails if either side drifts.
+- **Routing decision frequency per session.** Service models gain
+  `classification_frequency` (`every_request` default | `per_message` | `per_session`) on the
+  admin API (create/update/response/import), documented in `docs/API.md`,
+  `docs/API.zh-CN.md` and `docs/openapi.yaml`; the WebUI model-service create and routing
+  settings forms expose a three-option picker. The data plane reuses the last chosen candidate
+  per conversation (`X-Conversation-ID`, falling back to `x-deepseek-harness-session-id`)
+  through a routing decision cache (in-process, or the shared Redis with `-redis-url`, wired in
+  `cmd/aigate` next to the route metrics), replaying only while the cached candidate is still
+  healthy; `per_message` refreshes on a new turn (`X-Conversation-Request-ID` or a new human
+  user message). Cache reads and writes are fail-open.
 
 - **Model type in the management WebUI.** `/admin/provider-models*` and the
   `GET /admin/service-models` list now return a read-only `mode` (`chat`, `embedding`,
@@ -223,6 +233,10 @@ affected tables) and SQLite picks the schema up through AutoMigrate.
 
 ### Database migration
 
+- **MySQL: `sql/20261218-routing-classification-frequency.sql`.** Adds
+  `ai_model.classification_frequency` (`VARCHAR(16) NOT NULL DEFAULT 'every_request'`,
+  upgrade-only, non-idempotent). Fresh installs from the updated `sql/init.sql` already
+  contain the column and must not run it. SQLite picks it up through AutoMigrate.
 - **MySQL: `sql/20261216-auto-service-model.sql`.** Adds `service_models.auto_key` (`CHAR(64)
   NULL`) with unique key `uk_service_models_auto_key`, `service_model_targets.auto_created`
   (`TINYINT(1) NOT NULL DEFAULT 0`), and `settings.auto_service_model_backfill_v1`

@@ -344,6 +344,57 @@ describe("service model page", () => {
     });
   });
 
+  it("defaults classification_frequency to every_request and submits the picked frequency", async () => {
+    renderPage();
+    const dialog = await openNewDrawer();
+
+    const frequency = within(dialog).getByTestId("service-model-classification-frequency") as HTMLSelectElement;
+    expect(frequency.value).toBe("every_request");
+    expect(Array.from(frequency.options).map((o) => o.value)).toEqual([
+      "every_request",
+      "per_message",
+      "per_session",
+    ]);
+
+    fireEvent.change(within(dialog).getByTestId("service-model-name"), { target: { value: "svc-frequency" } });
+    fireEvent.change(frequency, { target: { value: "per_session" } });
+    fireEvent.click(within(dialog).getByTestId("service-model-save"));
+
+    await waitFor(() => {
+      const body = callBodies("/admin/service-models", "POST")[0] as
+        | { classification_frequency?: string }
+        | undefined;
+      expect(body).toBeTruthy();
+      expect(body?.classification_frequency).toBe("per_session");
+    });
+  });
+
+    it("keeps the saved classification_frequency in the routing drawer", async () => {
+    // 路由设置抽屉回填并提交分类频率：用无必填字段的策略，避免 Save 被必填项挡住。
+    SERVICE_MODELS = [
+      {
+        ...SERVICE_MODEL,
+        routing_strategy: "simple-shuffle",
+        routing_strategy_args: "{}",
+        classification_frequency: "per_message",
+      },
+    ];
+    renderPage();
+    const dialog = await openRouting();
+
+    const frequency = within(dialog).getByTestId("service-model-classification-frequency") as HTMLSelectElement;
+    expect(frequency.value).toBe("per_message");
+
+    fireEvent.change(frequency, { target: { value: "per_session" } });
+    fireEvent.click(within(dialog).getByTestId("service-model-save"));
+
+    await waitFor(() => {
+      const puts = callBodies("/admin/service-models/5", "PUT");
+      expect(puts).toHaveLength(1);
+      expect(puts[0].classification_frequency).toBe("per_session");
+    });
+  });
+
   it("serializes weight rows to a provider_model_id object", async () => {
     renderPage();
     const dialog = await openNewDrawer();
