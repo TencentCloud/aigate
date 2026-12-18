@@ -285,8 +285,10 @@ func (s *Store) ReplaceKeyMCPServers(ctx context.Context, keyID uint, grants []A
 		for i := range grants {
 			grants[i].ID = 0
 			grants[i].APIKeyID = keyID
-			// 入参可能是「从库里读出的旧行」：清软删时间戳，避免 GORM 把哨兵时间显式绑进
-			// INSERT（SQLite 序列化为 "1970-01-01 00:00:00+00:00"），与软删查询条件对不上。
+			// 入参也可能来自从库里扫描出来的行（带哨兵 DeletedAt 时间值）：直接 Create 会让
+			// GORM 把该时间显式绑进 INSERT，SQLite 序列化成带时区偏移的文本
+			// "1970-01-01 00:00:00+00:00"，与软删查询条件的哨兵文本不再相等，新行随即不可见。
+			// 清零后 GORM 省略该列，由列 DEFAULT 写入同为哨兵文本的值。
 			grants[i].DeletedAt = gorm.DeletedAt{}
 			if err := tx.Create(&grants[i]).Error; err != nil {
 				return fmt.Errorf("create key mcp server grant: %w", err)

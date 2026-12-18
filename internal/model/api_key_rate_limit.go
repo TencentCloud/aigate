@@ -105,10 +105,11 @@ func (s *Store) ReplaceAPIKeyModelRateLimits(
 				return err
 			}
 			row.APIKeyID = keyID
-			// 入参可能是「从库里读出的旧行」（管理面合并限流配置的真实入参）：既要清主键
-			// 重新插入（旧行的物理记录仍在，只是已软删），也要清软删时间戳，否则 GORM 会把
-			// 哨兵时间显式绑进 INSERT，SQLite 序列化成 "1970-01-01 00:00:00+00:00"，与查询
-			// 条件 deleted_at = '1970-01-01 00:00:00' 对不上。
+			// 入参也可能来自「从库里扫描出来的行」（如把 Get/List 读出的行原样传回替换）：
+			// 这类行的 DeletedAt 带着哨兵时间值，直接 Create 会让 GORM 把该时间显式绑进
+			// INSERT，SQLite 把它写成带时区偏移的文本 "1970-01-01 00:00:00+00:00"，
+			// 与软删查询条件 deleted_at = '1970-01-01 00:00:00' 不再相等，新行随即不可见。
+			// 同时旧主键也要清零：上一行只是被软删，物理仍占该主键。
 			row.ID = 0
 			row.DeletedAt = gorm.DeletedAt{}
 			row.CreatedAt, row.UpdatedAt = now, now
