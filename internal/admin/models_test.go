@@ -372,6 +372,13 @@ func TestProviderModelResponseMode(t *testing.T) {
 		if got := mustDecode[modelResp](t, body).Mode; got != want {
 			t.Errorf("get mode for %s = %q, want %q", modelType, got, want)
 		}
+		// 更新（PUT）响应同样带派生 mode。
+		status, body = doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(created.ID), adminToken,
+			map[string]any{"model_name": "mode-" + modelType + "-renamed"})
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[modelResp](t, body).Mode; got != want {
+			t.Errorf("update mode for %s = %q, want %q", modelType, got, want)
+		}
 	}
 	// 列表响应同样带 mode。
 	status, body := doRequest(t, srv, http.MethodGet, "/admin/provider-models", adminToken, nil)

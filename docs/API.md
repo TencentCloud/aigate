@@ -907,7 +907,9 @@ Upstream models (§3.1) and downstream service models (§3.11) are two kinds of 
 single `ai_model` table, distinguished by `model_type` (`up` | `down`) and served through two
 separate resource paths that filter on it. `ai_model.protocol_type` holds the upstream
 protocol value (the field that was previously called `model_type`); admin model responses
-return it as `protocol_type` alongside a read-only `kind`.
+return it as `protocol_type` alongside a read-only `kind`. They also include the derived
+read-only `mode`: upstream model responses and the service-model list return it, while
+single service-model responses omit it.
 
 ### 3.1 Provider models
 

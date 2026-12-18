@@ -272,7 +272,11 @@ export function ServiceModelPage() {
       header: t("model.mode"),
       render: (m) => {
         const key = modeLabelKey(m.mode);
-        return key ? <Badge>{t(key)}</Badge> : <span className="text-xs text-slate-400">—</span>;
+        return (
+          <span data-testid={"service-model-mode-" + m.id}>
+            {key ? <Badge>{t(key)}</Badge> : <span className="text-xs text-slate-400">—</span>}
+          </span>
+        );
       },
     },
     {

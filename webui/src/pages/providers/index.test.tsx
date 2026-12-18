@@ -287,7 +287,9 @@ describe("ProvidersPage", () => {
     renderPage();
     await expandProvider();
     const modelRow = await screen.findByTestId("model-row-gpt-4o");
-    expect(within(modelRow).queryByText("Chat")).toBeNull();
+    const modeCell = within(modelRow).getByTestId("model-mode-gpt-4o");
+    expect(modeCell.textContent).toBe("");
+    expect(within(modeCell).queryByText("Chat")).toBeNull();
   });
 
   it("toggles enabled state for all variants in a model group from the model row", async () => {

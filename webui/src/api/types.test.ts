@@ -159,7 +159,7 @@ describe("TestServiceModelTypes", () => {
       url: "https://api.openai.com/v1",
       credential_id: 3,
       protocol_type: "openai-completions",
-      mode: "embedding",
+      mode: "chat",
       billing_mode: "per_token",
       custom_http_headers: null,
       quota_day: 0,
@@ -180,7 +180,7 @@ describe("TestServiceModelTypes", () => {
     expect(model.credential_id).toBe(3);
     // 协议值读响应字段 protocol_type；kind 区分合并后的 up/down 行。
     expect(model.protocol_type).toBe("openai-completions");
-    expect(model.mode).toBe("embedding");
+    expect(model.mode).toBe("chat");
     expect(model.kind).toBe("up");
     // @ts-expect-error 响应不再输出旧协议字段 model_type
     model.model_type = "openai-completions";

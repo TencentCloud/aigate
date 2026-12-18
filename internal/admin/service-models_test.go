@@ -260,6 +260,37 @@ func TestListServiceModelsMode(t *testing.T) {
 	}
 }
 
+// TestServiceModelSingleResourceOmitsMode 钉住单资源响应（创建 / 读取 / 更新）都不带 mode 键：
+// mode 只在列表响应返回（列表口径见 TestListServiceModelsMode）。
+func TestServiceModelSingleResourceOmitsMode(t *testing.T) {
+	withStrategies(t)
+	srv, _, token := newAdminServer(t)
+
+	status, raw := doRequest(t, srv, http.MethodPost, "/admin/service-models", token, serviceModelBody("Chat-Single"))
+	assertStatus(t, status, http.StatusCreated, raw)
+	created := mustDecode[map[string]any](t, raw)
+	if _, ok := created["mode"]; ok {
+		t.Fatalf("create service model response unexpectedly has mode: %s", raw)
+	}
+	id, ok := created["id"].(float64)
+	if !ok || id <= 0 {
+		t.Fatalf("create service model response has no usable id: %s", raw)
+	}
+	path := "/admin/service-models/" + itoa(uint(id))
+
+	status, raw = doRequest(t, srv, http.MethodGet, path, token, nil)
+	assertStatus(t, status, http.StatusOK, raw)
+	if _, ok := mustDecode[map[string]any](t, raw)["mode"]; ok {
+		t.Fatalf("get service model response unexpectedly has mode: %s", raw)
+	}
+
+	status, raw = doRequest(t, srv, http.MethodPut, path, token, map[string]any{"display_name": "Renamed"})
+	assertStatus(t, status, http.StatusOK, raw)
+	if _, ok := mustDecode[map[string]any](t, raw)["mode"]; ok {
+		t.Fatalf("update service model response unexpectedly has mode: %s", raw)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 下游模型 CRUD
 // ---------------------------------------------------------------------------

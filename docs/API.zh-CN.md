@@ -886,6 +886,7 @@ OpenAI 入口返回 `{"type":"refusal","name":...}`；System One 上游的 422 `
 上游模型（§3.1）与下游服务模型（§3.11）是同一张 `ai_model` 表的两类行，由 `model_type`
 （`up` | `down`）区分，并经由两条按它过滤的资源路径提供。`ai_model.protocol_type` 保存上游
 协议值（原字段名 `model_type`）；管理面模型响应把它输出为 `protocol_type`，并带只读的 `kind`。
+同时还会返回由协议族派生的只读 `mode`：上游模型响应与服务模型列表返回它，单资源服务模型响应省略。
 
 ### 3.1 上游模型
 

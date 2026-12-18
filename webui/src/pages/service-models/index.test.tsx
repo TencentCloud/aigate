@@ -971,10 +971,24 @@ describe("service model page", () => {
     expect(within(dialog).getByTestId("service-model-strategy")).toBeTruthy();
   });
 
-  it("shows the model type column", async () => {
+  it("shows the model type column immediately after the name column", async () => {
     SERVICE_MODELS = [{ ...SERVICE_MODEL, mode: "embedding" }];
     renderPage();
-    expect(await screen.findByText("Model type")).toBeTruthy();
-    expect(screen.getByText("Embedding")).toBeTruthy();
+    await screen.findByText("GPT-4o");
+    const headers = screen.getAllByRole("columnheader").map((h) => h.textContent?.trim());
+    const nameIndex = headers.indexOf("Public name");
+    expect(nameIndex).toBeGreaterThanOrEqual(0);
+    expect(headers[nameIndex + 1]).toBe("Model type");
+    expect(screen.getByTestId("service-model-mode-5").textContent).toBe("Embedding");
+  });
+
+  it("renders a dash and no fabricated mode when the API omits mode", async () => {
+    renderPage();
+    await screen.findByText("GPT-4o");
+    const modeCell = screen.getByTestId("service-model-mode-5");
+    expect(modeCell.textContent).toBe("—");
+    expect(within(modeCell).queryByText("Chat")).toBeNull();
+    expect(within(modeCell).queryByText("Embedding")).toBeNull();
+    expect(within(modeCell).queryByText("Decisions")).toBeNull();
   });
 });
