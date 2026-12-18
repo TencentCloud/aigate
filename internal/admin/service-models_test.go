@@ -95,23 +95,24 @@ func withPreviewer(t *testing.T) {
 
 // serviceModelResp 是下游模型的对外表示。
 type serviceModelResp struct {
-	ID                  uint     `json:"id"`
-	Kind                string   `json:"kind"`
-	ProtocolType        string   `json:"protocol_type"`
-	Mode                string   `json:"mode"`
-	Name                string   `json:"name"`
-	NameKey             string   `json:"name_key"`
-	DisplayName         string   `json:"display_name"`
-	Description         string   `json:"description"`
-	Enabled             bool     `json:"enabled"`
-	RoutingStrategy     string   `json:"routing_strategy"`
-	RoutingStrategyArgs string   `json:"routing_strategy_args"`
-	ContextWindow       int      `json:"context_window"`
-	MaxOutputTokens     int      `json:"max_output_tokens"`
-	SupportsImage       bool     `json:"supports_image"`
-	EffortLevels        []string `json:"effort_levels"`
-	CreatedAt           string   `json:"created_at"`
-	UpdatedAt           string   `json:"updated_at"`
+	ID                      uint     `json:"id"`
+	Kind                    string   `json:"kind"`
+	ProtocolType            string   `json:"protocol_type"`
+	Mode                    string   `json:"mode"`
+	Name                    string   `json:"name"`
+	NameKey                 string   `json:"name_key"`
+	DisplayName             string   `json:"display_name"`
+	Description             string   `json:"description"`
+	Enabled                 bool     `json:"enabled"`
+	RoutingStrategy         string   `json:"routing_strategy"`
+	RoutingStrategyArgs     string   `json:"routing_strategy_args"`
+	ClassificationFrequency string   `json:"classification_frequency"`
+	ContextWindow           int      `json:"context_window"`
+	MaxOutputTokens         int      `json:"max_output_tokens"`
+	SupportsImage           bool     `json:"supports_image"`
+	EffortLevels            []string `json:"effort_levels"`
+	CreatedAt               string   `json:"created_at"`
+	UpdatedAt               string   `json:"updated_at"`
 }
 
 type serviceModelListResp struct {

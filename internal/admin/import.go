@@ -105,16 +105,17 @@ type importProviderModel struct {
 
 // importServiceModel 是待导入的下游对外模型；name_key（name 归一化）为幂等键。
 type importServiceModel struct {
-	Name                string    `json:"name"`
-	DisplayName         string    `json:"display_name"`
-	Description         string    `json:"description"`
-	Enabled             *bool     `json:"enabled"`
-	RoutingStrategy     string    `json:"routing_strategy"`
-	RoutingStrategyArgs string    `json:"routing_strategy_args"`
-	ContextWindow       *int      `json:"context_window"`
-	MaxOutputTokens     *int      `json:"max_output_tokens"`
-	SupportsImage       *bool     `json:"supports_image"`
-	EffortLevels        *[]string `json:"effort_levels"`
+	Name                    string    `json:"name"`
+	DisplayName             string    `json:"display_name"`
+	Description             string    `json:"description"`
+	Enabled                 *bool     `json:"enabled"`
+	RoutingStrategy         string    `json:"routing_strategy"`
+	RoutingStrategyArgs     string    `json:"routing_strategy_args"`
+	ClassificationFrequency string    `json:"classification_frequency"`
+	ContextWindow           *int      `json:"context_window"`
+	MaxOutputTokens         *int      `json:"max_output_tokens"`
+	SupportsImage           *bool     `json:"supports_image"`
+	EffortLevels            *[]string `json:"effort_levels"`
 }
 
 // importTarget 是待导入的关联边；四元组 (service_model, provider, model_id, scope, scope_id)
@@ -691,13 +692,14 @@ func (r *importRun) importServiceModels(items []importServiceModel) {
 			continue
 		}
 		m := &model.AIModel{
-			ModelType:           model.AIModelKindDown,
-			Name:                name,
-			DisplayName:         strings.TrimSpace(item.DisplayName),
-			Description:         strings.TrimSpace(item.Description),
-			Enabled:             true,
-			RoutingStrategy:     strings.TrimSpace(item.RoutingStrategy),
-			RoutingStrategyArgs: item.RoutingStrategyArgs,
+			ModelType:               model.AIModelKindDown,
+			Name:                    name,
+			DisplayName:             strings.TrimSpace(item.DisplayName),
+			Description:             strings.TrimSpace(item.Description),
+			Enabled:                 true,
+			RoutingStrategy:         strings.TrimSpace(item.RoutingStrategy),
+			RoutingStrategyArgs:     item.RoutingStrategyArgs,
+			ClassificationFrequency: strings.TrimSpace(item.ClassificationFrequency),
 		}
 		if item.Enabled != nil {
 			m.Enabled = *item.Enabled

@@ -83,48 +83,51 @@ type serviceModelResponse struct {
 	ProtocolType string `json:"protocol_type"`
 	// Mode 是只读模型类型（chat / embedding / decisions），由直接 up 候选的上游协议族派生；
 	// 只在列表响应返回，单资源响应无消费方、不额外查询。
-	Mode                string   `json:"mode,omitempty"`
-	Name                string   `json:"name"`
-	NameKey             string   `json:"name_key"`
-	DisplayName         string   `json:"display_name"`
-	Description         string   `json:"description"`
-	Enabled             bool     `json:"enabled"`
-	RoutingStrategy     string   `json:"routing_strategy"`
-	RoutingStrategyArgs string   `json:"routing_strategy_args"`
-	ContextWindow       int      `json:"context_window"`
-	MaxOutputTokens     int      `json:"max_output_tokens"`
-	SupportsImage       bool     `json:"supports_image"`
-	EffortLevels        []string `json:"effort_levels"`
-	CreatedAt           string   `json:"created_at"`
-	UpdatedAt           string   `json:"updated_at"`
+	Mode                    string   `json:"mode,omitempty"`
+	Name                    string   `json:"name"`
+	NameKey                 string   `json:"name_key"`
+	DisplayName             string   `json:"display_name"`
+	Description             string   `json:"description"`
+	Enabled                 bool     `json:"enabled"`
+	RoutingStrategy         string   `json:"routing_strategy"`
+	RoutingStrategyArgs     string   `json:"routing_strategy_args"`
+	ClassificationFrequency string   `json:"classification_frequency"`
+	ContextWindow           int      `json:"context_window"`
+	MaxOutputTokens         int      `json:"max_output_tokens"`
+	SupportsImage           bool     `json:"supports_image"`
+	EffortLevels            []string `json:"effort_levels"`
+	CreatedAt               string   `json:"created_at"`
+	UpdatedAt               string   `json:"updated_at"`
 }
 
 // serviceModelCreateRequest 是新建下游模型的请求体；enabled 缺省为 true。
 type serviceModelCreateRequest struct {
-	Name                string    `json:"name"`
-	DisplayName         string    `json:"display_name"`
-	Description         string    `json:"description"`
-	Enabled             *bool     `json:"enabled"`
-	RoutingStrategy     string    `json:"routing_strategy"`
-	RoutingStrategyArgs string    `json:"routing_strategy_args"`
-	ContextWindow       *int      `json:"context_window"`
-	MaxOutputTokens     *int      `json:"max_output_tokens"`
-	SupportsImage       *bool     `json:"supports_image"`
-	EffortLevels        *[]string `json:"effort_levels"`
+	Name                    string    `json:"name"`
+	DisplayName             string    `json:"display_name"`
+	Description             string    `json:"description"`
+	Enabled                 *bool     `json:"enabled"`
+	RoutingStrategy         string    `json:"routing_strategy"`
+	RoutingStrategyArgs     string    `json:"routing_strategy_args"`
+	ClassificationFrequency string    `json:"classification_frequency"`
+	ContextWindow           *int      `json:"context_window"`
+	MaxOutputTokens         *int      `json:"max_output_tokens"`
+	SupportsImage           *bool     `json:"supports_image"`
+	EffortLevels            *[]string `json:"effort_levels"`
 }
 
 // serviceModelUpdateRequest 是局部更新请求；nil 字段表示不变。
 type serviceModelUpdateRequest struct {
-	Name                *string   `json:"name"`
-	DisplayName         *string   `json:"display_name"`
-	Description         *string   `json:"description"`
-	Enabled             *bool     `json:"enabled"`
-	RoutingStrategy     *string   `json:"routing_strategy"`
-	RoutingStrategyArgs *string   `json:"routing_strategy_args"`
-	ContextWindow       *int      `json:"context_window"`
-	MaxOutputTokens     *int      `json:"max_output_tokens"`
-	SupportsImage       *bool     `json:"supports_image"`
-	EffortLevels        *[]string `json:"effort_levels"`
+	Name                    *string   `json:"name"`
+	DisplayName             *string   `json:"display_name"`
+	Description             *string   `json:"description"`
+	Enabled                 *bool     `json:"enabled"`
+	RoutingStrategy         *string   `json:"routing_strategy"`
+	RoutingStrategyArgs     *string   `json:"routing_strategy_args"`
+	ClassificationFrequency *string   `json:"classification_frequency"`
+	ContextWindow           *int      `json:"context_window"`
+	MaxOutputTokens         *int      `json:"max_output_tokens"`
+	SupportsImage           *bool     `json:"supports_image"`
+	EffortLevels            *[]string `json:"effort_levels"`
 }
 
 // serviceModelTargetResponse 是关联边的对外表示。
@@ -164,22 +167,23 @@ type serviceModelTargetUpdateRequest struct {
 
 func toServiceModelResponse(m *model.AIModel) serviceModelResponse {
 	return serviceModelResponse{
-		ID:                  m.ID,
-		Kind:                kindOf(*m),
-		ProtocolType:        m.ProtocolType,
-		Name:                m.Name,
-		NameKey:             m.NameKey,
-		DisplayName:         m.DisplayName,
-		Description:         m.Description,
-		Enabled:             m.Enabled,
-		RoutingStrategy:     m.RoutingStrategy,
-		RoutingStrategyArgs: m.RoutingStrategyArgs,
-		ContextWindow:       m.ContextWindow,
-		MaxOutputTokens:     m.MaxOutputTokens,
-		SupportsImage:       m.SupportsImage,
-		EffortLevels:        model.SplitEffortLevels(m.EffortLevels),
-		CreatedAt:           m.CreatedAt.UTC().Format(time.RFC3339),
-		UpdatedAt:           m.UpdatedAt.UTC().Format(time.RFC3339),
+		ID:                      m.ID,
+		Kind:                    kindOf(*m),
+		ProtocolType:            m.ProtocolType,
+		Name:                    m.Name,
+		NameKey:                 m.NameKey,
+		DisplayName:             m.DisplayName,
+		Description:             m.Description,
+		Enabled:                 m.Enabled,
+		RoutingStrategy:         m.RoutingStrategy,
+		RoutingStrategyArgs:     m.RoutingStrategyArgs,
+		ClassificationFrequency: m.ClassificationFrequency,
+		ContextWindow:           m.ContextWindow,
+		MaxOutputTokens:         m.MaxOutputTokens,
+		SupportsImage:           m.SupportsImage,
+		EffortLevels:            model.SplitEffortLevels(m.EffortLevels),
+		CreatedAt:               m.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:               m.UpdatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -250,13 +254,17 @@ func handleCreateServiceModel(store *model.Store) http.HandlerFunc {
 			return
 		}
 		m := &model.AIModel{
-			ModelType:           model.AIModelKindDown,
-			Name:                strings.TrimSpace(req.Name),
-			DisplayName:         strings.TrimSpace(req.DisplayName),
-			Description:         strings.TrimSpace(req.Description),
-			Enabled:             true,
-			RoutingStrategy:     strings.TrimSpace(req.RoutingStrategy),
-			RoutingStrategyArgs: req.RoutingStrategyArgs,
+			ModelType:               model.AIModelKindDown,
+			Name:                    strings.TrimSpace(req.Name),
+			DisplayName:             strings.TrimSpace(req.DisplayName),
+			Description:             strings.TrimSpace(req.Description),
+			Enabled:                 true,
+			RoutingStrategy:         strings.TrimSpace(req.RoutingStrategy),
+			RoutingStrategyArgs:     req.RoutingStrategyArgs,
+			ClassificationFrequency: strings.TrimSpace(req.ClassificationFrequency),
+		}
+		if m.ClassificationFrequency == "" {
+			m.ClassificationFrequency = model.ClassificationFrequencyEveryRequest
 		}
 		if req.Enabled != nil {
 			m.Enabled = *req.Enabled
@@ -332,6 +340,10 @@ func handleUpdateServiceModel(store *model.Store) http.HandlerFunc {
 		if req.RoutingStrategyArgs != nil {
 			merged.RoutingStrategyArgs = *req.RoutingStrategyArgs
 			fields["routing_strategy_args"] = merged.RoutingStrategyArgs
+		}
+		if req.ClassificationFrequency != nil {
+			merged.ClassificationFrequency = strings.TrimSpace(*req.ClassificationFrequency)
+			fields["classification_frequency"] = merged.ClassificationFrequency
 		}
 		if req.ContextWindow != nil {
 			merged.ContextWindow = *req.ContextWindow
@@ -646,6 +658,17 @@ func validateServiceModelFields(w http.ResponseWriter, r *http.Request, m *model
 // 返回英文错误文案，空串表示通过。管理面端点与导入（POST /admin/import）共用本函数，
 // 避免两条写路径的校验口径漂移。
 func applyServiceModelValidation(ctx context.Context, m *model.AIModel) string {
+	if m.ClassificationFrequency == "" {
+		// 缺省按 every_request 落库（列默认值同口径）。
+		m.ClassificationFrequency = model.ClassificationFrequencyEveryRequest
+	}
+	switch m.ClassificationFrequency {
+	case model.ClassificationFrequencyEveryRequest,
+		model.ClassificationFrequencyPerMessage,
+		model.ClassificationFrequencyPerSession:
+	default:
+		return "classification_frequency must be one of every_request, per_message, per_session"
+	}
 	if strings.TrimSpace(m.Name) == "" {
 		return "name is required"
 	}
