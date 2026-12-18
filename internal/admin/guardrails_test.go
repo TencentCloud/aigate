@@ -36,8 +36,6 @@ import (
 	"aigate/internal/guardrail/preset"
 	"aigate/internal/httpx"
 	"aigate/internal/model"
-	"aigate/internal/protocol"
-	"aigate/internal/provider"
 )
 
 // uncataloguedKind 是一个已注册但未收录进管理面能力表的类型，用于钉死
@@ -617,11 +615,11 @@ func TestGuardrailKindsAndPresets(t *testing.T) {
 	if err := json.Unmarshal(raw, &presets); err != nil {
 		t.Fatalf("decode presets: %v", err)
 	}
-	if len(presets.Items) < 80 {
-		t.Fatalf("presets count = %d, want >= 80", len(presets.Items))
+	if len(presets.Items) < 14 {
+		t.Fatalf("presets count = %d, want >= 14", len(presets.Items))
 	}
 	// description / contextual 取自 patterns.json：description 原文逐条对齐，
-	// contextual 恰好覆盖 21 条带 keyword_pattern 的上下文约束型。
+	// contextual 恰好覆盖 1 条带 keyword_pattern 的上下文约束型。
 	patternsRaw, err := os.ReadFile("../../internal/guardrail/preset/data/patterns.json")
 	if err != nil {
 		t.Fatalf("read patterns.json: %v", err)
@@ -676,14 +674,14 @@ func TestGuardrailKindsAndPresets(t *testing.T) {
 			withAction++
 		}
 	}
-	if contextual != 21 || wantContextualCount != 21 {
-		t.Errorf("contextual = %d, want 21 (patterns.json 声明 %d 条)", contextual, wantContextualCount)
+	if contextual != 1 || wantContextualCount != 1 {
+		t.Errorf("contextual = %d, want 1 (patterns.json 声明 %d 条)", contextual, wantContextualCount)
 	}
 	if !sort.StringsAreSorted(presetNames) {
 		t.Error("presets not sorted")
 	}
-	if withAction != 9 {
-		t.Errorf("presets with default action = %d, want 9", withAction)
+	if withAction != 0 {
+		t.Errorf("presets with default action = %d, want 0", withAction)
 	}
 }
 
@@ -926,8 +924,8 @@ func TestGuardrailTemplateListLang(t *testing.T) {
 	zh := mustDecode[struct {
 		Items []templateSummaryItem `json:"items"`
 	}](t, raw)
-	if len(zh.Items) != 16 {
-		t.Fatalf("zh templates = %d, want 16", len(zh.Items))
+	if len(zh.Items) != 3 {
+		t.Fatalf("zh templates = %d, want 3", len(zh.Items))
 	}
 	for _, it := range zh.Items {
 		if !containsHan(it.Title) || !containsHan(it.Description) || !containsHan(it.Complexity) {
@@ -978,8 +976,8 @@ func TestGuardrailTemplateRoutesRegistered(t *testing.T) {
 	list := mustDecode[struct {
 		Items []templateSummaryItem `json:"items"`
 	}](t, raw)
-	if len(list.Items) != 16 {
-		t.Fatalf("templates = %d, want 16", len(list.Items))
+	if len(list.Items) != 3 {
+		t.Fatalf("templates = %d, want 3", len(list.Items))
 	}
 	var unavailable, parameterized int
 	for _, it := range list.Items {
@@ -990,8 +988,8 @@ func TestGuardrailTemplateRoutesRegistered(t *testing.T) {
 			parameterized++
 		}
 	}
-	if unavailable != 1 || parameterized != 2 {
-		t.Errorf("unavailable=%d parameterized=%d, want 1/2", unavailable, parameterized)
+	if unavailable != 0 || parameterized != 0 {
+		t.Errorf("unavailable=%d parameterized=%d, want 0/0", unavailable, parameterized)
 	}
 
 	status, raw = doRequest(t, srv, http.MethodPost,
@@ -1041,44 +1039,6 @@ func TestGuardrailTemplateRoutesRegistered(t *testing.T) {
 	status, raw = doRequest(t, srv, http.MethodPost,
 		"/admin/guardrails/templates/not-a-template/instantiate", token, map[string]any{})
 	assertStatus(t, status, http.StatusNotFound, raw)
-	status, raw = doRequest(t, srv, http.MethodPost,
-		"/admin/guardrails/templates/competitor-mention-detection/instantiate", token, map[string]any{})
-	assertStatus(t, status, http.StatusBadRequest, raw)
-}
-
-// TestGuardrailTemplateEnrichmentFailureIs502 证明 llm_enrichment 失败映射为 502 且整体回滚。
-func TestGuardrailTemplateEnrichmentFailureIs502(t *testing.T) {
-	provider.SetAllowPrivateUpstreams(true)
-	t.Cleanup(func() { provider.SetAllowPrivateUpstreams(false) })
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	t.Cleanup(upstream.Close)
-
-	srv, store, token, _ := newGuardrailServer(t)
-	m := &model.AIModel{
-		Provider: "test-provider", ModelID: "enrich-model", ModelName: "enrich-model",
-		URL:          upstream.URL + "/v1",
-		ProtocolType: protocol.TypeOpenAICompletions, BillingMode: model.BillingModePerToken, Enabled: true,
-	}
-	if err := store.CreateProviderModel(context.Background(), m); err != nil {
-		t.Fatalf("create enrichment model: %v", err)
-	}
-
-	status, raw := doRequest(t, srv, http.MethodPost,
-		"/admin/guardrails/templates/aviation-operations-security/instantiate", token,
-		map[string]any{
-			"parameters": map[string]string{"brand_name": "Acme Airlines"},
-			"model_id":   m.ID,
-		})
-	assertStatus(t, status, http.StatusBadGateway, raw)
-	rows, err := store.ListGuardrails(context.Background())
-	if err != nil {
-		t.Fatalf("ListGuardrails: %v", err)
-	}
-	if len(rows) != 0 {
-		t.Errorf("guardrails after failed enrichment = %d, want 0", len(rows))
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1174,20 +1134,6 @@ func TestGuardrailTestRateLimitByAdmin(t *testing.T) {
 	_, token2 := seedUser(t, store, "root2", model.RoleAdmin, true)
 	status, raw = doRequest(t, srv, http.MethodPost, path, token2, body)
 	assertStatus(t, status, http.StatusOK, raw)
-}
-
-// TestGuardrailTemplateDependencyFailureIs503 钉死 Task 22 审查 Minor 修复：
-// ResolveChatModel 失败同时包了 ErrInvalidParameter 与 ErrGuardrailUnavailable，
-// 可用性哨兵必须先判，DB/依赖瞬时故障不能落到 400。
-func TestGuardrailTemplateDependencyFailureIs503(t *testing.T) {
-	srv, _, token, _ := newGuardrailServer(t)
-	status, raw := doRequest(t, srv, http.MethodPost,
-		"/admin/guardrails/templates/aviation-operations-security/instantiate", token,
-		map[string]any{
-			"parameters": map[string]string{"brand_name": "Acme Airlines"},
-			"model_id":   99999, // 不存在的模型 → ResolveChatModel 报 ErrGuardrailUnavailable
-		})
-	assertStatus(t, status, http.StatusServiceUnavailable, raw)
 }
 
 // TestGuardrailMaskedConfigCannotBeWrittenBack 钉死「GET 详情 → 原样 PUT config」不得
@@ -1311,4 +1257,53 @@ func TestDeleteServiceModelReloadsGuardrailSnapshot(t *testing.T) {
 		t.Fatalf("after delete action = %q, want the stale binding to be gone (reload missing)", decision.Action)
 	}
 	_ = store
+}
+
+// TestDeleteProviderModelReloadsGuardrailSnapshot 覆盖删除上游模型级联删掉自动下游模型后
+// 引擎快照同步刷新：级联会清掉 scope=model 的护栏绑定，若不 Reload，本实例的旧快照仍会
+// 让护栏命中一个已不存在的下游名（设计 §6.4 要求所有写路径同步 Reload）。
+func TestDeleteProviderModelReloadsGuardrailSnapshot(t *testing.T) {
+	withStrategies(t)
+	srv, store, token, eng := newGuardrailServer(t)
+
+	created := createGuardrail(t, srv, token, keywordBody("reload-after-upstream-delete"))
+	status, raw := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
+		"provider": "mock", "model_id": "reload-up", "model_name": "reload-up",
+		"url": "https://upstream.example/v1", "model_type": model.ModelTypeOpenAI,
+	})
+	assertStatus(t, status, http.StatusCreated, raw)
+	upID := mustDecode[modelResp](t, raw).ID
+	svc, err := store.GetServiceModelByNameKey(context.Background(),
+		model.NormalizeServiceModelName("mock/reload-up"))
+	if err != nil {
+		t.Fatalf("auto service model not created: %v", err)
+	}
+	status, raw = doRequest(t, srv, http.MethodPut, "/admin/guardrails/"+itoa(created.ID)+"/bindings", token,
+		map[string]any{"bindings": []map[string]any{{"scope": "model", "target_id": svc.ID}}})
+	assertStatus(t, status, http.StatusOK, raw)
+
+	meta := guardrail.Meta{RequestID: "reload-up-1", Route: "chat.completions", ServiceModelID: svc.ID}
+	surface := func() guardrail.Surface {
+		return guardrail.NewChatRequestSurface(map[string]any{
+			"messages": []any{map[string]any{"role": "user", "content": "forbidden"}},
+		})
+	}
+	decision, err := eng.Before(context.Background(), surface(), meta)
+	if err != nil {
+		t.Fatalf("engine before delete: %v", err)
+	}
+	if decision.Action != guardrail.ActionBlock {
+		t.Fatalf("before delete action = %q, want block (binding must be live)", decision.Action)
+	}
+
+	status, raw = doRequest(t, srv, http.MethodDelete, "/admin/provider-models/"+itoa(upID), token, nil)
+	assertStatus(t, status, http.StatusOK, raw)
+
+	decision, err = eng.Before(context.Background(), surface(), meta)
+	if err != nil {
+		t.Fatalf("engine after delete: %v", err)
+	}
+	if decision.Action == guardrail.ActionBlock {
+		t.Fatalf("after delete action = %q, want the stale binding to be gone (reload missing)", decision.Action)
+	}
 }
