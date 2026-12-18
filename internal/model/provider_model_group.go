@@ -456,6 +456,11 @@ func (s *Store) AddProviderModelVariant(ctx context.Context, representativeID, c
 			created.Enabled = enabled
 			created.CreatedAt = time.Time{}
 			created.UpdatedAt = time.Time{}
+			// 代表行是从库里读出的活跃行，DeletedAt 已被 GORM 扫描成哨兵时间值；
+			// 原样带进 Create 会让 GORM 显式绑定该时间（SQLite 序列化为 "1970-01-01 00:00:00+00:00"），
+			// 与软删查询条件 deleted_at = '1970-01-01 00:00:00' 对不上，新行因此查不到。
+			// 清零让 GORM 省略该列，由列 DEFAULT 写入同为文本形态的哨兵值。
+			created.DeletedAt = gorm.DeletedAt{}
 			created.ModelType = AIModelKindUp
 			// 协议列在 up 行必须非空：代表行为空时按默认协议补齐（down 行不走此路径）。
 			created.ProtocolType = defaultUpstreamProtocol(created.ProtocolType)

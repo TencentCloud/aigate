@@ -197,6 +197,9 @@ func (s *Store) ReplaceGuardrailBindings(ctx context.Context, guardrailID uint, 
 			row := bindings[i]
 			row.ID = 0
 			row.GuardrailID = guardrailID
+			// 入参可能是「从库里读出的旧行」：清软删时间戳，避免 GORM 把哨兵时间显式绑进
+			// INSERT（SQLite 序列化为 "1970-01-01 00:00:00+00:00"），与软删查询条件对不上。
+			row.DeletedAt = gorm.DeletedAt{}
 			if err := tx.Create(&row).Error; err != nil {
 				return fmt.Errorf("create guardrail binding: %w", err)
 			}

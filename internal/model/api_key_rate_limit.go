@@ -105,6 +105,12 @@ func (s *Store) ReplaceAPIKeyModelRateLimits(
 				return err
 			}
 			row.APIKeyID = keyID
+			// 入参可能是「从库里读出的旧行」（管理面合并限流配置的真实入参）：既要清主键
+			// 重新插入（旧行的物理记录仍在，只是已软删），也要清软删时间戳，否则 GORM 会把
+			// 哨兵时间显式绑进 INSERT，SQLite 序列化成 "1970-01-01 00:00:00+00:00"，与查询
+			// 条件 deleted_at = '1970-01-01 00:00:00' 对不上。
+			row.ID = 0
+			row.DeletedAt = gorm.DeletedAt{}
 			row.CreatedAt, row.UpdatedAt = now, now
 			if err := tx.Create(&row).Error; err != nil {
 				return fmt.Errorf("create api key model rate limit: %w", err)

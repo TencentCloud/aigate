@@ -204,6 +204,9 @@ func TestRegistryPrefixCollision(t *testing.T) {
 	second := *first
 	second.ID = 0
 	second.Name = "legacy_two"
+	// 复制品必须清掉 Create 回填的软删时间戳：原样绑进 INSERT 会把它写成
+	// "1970-01-01 00:00:00+00:00"，与软删查询条件不相等，行会立刻不可见。
+	second.DeletedAt = gorm.DeletedAt{}
 	if err := db.Create(&second).Error; err != nil {
 		t.Fatalf("insert second historical row: %v", err)
 	}
@@ -314,6 +317,8 @@ func TestRegistryNameCollision(t *testing.T) {
 	second.Name = "two"
 	second.Alias = ""
 	second.Prefix = "p_two"
+	// 同上：复制品不得继承 Create 回填的软删时间戳。
+	second.DeletedAt = gorm.DeletedAt{}
 	if err := db.Create(&second).Error; err != nil {
 		t.Fatalf("insert second row: %v", err)
 	}
