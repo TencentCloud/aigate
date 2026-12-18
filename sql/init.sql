@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS `ai_model` (
     `routing_strategy`    VARCHAR(32)     NOT NULL DEFAULT '',
     -- routing_strategy_args: strategy-private JSON; capability columns are display-only
     `routing_strategy_args` TEXT          NOT NULL,
+    -- classification_frequency: routing decision frequency: every_request | per_message | per_session
+    `classification_frequency` VARCHAR(16) NOT NULL DEFAULT 'every_request',
     -- auto_key: auto-maintained routing-instance ownership key; NULL for manual instances
     `auto_key`            CHAR(64)        NULL,
     `created_at`          DATETIME(3)     NOT NULL,

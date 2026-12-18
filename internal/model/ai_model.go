@@ -34,6 +34,16 @@ const (
 	AIModelKindDown AIModelKind = "down"
 )
 
+// 路由决策频率（ai_model.classification_frequency）的取值枚举。
+const (
+	// ClassificationFrequencyEveryRequest 每次请求都重新做路由分类（默认）。
+	ClassificationFrequencyEveryRequest = "every_request"
+	// ClassificationFrequencyPerMessage 每条新的用户消息重新做路由分类。
+	ClassificationFrequencyPerMessage = "per_message"
+	// ClassificationFrequencyPerSession 每个会话只做一次路由分类。
+	ClassificationFrequencyPerSession = "per_session"
+)
+
 // AIModel 单表实体：上游模型与下游模型服务共用一张 ai_model 表，model_type 区分种类。
 // 一行要么 up 要么 down（互斥）。
 //
@@ -99,6 +109,8 @@ type AIModel struct {
 	// RoutingStrategy 是策略名，RoutingStrategyArgs 是策略私有配置 JSON。
 	RoutingStrategy     string `gorm:"size:32;not null;default:''"`
 	RoutingStrategyArgs string `gorm:"type:text;not null"`
+	// ClassificationFrequency 是路由决策频率（每次请求 / 每条新的用户消息 / 每个会话一次）。
+	ClassificationFrequency string `gorm:"column:classification_frequency;size:16;not null;default:'every_request'"`
 	// AutoKey 是自动维护的路由实例归属键（sha256(provider+"\x00"+model_id) 的十六进制）；
 	// 手工创建的路由实例为 NULL。唯一索引允许多个 NULL。
 	AutoKey *string `gorm:"size:64;uniqueIndex:uk_ai_model_auto_key"`
