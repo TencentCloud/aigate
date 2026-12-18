@@ -233,6 +233,36 @@ func ListStrategies() []StrategyDescriptor {
 	return out
 }
 
+// healthyCandidates 返回候选集的健康子集：先按 (priority, provider_model_id) 稳定排序，
+// 再在 Runtime 非 nil 时剔除冷却中的候选（全部冷却时保留全部，fail-open ——
+// 路由不得把正常请求变成错误）。策略路径与缓存命中校验共用本函数，保证两条路径同一口径。
+func healthyCandidates(candidates []model.Candidate, runtime map[uint]CandidateRuntime) []model.Candidate {
+	sorted := append([]model.Candidate(nil), candidates...)
+	if len(sorted) == 0 {
+		return sorted
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].Priority != sorted[j].Priority {
+			return sorted[i].Priority < sorted[j].Priority
+		}
+		return sorted[i].ProviderModelID < sorted[j].ProviderModelID
+	})
+	// 冷却过滤在策略前统一完成：runtime 非 nil 时剔除冷却中的候选；
+	// 全部冷却时保留全部（fail-open）。
+	if runtime != nil {
+		healthy := make([]model.Candidate, 0, len(sorted))
+		for _, c := range sorted {
+			if !runtime[c.ProviderModelID].Cooldown {
+				healthy = append(healthy, c)
+			}
+		}
+		if len(healthy) > 0 {
+			sorted = healthy
+		}
+	}
+	return sorted
+}
+
 // selectCandidate 跑一次策略并守住「路由不得把一条正常请求变成错误」的不变量：
 // 策略报错或给出候选集外的 ID，一律取候选集按 (priority, provider_model_id) 排序的首个；
 // 候选集为空是调用方先拦下的硬错误，这里返回零值。
@@ -243,28 +273,9 @@ func selectCandidate(
 	in RouteInput,
 	deps StrategyDeps,
 ) (model.Candidate, RouteResult) {
-	candidates := append([]model.Candidate(nil), in.Candidates...)
+	candidates := healthyCandidates(in.Candidates, in.Runtime)
 	if len(candidates) == 0 {
 		return model.Candidate{}, RouteResult{}
-	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].Priority != candidates[j].Priority {
-			return candidates[i].Priority < candidates[j].Priority
-		}
-		return candidates[i].ProviderModelID < candidates[j].ProviderModelID
-	})
-	// 冷却过滤在策略前统一完成：Runtime 非 nil 时剔除冷却中的候选；
-	// 全部冷却时保留全部（fail-open，路由不得把正常请求变成错误）。
-	if in.Runtime != nil {
-		healthy := make([]model.Candidate, 0, len(candidates))
-		for _, c := range candidates {
-			if !in.Runtime[c.ProviderModelID].Cooldown {
-				healthy = append(healthy, c)
-			}
-		}
-		if len(healthy) > 0 {
-			candidates = healthy
-		}
 	}
 	result, err := strategy.Select(ctx, cfg, RouteInput{
 		ServiceModel: in.ServiceModel,

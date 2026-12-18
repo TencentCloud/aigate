@@ -36,6 +36,7 @@ import (
 	"aigate/internal/provider"
 	"aigate/internal/quota"
 	"aigate/internal/ratelimit"
+	"aigate/internal/routecache"
 	"aigate/internal/routemetrics"
 )
 
@@ -113,6 +114,11 @@ type Handler struct {
 	// RuntimeAware 策略仍会看到零值快照（不阻断请求）。
 	// 装配阶段由 SetRouterMetrics 设置，运行期只读（实现自身并发安全），故不需要加锁。
 	routerMetrics routemetrics.Metrics
+
+	// routeCache 是路由决策缓存（按下游服务模型 + 会话记住上次选中的候选）；
+	// nil 表示未装配，行为等价 every_request（每次请求重新判定，不读写缓存）。
+	// 装配阶段由 SetRouteCache 设置，运行期只读（实现自身并发安全），故不需要加锁。
+	routeCache routecache.Cache
 }
 
 // SetGuardrailEngine 装配护栏引擎。传入 nil 表示关闭护栏（所有护栏步骤跳过）。
@@ -148,6 +154,12 @@ func (h *Handler) SetRateLimiter(l ratelimit.Limiter) {
 // RuntimeAware 策略看到的 inflight/延迟/冷却为零值。
 func (h *Handler) SetRouterMetrics(m routemetrics.Metrics) {
 	h.routerMetrics = m
+}
+
+// SetRouteCache 装配路由决策缓存（按分类频率复用上次决策）；传入 nil 表示未启用，
+// 行为等价 every_request。装配阶段调用，运行期只读，故不需要加锁。
+func (h *Handler) SetRouteCache(c routecache.Cache) {
+	h.routeCache = c
 }
 
 // fetchRuntime 为 RuntimeAware 策略合并候选运行态快照：routemetrics 的
@@ -644,7 +656,7 @@ func (h *Handler) resolveAndCheckQuota(
 		return nil, false
 	}
 
-	res, _, rerr := h.resolveRouter(ctx, key, reqBody, kind, svc, 0, map[uint]bool{svc.ID: true})
+	res, _, rerr := h.resolveRouter(ctx, r, key, reqBody, kind, svc, 0, map[uint]bool{svc.ID: true})
 	if rerr != nil {
 		switch {
 		case errors.Is(rerr, model.ErrNoUsableTarget):
@@ -685,6 +697,7 @@ func (h *Handler) resolveAndCheckQuota(
 // （resolveAndCheckQuota）统一改为请求命名的下游行，响应体回显它。
 func (h *Handler) resolveRouter(
 	ctx context.Context,
+	r *http.Request,
 	key *model.APIKey,
 	reqBody map[string]any,
 	kind IngressKind,
@@ -720,18 +733,12 @@ func (h *Handler) resolveRouter(
 	if strategyUsesRuntime(strategy) {
 		shape.TPMReserveTokens = int(h.routingTPMReserve(ctx, key, router.ID, candidates, reqBody, kind))
 	}
-	chosen, result := selectCandidate(ctx, strategy, jsonRaw(router.RoutingStrategyArgs), RouteInput{
-		ServiceModel: router,
-		Candidates:   candidates,
-		Request:      shape,
-		Runtime:      h.fetchRuntime(ctx, strategy, candidates),
-		Now:          autoNow(),
-	}, h.strategyDeps())
+	chosen, result, _ := h.decideRoute(ctx, r, router, candidates, strategy, shape, reqBody)
 
 	// 顺延顺序为「选中目标优先 + 候选集其余按 (priority, upstream_id)」。
 	// down 候选与 up 候选在同一条候选集内比较时，用 candidateKey 判等（down 的键是 down:<id>）。
 	order := candidateOrder(candidates, chosen)
-	res, innerCause, rerr := h.resolveCandidateOrder(ctx, key, reqBody, kind, router, depth, path, order)
+	res, innerCause, rerr := h.resolveCandidateOrder(ctx, r, key, reqBody, kind, router, depth, path, order)
 	if rerr != nil {
 		return nil, "", rerr
 	}
@@ -774,6 +781,7 @@ func candidateOrder(candidates []model.Candidate, chosen model.Candidate) []mode
 // innerCause 是递归层的判定原因（仅 down 候选命中时非空），不覆盖调用方本层策略的 cause。
 func (h *Handler) resolveCandidateOrder(
 	ctx context.Context,
+	r *http.Request,
 	key *model.APIKey,
 	reqBody map[string]any,
 	kind IngressKind,
@@ -801,7 +809,7 @@ func (h *Handler) resolveCandidateOrder(
 				next[id] = true
 			}
 			next[down.ID] = true
-			subRes, subCause, rerr := h.resolveRouter(ctx, key, reqBody, kind, down, depth+1, next)
+			subRes, subCause, rerr := h.resolveRouter(ctx, r, key, reqBody, kind, down, depth+1, next)
 			if rerr == nil {
 				return subRes, subCause, nil
 			}

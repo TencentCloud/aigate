@@ -319,7 +319,8 @@ func (h *Handler) resolveFallbacks(
 			}
 			path[down.ID] = true
 			// 递归深度从 root=0 起算，down 候选本身是第一层（depth 0 → 递归深度 1）。
-			sub, _, rerr := h.resolveRouter(ctx, key, reqBody, kind, down, 1, path)
+			// resolveFallbacks 没有 *http.Request：传 nil 表示无会话头（按 every_request 判定）。
+			sub, _, rerr := h.resolveRouter(ctx, nil, key, reqBody, kind, down, 1, path)
 			if rerr != nil {
 				slog.Warn("resolve fallback downstream candidate failed, skipping",
 					"error", rerr, "downstream_id", c.DownstreamID,

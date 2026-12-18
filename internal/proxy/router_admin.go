@@ -109,7 +109,7 @@ func (h *Handler) Preview(
 	// 目标装配与数据面共用同一条顺延链：down 候选递归解析到最终 up 行，
 	// 循环/深度守卫与凭据顺延口径完全一致。
 	path := map[uint]bool{svc.ID: true}
-	res, innerCause, rerr := h.resolveCandidateOrder(ctx, key, reqBody, candidatesKind(pool),
+	res, innerCause, rerr := h.resolveCandidateOrder(ctx, nil, key, reqBody, candidatesKind(pool),
 		svc, 0, path, candidateOrder(candidates, chosen))
 	if rerr != nil {
 		return dto.RouterPreviewResult{}, rerr
