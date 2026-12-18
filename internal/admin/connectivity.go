@@ -34,7 +34,9 @@ const (
 	connectivityUpstreamClient     = "upstream_client"
 )
 
-// connectivityOK 是探测成功的结果：latency_ms 为一次最小对话请求的往返毫秒数。
+// connectivityOK 是探测成功的结果：latency_ms 为一次探测请求的往返毫秒数
+// （按协议族分派探测：chat 族为最小对话请求，decision 族为二元问句，embedding 族为
+// 最小 /embeddings 请求，生图族为 /v1/models 可达性检查）。
 type connectivityOK struct {
 	OK            bool   `json:"ok"`
 	LatencyMS     int64  `json:"latency_ms"`
@@ -51,7 +53,11 @@ type connectivityFailure struct {
 }
 
 // handleModelConnectivity 实现 `POST /admin/provider-models/{id}/connectivity`：
-// 以最小对话请求（要求模型只回一个 hello，max_tokens=8）探测模型配置是否可用。
+// 按协议族分派探测，判断模型配置是否可用：
+//   - decision 族：发一道二元问句，以「是」的概率作为回执；
+//   - embedding 族：发最小 /embeddings 请求；
+//   - 生图族：做一次 /v1/models 可达性检查（不发真实生图请求，结果不代表可成功出图）；
+//   - chat 族：发最小对话请求（要求模型只回一个 hello，max_tokens=8）。
 //
 // 口径说明：
 //   - 探测结果一律以 HTTP 200 返回，成功/失败体现在 body 的 ok 字段（探测失败不是接口调用失败）；

@@ -19,11 +19,13 @@ package proxy_test
 // 正常路由下非 chat 族候选会在 candidatesForKind 阶段被挡成 no available upstream model
 // （这与嵌入守卫用例同口径）；协议守卫（prepareForward / responses_ingress / decision_ingress）
 // 是候选过滤之外的第二道防线，其文案由同包白盒用例
-// TestImageGuard_PrepareForwardRejectsImageFamily 钉住。
+// TestImageGuard_ProtocolFamilyRejection 钉住。
+//
+// 错误体信封按入口区分：/v1/messages 用 Anthropic 风格（error.type=invalid_request_error），
+// 其余三个入口用统一错误体（error.message=no available upstream model for this model）。
 
 import (
 	"net/http"
-	"strings"
 	"testing"
 
 	"aigate/internal/model"
@@ -44,9 +46,10 @@ func newImageGuardEnv(t *testing.T) (*env, string) {
 // TestImageFamilyGuards 覆盖四个非生图入口：都返回 400，且上游零请求。
 func TestImageFamilyGuards(t *testing.T) {
 	cases := []struct {
-		name string
-		path string
-		body string
+		name      string
+		path      string
+		body      string
+		anthropic bool
 	}{
 		{
 			name: "chat",
@@ -54,9 +57,10 @@ func TestImageFamilyGuards(t *testing.T) {
 			body: `{"model":"up-image","messages":[{"role":"user","content":"hi"}]}`,
 		},
 		{
-			name: "messages",
-			path: "/v1/messages",
-			body: `{"model":"up-image","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`,
+			name:      "messages",
+			path:      "/v1/messages",
+			body:      `{"model":"up-image","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`,
+			anthropic: true,
 		},
 		{
 			name: "responses",
@@ -74,9 +78,13 @@ func TestImageFamilyGuards(t *testing.T) {
 			e, token := newImageGuardEnv(t)
 
 			resp := postJSON(t, e, tc.path, token, tc.body)
-			assertStatus(t, resp, http.StatusBadRequest)
-			if out := readBody(t, resp); !strings.Contains(out, "model") {
-				t.Fatalf("body = %s, want a model-type error message", out)
+			if tc.anthropic {
+				if msg := assertAnthropicError(t, resp, http.StatusBadRequest, "invalid_request_error"); msg != "no available upstream model for this model" {
+					t.Fatalf("error.message = %q, want %q", msg, "no available upstream model for this model")
+				}
+			} else {
+				assertErrorResponse(t, resp, http.StatusBadRequest,
+					"no available upstream model for this model")
 			}
 			if e.rec.Calls() != 0 {
 				t.Fatalf("upstream calls = %d, want 0", e.rec.Calls())

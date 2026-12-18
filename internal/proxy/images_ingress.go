@@ -70,7 +70,7 @@ func (h *Handler) handleImages(w http.ResponseWriter, r *http.Request) {
 	// 4. 协议守卫：生图入口只接受生图协议的上游模型。
 	// 正常路径下非生图模型已在候选过滤（candidatesForKind）阶段被挡成
 	// no available upstream model；这里再守一次，防止未来某条直接构造 resolved 的路径绕过过滤。
-	if provider.ProtocolFamily(resolved.ModelType) != provider.FamilyImage {
+	if !provider.IsImageModelType(resolved.ModelType) {
 		httpx.WriteError(w, http.StatusBadRequest, fmt.Sprintf(msgNotImageModel, resolved.ModelType))
 		return
 	}

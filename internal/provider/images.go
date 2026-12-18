@@ -65,11 +65,16 @@ func (p *OpenAIProvider) ImageGenerations(
 		return nil, 0, richErrorf(err, "failed to read upstream response")
 	}
 	// 图片响应不做 sanitizeUsage / model 回显改写，避免触碰 data[].b64_json。
-	usage := parseImageUsage(respBody)
-	if resp.StatusCode == http.StatusOK && usage == nil {
-		// 上游不回 usage（含只回非 token 字段）：按输入估算兜底，保证记账不为空。
-		n := estimateImagePromptTokens(body)
-		usage = &Usage{PromptTokens: n, TotalTokens: n}
+	// 仅 200 才解析 usage：错误响应体若恰好带 usage.input_tokens，会被入口记成
+	// prompt>0、completion=0、total=0 的不一致行（UpsertDailyUsage 的 total<=0 守卫会跳过）。
+	var usage *Usage
+	if resp.StatusCode == http.StatusOK {
+		usage = parseImageUsage(respBody)
+		if usage == nil {
+			// 上游不回 usage（含只回非 token 字段）：按输入估算兜底，保证记账不为空。
+			n := estimateImagePromptTokens(body)
+			usage = &Usage{PromptTokens: n, TotalTokens: n}
+		}
 	}
 	return &CompletionResult{Body: respBody, Usage: usage}, resp.StatusCode, nil
 }
@@ -112,6 +117,7 @@ func buildImageRequest(model string, reqBody []byte) ([]byte, error) {
 // parseImageUsage 解析生图响应的 usage：input_tokens 映射到 PromptTokens，
 // output_tokens / total_tokens 丢弃（入口强制 completion=0、total=prompt），
 // cost > 0 时保留为 ReportedCost。缺可解析 token 字段返回 nil，视为「未回 usage」。
+// 仅由 ImageGenerations 在 200 响应上调用；非 200 一律不产出 Usage。
 func parseImageUsage(body []byte) *Usage {
 	var resp struct {
 		Usage *struct {

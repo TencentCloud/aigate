@@ -245,6 +245,34 @@ func TestImageGenerations_Errors(t *testing.T) {
 	}
 }
 
+// TestImageGenerations_ErrorBodyUsageIgnored 钉住 status 门控：非 200 的错误响应体
+// 即使恰好带 usage.input_tokens 也不得产出 Usage（否则入口会记出 prompt>0、total=0 的
+// 不一致行），错误体仍逐字节透传。
+func TestImageGenerations_ErrorBodyUsageIgnored(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusBadRequest, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			respBody := []byte(`{"error":{"message":"bad key"},"usage":{"input_tokens":17,"cost":0.9}}`)
+			srv, _ := startImageUpstream(t, status, respBody)
+			p := provider.GetProvider(protocol.TypeOpenAIImages)
+
+			res, gotStatus, err := p.ImageGenerations(context.Background(), "", srv.URL+"/v1",
+				"upstream-image-1", []byte(`{"prompt":"a cat","model":"upstream-image-1"}`), nil)
+			if err != nil {
+				t.Fatalf("err = %v, want nil (status passthrough)", err)
+			}
+			if gotStatus != status {
+				t.Fatalf("status = %d, want %d", gotStatus, status)
+			}
+			if res == nil || !bytes.Equal(res.Body, respBody) {
+				t.Fatalf("response body = %v, want %q unchanged", res, respBody)
+			}
+			if res.Usage != nil {
+				t.Fatalf("usage = %+v, want nil on non-200 even when error body carries usage", res.Usage)
+			}
+		})
+	}
+}
+
 func TestImageGenerations_UpstreamBodyTooLarge(t *testing.T) {
 	allowPrivateForTest(t)
 	// 上游响应超过 64 MiB：ReadUpstreamBody 必须报错，不能静默截断成半张图片。

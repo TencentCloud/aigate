@@ -58,13 +58,13 @@ func TestModelConnectivity_ImageReachability(t *testing.T) {
 		t.Fatalf("reply = %q, want the not-a-guarantee disclaimer", resp.Reply)
 	}
 
-	// 零生图请求：只允许 /v1/models 这一种路径，且至少打了一次。
+	// 零生图请求：每条上游路径都必须是 /v1/models，且至少打了一次。
 	if len(gotPaths) == 0 {
 		t.Fatal("upstream /v1/models was never called")
 	}
 	for _, p := range gotPaths {
-		if p == "/v1/images/generations" {
-			t.Fatal("image connectivity must not send a real image generation request")
+		if p != "/v1/models" {
+			t.Fatalf("image connectivity must only hit /v1/models, got %q", p)
 		}
 	}
 }

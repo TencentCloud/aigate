@@ -423,10 +423,10 @@ func TestAdmitKeyRateLimit_NilLimiterAndRPMExceeded(t *testing.T) {
 func TestReserveTokensFor_Image(t *testing.T) {
 	// 生图请求没有输出 token 概念：按 prompt 估算（UTF-8 字符数 /4 向上取整），
 	// 不叠加默认 1024 输出预留。
-	long := strings.Repeat("画图", 30) // 60 字符 → 15 tokens
-	want := int64((len([]rune(long)) + 3) / 4)
-	if got := reserveTokensFor(KindImage, map[string]any{"prompt": long}); got != want {
-		t.Fatalf("reserveTokensFor(KindImage, long prompt) = %d, want %d", got, want)
+	long := strings.Repeat("画图", 30) // 30 个「画图」= 60 rune
+	// 字面量钉值：60 rune / 4 = 15 tokens（不用生产公式重算，避免自指）。
+	if got := reserveTokensFor(KindImage, map[string]any{"prompt": long}); got != 15 {
+		t.Fatalf("reserveTokensFor(KindImage, 60-rune prompt) = %d, want 15", got)
 	}
 	if got := reserveTokensFor(KindImage, map[string]any{"prompt": long}); got > 100 {
 		t.Fatalf("reserveTokensFor(KindImage, long prompt) = %d, want small positive (no output reserve)", got)

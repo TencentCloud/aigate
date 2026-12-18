@@ -30,7 +30,7 @@ import (
 //   - chat/messages 入口（prepareForward）与 responses 入口：ProtocolFamily != FamilyChat 拒绝，
 //     文案是 msgDecisionOnChatRoute 风格；
 //   - 决策入口：ProtocolFamily != FamilyDecision 拒绝，文案是 msgNotDecisionModel；
-//   - 生图入口：ProtocolFamily != FamilyImage 拒绝，文案是 msgNotImageModel。
+//   - 生图入口：!IsImageModelType（与 IsEmbeddingModelType 平行）拒绝，文案是 msgNotImageModel。
 func TestImageGuard_ProtocolFamilyRejection(t *testing.T) {
 	// 生图协议必须落在 image 族，且不等于 chat/decision 族 —— 三处守卫据此拒绝。
 	imageModelType := model.ModelTypeImages
