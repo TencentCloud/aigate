@@ -296,19 +296,36 @@ func estimateEmbeddingInputTokens(reqBody map[string]any) int {
 	return n
 }
 
+// estimateImageInputTokens 估算生图请求的输入 token：顶层 prompt 字符串按 UTF-8 字符数 / 4
+// 向上取整，至少 1；与 provider 侧 estimateImagePromptTokens 同口径。
+func estimateImageInputTokens(reqBody map[string]any) int {
+	chars := 0
+	if s, ok := reqBody["prompt"].(string); ok {
+		chars = len([]rune(s))
+	}
+	n := (chars + 3) / 4
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
 // reserveTokens 计算本次请求的 TPM 预留：输入估算 + 输出预留，
 // 以 tpmLimits 中最小正值封顶（避免单请求预留超过整个窗口），至少 1。
 func reserveTokens(reqBody map[string]any, tpmLimits ...int) int64 {
 	return reserveTokensFor(KindChat, reqBody, tpmLimits...)
 }
 
-// reserveTokensFor 按入口 kind 计算 TPM 预留：嵌入请求没有输出 token，预留只含输入估算
+// reserveTokensFor 按入口 kind 计算 TPM 预留：嵌入与生图请求没有输出 token，预留只含输入估算
 // （不含默认输出预留）；其余入口沿用「输入估算 + 输出预留」。
 func reserveTokensFor(kind IngressKind, reqBody map[string]any, tpmLimits ...int) int64 {
 	var reserved int64
-	if kind == KindEmbedding {
+	switch kind {
+	case KindEmbedding:
 		reserved = int64(estimateEmbeddingInputTokens(reqBody))
-	} else {
+	case KindImage:
+		reserved = int64(estimateImageInputTokens(reqBody))
+	default:
 		reserved = int64(estimateInputTokens(reqBody) + outputReserve(reqBody))
 	}
 	minLimit := 0

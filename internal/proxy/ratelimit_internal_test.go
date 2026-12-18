@@ -420,6 +420,33 @@ func TestAdmitKeyRateLimit_NilLimiterAndRPMExceeded(t *testing.T) {
 	}
 }
 
+func TestReserveTokensFor_Image(t *testing.T) {
+	// 生图请求没有输出 token 概念：按 prompt 估算（UTF-8 字符数 /4 向上取整），
+	// 不叠加默认 1024 输出预留。
+	long := strings.Repeat("画图", 30) // 60 字符 → 15 tokens
+	want := int64((len([]rune(long)) + 3) / 4)
+	if got := reserveTokensFor(KindImage, map[string]any{"prompt": long}); got != want {
+		t.Fatalf("reserveTokensFor(KindImage, long prompt) = %d, want %d", got, want)
+	}
+	if got := reserveTokensFor(KindImage, map[string]any{"prompt": long}); got > 100 {
+		t.Fatalf("reserveTokensFor(KindImage, long prompt) = %d, want small positive (no output reserve)", got)
+	}
+	// prompt 缺失时按至少 1 处理，同样不含默认输出预留。
+	if got := reserveTokensFor(KindImage, map[string]any{}); got != 1 {
+		t.Fatalf("reserveTokensFor(KindImage, missing prompt) = %d, want 1", got)
+	}
+	if got := reserveTokensFor(KindImage, map[string]any{"prompt": 123}); got != 1 {
+		t.Fatalf("reserveTokensFor(KindImage, non-string prompt) = %d, want 1", got)
+	}
+	// 超小 TPM 上限：以最小正值封顶。
+	if got := reserveTokensFor(KindImage, map[string]any{"prompt": long}, 3); got != 3 {
+		t.Fatalf("reserveTokensFor(KindImage, cap 3) = %d, want 3", got)
+	}
+	if got := reserveTokensFor(KindImage, map[string]any{"prompt": long}, 0, 7, 5); got != 5 {
+		t.Fatalf("reserveTokensFor(KindImage, min cap 5) = %d, want 5", got)
+	}
+}
+
 func TestReserveTokensFor_Embedding(t *testing.T) {
 	// 嵌入请求没有输出 token：预留不含默认 1024 输出预留。
 	body := map[string]any{"input": []any{"hello world"}}

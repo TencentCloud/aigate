@@ -183,6 +183,62 @@ func TestRoutingTPMReserveMatchesAdmissionAndFilterBoundaries(t *testing.T) {
 	}
 }
 
+func TestImageTPMReserveParity(t *testing.T) {
+	store := newParityStore(t)
+	ctx := context.Background()
+	body := map[string]any{
+		"model":  "img-model",
+		"prompt": "a cat sitting on a windowsill at sunset, watercolor style",
+	}
+	candidates := []model.Candidate{{ProviderModelID: 21, TPMLimit: 10000}}
+	want := int64(estimateImageInputTokens(body))
+	if want <= 0 || want >= 100 {
+		t.Fatalf("estimateImageInputTokens = %d, want small positive (no output reserve)", want)
+	}
+
+	svc := &model.AIModel{
+		Name: "image-parity-svc", Enabled: true,
+		RoutingStrategy: "simple-shuffle", RoutingStrategyArgs: "{}",
+	}
+	if err := store.CreateServiceModel(ctx, svc); err != nil {
+		t.Fatalf("create service model: %v", err)
+	}
+	key := &model.APIKey{ID: 9100}
+	h := &Handler{store: store, rateLimiter: ratelimit.NewMemory()}
+
+	routed := h.routingTPMReserve(ctx, key, svc.ID, candidates, body, KindImage)
+	if routed != want {
+		t.Fatalf("routingTPMReserve(KindImage) = %d, want %d", routed, want)
+	}
+	resolved := &model.Resolved{
+		ProviderModelID: 21,
+		ServiceModelID:  svc.ID,
+		Candidates:      candidates,
+	}
+	r := httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	st, ok := h.admitKeyRateLimit(httptest.NewRecorder(), r, key, resolved, body, KindImage)
+	if !ok || st == nil {
+		t.Fatalf("admitKeyRateLimit = (%+v, %v), want allowed", st, ok)
+	}
+	if admitted := st.reserve(); admitted != routed {
+		t.Fatalf("image admission reserve = %d, routing reserve = %d, want equal", admitted, routed)
+	}
+
+	// 超小 TPM 上限下，路由预过滤与准入仍同口径（封顶结果一致）。
+	capped := []model.Candidate{{ProviderModelID: 22, TPMLimit: 3}}
+	h2 := &Handler{store: store, rateLimiter: ratelimit.NewMemory()}
+	key2 := &model.APIKey{ID: 9101, TPMLimit: 3}
+	routed2 := h2.routingTPMReserve(ctx, key2, svc.ID, capped, body, KindImage)
+	if routed2 != 3 {
+		t.Fatalf("routingTPMReserve(KindImage, cap 3) = %d, want 3", routed2)
+	}
+	st2, ok := h2.admitKeyRateLimit(httptest.NewRecorder(), r, key2,
+		&model.Resolved{ProviderModelID: 22, ServiceModelID: svc.ID, Candidates: capped}, body, KindImage)
+	if !ok || st2 == nil || st2.reserve() != routed2 {
+		t.Fatalf("capped image admission = (%+v, %v), want reserve %d", st2, ok, routed2)
+	}
+}
+
 func TestDefaultRequestShapeReserveUsesOutputReserve(t *testing.T) {
 	body := map[string]any{
 		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
