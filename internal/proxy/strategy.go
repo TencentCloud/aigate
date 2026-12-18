@@ -235,7 +235,8 @@ func ListStrategies() []StrategyDescriptor {
 
 // healthyCandidates 返回候选集的健康子集：先按 (priority, provider_model_id) 稳定排序，
 // 再在 Runtime 非 nil 时剔除冷却中的候选（全部冷却时保留全部，fail-open ——
-// 路由不得把正常请求变成错误）。策略路径与缓存命中校验共用本函数，保证两条路径同一口径。
+// 路由不得把正常请求变成错误）。只服务策略路径（selectCandidate）；缓存命中路径不排序候选集，
+// 而是按 candidateKey 线性匹配后用同一判据（冷却 + runtimeLimitExceeded）校验。
 func healthyCandidates(candidates []model.Candidate, runtime map[uint]CandidateRuntime) []model.Candidate {
 	sorted := append([]model.Candidate(nil), candidates...)
 	if len(sorted) == 0 {

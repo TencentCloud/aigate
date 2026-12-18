@@ -22,13 +22,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"aigate/internal/billing"
 	"aigate/internal/model"
 	"aigate/internal/proxy"
+	"aigate/internal/ratelimit"
 	"aigate/internal/routecache"
 	"aigate/internal/routemetrics"
 )
@@ -498,4 +501,192 @@ func postRouted(t *testing.T, a *autoEnv, token, body string, headers map[string
 	routed := resp.Header.Get("X-AIGate-Routed-Model")
 	_ = readBody(t, resp)
 	return routed
+}
+
+// ---------------------------------------------------------------------------
+// 缓存命中的运行态校验（冷却 / 上游 RPM/TPM 预过滤）
+// ---------------------------------------------------------------------------
+
+// snapshotStatesMetrics 返回固定运行态快照并记录 Snapshot 调用次数（冷却用例用）。
+type snapshotStatesMetrics struct {
+	mu     sync.Mutex
+	states map[uint]routemetrics.State
+}
+
+func (m *snapshotStatesMetrics) Snapshot(context.Context, []uint) map[uint]routemetrics.State {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.states
+}
+func (m *snapshotStatesMetrics) Begin(context.Context, uint) routemetrics.Attempt {
+	return noopAttempt{}
+}
+func (m *snapshotStatesMetrics) ObserveLatency(context.Context, uint, routemetrics.LatencyKind, time.Duration) {
+}
+func (m *snapshotStatesMetrics) Close() error { return nil }
+
+// countingUsageLimiter 是只实现 Snapshot 的限流桩：返回固定各 scope 已用量。
+// Reserve/Settle 均不会被路由路径调用（准入在解析之后才发生，此处仅满足接口）。
+type countingUsageLimiter struct {
+	mu    sync.Mutex
+	usage map[string]int64
+}
+
+func (l *countingUsageLimiter) Reserve(context.Context, []ratelimit.Scope, int, time.Time) (ratelimit.Decision, error) {
+	return ratelimit.Decision{Allowed: true}, nil
+}
+func (l *countingUsageLimiter) Settle(context.Context, []ratelimit.Scope, int64) error { return nil }
+func (l *countingUsageLimiter) Snapshot(context.Context, []ratelimit.Scope, time.Time) (map[string]int64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[string]int64, len(l.usage))
+	for k, v := range l.usage {
+		out[k] = v
+	}
+	return out, nil
+}
+func (l *countingUsageLimiter) Close() error { return nil }
+
+// costCacheEnv 是 RuntimeAware 策略（cost-based）的缓存夹具：
+// 两个候选（low 价低 / high 价高）+ 可注入运行态指标。
+type costCacheEnv struct {
+	*routingCacheEnv
+	low  *model.AIModel
+	high *model.AIModel
+}
+
+// newRuntimeCacheEnv 建一个 cost-based + frequency 下游名：low-model 更便宜（fresh 判定选它）。
+func newCostCacheEnv(t *testing.T, frequency string, metrics routemetrics.Metrics) *costCacheEnv {
+	t.Helper()
+	a := newAutoEnv(t, nil)
+	low := a.mustCreateChatModel(t, "low-model")
+	high := a.mustCreateChatModel(t, "high-model")
+	a.addPrice(t, low.ID, 100)
+	a.addPrice(t, high.ID, 10_000)
+	svc := &model.AIModel{
+		Name:                "svc",
+		Enabled:             true,
+		RoutingStrategy:     "cost-based",
+		RoutingStrategyArgs: "{}",
+	}
+	if err := a.store.CreateServiceModel(ctx(), svc); err != nil {
+		t.Fatalf("create service model: %v", err)
+	}
+	updated, err := a.store.UpdateServiceModel(ctx(), svc.ID, map[string]any{
+		"classification_frequency": frequency,
+	})
+	if err != nil {
+		t.Fatalf("update classification frequency: %v", err)
+	}
+	svc = updated
+	a.addTarget(t, svc, low.ID, 0)
+	a.addTarget(t, svc, high.ID, 1)
+	_, token := a.bindKey(t, svc.ID)
+
+	rc := &routingCacheEnv{autoEnv: a, svc: svc, chosen: high, cheap: low, token: token}
+	h := proxy.NewHandler(a.store, a.usage, 429)
+	h.SetAutoPriceSource(billing.NewStoreSource(a.store))
+	h.SetRouteCache(routecache.NewMemory())
+	if metrics != nil {
+		h.SetRouterMetrics(metrics)
+	}
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	a.server = srv
+	a.client = srv.Client()
+
+	return &costCacheEnv{routingCacheEnv: rc, low: low, high: high}
+}
+
+// per_session + RuntimeAware：缓存候选冷却中 → 命中校验失败，重判选另一候选并覆盖缓存。
+func TestRouteCacheRuntimeAwareCooldownCandidateReJudges(t *testing.T) {
+	rm := &snapshotStatesMetrics{}
+	rc := newCostCacheEnv(t, model.ClassificationFrequencyPerSession, rm)
+	body := multiTurnFor("svc")
+	headers := convHeaders("sess-1")
+
+	first := rc.chat(t, body, headers)
+	if first != "low-model" {
+		t.Fatalf("first routed model = %q, want low-model", first)
+	}
+
+	// 缓存候选进入冷却：命中校验必须失败并重判（cost-based 过滤冷却后只剩 high-model）。
+	rm.mu.Lock()
+	rm.states = map[uint]routemetrics.State{rc.low.ID: {Cooldown: true}}
+	rm.mu.Unlock()
+	second := rc.chat(t, body, headers)
+
+	if second != "high-model" {
+		t.Fatalf("second routed model = %q, want high-model (cooling cached candidate must re-judge)", second)
+	}
+	// 单次 fetchRuntime：命中校验与重判共用同一份快照（routemetrics.Snapshot 每次请求调一次）。
+	// 覆盖后的缓存是 high-model：冷却解除后仍命中它（不再重判）。
+	rm.mu.Lock()
+	rm.states = nil
+	rm.mu.Unlock()
+	if got := rc.chat(t, body, headers); got != "high-model" {
+		t.Fatalf("third routed model = %q, want high-model (cache overwritten by re-judge)", got)
+	}
+}
+
+// per_session + RuntimeAware：缓存候选已超上游 RPM 限额 → 命中校验失败，重判选另一候选并覆盖缓存。
+func TestRouteCacheRuntimeAwareUpstreamLimitCandidateReJudges(t *testing.T) {
+	a := newAutoEnv(t, nil)
+	low := a.mustCreateChatModel(t, "low-model")
+	high := a.mustCreateChatModel(t, "high-model")
+	a.addPrice(t, low.ID, 100)
+	a.addPrice(t, high.ID, 10_000)
+	if _, err := a.store.UpdateProviderModel(ctx(), low.ID, map[string]any{"rpm_limit": 1}); err != nil {
+		t.Fatalf("set low rpm limit: %v", err)
+	}
+	svc := &model.AIModel{
+		Name:                "svc",
+		Enabled:             true,
+		RoutingStrategy:     "cost-based",
+		RoutingStrategyArgs: "{}",
+	}
+	if err := a.store.CreateServiceModel(ctx(), svc); err != nil {
+		t.Fatalf("create service model: %v", err)
+	}
+	updated, err := a.store.UpdateServiceModel(ctx(), svc.ID, map[string]any{
+		"classification_frequency": model.ClassificationFrequencyPerSession,
+	})
+	if err != nil {
+		t.Fatalf("update classification frequency: %v", err)
+	}
+	svc = updated
+	a.addTarget(t, svc, low.ID, 0)
+	a.addTarget(t, svc, high.ID, 1)
+	_, token := a.bindKey(t, svc.ID)
+
+	lim := &countingUsageLimiter{usage: map[string]int64{}}
+	h := proxy.NewHandler(a.store, a.usage, 429)
+	h.SetAutoPriceSource(billing.NewStoreSource(a.store))
+	h.SetRouteCache(routecache.NewMemory())
+	h.SetRateLimiter(lim)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	a.server = srv
+	a.client = srv.Client()
+
+	body := multiTurnFor("svc")
+	headers := convHeaders("sess-1")
+	first := postRouted(t, a, token, body, headers)
+	if first != "low-model" {
+		t.Fatalf("first routed model = %q, want low-model", first)
+	}
+
+	// low 的 RPM 用量打满（limit=1，本次请求 +1 已超限）：命中校验必须失败并重判。
+	// 上游桶命名与 data plane 一致：up:<provider_model_id>:rpm（见 internal/ratelimit）。
+	lim.mu.Lock()
+	lim.usage["up:"+strconv.FormatUint(uint64(low.ID), 10)+":rpm"] = 1
+	lim.mu.Unlock()
+	second := postRouted(t, a, token, body, headers)
+	if second != "high-model" {
+		t.Fatalf("second routed model = %q, want high-model (over-limit cached candidate must re-judge)", second)
+	}
 }

@@ -733,7 +733,7 @@ func (h *Handler) resolveRouter(
 	if strategyUsesRuntime(strategy) {
 		shape.TPMReserveTokens = int(h.routingTPMReserve(ctx, key, router.ID, candidates, reqBody, kind))
 	}
-	chosen, result, _ := h.decideRoute(ctx, r, router, candidates, strategy, shape, reqBody)
+	chosen, result, _ := h.decideRoute(ctx, r, key, router, candidates, strategy, shape, reqBody, kind)
 
 	// 顺延顺序为「选中目标优先 + 候选集其余按 (priority, upstream_id)」。
 	// down 候选与 up 候选在同一条候选集内比较时，用 candidateKey 判等（down 的键是 down:<id>）。

@@ -24,6 +24,8 @@ import (
 
 // routeSessionKey 按优先级解析会话键：X-Conversation-ID → x-deepseek-harness-session-id。
 // 空/超长/规范化后为空返回 ""。
+// 超长的第一个头直接返回 ""，不再尝试备选头（按计划口径：超长必须忽略而非截断共享，
+// 也不退到另一个头改变会话口径）。
 func routeSessionKey(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -94,6 +96,10 @@ func newestTurnIsHumanAsk(reqBody map[string]any) bool {
 
 // isReminderOnly 报告 content 是否只含 <system-reminder> 块：
 // 抽取 humanText 后为空且内容确为 reminder 块数组（或字符串）形态。
+// 「只含 reminder」的精确口径：仅 text 块，且每个块都含（完整或不闭合的）
+// <system-reminder> 开标签、无其它文本块；一旦出现 tool_result 等非文本块，
+// 即使用户消息里同时带 reminder 文本块也**不是** reminder-only（刻意如此，
+// 测试断言：这种 user 消息视为活动消息，不当 reminder 跳过）。
 func isReminderOnly(content any) bool {
 	if humanText(content) != "" {
 		return false
