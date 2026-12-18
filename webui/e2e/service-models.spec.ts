@@ -103,10 +103,7 @@ test("creates a model service from the strategy form, adds a target and previews
   expect(rows).toHaveLength(1);
   expect(rows[0]).toMatchObject({ provider_model_id: upstreamID, scope: "key", scope_id: 7, priority: 5 });
 
-  // 预览：用真实密钥跑一次策略判断。seed 造的密钥绑定了另一个下游名，
-  // 这里用独立的下游名 + 同一条 global 候选边，候选唯一故走 single_candidate。
-  const keys = await request.get("/admin/keys", { headers: HEADERS });
-  const keyID = ((await keys.json()).keys as { id: number }[])[0].id;
+  // 预览：打开抽屉即显示按已保存配置画出的 SVG 路由定义图，不再填密钥/消息或点击运行。
   await request.post("/admin/service-models/" + svc!.id + "/targets", {
     headers: HEADERS,
     data: { provider_model_id: upstreamID, scope: "global", priority: 0, enabled: true },
@@ -114,14 +111,10 @@ test("creates a model service from the strategy form, adds a target and previews
 
   await row.getByRole("button", { name: "Preview" }).click();
   const preview = page.getByRole("dialog", { name: "Preview routing" });
-  await preview.getByTestId("preview-key").fill(String(keyID));
-  await preview.getByTestId("preview-message").fill("hello");
-  await preview.getByRole("button", { name: "Run preview" }).click();
-
-  const result = preview.getByTestId("service-model-preview-result");
-  await expect(result).toBeVisible();
-  await expect(result).toContainText("Decision model routing");
-  await expect(result).toContainText("#" + upstreamID);
+  const diagram = preview.getByTestId("service-model-preview-diagram");
+  await expect(diagram).toBeVisible();
+  await expect(diagram).toContainText("Decision model routing");
+  await expect(diagram).toContainText("#" + upstreamID);
 });
 
 test("deletes a model service and its edges", async ({ page, request }) => {

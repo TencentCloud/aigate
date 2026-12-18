@@ -15,7 +15,6 @@ import type {
   ProviderModel,
   RouterStrategy,
   ServiceModel,
-  ServiceModelPreview,
   ServiceModelTarget,
 } from "@/api/types";
 import { setLang } from "@/i18n";
@@ -106,14 +105,6 @@ let UPSTREAMS: ProviderModel[] = [];
 // TARGETS_PENDING 时 /targets 永不 resolve（模拟加载中）；TARGETS_ERROR 时 GET /targets 拒绝（模拟失败）。
 let TARGETS_PENDING = false;
 let TARGETS_ERROR = false;
-let PREVIEW_RESULT: ServiceModelPreview = {
-  service_model_id: 5,
-  strategy: "decision",
-  provider_model_id: 9,
-  model_id: "gpt-4o-2024",
-  model_name: "GPT-4o snapshot",
-  cause: "decision_pick",
-};
 
 // DECISION_UPSTREAM 是决策协议的上游行：决策模型下拉只列决策协议，普通 #9 选不到。
 const DECISION_UPSTREAM: ProviderModel = {
@@ -143,9 +134,6 @@ vi.mock("@/lib/api", () => ({
       if (TARGETS_ERROR) return Promise.reject(new Error("targets exploded"));
       if (TARGETS_PENDING) return new Promise(() => {});
       return Promise.resolve({ targets: TARGETS });
-    }
-    if (url === "/admin/service-models/5/preview" && init?.method === "POST") {
-      return Promise.resolve(PREVIEW_RESULT);
     }
     return Promise.resolve({});
   }),
@@ -777,101 +765,125 @@ describe("service model page", () => {
     }
   });
 
-  it("renders every candidate upstream as its own card after preview", async () => {
-    // 两条候选边、两个上游模型：预览图要同时画出它们，且没有任何「选中」样式。
+  it("shows the routing definition diagram as soon as the preview drawer opens", async () => {
+    // 打开即显示 SVG 定义图：不再需要填密钥/消息或点击运行；两条候选边各画一张上游卡。
     UPSTREAMS = [
       UPSTREAM,
       { ...UPSTREAM, id: 12, model_id: "gpt-4o-mini", model_name: "GPT-4o mini", credential_id: 1 },
     ];
-    TARGETS = [
-      TARGETS[0],
-      { ...TARGETS[0], id: 22, provider_model_id: 12 },
-    ];
+    TARGETS = [TARGETS[0], { ...TARGETS[0], id: 22, provider_model_id: 12 }];
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
     const dialog = await screen.findByRole("dialog", { name: "Preview routing" });
 
-    // 运行前不渲染上游层：还没跑过策略判断，候选卡没有语义。
-    expect(within(dialog).queryByTestId("service-model-preview-diagram")).toBeNull();
-
-    fireEvent.click(within(dialog).getByRole("button", { name: "Run preview" }));
+    // 没有输入框、没有运行按钮。
+    expect(within(dialog).queryByTestId("preview-key")).toBeNull();
+    expect(within(dialog).queryByTestId("preview-message")).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Run preview" })).toBeNull();
 
     const diagram = await within(dialog).findByTestId("service-model-preview-diagram");
+    expect(diagram.tagName.toLowerCase()).toBe("svg");
+    // 候选边异步加载：等两张上游卡出现。
+    await waitFor(() => expect(within(diagram).getAllByTestId(/^preview-upstream-/)).toHaveLength(2));
     const cards = within(diagram).getAllByTestId(/^preview-upstream-/);
-    expect(cards).toHaveLength(2);
     expect(cards.map((c) => c.getAttribute("data-testid"))).toEqual(
       expect.arrayContaining(["preview-upstream-9", "preview-upstream-12"]),
     );
-    // 负载均衡语义：所有候选平等，卡片不得带任何选中标记。
     for (const card of cards) {
-      expect(card.className).not.toMatch(/selected|ring-|active/);
+      expect(card.getAttribute("class") ?? "").not.toMatch(/selected|ring-|active/);
       expect(card.getAttribute("aria-selected")).toBeNull();
     }
-    expect(cards[0].textContent).toContain("#9");
-    expect(cards[1].textContent).toContain("#12");
-    // 结果容器仍保留既有 testid 与文本（e2e 断言依赖它们）。
-    const result = within(dialog).getByTestId("service-model-preview-result");
-    expect(result.textContent).toContain("Decision model routing");
-    expect(result.textContent).toContain("#9");
+    const text = diagram.textContent ?? "";
+    expect(text).toContain("#9");
+    expect(text).toContain("#12");
+    expect(text).toContain("GPT-4o snapshot");
+    expect(text).toContain("cred-one");
+    expect(within(dialog).queryByTestId("service-model-preview-result")).toBeNull();
   });
 
-  it("draws the strategy and downstream layers of the preview diagram", async () => {
-    // 下游模型带能力摘要；策略参数按字段标题本地化（weights 是简单字段，decision_model_id 是数字）。
+  it("draws the strategy and downstream layers of the diagram", async () => {
     SERVICE_MODELS = [
       {
         ...SERVICE_MODEL,
-        context_window: 128000,
-        max_output_tokens: 8000,
-        supports_image: true,
-        effort_levels: ["low", "high"],
+        routing_strategy: "simple-shuffle",
+        routing_strategy_args: '{"weights":{"9":3,"12":1},"default_weight":2}',
       },
     ];
-    PREVIEW_RESULT = {
-      service_model_id: 5,
-      strategy: "simple-shuffle",
-      provider_model_id: 9,
-      model_id: "gpt-4o-2024",
-      model_name: "GPT-4o snapshot",
-      cause: "single_candidate",
-    };
+    UPSTREAMS = [UPSTREAM, { ...UPSTREAM, id: 12, model_id: "gpt-4o-mini", model_name: "GPT-4o mini", credential_id: 1 }];
+    TARGETS = [TARGETS[0], { ...TARGETS[0], id: 22, provider_model_id: 12 }];
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
     const dialog = await screen.findByRole("dialog", { name: "Preview routing" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Run preview" }));
-
     const diagram = await within(dialog).findByTestId("service-model-preview-diagram");
-    // 中间层：策略名走 strategyTitle 本地化。
-    expect(within(diagram).getByTestId("preview-strategy").textContent).toContain("Weighted shuffle");
-    // 下层：下游模型展示名 + 模型名。
+
+    await waitFor(() => expect(within(diagram).getByTestId("preview-upstream-9")).toBeTruthy());
+    // 权重取 routing_strategy_args.weights，缺省用 default_weight。
+    expect(within(diagram).getByTestId("preview-upstream-9").textContent).toContain("Weight: 3");
+    expect(within(diagram).getByTestId("preview-upstream-12").textContent).toContain("Weight: 1");
+    const strategy = within(diagram).getByTestId("preview-strategy");
+    expect(strategy.textContent).toContain("Random Router");
+    expect(strategy.textContent).toContain("Routing Weights");
+    expect(strategy.textContent).toContain("3 : 1");
+    // 下游盒：路由名主标题、展示名副标题、#id。
     const downstream = within(diagram).getByTestId("preview-downstream");
-    expect(downstream.textContent).toContain("GPT-4o");
     expect(downstream.textContent).toContain("gpt-4o");
-    expect(downstream.textContent).toContain("128000");
+    expect(downstream.textContent).toContain("GPT-4o");
+    expect(downstream.textContent).toContain("#5");
     // 三层有序：上游卡在策略卡之前、策略卡在下游卡之前。
     const order = Array.from(diagram.querySelectorAll("[data-testid]")).map((el) => el.getAttribute("data-testid"));
     expect(order.indexOf("preview-upstream-9")).toBeLessThan(order.indexOf("preview-strategy"));
     expect(order.indexOf("preview-strategy")).toBeLessThan(order.indexOf("preview-downstream"));
   });
 
-  it("localizes the preview diagram labels in Chinese", async () => {
+  it("falls back to default_weight and dedupes repeated candidate edges", async () => {
+    SERVICE_MODELS = [
+      {
+        ...SERVICE_MODEL,
+        routing_strategy: "simple-shuffle",
+        routing_strategy_args: '{"weights":{"9":3},"default_weight":2}',
+      },
+    ];
+    UPSTREAMS = [
+      UPSTREAM,
+      { ...UPSTREAM, id: 12, model_id: "gpt-4o-mini", model_name: "GPT-4o mini", credential_id: 1 },
+    ];
+    // 同一 provider_model_id 两条作用域边 → 只画一张卡；12 未配置权重 → default_weight 2。
+    TARGETS = [
+      TARGETS[0],
+      { ...TARGETS[0], id: 22, scope: "key", scope_id: 7 },
+      { ...TARGETS[0], id: 23, provider_model_id: 12 },
+    ];
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
+    const dialog = await screen.findByRole("dialog", { name: "Preview routing" });
+    const diagram = await within(dialog).findByTestId("service-model-preview-diagram");
+    await waitFor(() => expect(within(diagram).getByTestId("preview-upstream-12")).toBeTruthy());
+    const cards = within(diagram).getAllByTestId(/^preview-upstream-/);
+    expect(cards).toHaveLength(2);
+    expect(within(diagram).getByTestId("preview-upstream-9").textContent).toContain("Weight: 3");
+    expect(within(diagram).getByTestId("preview-upstream-12").textContent).toContain("Weight: 2");
+    expect(within(diagram).getByTestId("preview-strategy").textContent).toContain("3 : 2");
+  });
+
+  it("renders non-shuffle strategies with their localized title and params", async () => {
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
+    const dialog = await screen.findByRole("dialog", { name: "Preview routing" });
+    const strategy = await within(dialog).findByTestId("preview-strategy");
+    expect(strategy.textContent).toContain("Decision model routing");
+    expect(strategy.textContent).not.toContain("Random Router");
+    expect(strategy.textContent).not.toContain("Routing Weights");
+  });
+
+  it("localizes the diagram labels in Chinese", async () => {
     setLang("zh-CN");
-    PREVIEW_RESULT = {
-      service_model_id: 5,
-      strategy: "decision",
-      provider_model_id: 9,
-      model_id: "gpt-4o-2024",
-      model_name: "GPT-4o snapshot",
-      cause: "decision_pick",
-    };
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "预览" }));
     const dialog = await screen.findByRole("dialog", { name: "路由预览" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "开始预览" }));
-
     const diagram = await within(dialog).findByTestId("service-model-preview-diagram");
-    expect(within(diagram).getByText("上游候选")).toBeTruthy();
-    expect(within(diagram).getByText("路由策略")).toBeTruthy();
-    expect(within(diagram).getByText("下游模型")).toBeTruthy();
+    expect(within(diagram).getByText("上游模型（Upstream Models）")).toBeTruthy();
+    expect(within(diagram).getByText("下游模型（Downstream Model）")).toBeTruthy();
+    expect(within(diagram).getByText("Unified Model")).toBeTruthy();
   });
 
   it("shows a loading placeholder while candidate upstreams load", async () => {
@@ -879,10 +891,7 @@ describe("service model page", () => {
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
     const dialog = await screen.findByRole("dialog", { name: "Preview routing" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Run preview" }));
-
     const diagram = await within(dialog).findByTestId("service-model-preview-diagram");
-    // 候选边还没回来：上游层显示加载占位，而不是空白或提前渲染 0 张卡。
     expect(within(diagram).getByTestId("preview-upstream-loading").textContent).toContain(
       "Loading candidate upstreams",
     );
@@ -894,10 +903,7 @@ describe("service model page", () => {
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
     const dialog = await screen.findByRole("dialog", { name: "Preview routing" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Run preview" }));
-
     const diagram = await within(dialog).findByTestId("service-model-preview-diagram");
-    // 候选边加载失败：错误文案可见，且不是静默空白。
     await waitFor(() =>
       expect(within(diagram).getByTestId("preview-upstream-error").textContent).toContain(
         "Failed to load candidate upstreams",
@@ -906,35 +912,13 @@ describe("service model page", () => {
     expect(within(diagram).queryByTestId("preview-upstream-9")).toBeNull();
   });
 
-  it("renders the result strategy and does not mix params from a different saved strategy", async () => {
-    // 保存的是 simple-shuffle 且带 weights，但预览结果命中的是 decision：
-    // 策略层以 result.strategy 为准，参数不能用 simple-shuffle 的 weights。
-    SERVICE_MODELS = [
-      {
-        ...SERVICE_MODEL,
-        routing_strategy: "simple-shuffle",
-        routing_strategy_args: '{"weights":{"9":3},"default_weight":2}',
-      },
-    ];
-    PREVIEW_RESULT = {
-      service_model_id: 5,
-      strategy: "decision",
-      provider_model_id: 9,
-      model_id: "gpt-4o-2024",
-      model_name: "GPT-4o snapshot",
-      cause: "decision_pick",
-    };
+  it("shows an empty placeholder when there are no candidate upstreams", async () => {
+    TARGETS = [];
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
     const dialog = await screen.findByRole("dialog", { name: "Preview routing" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Run preview" }));
-
-    const strategy = await within(dialog).findByTestId("preview-strategy");
-    expect(strategy.textContent).toContain("Decision model routing");
-    expect(strategy.textContent).not.toContain("Weighted shuffle");
-    // 不同策略的参数不混入：simple-shuffle 的 weights 不应出现在 decision 策略卡里。
-    expect(strategy.textContent).not.toContain('{"9":3}');
-    expect(strategy.textContent).toContain("No parameters");
+    const diagram = await within(dialog).findByTestId("service-model-preview-diagram");
+    expect(await within(diagram).findByTestId("preview-upstream-empty")).toBeTruthy();
   });
 
   it("localizes strategy names, descriptions and field labels in Chinese", async () => {

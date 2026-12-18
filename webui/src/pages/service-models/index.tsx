@@ -3,14 +3,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   Credential,
-  ID,
   ProviderModel,
   RouterScope,
   RouterStrategy,
   RouterStrategyField,
   ServiceModel,
   ServiceModelInput,
-  ServiceModelPreview,
   ServiceModelTarget,
   ServiceModelTargetInput,
 } from "@/api/types";
@@ -1898,10 +1896,10 @@ function RoutingDrawer({
 }
 
 /**
- * PreviewDrawer 用一段消息预览这个下游名会把请求路由到哪个上游。
+ * PreviewDrawer 打开即展示这个下游名的路由定义（SVG 动态图），与具体请求无关。
  *
- * 运行后渲染三层 DOM 图（纯 DOM/CSS，不引图表库）：上游候选 → 路由策略 → 下游模型。
- * 上游候选全部平等展示（负载均衡语义，不标「选中」）；结果信息条给出实际命中的边。
+ * 数据全部来自已保存配置：候选边（GET /targets）+ 策略参数（routing_strategy_args）+ 上游/凭据目录。
+ * 不调用 /preview，不需要填密钥或消息；三层从上游模型 → 路由策略 → 下游模型。
  */
 function PreviewDrawer({
   model,
@@ -1921,118 +1919,67 @@ function PreviewDrawer({
       api<{ targets: ServiceModelTarget[] }>("/admin/service-models/" + (model?.id ?? 0) + "/targets"),
     enabled: model !== null,
   });
-  const [keyID, setKeyID] = useState(0);
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<ServiceModelPreview | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const open = model !== null;
-  const [openedFor, setOpenedFor] = useState<ID | null>(null);
-  if (open && openedFor !== model.id) {
-    setOpenedFor(model.id);
-    setResult(null);
-    setError(null);
-  }
-
-  const payload = useMemo(
-    () => JSON.stringify({ api_key_id: Number(keyID), request: { messages: [{ role: "user", content: message }] } }),
-    [keyID, message],
-  );
-
-  async function run() {
-    if (!model) return;
-    setBusy(true);
-    setError(null);
-    setResult(null);
-    try {
-      setResult(
-        await api<ServiceModelPreview>("/admin/service-models/" + model.id + "/preview", {
-          method: "POST",
-          body: payload,
-        }),
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   return (
     <Drawer
-      open={open}
+      open={model !== null}
       title={t("serviceModels.previewTitle")}
       onClose={onClose}
       footer={
         <div className="flex justify-end gap-2">
           <Button variant="secondary" onClick={onClose}>
-            {t("common.cancel")}
-          </Button>
-          <Button onClick={() => void run()} disabled={busy || !model}>
-            {t("serviceModels.previewRun")}
+            {t("common.close")}
           </Button>
         </div>
       }
     >
-      <div className="space-y-4">
-        <p className="text-xs text-slate-500">{t("serviceModels.previewHint")}</p>
-        <Field label={t("serviceModels.previewKey")}>
-          <Input
-            type="number"
-            min={1}
-            value={keyID}
-            data-testid="preview-key"
-            onChange={(e) => setKeyID(Number(e.target.value))}
-          />
-        </Field>
-        <Field label={t("serviceModels.previewMessage")}>
-          <Input value={message} onChange={(e) => setMessage(e.target.value)} data-testid="preview-message" />
-        </Field>
-
-        {error ? <div className="rounded bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div> : null}
-        {busy ? <Spinner label={t("common.loading")} /> : null}
-
-        {result ? (
-          <div className="rounded-lg border border-line bg-surface-muted p-3 text-sm" data-testid="service-model-preview-result">
-            <div className="text-slate-500">{t("serviceModels.previewResult")}</div>
-            <div className="mt-1 font-medium text-slate-800">{result.model_name || result.model_id}</div>
-            {/* 结果信息条：策略名 + 命中原因 + 命中的上游行 ID（e2e 断言依赖这些文本）。 */}
-            <div className="mt-2 flex flex-wrap gap-2 text-xs">
-              <span className="rounded bg-slate-200 px-2 py-0.5">{strategyTitle(t, result.strategy)}</span>
-              <span className="rounded bg-slate-200 px-2 py-0.5">{result.cause}</span>
-              <span className="rounded bg-slate-200 px-2 py-0.5">#{result.provider_model_id}</span>
-              {result.model_id ? <Badge>{result.model_id}</Badge> : null}
-            </div>
-
-            {model ? (
-              <PreviewDiagram
-                model={model}
-                result={result}
-                strategies={strategies}
-                targets={targets.data?.targets ?? []}
-                targetsLoading={targets.isLoading}
-                targetsError={targets.isError}
-                catalog={catalog}
-              />
-            ) : null}
-          </div>
-        ) : null}
-      </div>
+      {model ? (
+        <RouteDefinitionDiagram
+          model={model}
+          strategies={strategies}
+          targets={targets.data?.targets ?? []}
+          targetsLoading={targets.isLoading}
+          targetsError={targets.isError}
+          catalog={catalog}
+        />
+      ) : null}
     </Drawer>
   );
 }
 
+/** DiagramUpstream 是路由定义图里的一个上游节点。 */
+interface DiagramUpstream {
+  id: number;
+  name: string;
+  credential: string;
+  weight: number;
+}
+
+const DIAGRAM_CARD_W = 168;
+const DIAGRAM_CARD_GAP = 32;
+const DIAGRAM_PAD = 24;
+const DIAGRAM_TOP_CARD_H = 66;
+const DIAGRAM_MID_BOX_H = 84;
+const DIAGRAM_DOWN_W = 196;
+const DIAGRAM_DOWN_H = 92;
+const DIAGRAM_LABEL_H = 22;
+// 各层纵坐标：顶部标签 → 上游卡 → 权重/连线区 → 策略盒 → 下游盒 → 底部标签。
+const DIAGRAM_TOP_Y = DIAGRAM_LABEL_H + 6;
+const DIAGRAM_WEIGHT_Y = DIAGRAM_TOP_Y + DIAGRAM_TOP_CARD_H + 30;
+const DIAGRAM_MID_Y = DIAGRAM_WEIGHT_Y + 44;
+const DIAGRAM_DOWN_Y = DIAGRAM_MID_Y + DIAGRAM_MID_BOX_H + 56;
+const DIAGRAM_HEIGHT = DIAGRAM_DOWN_Y + DIAGRAM_DOWN_H + DIAGRAM_LABEL_H + 10;
+
 /**
- * PreviewDiagram 是预览结果的三层路由图：上游候选 → 路由策略 → 下游模型。
+ * RouteDefinitionDiagram 是预览抽屉里的 SVG 路由定义图：
+ * 上游模型（模型名 · 凭据名 · #id · Weight）→ 路由策略（simple-shuffle 为 Random Router + 权重比，
+ * 其余策略为策略名 + 参数）→ 下游模型（路由名、展示名、#id）。
  *
- * 上游层只读 GET /targets 的候选边并按上游去重：若边指向的是 down 行（下游模型），
- * 展示它的展示名；其余按上游模型展示「模型名 · 凭据 · #id」。所有卡片一视同仁，
- * 不标「选中」——策略决定的是分布而非单点，画成选中会误导用户。
+ * 上游节点按 provider_model_id 去重并保持候选边顺序；权重取 routing_strategy_args.weights[id]，
+ * 缺省用 default_weight，再缺省为 1。卡片的文本一律用 SVG <text>，避免 HTML 溢出 viewBox。
  */
-function PreviewDiagram({
+function RouteDefinitionDiagram({
   model,
-  result,
   strategies,
   targets,
   targetsLoading,
@@ -2040,7 +1987,6 @@ function PreviewDiagram({
   catalog,
 }: {
   model: ServiceModel;
-  result: ServiceModelPreview;
   strategies: RouterStrategy[];
   targets: ServiceModelTarget[];
   targetsLoading: boolean;
@@ -2048,16 +1994,16 @@ function PreviewDiagram({
   catalog: ReturnType<typeof useUpstreamCatalog>;
 }) {
   const { t } = useI18n();
-  // 策略层以 result.strategy 为准：预览结果才是这次请求真实命中的策略。
-  // 仅当保存的策略与结果一致时才展示保存的参数；否则该策略的参数不适用（不拿别的策略的参数混进来）。
-  const strategy = strategies.find((s) => s.name === result.strategy);
-  const args =
-    result.strategy === model.routing_strategy ? parseConfig(model.routing_strategy_args) : {};
+  // 权重配置只属于已保存策略；其他策略（如 decision）没有权重语义。
+  const args = parseConfig(model.routing_strategy_args);
+  const weights = weightObject(args.weights);
+  const defaultWeight = Number.isInteger(args.default_weight) ? Number(args.default_weight) : 1;
+  const isShuffle = model.routing_strategy === "simple-shuffle";
+  const strategy = strategies.find((s) => s.name === model.routing_strategy);
 
   // 候选上游按 provider_model_id 去重，保留第一条边的顺序（与路由优先级一致）。
-  // 边里的 upstream_id 可能是 up（上游模型）或 down（下游模型）行：down 行只展示其展示名。
   const seen = new Set<number>();
-  const candidates = targets
+  const upstreams: DiagramUpstream[] = targets
     .filter((edge) => {
       if (seen.has(edge.provider_model_id)) return false;
       seen.add(edge.provider_model_id);
@@ -2069,95 +2015,217 @@ function PreviewDiagram({
         id: edge.provider_model_id,
         name: upstream ? upstream.model_name || upstream.model_id : "#" + edge.provider_model_id,
         credential: upstream ? catalog.credentialLabel.get(edge.provider_model_id) ?? "" : "",
+        weight: weights[String(edge.provider_model_id)] ?? defaultWeight,
       };
     });
 
-  // 策略参数逐项展示：字段标题走 strategyFieldTitle（按策略名/字段 key 本地化），
-  // 未在策略 schema 里的未知字段原样展示 key 与值。
-  const fieldEntries = Object.entries(args).map(([key, value]) => {
-    const field = strategy?.fields.find((f) => f.key === key);
-    return {
-      key,
-      label: field ? strategyFieldTitle(t, result.strategy, field) : key,
-      value: typeof value === "object" && value !== null ? JSON.stringify(value) : String(value),
-    };
-  });
+  // 策略参数逐项展示：字段标题走 strategyFieldTitle（按策略名/字段 key 本地化）。
+  const fieldEntries = isShuffle
+    ? []
+    : Object.entries(args).map(([key, value]) => {
+        const field = strategy?.fields.find((f) => f.key === key);
+        return {
+          key,
+          label: field ? strategyFieldTitle(t, model.routing_strategy, field) : key,
+          value: typeof value === "object" && value !== null ? JSON.stringify(value) : String(value),
+        };
+      });
+
+  const width = Math.max(
+    DIAGRAM_MIN_WIDTH,
+    upstreams.length * (DIAGRAM_CARD_W + DIAGRAM_CARD_GAP) - DIAGRAM_CARD_GAP + DIAGRAM_PAD * 2,
+  );
+  const midX = width / 2;
+  const busY = DIAGRAM_WEIGHT_Y + 16;
 
   return (
-    <div className="mt-3 space-y-2" data-testid="service-model-preview-diagram">
-      {/* 上游候选层：候选边里出现的每个上游一张卡，全部平等。
-          候选边异步加载：加载中/失败/为空都要有明确占位，不能留一块空白。 */}
-      <div>
-        <div className="mb-1 text-xs font-medium uppercase tracking-wide text-slate-500">
+    <div className="overflow-x-auto rounded-lg border border-line bg-surface-muted p-2">
+      <svg
+        data-testid="service-model-preview-diagram"
+        className="block"
+        width={width}
+        height={DIAGRAM_HEIGHT}
+        viewBox={`0 0 ${width} ${DIAGRAM_HEIGHT}`}
+        style={{ minWidth: width }}
+        role="img"
+        aria-label={t("serviceModels.previewTitle")}
+      >
+        <style>{DIAGRAM_CSS}</style>
+        <text x={midX} y={DIAGRAM_LABEL_H - 4} textAnchor="middle" className="fill-slate-500" fontSize={12}>
           {t("serviceModels.preview.upstream")}
-        </div>
+        </text>
+
         {targetsLoading ? (
-          <p className="text-xs text-slate-500" data-testid="preview-upstream-loading">
+          <text
+            x={midX}
+            y={DIAGRAM_TOP_Y + DIAGRAM_TOP_CARD_H / 2}
+            textAnchor="middle"
+            className="fill-slate-500"
+            fontSize={13}
+            data-testid="preview-upstream-loading"
+          >
             {t("serviceModels.preview.upstreamLoading")}
-          </p>
+          </text>
         ) : targetsError ? (
-          <p className="text-xs text-red-600" data-testid="preview-upstream-error">
+          <text
+            x={midX}
+            y={DIAGRAM_TOP_Y + DIAGRAM_TOP_CARD_H / 2}
+            textAnchor="middle"
+            className="fill-red-600"
+            fontSize={13}
+            data-testid="preview-upstream-error"
+          >
             {t("serviceModels.preview.upstreamError")}
-          </p>
-        ) : candidates.length === 0 ? (
-          <p className="text-xs text-slate-500" data-testid="preview-upstream-empty">
+          </text>
+        ) : upstreams.length === 0 ? (
+          <text
+            x={midX}
+            y={DIAGRAM_TOP_Y + DIAGRAM_TOP_CARD_H / 2}
+            textAnchor="middle"
+            className="fill-slate-500"
+            fontSize={13}
+            data-testid="preview-upstream-empty"
+          >
             {t("serviceModels.preview.upstreamEmpty")}
-          </p>
+          </text>
         ) : (
-          <div className="flex flex-wrap gap-2">
-            {candidates.map((upstream) => (
-              <div
-                key={upstream.id}
-                className="rounded-lg border border-line bg-surface px-3 py-2 text-sm"
-                data-testid={"preview-upstream-" + upstream.id}
+          upstreams.map((upstream, index) => {
+            const cx = DIAGRAM_PAD + index * (DIAGRAM_CARD_W + DIAGRAM_CARD_GAP) + DIAGRAM_CARD_W / 2;
+            const x = cx - DIAGRAM_CARD_W / 2;
+            return (
+              <g key={upstream.id} data-testid={"preview-upstream-" + upstream.id}>
+                <rect
+                  x={x}
+                  y={DIAGRAM_TOP_Y}
+                  width={DIAGRAM_CARD_W}
+                  height={DIAGRAM_TOP_CARD_H}
+                  rx={8}
+                  className="fill-surface stroke-line-strong"
+                  strokeWidth={1}
+                />
+                <text x={cx} y={DIAGRAM_TOP_Y + 20} textAnchor="middle" className="fill-slate-800" fontSize={12} fontWeight={600}>
+                  {truncateText(upstream.name, 22)}
+                </text>
+                <text x={cx} y={DIAGRAM_TOP_Y + 36} textAnchor="middle" className="fill-slate-500" fontSize={11}>
+                  {truncateText(upstream.credential, 24)}
+                </text>
+                <text x={cx} y={DIAGRAM_TOP_Y + 52} textAnchor="middle" className="fill-slate-400" fontSize={11}>
+                  #{upstream.id}
+                </text>
+                <text x={cx} y={DIAGRAM_WEIGHT_Y} textAnchor="middle" className="fill-slate-600" fontSize={11}>
+                  {isShuffle ? t("serviceModels.preview.weight") + ": " + upstream.weight : "#" + upstream.id + ""}
+                </text>
+                <path
+                  d={`M ${cx} ${DIAGRAM_TOP_Y + DIAGRAM_TOP_CARD_H} L ${cx} ${DIAGRAM_WEIGHT_Y - 14}`}
+                  className="diagram-link"
+                  fill="none"
+                  strokeWidth={1.5}
+                />
+                <path
+                  d={`M ${cx} ${busY - 14} Q ${cx} ${busY} ${cx - 28} ${busY} L ${midX} ${busY}`}
+                  className="diagram-link"
+                  fill="none"
+                  strokeWidth={1.5}
+                />
+              </g>
+            );
+          })
+        )}
+
+        {/* 中间层：策略盒。simple-shuffle 展示 Random Router 与权重比，其余策略展示策略名与参数。 */}
+        <g data-testid="preview-strategy">
+          <path d={`M ${midX} ${busY} L ${midX} ${DIAGRAM_MID_Y}`} className="diagram-link" fill="none" strokeWidth={1.5} />
+          <rect
+            x={midX - DIAGRAM_MID_W / 2}
+            y={DIAGRAM_MID_Y}
+            width={DIAGRAM_MID_W}
+            height={DIAGRAM_MID_BOX_H}
+            rx={8}
+            className="fill-surface stroke-line-strong"
+            strokeWidth={1}
+          />
+          <path
+            d={`M ${midX} ${DIAGRAM_MID_Y + DIAGRAM_MID_BOX_H} L ${midX} ${DIAGRAM_DOWN_Y}`}
+            className="diagram-link"
+            fill="none"
+            strokeWidth={1.5}
+          />
+          <text x={midX} y={DIAGRAM_MID_Y + 24} textAnchor="middle" className="fill-slate-800" fontSize={13} fontWeight={600}>
+            {isShuffle ? t("serviceModels.preview.randomRouter") : strategyTitle(t, model.routing_strategy, strategy?.title)}
+          </text>
+          {isShuffle ? (
+            <>
+              <text x={midX} y={DIAGRAM_MID_Y + 46} textAnchor="middle" className="fill-slate-500" fontSize={11}>
+                {t("serviceModels.preview.routingWeights")}
+              </text>
+              <text x={midX} y={DIAGRAM_MID_Y + 66} textAnchor="middle" className="fill-slate-700" fontSize={12} fontWeight={600}>
+                {upstreams.length > 0 ? upstreams.map((u) => u.weight).join(" : ") : "—"}
+              </text>
+            </>
+          ) : fieldEntries.length === 0 ? (
+            <text x={midX} y={DIAGRAM_MID_Y + 48} textAnchor="middle" className="fill-slate-500" fontSize={11}>
+              {t("serviceModels.preview.noParams")}
+            </text>
+          ) : (
+            fieldEntries.slice(0, 2).map((entry, index) => (
+              <text
+                key={entry.key}
+                x={midX}
+                y={DIAGRAM_MID_Y + 44 + index * 16}
+                textAnchor="middle"
+                className="fill-slate-600"
+                fontSize={11}
               >
-                <div className="font-medium text-slate-800">{upstream.name}</div>
-                <div className="text-xs text-slate-500">
-                  {upstream.credential ? upstream.credential + " · " : ""}#{upstream.id}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+                {truncateText(entry.label + " " + entry.value, 30)}
+              </text>
+            ))
+          )}
+        </g>
 
-      {/* 中间层：路由策略名 + 参数。 */}
-      <div data-testid="preview-strategy" className="rounded-lg border border-line bg-surface px-3 py-2 text-sm">
-        <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
-          {t("serviceModels.preview.strategy")}
-        </div>
-        <div className="mt-1 font-medium text-slate-800">
-          {strategyTitle(t, result.strategy, strategy?.title)}
-        </div>
-        {fieldEntries.length === 0 ? (
-          <div className="text-xs text-slate-500">{t("serviceModels.preview.noParams")}</div>
-        ) : (
-          <div className="mt-1 space-y-0.5 text-xs text-slate-600">
-            {fieldEntries.map((entry) => (
-              <div key={entry.key} className="flex items-baseline gap-2">
-                <span className="text-slate-500">{entry.label}</span>
-                <span className="font-mono text-slate-700">{entry.value}</span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+        {/* 下层：下游模型（路由名主标题、展示名副标题、#id）与 Unified Model 标注。 */}
+        <g data-testid="preview-downstream">
+          <rect
+            x={midX - DIAGRAM_DOWN_W / 2}
+            y={DIAGRAM_DOWN_Y}
+            width={DIAGRAM_DOWN_W}
+            height={DIAGRAM_DOWN_H}
+            rx={8}
+            className="fill-surface stroke-line-strong"
+            strokeWidth={1}
+          />
+          <text x={midX} y={DIAGRAM_DOWN_Y + 20} textAnchor="middle" className="fill-slate-500" fontSize={10} fontWeight={600}>
+            {t("serviceModels.preview.unifiedModel")}
+          </text>
+          <text x={midX} y={DIAGRAM_DOWN_Y + 42} textAnchor="middle" className="fill-slate-800" fontSize={13} fontWeight={600}>
+            {truncateText(model.name, 24)}
+          </text>
+          <text x={midX} y={DIAGRAM_DOWN_Y + 60} textAnchor="middle" className="fill-slate-500" fontSize={11}>
+            {truncateText(model.display_name || model.name, 26)}
+          </text>
+          <text x={midX} y={DIAGRAM_DOWN_Y + 78} textAnchor="middle" className="fill-slate-400" fontSize={11}>
+            #{model.id}
+          </text>
+        </g>
 
-      {/* 下层：下游模型 + 对外能力摘要。 */}
-      <div data-testid="preview-downstream" className="rounded-lg border border-line bg-surface px-3 py-2 text-sm">
-        <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+        <text x={midX} y={DIAGRAM_HEIGHT - 8} textAnchor="middle" className="fill-slate-500" fontSize={12}>
           {t("serviceModels.preview.downstream")}
-        </div>
-        <div className="font-medium text-slate-800">{model.display_name || model.name}</div>
-        <div className="font-mono text-xs text-slate-500">{model.name}</div>
-        <div className="mt-1 text-xs text-slate-600">
-          {t("provider.capabilitiesSummary", {
-            context: model.context_window > 0 ? model.context_window : "—",
-            output: model.max_output_tokens > 0 ? model.max_output_tokens : "—",
-            efforts: model.effort_levels.join(",") || "—",
-          })}
-        </div>
-      </div>
+        </text>
+      </svg>
     </div>
   );
 }
+
+const DIAGRAM_MIN_WIDTH = 360;
+const DIAGRAM_MID_W = 240;
+
+/** truncateText 把 SVG 文本截到 max 个字符，超长以省略号收尾，避免溢出卡片。 */
+function truncateText(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max - 1) + "…" : text;
+}
+
+// DIAGRAM_CSS 是流动虚线动画：虚线偏移持续左移，表示路由流向；减少动态偏好时停止。
+const DIAGRAM_CSS = `
+.diagram-link { stroke: rgb(var(--slate-400)); stroke-dasharray: 6 4; animation: diagram-dash 1.2s linear infinite; }
+@keyframes diagram-dash { to { stroke-dashoffset: -20; } }
+@media (prefers-reduced-motion: reduce) { .diagram-link { animation: none; } }
+`;
