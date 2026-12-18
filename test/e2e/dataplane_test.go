@@ -286,6 +286,112 @@ func TestE2E_DataPlane_AnthropicIngress(t *testing.T) {
 	})
 }
 
+// postImagesGeneration 向数据面发起一次 POST /v1/images/generations，返回状态码与原始响应体。
+func postImagesGeneration(t *testing.T, baseURL, key string, payload map[string]any) (int, []byte) {
+	t.Helper()
+	return doRequest(t, http.MethodPost, baseURL+"/v1/images/generations", key, mustJSON(t, payload))
+}
+
+// TestE2E_DataPlane_ImageGeneration 覆盖生图入口的真实二进制端到端链路：
+// openai-images 上游（上游 URL 含 /v1）+ 下游服务模型 + 候选边 + 数据面密钥，
+// 真实网关转发到 mock 上游 /v1/images/generations，断言 200、响应体逐字节透传与用量落库。
+func TestE2E_DataPlane_ImageGeneration(t *testing.T) {
+	bin := requireEnv(t, envBinKey)
+	dsn := requireEnv(t, envDSNKey)
+
+	imageMock := newUpstreamMock(kindOpenAI)
+	t.Cleanup(imageMock.Close)
+
+	gw := startGateway(t, bin, dsn)
+
+	var (
+		imageToken      string
+		imageModelRowID int64
+		imageDownstream string
+		imageServiceID  int64
+	)
+
+	t.Run("1. prepare: an openai-images upstream, a downstream name, its edge and a key", func(t *testing.T) {
+		owner := createUser(t, gw.baseURL, "e2e-image-owner", 0)
+		credID := m3bCreateCredential(t, gw.baseURL, adminToken, "e2e-image-cred", upstreamAPIKey)
+		imageModelRowID, imageServiceID, imageDownstream = newDownstream(
+			t, gw.baseURL, "e2e-image-model", imageMock.URL()+"/v1", "openai-images",
+			map[string]any{"credential_id": credID})
+		imageToken = createKey(t, gw.baseURL, map[string]any{
+			"name":     "e2e-image-key",
+			"user_id":  owner.ID,
+			"bindings": []map[string]any{{"service_model_id": imageServiceID}},
+		}).Token
+	})
+
+	t.Run("2. POST /v1/images/generations returns 200 with the upstream body verbatim", func(t *testing.T) {
+		status, body := postImagesGeneration(t, gw.baseURL, imageToken, map[string]any{
+			"model":  imageDownstream,
+			"prompt": "a tiny red pixel",
+		})
+		if status != http.StatusOK {
+			t.Fatalf("POST /v1/images/generations expected 200, got %d, response: %s", status, body)
+		}
+		// 响应体逐字节透传：与 mock 上游返回的固定报文完全一致（含 b64_json 原样不改写）。
+		if !bytes.Equal(body, []byte(imageGenerationsBody)) {
+			t.Errorf(
+				"the response body should be the upstream body verbatim, got %s, want %s",
+				body,
+				imageGenerationsBody,
+			)
+		}
+
+		got := imageMock.lastRequest()
+		if got.Path != "/v1/images/generations" {
+			t.Errorf("the image upstream path should be /v1/images/generations, got %q", got.Path)
+		}
+		if !bytes.Contains(got.Body, []byte(`"model":"e2e-image-model"`)) {
+			t.Errorf(
+				"the model received by the image upstream should be e2e-image-model, request body: %s",
+				got.Body,
+			)
+		}
+		if auth := got.Headers.Get("Authorization"); auth != "Bearer "+upstreamAPIKey {
+			t.Errorf("the image upstream Authorization should carry the credential secret, got %q", auth)
+		}
+	})
+
+	t.Run("3. the image usage is persisted asynchronously", func(t *testing.T) {
+		db := openE2EDB(t, dsn)
+		waitFor(t, "database reachable", usagePollTimeout, db.Ping)
+
+		// mock 回固定 usage.input_tokens=25；生图入口强制 completion=0、total=prompt（input_only 口径）。
+		waitFor(
+			t,
+			fmt.Sprintf("image usage is persisted (provider_model_id=%d)", imageModelRowID),
+			usagePollTimeout,
+			func() error {
+				var prompt, completion, total, statusCode int
+				err := db.QueryRow(
+					`SELECT prompt_tokens, completion_tokens, total_tokens, status_code
+					 FROM llm_usage_logs WHERE provider_model_id = ? ORDER BY id DESC LIMIT 1`,
+					imageModelRowID,
+				).Scan(&prompt, &completion, &total, &statusCode)
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("currently no usage row for provider_model_id=%d", imageModelRowID)
+				}
+				if err != nil {
+					return err
+				}
+				if prompt != 25 || completion != 0 || total != 25 {
+					return fmt.Errorf("usage row = prompt %d completion %d total %d, want 25/0/25",
+						prompt, completion, total)
+				}
+				if statusCode != http.StatusOK {
+					return fmt.Errorf("usage row status_code = %d, want 200", statusCode)
+				}
+				return nil
+			},
+		)
+		t.Logf("image usage landed for provider_model_id=%d", imageModelRowID)
+	})
+}
+
 // ---------------------------------------------------------------------------
 // M5：Responses API（无状态 / 有状态 / 生命周期 / 跨用户隔离）
 // ---------------------------------------------------------------------------

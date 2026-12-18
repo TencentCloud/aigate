@@ -35,6 +35,11 @@ const anthropicNonStreamBody = `{"id":"msg_mock","type":"message","role":"assist
 	`"text":"hello from anthropic"}],"model":"mock","stop_reason":"end_turn","usage":{"input_tokens":9,` +
 	`"output_tokens":5}}`
 
+// imageGenerationsBody 是 OpenAI Images 形状的固定生图响应：
+// data[0].b64_json 为固定 base64 串，usage.input_tokens 为固定值（生图响应不回 output_tokens）。
+const imageGenerationsBody = `{"created":1,"data":[{"b64_json":"aGVsbG8gZnJvbSBtb2Nr"}]` +
+	`,"usage":{"input_tokens":25}}`
+
 // openAIStreamChunks 是 OpenAI 型 SSE 的 3 个 data 分片：2 个 content + 1 个带 usage。
 var openAIStreamChunks = []string{
 	`{"id":"chatcmpl-mock","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant",` +
@@ -97,6 +102,7 @@ func newUpstreamMock(kind upstreamKind) *upstreamMock {
 	switch kind {
 	case kindOpenAI:
 		mux.HandleFunc("/v1/chat/completions", m.handleOpenAI)
+		mux.HandleFunc("/v1/images/generations", m.handleImages)
 	case kindAnthropic:
 		mux.HandleFunc("/v1/messages", m.handleAnthropic)
 	}
@@ -155,6 +161,21 @@ func (m *upstreamMock) handleOpenAI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fmt.Fprint(w, openAINonStreamBody)
+}
+
+// handleImages 响应 POST /v1/images/generations：记录请求并回固定生图响应体
+// （路径精确匹配，其它路径落到 mux 的 404）。
+func (m *upstreamMock) handleImages(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	m.record(r, body)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, imageGenerationsBody)
 }
 
 func (m *upstreamMock) handleAnthropic(w http.ResponseWriter, r *http.Request) {
