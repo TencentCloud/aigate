@@ -38,6 +38,7 @@ import (
 	"aigate/internal/guardrail"
 	"aigate/internal/httpx"
 	"aigate/internal/model"
+	"aigate/internal/provider"
 )
 
 // RouterStrategies 是可注入的策略能力集合。
@@ -77,9 +78,12 @@ func SetServiceModelPreviewer(p RouterPreviewer) { routerPreviewer = p }
 // name_key 只读（由 name 归一化派生）；routing_strategy_args 是策略私有配置 JSON 原文，
 // 前端按策略描述渲染表单。
 type serviceModelResponse struct {
-	ID                  uint     `json:"id"`
-	Kind                string   `json:"kind"`
-	ProtocolType        string   `json:"protocol_type"`
+	ID           uint   `json:"id"`
+	Kind         string `json:"kind"`
+	ProtocolType string `json:"protocol_type"`
+	// Mode 是只读模型类型（chat / embedding / decisions），由直接 up 候选的上游协议族派生；
+	// 只在列表响应返回，单资源响应无消费方、不额外查询。
+	Mode                string   `json:"mode,omitempty"`
 	Name                string   `json:"name"`
 	NameKey             string   `json:"name_key"`
 	DisplayName         string   `json:"display_name"`
@@ -203,8 +207,19 @@ func handleListServiceModels(store *model.Store) http.HandlerFunc {
 			return
 		}
 		out := make([]serviceModelResponse, 0, len(rows))
+		ids := make([]uint, 0, len(rows))
 		for i := range rows {
 			out = append(out, toServiceModelResponse(&rows[i]))
+			ids = append(ids, rows[i].ID)
+		}
+		// 一次批量查询取候选上游协议，避免逐行 N+1；无候选的服务对应空切片，按 chat 兜底。
+		protocols, err := store.ServiceModelProtocols(r.Context(), ids)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		for i := range out {
+			out[i].Mode = provider.ModeForProtocols(protocols[out[i].ID])
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"service_models": out}) // renamed:asserts-absence
 	}

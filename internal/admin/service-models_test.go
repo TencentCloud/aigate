@@ -98,6 +98,7 @@ type serviceModelResp struct {
 	ID                  uint     `json:"id"`
 	Kind                string   `json:"kind"`
 	ProtocolType        string   `json:"protocol_type"`
+	Mode                string   `json:"mode"`
 	Name                string   `json:"name"`
 	NameKey             string   `json:"name_key"`
 	DisplayName         string   `json:"display_name"`
@@ -206,6 +207,53 @@ func TestProviderModelsEndpointsRenamed(t *testing.T) {
 		if status != http.StatusNotFound {
 			t.Errorf("%s %s = %d, want 404 (body=%s)", tc.method, tc.path, status, body)
 		}
+	}
+}
+
+// TestListServiceModelsMode 钉住列表响应的 mode 由候选上游协议族推导，
+// 口径与 GET /v1/models.mode 一致；protocol_type 在 down 行仍为空串。
+func TestListServiceModelsMode(t *testing.T) {
+	withStrategies(t)
+	srv, _, adminToken := newAdminServer(t)
+	chat := createModel(t, srv, adminToken, "mode-svc-chat", model.ModelTypeOpenAI)
+	emb := createModel(t, srv, adminToken, "mode-svc-emb", model.ModelTypeEmbeddings)
+	dec := createModel(t, srv, adminToken, "mode-svc-dec", model.ModelTypeDecisions)
+	// createModel 会为每个上游自动创建一个 mock/<model_id> 下游模型；这些自动行不在
+	// want 里，不能按列表总行数断言，只核对手工创建的五个名字。
+	chatSvc := createServiceModel(t, srv, adminToken, "svc-chat", chat)
+	createServiceModel(t, srv, adminToken, "svc-emb", emb)
+	createServiceModel(t, srv, adminToken, "svc-dec", dec)
+	createServiceModel(t, srv, adminToken, "svc-mixed", chat, emb)
+	createServiceModel(t, srv, adminToken, "svc-empty")
+
+	status, body := doRequest(t, srv, http.MethodGet, "/admin/service-models", adminToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	list := mustDecode[serviceModelListResp](t, body)
+	want := map[string]string{
+		"svc-chat": "chat", "svc-emb": "embedding", "svc-dec": "decisions",
+		"svc-mixed": "embedding", "svc-empty": "chat",
+	}
+	seen := map[string]bool{}
+	for _, row := range list.ServiceModels {
+		if wantMode, ok := want[row.Name]; ok {
+			seen[row.Name] = true
+			if row.Mode != wantMode {
+				t.Errorf("mode of %s = %q, want %q", row.Name, row.Mode, wantMode)
+			}
+		}
+		if row.ProtocolType != "" {
+			t.Errorf("protocol_type of %s = %q, want empty", row.Name, row.ProtocolType)
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("matched service models = %d, want %d", len(seen), len(want))
+	}
+	// 单资源响应刻意不带 mode（与列表响应形状不同），用原始 JSON 键断言。
+	status, body = doRequest(t, srv, http.MethodGet, "/admin/service-models/"+itoa(chatSvc.ID), adminToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	single := mustDecode[map[string]any](t, body)
+	if _, ok := single["mode"]; ok {
+		t.Fatalf("single service model response unexpectedly has mode: %s", body)
 	}
 }
 

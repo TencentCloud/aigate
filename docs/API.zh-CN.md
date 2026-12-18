@@ -2459,6 +2459,7 @@ curl -X POST http://127.0.0.1:8080/admin/currency-rates \
 | `id` | integer | 服务端分配。 |
 | `kind` | string | 只读。本资源恒为 `"down"`（上游模型响应返回 `"up"`）。 |
 | `protocol_type` | string | `down` 行恒为空串（协议值只出现在 `up` 行）。 |
+| `mode` | string | 只读模型类型，由 `ai_model_targets` 中**直接指向 up 行**的候选协议族派生，取值与口径同 `GET /v1/models` 的 `mode`（嵌入优先于决策，其余含无候选/只有 down 候选/混合 chat+decision 为 `chat`；不递归 down、不过滤 disabled 与作用域）。**仅 `GET /admin/service-models` 列表响应返回**，单资源响应省略。 |
 | `name` | string | 公开名；回显给客户端。`name_key` 由它派生。 |
 | `name_key` | string | 只读归一化匹配键（`name` 小写、去空白、`/` `:` → `-`），全局唯一。数据面只按它匹配。 |
 | `display_name` / `description` | string | 可选。 |
