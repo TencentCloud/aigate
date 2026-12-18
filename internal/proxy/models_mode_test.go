@@ -14,8 +14,8 @@
 package proxy_test
 
 // 本文件钉住 GET /v1/models 的 data[].mode：由下游服务模型候选上游的协议族推导，
-// 嵌入族 → "embedding"、决策族（openai-decisions / systemone）→ "decisions"，
-// 其余（含没有候选边）→ "chat"。
+// 生图族 → "image"、嵌入族 → "embedding"、决策族（openai-decisions / systemone）→ "decisions"，
+// 其余（含没有候选边）→ "chat"；混合池按写死优先级 image > embedding > decisions > chat。
 
 import (
 	"net/http"
@@ -89,4 +89,77 @@ func TestListModels_ModeExplicitBinding(t *testing.T) {
 	if got["svc-chat"] != "chat" || got["svc-decisions"] != "decisions" {
 		t.Fatalf("modes = %+v, want svc-chat=chat svc-decisions=decisions", got)
 	}
+}
+
+// TestModeForProtocols_Image 覆盖生图协议族：候选含 openai-images 的下游名在 /v1/models
+// 里的 mode 为 "image"，不落到 chat。
+func TestModeForProtocols_Image(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, okChatBody))
+	seedModeServiceModel(t, e, "svc-image", "up-image", model.ModelTypeImages)
+	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
+	mustBindServiceModels(t, e.store, key.ID, 0)
+
+	entries := listModelEntries(t, e, token)
+	for _, entry := range entries {
+		if id, _ := entry["id"].(string); id == "svc-image" {
+			if got, _ := entry["mode"].(string); got != "image" {
+				t.Fatalf("entry %s mode = %q, want %q", id, got, "image")
+			}
+			return
+		}
+	}
+	t.Fatalf("entry svc-image not found in %+v", entries)
+}
+
+// TestModeForProtocols_PriorityStable 覆盖混合池的族优先级 image > embedding > decisions > chat：
+// ServiceModelProtocols 的 Distinct 没有 ORDER BY，协议返回顺序不确定，所以两种排列都必须同值。
+func TestModeForProtocols_PriorityStable(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, okChatBody))
+	seedMultiProtocolServiceModel(t, e, "svc-image-embed", "up-image-embed",
+		model.ModelTypeImages, model.ModelTypeEmbeddings)
+	seedMultiProtocolServiceModel(t, e, "svc-embed-image", "up-embed-image",
+		model.ModelTypeEmbeddings, model.ModelTypeImages)
+	seedMultiProtocolServiceModel(t, e, "svc-decision-embed", "up-decision-embed",
+		model.ModelTypeDecisions, model.ModelTypeEmbeddings)
+	seedMultiProtocolServiceModel(t, e, "svc-embed-decision", "up-embed-decision",
+		model.ModelTypeEmbeddings, model.ModelTypeDecisions)
+	seedModeServiceModel(t, e, "svc-chat", "up-chat", model.ModelTypeOpenAI)
+	mustCreateServiceModel(t, e.store, "svc-empty")
+	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
+	mustBindServiceModels(t, e.store, key.ID, 0)
+
+	entries := listModelEntries(t, e, token)
+	want := map[string]string{
+		"svc-image-embed":    "image",
+		"svc-embed-image":    "image",
+		"svc-decision-embed": "embedding",
+		"svc-embed-decision": "embedding",
+		"svc-chat":           "chat",
+		"svc-empty":          "chat",
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("data len = %d, want %d: %+v", len(entries), len(want), entries)
+	}
+	for _, entry := range entries {
+		id, _ := entry["id"].(string)
+		got, _ := entry["mode"].(string)
+		if got != want[id] {
+			t.Errorf("entry %s mode = %q, want %q", id, got, want[id])
+		}
+	}
+}
+
+// seedMultiProtocolServiceModel 建一个下游服务模型并按给定顺序挂多种协议的上游候选，返回下游服务模型。
+func seedMultiProtocolServiceModel(
+	t *testing.T, e *env, name, upstreamModelID string, protocolTypes ...string,
+) *model.AIModel {
+	t.Helper()
+	svc := mustCreateServiceModel(t, e.store, name)
+	for i, protocolType := range protocolTypes {
+		m := newProviderModel(upstreamModelID+"-"+protocolType, e.upstream.URL)
+		m.ProtocolType = protocolType
+		mustCreateProviderModel(t, e.store, m)
+		mustAddTarget(t, e.store, svc.ID, m.ID, i)
+	}
+	return svc
 }

@@ -1020,6 +1020,36 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
+// modeForProtocols 把下游模型候选上游协议列表映射为 /v1/models 的 mode，
+// 按写死优先级 image > embedding > decisions > chat 返回（含无候选）。
+// 必须先收集各族命中标记再按优先级返回：ServiceModelProtocols 的 Distinct 没有 ORDER BY，
+// 协议顺序不确定，任一命中立即返回会让同一配置在不同库上得到不同 mode。
+func modeForProtocols(protocols []string) string {
+	hasImage := false
+	hasEmbedding := false
+	hasDecision := false
+	for _, p := range protocols {
+		switch provider.ProtocolFamily(p) {
+		case provider.FamilyImage:
+			hasImage = true
+		case provider.FamilyEmbedding:
+			hasEmbedding = true
+		case provider.FamilyDecision:
+			hasDecision = true
+		}
+	}
+	if hasImage {
+		return "image"
+	}
+	if hasEmbedding {
+		return "embedding"
+	}
+	if hasDecision {
+		return "decisions"
+	}
+	return "chat"
+}
+
 // writeQuotaExceeded 写出配额超限响应：按配置的状态码（默认 429）+ Retry-After 头；
 // 响应后发出 quota.exceeded 事件（key/resolved 提供事件维度字段）。
 //
