@@ -85,3 +85,52 @@ func TestResolveFallbacksThreadsIngressKind(t *testing.T) {
 		t.Fatalf("KindDecision fallbacks = %+v, want the decision model resolved through the down candidate", decision)
 	}
 }
+
+// TestResolveFallbacksThreadsImageKind：同一个 down 候选（唯一候选是生图协议模型），
+// KindImage 能经 down 候选解析到生图上游、KindChat 被 candidatesForKind 过滤成不可解析。
+func TestResolveFallbacksThreadsImageKind(t *testing.T) {
+	store := newFallbackKindStore(t)
+	ctx := context.Background()
+
+	imageUp := &model.AIModel{
+		Provider: "mock-provider", ModelID: "image-up", ModelName: "image-up",
+		URL: "http://127.0.0.1:1/v1", ProtocolType: model.ModelTypeImages,
+		QuotaDay: -1, Enabled: true,
+	}
+	if err := store.CreateProviderModel(ctx, imageUp); err != nil {
+		t.Fatalf("create image model: %v", err)
+	}
+	down := &model.AIModel{Name: "down-image", Enabled: true, RoutingStrategy: "simple-shuffle", RoutingStrategyArgs: "{}"}
+	if err := store.CreateServiceModel(ctx, down); err != nil {
+		t.Fatalf("create down model: %v", err)
+	}
+	if err := store.CreateAIModelTarget(ctx, &model.AIModelTarget{
+		RouterID: down.ID, UpstreamID: imageUp.ID, Scope: model.RouterScopeGlobal, Enabled: true,
+	}); err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	key := &model.APIKey{Name: "fallback-image-key", UserID: 1, Enabled: true}
+	if err := store.CreateAPIKeyWithServiceModels(ctx, key, nil); err != nil {
+		t.Fatalf("create api key: %v", err)
+	}
+
+	h := &Handler{store: store, usage: NewUsageWriter(store, 1, nil)}
+	primary := &model.Resolved{
+		ProviderModelID: 999, ModelID: "primary", ModelType: model.ModelTypeImages,
+		ServiceModelID: down.ID + 100, ServiceModelName: "outer-image",
+		Candidates: []model.Candidate{
+			{ProviderModelID: 999, ModelID: "primary", ModelType: model.ModelTypeImages},
+			{ProviderModelID: down.ID, DownstreamID: down.ID, IsDownstream: true},
+		},
+	}
+	body := map[string]any{"prompt": "a cat"}
+
+	chat := h.resolveFallbacks(ctx, key, primary, body, KindChat)
+	if len(chat) != 0 {
+		t.Fatalf("KindChat fallbacks = %+v, want none (image-protocol candidate filtered out)", chat)
+	}
+	image := h.resolveFallbacks(ctx, key, primary, body, KindImage)
+	if len(image) != 1 || image[0].ModelID != "image-up" {
+		t.Fatalf("KindImage fallbacks = %+v, want the image model resolved through the down candidate", image)
+	}
+}

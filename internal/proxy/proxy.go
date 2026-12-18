@@ -50,6 +50,8 @@ const (
 	KindDecision
 	// KindEmbedding 覆盖 /v1/embeddings：只保留嵌入协议模型。
 	KindEmbedding
+	// KindImage 覆盖 /v1/images/generations：只保留生图协议模型。
+	KindImage
 )
 
 // maxRoutingDepth 是 down 候选递归解析的深度上限：超过它返回 ErrRoutingDepth（400）。

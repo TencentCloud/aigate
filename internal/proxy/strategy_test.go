@@ -88,12 +88,15 @@ func TestStrategyInvariantFallsBackToFirstCandidate(t *testing.T) {
 	}
 }
 
-// chat 与决策入口的候选集互为补集：决策协议模型只在决策入口出现。
+// 四种入口的候选集按协议族互补：决策 / 嵌入 / 生图协议模型只在各自入口出现，
+// down 候选只在 chat 入口保留。
 func TestCandidatesForKindComplement(t *testing.T) {
 	pool := []model.Candidate{
 		{ProviderModelID: 1, ModelID: "chat-up", ModelType: model.ModelTypeOpenAI},
 		{ProviderModelID: 2, ModelID: "decider", ModelType: model.ModelTypeDecisions},
 		{ProviderModelID: 3, ModelID: "anthropic-up", ModelType: model.ModelTypeAnthropic},
+		{ProviderModelID: 5, ModelID: "embed-up", ModelType: model.ModelTypeEmbeddings},
+		{ProviderModelID: 6, ModelID: "image-up", ModelType: model.ModelTypeImages},
 		// down 候选（ModelID 空、ModelType 空）不是决策协议，按 chat 候选保留。
 		{ProviderModelID: 4, DownstreamID: 4, IsDownstream: true},
 	}
@@ -104,6 +107,9 @@ func TestCandidatesForKindComplement(t *testing.T) {
 	for _, c := range chat {
 		if c.ProviderModelID == 2 {
 			t.Fatalf("decision model leaked into chat candidates: %+v", chat)
+		}
+		if c.ProviderModelID == 5 || c.ProviderModelID == 6 {
+			t.Fatalf("embedding/image model leaked into chat candidates: %+v", chat)
 		}
 	}
 	decision := candidatesForKind(pool, KindDecision)
@@ -116,9 +122,17 @@ func TestCandidatesForKindComplement(t *testing.T) {
 			t.Fatalf("down candidate leaked into decision candidates: %+v", decision)
 		}
 	}
+	embedding := candidatesForKind(pool, KindEmbedding)
+	if len(embedding) != 1 || embedding[0].ProviderModelID != 5 {
+		t.Fatalf("embedding candidates = %+v, want only the embedding model", embedding)
+	}
+	image := candidatesForKind(pool, KindImage)
+	if len(image) != 1 || image[0].ProviderModelID != 6 {
+		t.Fatalf("image candidates = %+v, want only the image model", image)
+	}
 }
 
-// 预览没有入口 kind 参数：从候选集推断（全决策 → 决策入口，其余 → chat 入口）。
+// 预览没有入口 kind 参数：从候选集推断（全决策 / 全嵌入 / 全生图 → 各自入口，其余 → chat 入口）。
 func TestCandidatesKind(t *testing.T) {
 	cases := []struct {
 		name string
@@ -129,9 +143,24 @@ func TestCandidatesKind(t *testing.T) {
 			{ProviderModelID: 1, ModelType: model.ModelTypeDecisions},
 			{ProviderModelID: 2, ModelType: model.ModelTypeSystemOne},
 		}, KindDecision},
+		{"all embedding candidates", []model.Candidate{
+			{ProviderModelID: 1, ModelType: model.ModelTypeEmbeddings},
+		}, KindEmbedding},
+		{"all image candidates", []model.Candidate{
+			{ProviderModelID: 1, ModelType: model.ModelTypeImages},
+			{ProviderModelID: 2, ModelType: model.ModelTypeImages},
+		}, KindImage},
 		{"mixed candidates", []model.Candidate{
 			{ProviderModelID: 1, ModelType: model.ModelTypeDecisions},
 			{ProviderModelID: 2, ModelType: model.ModelTypeOpenAI},
+		}, KindChat},
+		{"image plus chat", []model.Candidate{
+			{ProviderModelID: 1, ModelType: model.ModelTypeImages},
+			{ProviderModelID: 2, ModelType: model.ModelTypeOpenAI},
+		}, KindChat},
+		{"image plus downstream", []model.Candidate{
+			{ProviderModelID: 1, ModelType: model.ModelTypeImages},
+			{ProviderModelID: 2, DownstreamID: 2, IsDownstream: true},
 		}, KindChat},
 		{"chat only", []model.Candidate{
 			{ProviderModelID: 1, ModelType: model.ModelTypeOpenAI},
