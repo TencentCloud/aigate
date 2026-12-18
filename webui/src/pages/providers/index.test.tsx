@@ -267,6 +267,29 @@ describe("ProvidersPage", () => {
     });
   });
 
+  it("shows the model type column with modes of every variant in the group", async () => {
+    installApi([
+      row({ id: 10, credential_id: 1, mode: "chat" }),
+      row({ id: 11, credential_id: 2, mode: "embedding" }),
+      row({ id: 12, credential_id: 3, mode: "decisions" }),
+    ]);
+    renderPage();
+    await expandProvider();
+    expect(screen.getByText("Model type")).toBeTruthy();
+    const modelRow = await screen.findByTestId("model-row-gpt-4o");
+    expect(within(modelRow).getByText("Chat")).toBeTruthy();
+    expect(within(modelRow).getByText("Embedding")).toBeTruthy();
+    expect(within(modelRow).getByText("Decisions")).toBeTruthy();
+  });
+
+  it("does not invent a mode when the API omits it", async () => {
+    installApi([row({ id: 10, credential_id: 1 }), row({ id: 11, credential_id: 2 })]);
+    renderPage();
+    await expandProvider();
+    const modelRow = await screen.findByTestId("model-row-gpt-4o");
+    expect(within(modelRow).queryByText("Chat")).toBeNull();
+  });
+
   it("toggles enabled state for all variants in a model group from the model row", async () => {
     renderPage();
     const providerRow = await expandProvider();
@@ -682,7 +705,7 @@ describe("ProvidersPage", () => {
     });
   });
 
-  it("batches provider rename, endpoint, and model type updates when editing", async () => {
+  it("batches provider rename, endpoint, and protocol updates when editing", async () => {
     renderPage();
     await expandProvider();
     const providerRow = screen.getByTestId("provider-row-openai");

@@ -9,6 +9,7 @@ import { useToast } from "@/components/ui/Toast";
 import { Badge, Button, EmptyState, Input, PageHeader, Spinner } from "@/components/ui/primitives";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { modeLabelKey } from "@/lib/modelMode";
 
 import { runBatch } from "./batch";
 import { groupByProvider, groupProviderModels, modelConfigInconsistent, priceStatus } from "./groups";
@@ -213,6 +214,14 @@ export function ProvidersPage() {
 
                 {isOpen ? (
                   <div className="border-t border-line bg-surface-muted/60 px-4 py-3">
+                    <div className="grid min-w-[1210px] grid-cols-[minmax(200px,1.2fr)_110px_150px_minmax(120px,0.7fr)_minmax(170px,1fr)_380px] items-center gap-3 px-3 pb-1 text-xs font-medium uppercase tracking-wide text-slate-500">
+                      <div />
+                      <div>{t("model.mode")}</div>
+                      <div />
+                      <div />
+                      <div />
+                      <div />
+                    </div>
                     <div className="space-y-1">
                       {modelGroups.map((mg) => {
                         const price = priceStatus(mg.rows);
@@ -223,7 +232,7 @@ export function ProvidersPage() {
                         return (
                           <div key={mg.key}>
                             <div
-                              className="grid min-w-[1100px] grid-cols-[minmax(200px,1.2fr)_150px_minmax(120px,0.7fr)_minmax(170px,1fr)_380px] items-center gap-3 rounded-lg bg-surface px-3 py-2 text-sm"
+                              className="grid min-w-[1210px] grid-cols-[minmax(200px,1.2fr)_110px_150px_minmax(120px,0.7fr)_minmax(170px,1fr)_380px] items-center gap-3 rounded-lg bg-surface px-3 py-2 text-sm"
                               data-testid={"model-row-" + mg.modelId}
                             >
                               <div className="min-w-0">
@@ -241,6 +250,14 @@ export function ProvidersPage() {
                                     efforts: rep.effort_levels.join(",") || "—",
                                   })}
                                 </div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1" data-testid={"model-mode-" + mg.modelId}>
+                                {[...new Set(mg.rows.map((r) => r.mode))]
+                                  .filter((mode): mode is NonNullable<typeof mode> => Boolean(mode))
+                                  .map((mode) => {
+                                    const key = modeLabelKey(mode);
+                                    return key ? <Badge key={mode}>{t(key)}</Badge> : null;
+                                  })}
                               </div>
                               <div className="flex items-center gap-1">
                                 <Badge>{t("provider.variantCount", { count: mg.rows.length })}</Badge>
