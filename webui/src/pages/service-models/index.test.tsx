@@ -970,4 +970,11 @@ describe("service model page", () => {
     const dialog = await screen.findByRole("dialog", { name: /路由设置 · gpt-4o/ });
     expect(within(dialog).getByTestId("service-model-strategy")).toBeTruthy();
   });
+
+  it("shows the model type column", async () => {
+    SERVICE_MODELS = [{ ...SERVICE_MODEL, mode: "embedding" }];
+    renderPage();
+    expect(await screen.findByText("Model type")).toBeTruthy();
+    expect(screen.getByText("Embedding")).toBeTruthy();
+  });
 });

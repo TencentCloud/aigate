@@ -19,6 +19,7 @@ import { useToast } from "@/components/ui/Toast";
 import { Badge, Button, EmptyState, ErrorText, Field, Input, PageHeader, Select, Spinner } from "@/components/ui/primitives";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { modeLabelKey } from "@/lib/modelMode";
 import { parseTokenCount } from "@/lib/tokens";
 import {
   type Translate,
@@ -265,6 +266,14 @@ export function ServiceModelPage() {
           </div>
         </div>
       ),
+    },
+    {
+      key: "mode",
+      header: t("model.mode"),
+      render: (m) => {
+        const key = modeLabelKey(m.mode);
+        return key ? <Badge>{t(key)}</Badge> : <span className="text-xs text-slate-400">—</span>;
+      },
     },
     {
       key: "strategy",
