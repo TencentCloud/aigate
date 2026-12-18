@@ -31,9 +31,19 @@ import (
 // 只锁 up 行：provider/model_id 是上游模型的身份字段，down 行虽有同名列但恒为零值，
 // 不加 model_type 过滤会把所有 down 行一起锁住。
 func lockProviderModelGroupTx(tx *gorm.DB, provider, modelID string) error {
-	if err := tx.Exec("UPDATE ai_model SET id = id WHERE provider = ? AND model_id = ? AND model_type = ?",
-		provider, modelID, AIModelKindUp).Error; err != nil {
-		return fmt.Errorf("lock provider model group: %w", err)
+	res := tx.Model(&AIModel{}).
+		Where("provider = ? AND model_id = ? AND model_type = ?", provider, modelID, AIModelKindUp).
+		Update("id", gorm.Expr("id"))
+	if res.Error != nil {
+		return fmt.Errorf("lock provider model group: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		// 组内没有活跃 up 行（如全部软删）时 GORM 的 Update 可能不产生写语句/锁；
+		// 用无副作用 UPDATE 显式锁组范围（含间隙），保持 MySQL 范围锁语义。
+		if err := tx.Exec("UPDATE ai_model SET id = id WHERE provider = ? AND model_id = ? AND model_type = ?",
+			provider, modelID, AIModelKindUp).Error; err != nil {
+			return fmt.Errorf("lock provider model group: %w", err)
+		}
 	}
 	return nil
 }
