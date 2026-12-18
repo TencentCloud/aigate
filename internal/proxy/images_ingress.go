@@ -1,0 +1,218 @@
+//
+//
+// Tencent is pleased to support the open source community by making Tencent Cloud AIGate available.
+//
+// Copyright (C) 2026 Tencent.
+// All rights reserved.
+//
+// If you have downloaded a copy of the Tencent Cloud AIGate source code from Tencent,
+// please note that Tencent Cloud AIGate source code is licensed under the Apache 2.0 License,
+// A copy of the Apache 2.0 License is included in this file.
+//
+//
+
+package proxy
+
+// 本文件实现生图入口 POST /v1/images/generations：鉴权 → 读取并解析请求体 → 模型解析 + 配额 →
+// 协议守卫（只接受 openai-images）→ 限流准入 → 上游转发（限流桶 + 熔断 + fallback）→ 记账。
+// 精简管线：与嵌入入口同构，不做 max_tokens 强制与护栏；非流式。
+// 响应体原样写回（不调用 rewriteJSONModelField、不 sanitizeUsage、不重编码），
+// 避免触碰图片 base64；请求体仍按 map 解析并把 model 换成绑定的上游原始 ID 后 marshal。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"aigate/internal/callback"
+	"aigate/internal/httpx"
+	"aigate/internal/model"
+	"aigate/internal/provider"
+	"aigate/internal/routemetrics"
+)
+
+// handleImages 处理 POST /v1/images/generations。
+func (h *Handler) handleImages(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+
+	// 1. 密钥鉴权。
+	key := h.authKey(w, r)
+	if key == nil {
+		return
+	}
+
+	// 2. 读取并解析请求体。
+	body, err := h.readRequestBody(r)
+	if err != nil {
+		if errors.Is(err, httpx.ErrBodyTooLarge) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, msgBodyTooLarge)
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, msgReadRequestBody)
+		return
+	}
+	var reqBody map[string]any
+	if err := json.Unmarshal(body, &reqBody); err != nil || reqBody == nil {
+		httpx.WriteError(w, http.StatusBadRequest, msgInvalidJSON)
+		return
+	}
+
+	// 3. 模型解析 + 配额。
+	resolved, ok := h.resolveAndCheckQuota(w, r, key, reqBody, KindImage)
+	if !ok {
+		return
+	}
+
+	// 4. 协议守卫：生图入口只接受生图协议的上游模型。
+	// 正常路径下非生图模型已在候选过滤（candidatesForKind）阶段被挡成
+	// no available upstream model；这里再守一次，防止未来某条直接构造 resolved 的路径绕过过滤。
+	if provider.ProtocolFamily(resolved.ModelType) != provider.FamilyImage {
+		httpx.WriteError(w, http.StatusBadRequest, fmt.Sprintf(msgNotImageModel, resolved.ModelType))
+		return
+	}
+
+	// 5. 上游 model 名替换为绑定的原始 ID。
+	reqBody["model"] = resolved.ModelID
+	modifiedBody, err := json.Marshal(reqBody)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, msgInvalidJSON)
+		return
+	}
+
+	// 6. 限流准入。
+	st, ok := h.admitKeyRateLimit(w, r, key, resolved, reqBody, KindImage)
+	if !ok {
+		return
+	}
+	r = r.WithContext(withRateLimitState(r.Context(), st))
+	defer st.refundUnsettled()
+
+	// 7. 上游转发（fallback + 熔断 + 上游桶）。
+	h.forwardImages(w, r, key, resolved, reqBody, modifiedBody, start)
+}
+
+// forwardImages 在生图入口按 L1 重试 → L3 fallback 的顺序尝试候选（非流式、无护栏）。
+func (h *Handler) forwardImages(
+	w http.ResponseWriter,
+	r *http.Request,
+	key *model.APIKey,
+	primary *model.Resolved,
+	reqBody map[string]any,
+	modifiedBody []byte,
+	start time.Time,
+) {
+	ctx := r.Context()
+	chain := h.fallbackChainFor(ctx, key, primary, reqBody, KindImage)
+	tried := map[uint]bool{}
+	sel := &fallbackSelection{}
+	st := rateLimitStateFromContext(ctx)
+	reserved := int64(0)
+	if st != nil {
+		reserved = st.reserve()
+	}
+
+	for attempt := 0; ; attempt++ {
+		target := h.nextAttemptTarget(ctx, chain, tried, sel, reserved)
+		if target == nil {
+			if !sel.attempted && sel.rateLimited {
+				h.writeRateLimitExceeded(w, r, msgUpstreamRateLimit, sel.effectiveRetryAfter())
+				return
+			}
+			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+			return
+		}
+		sel.attempted = true
+		callback.ObserveAttempt(ctx)
+		setFallbackHeader(w, primary, target)
+
+		body := modifiedBody
+		if isFallbackTarget(primary, target) {
+			body = imageBodyForTarget(reqBody, target)
+		}
+		p := provider.GetProvider(target.ModelType)
+		customHeaders := upstreamHeaders(r, target)
+		attemptCtx := provider.WithRetryBudget(ctx, target.Compat.MaxRetries)
+		if fallbackEnabled(target) || breakerEnabled(target) {
+			attemptCtx = provider.WithDeferredUpstreamError(attemptCtx)
+		}
+
+		outcome, result, statusCode := h.imageAttempt(attemptCtx, target, p, body, customHeaders)
+		if outcome.shouldFallback() && h.nextFallbackTarget(chain, tried) != nil {
+			h.observeAttempt(target, outcome)
+			slog.Warn("image upstream unavailable, falling back",
+				"model", target.ModelID, "status", outcome.failure.status,
+				"error", outcome.failure.err, "attempt", attempt)
+			if st != nil {
+				st.refundUpstream()
+			}
+			continue
+		}
+		h.observeAttempt(target, outcome)
+		if outcome.err != nil {
+			if errors.Is(outcome.err, provider.ErrInvalidImageBody) {
+				httpx.WriteError(w, http.StatusBadRequest, msgInvalidJSON)
+				return
+			}
+			slog.Error("upstream request error", "error", outcome.err, "model", target.ModelID)
+			if isUpstreamBodyReadError(outcome.err) {
+				h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start)
+			}
+			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+			return
+		}
+		// 响应体原样写回：图片响应通常是 data[].b64_json / data[].url，回显改写会碰内容。
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = w.Write(result.Body)
+		usage := result.Usage
+		if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices && usage != nil {
+			// 生图没有输出 token：completion 恒 0、total 等于 prompt（UpsertDailyUsage 要求 total>0）。
+			usage.CompletionTokens = 0
+			usage.TotalTokens = usage.PromptTokens
+		}
+		h.logUsage(ctx, key, target, usage, statusCode, start)
+		return
+	}
+}
+
+// imageAttempt 发起一次生图上游尝试。
+func (h *Handler) imageAttempt(
+	ctx context.Context,
+	target *model.Resolved,
+	p provider.Provider,
+	body []byte,
+	customHeaders map[string]string,
+) (attemptOutcome, *provider.CompletionResult, int) {
+	am := h.beginAttemptMetrics(ctx, target, false)
+	outcome := routemetrics.OutcomeFailure
+	defer func() { am.finish(outcome) }()
+
+	result, statusCode, err := p.ImageGenerations(
+		ctx, target.APIKey, target.URL, target.ModelID, body, customHeaders,
+	)
+	outcome = attemptHealthOutcome(statusCode, err, err == nil, ctx)
+	if err != nil {
+		failure := classifyUpstreamError(ctx, statusCode, err)
+		return attemptOutcome{failure: &failure, err: err}, nil, statusCode
+	}
+	// 可重试状态码（429 / 5xx）不返回给调用方，转为可 fallback 的失败。
+	if provider.IsRetryableStatus(statusCode) {
+		failure := upstreamFailure{retryable: true, status: statusCode}
+		return attemptOutcome{failure: &failure}, result, statusCode
+	}
+	return attemptOutcome{}, result, statusCode
+}
+
+// imageBodyForTarget 换目标模型时改写请求体里的 model 字段（生图请求没有输出预算可收敛）。
+func imageBodyForTarget(reqBody map[string]any, target *model.Resolved) []byte {
+	reqBody["model"] = target.ModelID
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil
+	}
+	return body
+}

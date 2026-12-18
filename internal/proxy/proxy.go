@@ -255,6 +255,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/models", h.handleModels)
 	// 嵌入入口：只接受 openai-embeddings 协议模型。
 	mux.HandleFunc("POST /v1/embeddings", h.handleEmbeddings)
+	// 生图入口：只接受 openai-images 协议模型。
+	mux.HandleFunc("POST /v1/images/generations", h.handleImages)
 }
 
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
