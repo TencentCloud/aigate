@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Soft delete for config entities.** Deleting a user, group, credential, key, model, target
+  edge, guardrail, MCP server, webhook, or any of their bindings is now a logical delete:
+  the row is kept with `deleted_at` set, hidden from lists/lookups and excluded from
+  uniqueness, and can be recovered by ops. 13 config tables gain a `deleted_at` column
+  (`DATETIME(3) NOT NULL DEFAULT '1970-01-01 00:00:00.000'`, the sentinel for "active"), and
+  the 11 existing `UNIQUE KEY`s append it so a name/token can be reused after a delete.
+  Applies to the admin and user-plane delete endpoints documented in `docs/API.md`; no
+  restore API or UI is included.
+
 - **CLI parity with the control plane.** `aigatectl` now wraps every control-plane
   operation in `docs/openapi.yaml` — 106 commands, one per admin, user-plane, `/healthz`
   and `/version` endpoint. The previously unwrapped endpoints gain commands:
@@ -237,6 +246,16 @@ affected tables) and SQLite picks the schema up through AutoMigrate.
   `ai_model.classification_frequency` (`VARCHAR(16) NOT NULL DEFAULT 'every_request'`,
   upgrade-only, non-idempotent). Fresh installs from the updated `sql/init.sql` already
   contain the column and must not run it. SQLite picks it up through AutoMigrate.
+- **MySQL: `sql/20261218-soft-delete.sql`.** Adds `deleted_at`
+  (`DATETIME(3) NOT NULL DEFAULT '1970-01-01 00:00:00.000'`) to the 13 config tables
+  (`users`, `user_groups`, `credentials`, `api_keys`, `ai_model`, `ai_model_targets`,
+  `webhooks`, `guardrails`, `guardrail_bindings`, `mcp_servers`, `api_key_mcp_servers`,
+  `api_key_service_models`, `api_key_model_rate_limits`) and rebuilds the 11 unique keys to
+  end in `deleted_at` (`DROP INDEX` + `ADD UNIQUE KEY` in one `ALTER TABLE`). The script is
+  upgrade-only and non-idempotent (a second run fails with `Duplicate column name` or
+  `Can't DROP ...`); run it before starting the new binary on a MySQL instance whose schema
+  predates this change. Fresh installs from the updated `sql/init.sql` already contain these
+  columns and keys and must not run it. SQLite picks the column up through AutoMigrate.
 - **MySQL: `sql/20261216-auto-service-model.sql`.** Adds `service_models.auto_key` (`CHAR(64)
   NULL`) with unique key `uk_service_models_auto_key`, `service_model_targets.auto_created`
   (`TINYINT(1) NOT NULL DEFAULT 0`), and `settings.auto_service_model_backfill_v1`

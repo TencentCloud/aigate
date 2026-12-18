@@ -921,6 +921,8 @@ paths (`/admin/provider-models` and `/admin/service-models`); each filters the s
 `model_type`. Model objects returned by the API (the `/admin/provider-models*` routes return
 `kind: "up"` rows):
 
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
+
 | Field | Type | Notes |
 |-------|------|-------|
 | `id` | integer | Server-assigned. |
@@ -1405,6 +1407,8 @@ Response `201 Created`:
 
 ### 3.2 Credentials
 
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
+
 Upstream credentials group one or more secrets and are referenced by a model's `credential_id`. The upstream key comes only from the credential's first `location=header` secret, resolved live at forward time (no snapshot); model rows store no `api_key`. A missing, disabled, undecryptable or header-less credential makes that candidate unavailable: the gateway routes around it within the candidate list, and only when every candidate is unusable does the request fail with `500 internal server error`.
 
 Credential objects returned by the API:
@@ -1502,6 +1506,8 @@ Detach the models (set their `credential_id` to `0` or another credential) and M
 | 409 | Still referenced by one or more models or MCP servers. |
 
 ### 3.3 Keys
+
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
 
 Data-plane keys (`sk-…`) owned by a user and optionally bound to a set of downstream service models.
 
@@ -1682,6 +1688,8 @@ Response `200 OK` — the key object with a fresh one-time `token`.
 
 ### 3.4 Users
 
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
+
 Users hold access tokens (`gk-…`) used to authenticate on the admin plane (when `role=admin`) and the user plane.
 
 User objects returned by the API:
@@ -1761,6 +1769,8 @@ Issues a new access token and invalidates the old one immediately.
 Response `200 OK` — the user object with a fresh one-time `token`.
 
 ### 3.5 Groups
+
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
 
 Groups carry a token-quota policy that users can be assigned to (`user.group_id`). During a data-plane quota check, a user's group policy is the first tier of the resolution chain (group policy → global default).
 
@@ -1984,6 +1994,8 @@ Response `200 OK` — the full settings object.
 | 500 | Database error. |
 
 ### 3.8 Webhooks
+
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
 
 Webhook subscriptions receive outbound events. Delivery is asynchronous and signed; see the appendix for the exact semantics.
 
@@ -2584,6 +2596,8 @@ the measurement:
 
 ### 3.11 Service models (downstream model names and routing)
 
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
+
 A **service model** is the public, stable model name clients send as `model`. It is an
 `ai_model` row with `model_type='down'` (upstream rows are `model_type='up'`, §3.1); the two
 share the `ai_model` table but keep separate resource paths — `/admin/service-models` filters
@@ -2912,6 +2926,8 @@ Errors: `400` (empty id), `401` (missing/invalid token), `403` (not an admin),
 
 ### 3.13 MCP servers
 
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
+
 The admin plane registers upstream MCP servers, probes connectivity and reads tool catalogs.
 Everything lives under the existing `/admin/` subtree and is always registered. The admin
 plane still uses a `role=admin` `gk-…` token, unrelated to the `sk-…` key authentication of
@@ -3001,6 +3017,8 @@ return `409 credential is referenced by %d mcp server(s); detach them before del
 (model references use `... %d model(s) ...`; both are checked, MCP references first).
 
 ### 3.14 Guardrails
+
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
 
 Guardrails inspect request and response text at `pre_call`, `post_call` and `logging_only`
 stages. Configuration lives in three MySQL tables (`guardrails`, `guardrail_bindings`,
@@ -3282,6 +3300,8 @@ Per-rule view of the target user's effective quota rules (resolved through the g
 | `GET /api/user/usage/by-model` | Same as `summary` but always grouped by `model`; a `group_by` parameter is ignored. |
 
 ### 4.4 Self-service keys
+
+> **Soft delete:** the delete endpoints for this section's resources are logical deletes — the row is retained in the database with `deleted_at` set (not physically removed) and can be recovered by ops.
 
 `/api/user/keys` lets a user mint and manage their own data-plane keys. Three guardrails apply:
 
