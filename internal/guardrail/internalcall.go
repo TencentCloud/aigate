@@ -50,6 +50,8 @@ func ResolveChatModel(ctx context.Context, store *model.Store, modelID uint) (*m
 	if err != nil {
 		return nil, err
 	}
+	// 非 chat 族（决策 / 嵌入 / 生图）一律拒绝：生图模型被配成 llm_judge 的 chat 模型
+	// 后会静默发 /chat/completions，必须在这里挡住。
 	if provider.ProtocolFamily(m.ProtocolType) != provider.FamilyChat {
 		return nil, fmt.Errorf("%w: model %d has protocol %q, expected a chat model protocol",
 			ErrInvalidConfig, modelID, m.ProtocolType)

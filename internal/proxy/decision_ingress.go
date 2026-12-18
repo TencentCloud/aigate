@@ -104,7 +104,7 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 		return
 	}
 
-	// 4. 协议白名单守卫：决策入口只接受决策协议的上游模型（嵌入等其它协议同样拒绝）。
+	// 4. 协议白名单守卫：决策入口只接受决策协议的上游模型（嵌入/生图等其它协议同样拒绝）。
 	if provider.ProtocolFamily(resolved.ModelType) != provider.FamilyDecision {
 		h.writeIngressError(w, r, http.StatusBadRequest, fmt.Sprintf(msgNotDecisionModel, resolved.ModelType))
 		return

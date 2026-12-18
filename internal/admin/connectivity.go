@@ -107,6 +107,13 @@ func handleModelConnectivity(store *model.Store) http.HandlerFunc {
 			})
 			return
 		}
+		// 生图模型不做真实生图请求（会消耗额度且常超共享探针的 15s/1 MiB 限制）：
+		// 改为按 ListModels 发现分支的同族口径做一次 /v1/models 可达性检查。
+		// 可达只说明「上游连通且鉴权通过」，不代表模型可成功出图。
+		if provider.ProtocolFamily(m.ProtocolType) == provider.FamilyImage {
+			writeImageReachability(w, r, m.ProtocolType, apiKey, m.URL)
+			return
+		}
 		latency, outcome, err := provider.GetProvider(m.ProtocolType).
 			CheckConnectivityWithChat(r.Context(), apiKey, m.URL, m.ModelID)
 		if err != nil {
@@ -121,6 +128,31 @@ func handleModelConnectivity(store *model.Store) http.HandlerFunc {
 			UpstreamModel: outcome.UpstreamModel,
 		})
 	}
+}
+
+// imageReachabilityReply 是生图模型连通性结果的固定文案：明确「可达性检查」而非真实出图。
+const imageReachabilityReply = "reachability check only: /v1/models responded, " +
+	"this does not guarantee image generation will succeed"
+
+// writeImageReachability 对生图模型做一次 /v1/models 可达性检查（复用 provider.ListModels），
+// 探测结果（成功或失败）一律以 HTTP 200 写出，与其它族的探测口径一致。
+//
+// 为什么不是真实探测：真实生图请求会消耗额度，且响应常带多图 base64，超过共享探针
+// runConnectivityProbe 的 15s 超时与 1 MiB 读取上限（会截断 JSON 并误报 upstream_client）。
+// 因此这里只验证「上游可达且鉴权通过」，不保证模型可成功出图。
+func writeImageReachability(w http.ResponseWriter, r *http.Request, modelType, apiKey, apiBase string) {
+	start := time.Now()
+	_, err := provider.ListModels(r.Context(), modelType, apiKey, apiBase)
+	latency := time.Since(start)
+	if err != nil {
+		writeConnectivityFailure(w, err, apiKey)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, connectivityOK{
+		OK:        true,
+		LatencyMS: latencyMillis(latency),
+		Reply:     imageReachabilityReply,
+	})
 }
 
 // writeConnectivityFailure 以 200 写出探测失败结果（探测失败不是接口调用失败）。

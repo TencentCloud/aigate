@@ -152,6 +152,24 @@ func TestResolveChatModelRejects(t *testing.T) {
 	})
 }
 
+// TestResolveChatModel_RejectsImageFamily 钉住生图协议族不会被配成 llm_judge 的 chat 模型：
+// ResolveChatModel 只接受 chat 族，image 族一律拒绝。
+func TestResolveChatModel_RejectsImageFamily(t *testing.T) {
+	ctx := context.Background()
+	store := newInternalCallStore(t)
+
+	id := insertInternalCallModel(t, store, func(m *model.AIModel) {
+		m.ProtocolType = protocol.TypeOpenAIImages
+	})
+	got, err := guardrail.ResolveChatModel(ctx, store, id)
+	if err == nil {
+		t.Fatalf("ResolveChatModel(%d) 应拒绝生图模型，实得 %+v", id, got)
+	}
+	if got != nil {
+		t.Errorf("拒绝时必须返回 nil Resolved，实得 %+v", got)
+	}
+}
+
 // TestResolveChatModelUsesCredentialSecretOnly 钉住裁决 38：内部直连解析出的上游密钥
 // **只**来自 credential_id 指向凭据的首条 header 密钥。
 //
