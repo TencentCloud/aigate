@@ -63,6 +63,9 @@ type Context struct {
 	IDSet          bool   // --id 是否被显式给出；带 id 命令据此拒绝 /.../0 伪请求
 	IDRaw          string // --id 的原始文本；仅供路径段为字符串的命令（如日历日期）使用
 	IDErr          error  // --id 不是正整数时的解析错误；带 id 命令据此本地报错
+	SubID          uint64 // --sub-id 解析后的正整数；用于第二段 id 路径（如 target_id）
+	SubIDSet       bool   // --sub-id 是否被显式给出
+	SubIDErr       error  // --sub-id 不是正整数时的解析错误
 }
 
 // Command 描述一条子命令：Usage 为用法说明，Run 自行解析 argv 中的查询 flag
@@ -78,6 +81,25 @@ var registry = map[string]map[string]Command{}
 // pathIDRegistry 记录 --id 作为字符串路径段的命令（resource → command），由
 // RegisterPathID 填充；Run 据此放行「非整数 --id」，其余命令仍在分发前拒绝。
 var pathIDRegistry = map[string]map[string]bool{}
+
+// subIDRegistry 记录带第二段正整数路径参数（--sub-id，如 target_id / price_id）的命令
+// （resource → command），由 RegisterSubID 填充。带该登记的命令由 execSubIDRequest
+// 校验 --id 与 --sub-id 均为正整数。
+var subIDRegistry = map[string]map[string]bool{}
+
+// RegisterSubID 声明某条命令使用 --sub-id 作为第二段正整数路径参数
+// （如 /admin/provider-model-groups/{id}/prices/{price_id}）；不改变 --id 的校验口径。
+func RegisterSubID(resource, command string) {
+	if subIDRegistry[resource] == nil {
+		subIDRegistry[resource] = make(map[string]bool, 1)
+	}
+	subIDRegistry[resource][command] = true
+}
+
+// acceptsSubID 报告 resource command 是否声明了 --sub-id 正整数路径段。
+func acceptsSubID(resource, command string) bool {
+	return subIDRegistry[resource][command]
+}
 
 // RegisterPathID 声明某条命令的 --id 是字符串路径段而非正整数（如日历日期），
 // 由该资源文件的 init() 在 Register 之后调用；只有这些命令接受非整数 --id。
@@ -142,6 +164,18 @@ func ParseID(s string) (uint64, error) {
 	}
 	if n == 0 {
 		return 0, fmt.Errorf("invalid --id %q: must be a positive integer", s)
+	}
+	return n, nil
+}
+
+// ParseSubID 把 --sub-id 解析为正整数；0、负数、非数字、溢出都报错。
+func ParseSubID(s string) (uint64, error) {
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --sub-id %q: must be a positive integer: %w", s, err)
+	}
+	if n == 0 {
+		return 0, fmt.Errorf("invalid --sub-id %q: must be a positive integer", s)
 	}
 	return n, nil
 }
@@ -239,6 +273,11 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 	if g.idSet {
 		id, idErr = ParseID(g.id)
 	}
+	var subID uint64
+	var subIDErr error
+	if g.subIDSet {
+		subID, subIDErr = ParseSubID(g.subID)
+	}
 
 	// 单 token 默认 action 约定：resource 含同名 action 时（如 health），
 	// aigatectl health 等价于 health health，argv[2:] 仍为空；其余单 token
@@ -267,6 +306,13 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 	if idErr != nil && !acceptsPathID(resource, name) {
 		return localError(stderr, idErr)
 	}
+	// --sub-id 只属于声明了第二段路径参数的命令；其它命令给出 --sub-id 一律本地报错。
+	if g.subIDSet && !acceptsSubID(resource, name) {
+		return localError(stderr, fmt.Errorf("--sub-id is not supported by %s %s", resource, name))
+	}
+	if subIDErr != nil && acceptsSubID(resource, name) {
+		return localError(stderr, subIDErr)
+	}
 
 	// header 只属于 version --remote：先本地解析 flag，非法参数仍退出 2 且不发请求；
 	// 仅当请求成功时把 header 与响应体按顺序写入 stdout，失败时 stdout 保持为空。
@@ -278,6 +324,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		code := cmd.Run(&Context{
 			Client: c, Stdin: stdin, Stdout: &buf, Stderr: stderr, Data: data,
 			ID: id, IDSet: g.idSet, IDRaw: g.id, IDErr: idErr,
+			SubID: subID, SubIDSet: g.subIDSet, SubIDErr: subIDErr,
 		}, argv[2:])
 		if code == 0 {
 			_, _ = io.WriteString(stdout, header)
@@ -296,6 +343,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		IDSet:  g.idSet,
 		IDRaw:  g.id,
 		IDErr:  idErr,
+
+		SubID:    subID,
+		SubIDSet: g.subIDSet,
+		SubIDErr: subIDErr,
 	}
 	return cmd.Run(ctx, argv[2:])
 }
@@ -316,9 +367,9 @@ func ResolveBaseURL(getenv func(string) string, urlFlag string, urlSet bool) str
 
 // globals 是抽取出的四个全局 flag 及其「是否被指定」标记。
 type globals struct {
-	url, timeout, data, id string
-	urlSet, timeoutSet     bool
-	dataSet, idSet         bool
+	url, timeout, data, id, subID string
+	urlSet, timeoutSet            bool
+	dataSet, idSet, subIDSet      bool
 }
 
 // extractGlobals 从 args 中摘出四个全局 flag（支持 --flag value 与 --flag=value），
@@ -333,7 +384,7 @@ func extractGlobals(args []string) (globals, []string, error) {
 			// `--` 之后的位置参数不再参与全局 flag 抽取，避免把用户数据
 			// （例如紧跟其后的 --url）误当成全局 flag 吞掉。
 			return g, append(rest, args[i+1:]...), nil
-		case "--url", "--timeout", "--data", "--id":
+		case "--url", "--timeout", "--data", "--id", "--sub-id":
 			if !inline {
 				if i+1 >= len(args) {
 					return g, nil, fmt.Errorf("missing value for %s", name)
@@ -350,6 +401,8 @@ func extractGlobals(args []string) (globals, []string, error) {
 				g.data, g.dataSet = val, true
 			case "--id":
 				g.id, g.idSet = val, true
+			case "--sub-id":
+				g.subID, g.subIDSet = val, true
 			}
 		default:
 			rest = append(rest, args[i])
@@ -381,7 +434,7 @@ func helpTokens(args []string) (bool, []string) {
 		}
 		name, _, inline := splitFlag(a)
 		switch name {
-		case "--url", "--timeout", "--data", "--id":
+		case "--url", "--timeout", "--data", "--id", "--sub-id":
 			if !inline {
 				i++ // 跳过该全局 flag 的取值
 			}
@@ -462,7 +515,8 @@ func printHelp(w io.Writer) {
 	fmt.Fprintln(w, "  --url <url>           base URL (overrides AIGATE_URL)")
 	fmt.Fprintln(w, "  --timeout <duration>  request timeout, e.g. 30s")
 	fmt.Fprintln(w, "  --data <json|@file|-> request body (validated as JSON, forwarded verbatim)")
-	fmt.Fprintln(w, "  --id <positive int>   resource id")
+	fmt.Fprintln(w, "  --id <positive int|string> resource id (string path segment for a few commands)")
+	fmt.Fprintln(w, "  --sub-id <positive int>   second path id (e.g. target_id / price_id)")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Local commands: version (aigatectl binary itself), --help, -h")
 	fmt.Fprintln(w, "")

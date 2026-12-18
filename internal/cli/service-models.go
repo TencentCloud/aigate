@@ -20,9 +20,10 @@ import (
 	"aigate/internal/client"
 )
 
-// serviceModelsCommands 返回 service-models 资源的 7 条子命令，即下游对外模型
-// （名称 + 路由策略 + 策略私有 JSON 配置 + 对外能力声明）。本资源取代已删除的
-// `routers`：作用域下沉到 service model 的 targets 边，策略与预览随之迁入。
+// serviceModelsCommands 返回 service-models 资源的 12 条子命令，即下游对外模型
+// （名称 + 路由策略 + 策略私有 JSON 配置 + 对外能力声明）及其候选边。本资源取代
+// 已删除的 `routers`：作用域下沉到 service model 的 targets 边，策略与预览随之迁入。
+// targets-* 四条命令对应 /admin/service-models/{id}/targets*，用 --sub-id 传目标 id。
 //
 // 路径与 docs/openapi.yaml 逐字对应：list/strategies 无 --id；get/update/delete/
 // preview 的 --id 是**下游模型 id**（原 routers 的 --id 是规则 id，语义已变）；
@@ -103,6 +104,48 @@ func serviceModelsCommands() map[string]Command {
 				})
 			},
 		},
+		"targets-list": {
+			Usage: "service-models targets-list --id <service_model_id>",
+			Run: func(ctx *Context, argv []string) int {
+				return execIDRequest(ctx, argv, client.Request{
+					Plane:  client.PlaneAdmin,
+					Method: http.MethodGet,
+					Path:   serviceModelPath(ctx) + "/targets",
+				})
+			},
+		},
+		"targets-create": {
+			Usage: "service-models targets-create --id <service_model_id> --data <json>",
+			Run: func(ctx *Context, argv []string) int {
+				return execIDRequest(ctx, argv, client.Request{
+					Plane:  client.PlaneAdmin,
+					Method: http.MethodPost,
+					Path:   serviceModelPath(ctx) + "/targets",
+					Body:   ctx.Data,
+				})
+			},
+		},
+		"targets-update": {
+			Usage: "service-models targets-update --id <service_model_id> --sub-id <target_id> --data <json>",
+			Run: func(ctx *Context, argv []string) int {
+				return execSubIDRequest(ctx, argv, client.Request{
+					Plane:  client.PlaneAdmin,
+					Method: http.MethodPut,
+					Path:   serviceModelPath(ctx) + "/targets/" + strconv.FormatUint(ctx.SubID, 10),
+					Body:   ctx.Data,
+				})
+			},
+		},
+		"targets-delete": {
+			Usage: "service-models targets-delete --id <service_model_id> --sub-id <target_id>",
+			Run: func(ctx *Context, argv []string) int {
+				return execSubIDRequest(ctx, argv, client.Request{
+					Plane:  client.PlaneAdmin,
+					Method: http.MethodDelete,
+					Path:   serviceModelPath(ctx) + "/targets/" + strconv.FormatUint(ctx.SubID, 10),
+				})
+			},
+		},
 	}
 }
 
@@ -115,4 +158,6 @@ func serviceModelPath(ctx *Context) string {
 // init 把 service-models 命令表注册到全局注册表，供 cli.Run 分发。
 func init() {
 	Register("service-models", serviceModelsCommands())
+	RegisterSubID("service-models", "targets-update")
+	RegisterSubID("service-models", "targets-delete")
 }

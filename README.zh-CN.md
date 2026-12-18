@@ -151,6 +151,16 @@ AIGate 由 [ClawPro](https://cloud.tencent.com/document/product/213/129156)
   服务器前缀，调用写入 `mcp_tool_calls` 审计表（不记正文与凭据明文）；支持 Streamable
   HTTP 与旧版 SSE，管理面 `/admin/mcp/servers` 与 WebUI 页维护注册表，见
   [docs/mcp.zh-CN.md](docs/mcp.zh-CN.md)。
+- **护栏** —— 按请求执行策略检查（`keyword`、`preset`、`llm_judge`、
+  `decision_model`、远程 HTTP），可绑定到入口与模型面；通过 `/admin/guardrails*`
+  与 WebUI 配置，支持模板实例化、测试面板与运行历史。
+- **Embeddings 入口** —— `POST /v1/embeddings` 与 `openai-embeddings` 上游协议，
+  与对话共享密钥绑定、配额与路由。
+- **限流** —— 按密钥与按上游模型的固定窗口限流，支持进程内或共享 Redis
+  （`-redis-url`）状态。
+- **路由策略** —— `decision`、`simple-shuffle`（加权）、least-busy、
+  latency-based、usage-based、cost-based，配合运行态指标（inflight、延迟、TTFT、
+  健康度）与 Redis 共享状态。
 - **加固的出站链路** —— 所有上游请求（以及每次 webhook 投递）都经过 SSRF 防护：
   URL 校验、拨号时二次解析、重定向校验。
 - **单二进制与容器** —— 静态编译；多阶段 `Dockerfile` 以非 root 用户运行并带健康检查。
@@ -285,6 +295,9 @@ Docker 说明与上游 SSRF 策略见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.m
 | `-callback` | `AIGATE_CALLBACK` | `none` | 日志回调实现：`none`（默认，关闭）、`langfuse` 或 `langfuse_otel`；未知名字在启动阶段拒绝。 |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | （空） | 内联 JSON 对象，原样交给回调插件；非空时必须是合法 JSON 对象。 |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-callback-config`；**Langfuse 凭据请放这里**。 |
+| `-redis-url` | `AIGATE_REDIS_URL` | （空） | 限流与路由运行态共享所用的 Redis URL；空 = 仅进程内 |
+| `-mcp-call-retention-days` | `AIGATE_MCP_CALL_RETENTION_DAYS` | `30` | `mcp_tool_calls` 审计记录保留天数（`0` = 永久保留） |
+| `-guardrail-run-retention-days` | `AIGATE_GUARDRAIL_RUN_RETENTION_DAYS` | `0` | `guardrail_runs` 记录保留天数（`0` = 永久保留） |
 
 非法配置会在启动阶段被直接拒绝，而不是静默兜底。`-version` 打印版本号、commit、
 构建时间与 Go 版本后退出；同样的数据在运行时由 `GET /version` 提供。权威配置表见
@@ -298,6 +311,11 @@ Docker 说明与上游 SSRF 策略见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.m
 | API 参考 —— 端点、请求体与示例 | [docs/API.zh-CN.md](docs/API.zh-CN.md) |
 | 部署、配置、加密与 Docker | [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md) |
 | OpenAPI 3.0 文档 | [docs/openapi.yaml](docs/openapi.yaml) |
+| CLI 参考 —— `aigatectl` 命令 | [docs/CLI.zh-CN.md](docs/CLI.zh-CN.md) |
+| 护栏 —— 策略、绑定与运行记录 | [docs/guardrail.zh-CN.md](docs/guardrail.zh-CN.md) |
+| MCP 网关 | [docs/mcp.zh-CN.md](docs/mcp.zh-CN.md) |
+| 日志回调（Langfuse / OTLP） | [docs/log-callback.zh-CN.md](docs/log-callback.zh-CN.md) |
+| 请求日志（SQLite / Elasticsearch） | [docs/request-log.zh-CN.md](docs/request-log.zh-CN.md) |
 | 变更日志 | [CHANGELOG.md](CHANGELOG.md) |
 
 ## 参与贡献

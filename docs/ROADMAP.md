@@ -7,31 +7,29 @@ direction only — how each item is implemented is decided when work starts.
 Day-to-day work is tracked in issues, and shipped work is recorded in
 [CHANGELOG.md](../CHANGELOG.md).
 
-## Recently shipped (v0.1.x)
+## Shipped
 
-The current foundation: a dual-format data plane (OpenAI + Anthropic), tiered
-token quotas with usage accounting, a credential vault with BYOK, signed webhook
-events, and idempotent import plus self-service keys. See the changelog for
-details.
+- **v0.1.x** — the foundation: dual-format data plane (OpenAI + Anthropic), tiered token
+  quotas with usage accounting, credential vault with BYOK, signed webhook events, and
+  idempotent import plus self-service keys.
+- **v0.2.x** — model fallback, Anthropic streaming and conversion fixes, key lifecycle,
+  user groups and related work.
+- **v0.3.x** — MCP gateway (always enabled), service models with 1:N routing, provider
+  model groups (multi-credential variants), manual model entry, connectivity/discovery,
+  request logs and log callbacks (Langfuse / OTLP).
+- **v0.4.0** — guardrails (policies, bindings, templates, test panel and run history),
+  embeddings ingress and the `openai-embeddings` upstream protocol, per-key and
+  per-provider-model rate limiting (in-process or Redis), routing strategies (weighted
+  simple-shuffle, least-busy, latency/usage/cost-aware) with runtime metrics, reversible
+  PII tokenization and log masking.
 
-## Now — v0.2
+See [CHANGELOG.md](../CHANGELOG.md) for details.
 
-Directions for this release, all about making model calls more resilient and
-the gateway easier to extend:
+## Unreleased
 
-- **Model fallback** — when a call cannot be served by the primary model, the
-  gateway falls back to a backup automatically: transient upstream failures no
-  longer break the request.
-- **Auto-routing** — choose among a key's models by configurable policy instead
-  of a fixed binding order: cost, latency or capability preferences become
-  configuration.
-- **Plugin support** — the plugin capability serves auto-routing: routing
-  strategies are provided as plugins, so custom selection logic can be added
-  without changing the gateway core.
-- **MCP gateway (M1 shipped)** — the same binary aggregates upstream MCP servers
-  into a downstream MCP endpoint with `sk-` authentication, per-key server/tool
-  grants and call auditing; always enabled, see [docs/mcp.md](mcp.md). Toolsets,
-  virtual tools, upstream OAuth and the LLM bridge are left to later milestones.
+- **Full `aigatectl` coverage of the control-plane endpoints** — 106 commands mapping
+  one-to-one to the admin, user-plane, `/healthz` and `/version` operations in
+  `docs/openapi.yaml`; see the Unreleased section of the changelog.
 
 ## Next — candidates
 

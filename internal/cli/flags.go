@@ -91,6 +91,21 @@ func execPathRequest(ctx *Context, argv []string, prefix string, req client.Requ
 	return execRequest(ctx, argv, req, names...)
 }
 
+// execIDPathRequest 供路径末段为字符串 id 且其后还有固定字面量段的命令使用
+// （如 /admin/guardrails/templates/{id}/instantiate）：--id 的路径段校验与
+// execPathRequest 相同，suffix 原样拼在其后。
+func execIDPathRequest(ctx *Context, argv []string, prefix, suffix string, req client.Request, names ...string) int {
+	if !ctx.IDSet {
+		return localError(ctx.Stderr, errors.New("missing required --id (see --help)"))
+	}
+	seg := ctx.IDRaw
+	if !validPathSegment(seg) {
+		return localError(ctx.Stderr, fmt.Errorf("invalid --id %q: must be a single path segment", seg))
+	}
+	req.Path = prefix + seg + suffix
+	return execRequest(ctx, argv, req, names...)
+}
+
 // validPathSegment 判断 s 能否作为 URL 路径的单个段原样发送：非空、不是 "." 或
 // ".."（会被解析成当前/上级目录）、不含 '/?#'，且经 path.Clean 后仍等于自身。
 func validPathSegment(s string) bool {
@@ -105,6 +120,21 @@ func validPathSegment(s string) bool {
 func execIDRequest(ctx *Context, argv []string, req client.Request, names ...string) int {
 	if !requireID(ctx) {
 		return exitLocalError
+	}
+	return execRequest(ctx, argv, req, names...)
+}
+
+// execSubIDRequest 供「先用 --id 定位父资源、再用 --sub-id 定位子资源」的命令使用：
+// 两段都必须是正整数。典型端点：/admin/service-models/{id}/targets/{target_id}。
+func execSubIDRequest(ctx *Context, argv []string, req client.Request, names ...string) int {
+	if !requireID(ctx) {
+		return exitLocalError
+	}
+	if !ctx.SubIDSet {
+		return localError(ctx.Stderr, errors.New("missing required --sub-id (see --help)"))
+	}
+	if ctx.SubIDErr != nil {
+		return localError(ctx.Stderr, ctx.SubIDErr)
 	}
 	return execRequest(ctx, argv, req, names...)
 }

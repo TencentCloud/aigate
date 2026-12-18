@@ -1,16 +1,19 @@
 本文件为 AI 在本仓库工作时的指引。仓库自述见 `README.md`（英文）与 `README.zh-CN.md`（中文）。
 
+对话语言：除非用户明确要求用其他语言，默认使用简体中文回复。
+
 ## 项目概况
 
 **Tencent Cloud AIGate** 是自托管、单二进制的 LLM 网关。Go 1.27，模块名 `aigate`，无 Web 框架（标准库 `net/http` + Go 1.22 路由模式），存储用 GORM（SQLite 本地 / MySQL 生产）。
 
 四面 API，同一进程（Go 1.27）：
 
-- 数据面 `internal/proxy`：`POST /v1/chat/completions`、`POST /v1/messages`（Anthropic 入口）、`GET /v1/models`，`sk-` 密钥鉴权。
-- 管理面 `internal/admin`：`/admin/*`，模型、凭据、密钥、用户、分组、用量、设置、webhook、导入。
+- 数据面 `internal/proxy`：`POST /v1/chat/completions`、`POST /v1/messages`（Anthropic 入口）、`POST /v1/responses`（及 `GET/DELETE /v1/responses/{id}`、`POST /v1/responses/{id}/cancel`）、`POST /v1/embeddings`、`POST /v1/decisions`、`POST /v1/systemone`、`GET /v1/models`，`sk-` 密钥鉴权。模型路由支持递归下钻下游模型（深度/环检测）；限流与路由运行态可通过 `-redis-url` 共享。
+- 管理面 `internal/admin`：`/admin/*`，上游模型（`/admin/provider-models`）、模型组（`/admin/provider-model-groups`）、下游服务模型与候选边（`/admin/service-models`）、凭据、密钥、用户、分组、用量、价目与纠错、计息日历、汇率、请求日志（`/admin/request-logs`）、护栏（`/admin/guardrails*`、`/admin/guardrail-runs*`）、MCP 服务器（`/admin/mcp/servers*`）、设置、webhook、导入。
 - 用户面 `internal/userapi`：`/api/user/*`，本人信息、配额、用量，以及本人密钥的增删改查、rotate 与用量（`/api/user/keys`）。
 - MCP 面 `internal/mcp`：`/mcp`、`/mcp/{name}`、`/mcp/sse`、`/mcp/enabled`，始终注册；`sk-` 密钥鉴权 + 密钥级服务器/工具授权 + 工具调用审计。管理面路由 `/admin/mcp/servers*` 在 `internal/admin` 内。
-- `GET /healthz` 健康检查。
+- `GET /healthz` 健康检查、`GET /version` 构建信息。
+- CLI `cmd/aigatectl`（`internal/cli`）：把 `docs/openapi.yaml` 的全部控制面操作（管理面 + 用户面 + `/healthz`、`/version`）一一封装为 `aigatectl` 命令；`internal/cli/openapi_test.go` 逐条断言覆盖，新增路由必须同步补命令与 `docs/CLI*.md`。
 
 ## 常用命令
 
@@ -48,6 +51,18 @@ make test-e2e-webui # 浏览器 e2e（Playwright chromium + 临时 SQLite + mock
 | `internal/protocol` | 上游协议类型常量（`ai_model.protocol_type` 的单一事实源） |
 | `internal/queryparams` | 列表接口查询参数解析、用量明细行视图 |
 | `internal/config` | flag + `AIGATE_*` 环境变量（flag > env > 默认），非法配置直接拒绝启动 |
+| `internal/cli` `cmd/aigatectl` | `aigatectl` 管理 CLI：注册表分发、全局 flag、退出码编排；资源文件与 openapi 端点一一对应 |
+| `internal/guardrail` | 护栏引擎：策略契约与注册表、内置数据集/模板、表面扫描、裁决与运行记录契约 |
+| `internal/ratelimit` | 固定窗口限流引擎（进程内 / Redis+Lua），按密钥与上游模型限流 |
+| `internal/routemetrics` | 路由运行态指标（inflight、延迟、TTFT、健康冷却），进程内 / Redis（fail-open） |
+| `internal/billing` | 钠元计费纯函数：计价、峰谷时段、汇率与金额结算 |
+| `internal/callback` | LLM 调用日志回调插件契约、注册表与异步投递（Langfuse / OTLP） |
+| `internal/requestlog` | 数据面请求日志插件契约（SQLite / Elasticsearch） |
+| `internal/piimask` | 日志与回调中的 PII 掩码；可逆令牌化辅助 |
+| `internal/tokenvault` | 可逆令牌化的「令牌 → 原文」映射存储 |
+| `internal/imagex` | 发送上游前的内联图片兼容性规整 |
+| `internal/jsonx` | JSON 字段区间级改写工具 |
+| `internal/client` | `aigatectl` 使用的统一 HTTP 客户端 |
 
 ## 编码约定
 
@@ -74,6 +89,7 @@ make test-e2e-webui # 浏览器 e2e（Playwright chromium + 临时 SQLite + mock
 - 日志用 `log/slog` + `key, value` 结构化字段，不拼字符串。
 - 导入路径统一 `aigate/internal/...`（模块名 `aigate`）。
 - 公开 API / 配置变化要同步 `docs/API.md`、`docs/API.zh-CN.md`、`docs/openapi.yaml`（已覆盖全部路由）与 `CHANGELOG.md`。
+- **新功能或 API 调整时，必须同步更新 `aigatectl`（`internal/cli`）以支持对应 API**：控制面新增/改动的路由要在 `internal/cli` 补上对应命令（或调整既有命令的方法、路径、参数），并同步 `docs/CLI.md` / `docs/CLI.zh-CN.md` 的命令总表；`internal/cli/openapi_test.go` 会以 `docs/openapi.yaml` 为准逐条断言 1:1 覆盖，漏改会失败。
 
 ## 测试约定
 

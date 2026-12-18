@@ -3,20 +3,15 @@
 [English](CLI.md) | [简体中文](CLI.zh-CN.md)
 
 `aigatectl` 是 AIGate 的管控命令行工具。它把管理面 `/admin/*`、用户面 `/api/user/*`
-与 `GET /healthz`、`GET /version` 共 **70 个端点** 变成 **70 条**稳定命令：每条命令对应一个
+与 `GET /healthz`、`GET /version` 共 **106 个端点** 变成 **106 条**稳定命令：每条命令对应一个
 已暴露的端点，不做工作流编排，也不封装数据面 `/v1/*` 推理入口。响应体原样写到 stdout，
 诊断信息只写 stderr，退出码固定，便于 shell 脚本、`make` 与 CI 直接调用。
 
-命令数与路由数**不是 1:1**：网关注册 **93** 条管理面路由（`internal/admin/register.go`；
-0.3.0 的 **85** 条、0.3.1 的 **6** 条模型组路由，以及 0.4.0 的 **2 条价目纠错端点**
-`POST /admin/model-prices/{id}/correct` 与
-`POST /admin/provider-model-groups/{id}/prices/{price_id}/correct`），其中 **56 条**被
-`aigatectl` 封装。未被封装的 **37 条**是：**22 条 MCP 网关与护栏端点**
-（`/admin/mcp/*` 8 条、`/admin/guardrails*` 12 条、`/admin/guardrail-runs*` 2 条，由控制台与
-MCP 客户端驱动）、**3 条请求日志端点**（`/admin/request-logs*`，仅控制台使用）、
-**4 条下游模型候选边端点**（`/admin/service-models/{id}/targets*`，由控制台的候选边编辑器
-管理）、**6 条模型组端点**（`/admin/provider-model-groups*`，由控制台的模型组与价目编辑器
-调用）以及 **2 条价目纠错端点**（由控制台价目抽屉调用）。每条命令仍精确对应一个已有 HTTP 端点，服务端不多开接口。
+命令数与路由数**是 1:1**：`docs/openapi.yaml` 里的每一个控制面操作（管理面、用户面、
+`/healthz`、`/version`）都有一条 `aigatectl` 命令，`internal/cli/openapi_test.go`
+用该文件逐条断言覆盖关系，任何一端新增或遗漏都会让测试失败。数据面 `/v1/*` 与数据面
+MCP 入口 `/mcp*` 不属于控制面，不在封装范围内。每条命令精确对应一个已有 HTTP 端点，
+服务端不多开接口。
 
 ## 1. 构建与安装
 
@@ -53,7 +48,8 @@ aigatectl [global flags] <resource> <command> [flags]
 | `--url <url>` | `AIGATE_URL` | `http://127.0.0.1:8080` | 网关根地址 |
 | `--timeout <duration>` | — | `30s` | 整请求超时（`time.Duration` 文本）；`usage export`、`provider-models connectivity` 可调大 |
 | `--data <json\|@file\|->` | — | （无） | 请求体，见 §6 |
-| `--id <positive int>` | — | （无） | 路径参数，必须为正整数；唯一例外是 `calendar delete`，其 `--id` 是 `YYYY-MM-DD` 日期 |
+| `--id <positive int \| string>` | — | （无） | 路径参数，必须为正整数；字符串路径段例外：`calendar delete` 的日期、`guardrails instantiate` 的模板标识、`request-logs get` 的日志 id |
+| `--sub-id <positive int>` | — | （无） | 第二段整数路径参数（如 `target_id`、`price_id`），仅声明了它的命令接受 |
 
 **凭据只从环境变量读取**：CLI 不提供 `--token` 之类的 flag，token 绝不进入 argv、
 `ps` 输出或日志。
@@ -82,93 +78,134 @@ aigatectl self keys --help             # 子组：list/get/create/update/delete/
 `--help` 可写为 `-h`。`self` 的两个子组 `usage`、`keys` 需要再取一级动作，因此命令名是
 三个 token（如 `self usage summary`、`self keys list`）。
 
-## 3. 命令总表（70 条）
+## 3. 命令总表（106 条）
 
 每行给出两种等价写法：反引号包裹的 `METHOD /path` 端点标记，以及箭头后「方法 +
-反引号路径」的请求行写法；命令表与 `docs/openapi.yaml` 的端点（不含 `/v1/*`）保持一致。
-上文列出的 30 条管理面端点（MCP、护栏、请求日志、候选边、价目纠错）**故意不在表内**。
+反引号路径」的请求行写法；命令表与 `docs/openapi.yaml` 的控制面端点一一对应。
 管理面没有 `GET /admin/users/{id}`，因此不提供 `users get`。
 
 | # | 命令 | 方法 · 路径 | 示例 |
 |---|---|---|---|
-| 1 | `provider-models list` | `GET /admin/provider-models` → GET `/admin/provider-models` | `aigatectl provider-models list` |
-| 2 | `provider-models get` | `GET /admin/provider-models/{id}` → GET `/admin/provider-models/{id}` | `aigatectl provider-models get --id 1` |
-| 3 | `provider-models create` | `POST /admin/provider-models` → POST `/admin/provider-models` | `aigatectl provider-models create --data @provider-model.json` |
-| 4 | `provider-models update` | `PUT /admin/provider-models/{id}` → PUT `/admin/provider-models/{id}` | `aigatectl provider-models update --id 1 --data @provider-model.json` |
-| 5 | `provider-models delete` | `DELETE /admin/provider-models/{id}` → DELETE `/admin/provider-models/{id}` | `aigatectl provider-models delete --id 1` |
-| 6 | `provider-models connectivity` | `POST /admin/provider-models/{id}/connectivity` → POST `/admin/provider-models/{id}/connectivity` | `aigatectl provider-models connectivity --id 1` |
-| 7 | `provider-models discover` | `POST /admin/provider-models/discover` → POST `/admin/provider-models/discover` | `aigatectl provider-models discover --data @discover.json` |
-| 8 | `credentials list` | `GET /admin/credentials` → GET `/admin/credentials` | `aigatectl credentials list` |
-| 9 | `credentials get` | `GET /admin/credentials/{id}` → GET `/admin/credentials/{id}` | `aigatectl credentials get --id 1` |
-| 10 | `credentials create` | `POST /admin/credentials` → POST `/admin/credentials` | `aigatectl credentials create --data @credential.json` |
-| 11 | `credentials update` | `PUT /admin/credentials/{id}` → PUT `/admin/credentials/{id}` | `aigatectl credentials update --id 1 --data @credential.json` |
-| 12 | `credentials delete` | `DELETE /admin/credentials/{id}` → DELETE `/admin/credentials/{id}` | `aigatectl credentials delete --id 1` |
-| 13 | `keys list` | `GET /admin/keys` → GET `/admin/keys` | `aigatectl keys list` |
-| 14 | `keys get` | `GET /admin/keys/{id}` → GET `/admin/keys/{id}` | `aigatectl keys get --id 1` |
-| 15 | `keys create` | `POST /admin/keys` → POST `/admin/keys` | `aigatectl keys create --data @key.json` |
-| 16 | `keys update` | `PUT /admin/keys/{id}` → PUT `/admin/keys/{id}` | `aigatectl keys update --id 1 --data @key.json` |
-| 17 | `keys delete` | `DELETE /admin/keys/{id}` → DELETE `/admin/keys/{id}` | `aigatectl keys delete --id 1` |
-| 18 | `keys rotate` | `POST /admin/keys/{id}/rotate` → POST `/admin/keys/{id}/rotate` | `aigatectl keys rotate --id 1` |
-| 19 | `users list` | `GET /admin/users` → GET `/admin/users` | `aigatectl users list` |
-| 20 | `users create` | `POST /admin/users` → POST `/admin/users` | `aigatectl users create --data @user.json` |
-| 21 | `users update` | `PUT /admin/users/{id}` → PUT `/admin/users/{id}` | `aigatectl users update --id 1 --data @user.json` |
-| 22 | `users delete` | `DELETE /admin/users/{id}` → DELETE `/admin/users/{id}` | `aigatectl users delete --id 1` |
-| 23 | `users rotate` | `POST /admin/users/{id}/rotate` → POST `/admin/users/{id}/rotate` | `aigatectl users rotate --id 1` |
-| 24 | `groups list` | `GET /admin/user-groups` → GET `/admin/user-groups` | `aigatectl groups list` |
-| 25 | `groups get` | `GET /admin/user-groups/{id}` → GET `/admin/user-groups/{id}` | `aigatectl groups get --id 1` |
-| 26 | `groups create` | `POST /admin/user-groups` → POST `/admin/user-groups` | `aigatectl groups create --data @group.json` |
-| 27 | `groups update` | `PUT /admin/user-groups/{id}` → PUT `/admin/user-groups/{id}` | `aigatectl groups update --id 1 --data @group.json` |
-| 28 | `groups delete` | `DELETE /admin/user-groups/{id}` → DELETE `/admin/user-groups/{id}` | `aigatectl groups delete --id 1` |
-| 29 | `usage summary` | `GET /admin/usage/summary` → GET `/admin/usage/summary` | `aigatectl usage summary --group-by date` |
-| 30 | `usage logs` | `GET /admin/usage/logs` → GET `/admin/usage/logs` | `aigatectl usage logs --page 1 --page-size 20` |
-| 31 | `usage export` | `GET /admin/usage/export` → GET `/admin/usage/export` | `aigatectl usage export --format csv` |
-| 32 | `settings get` | `GET /admin/settings` → GET `/admin/settings` | `aigatectl settings get` |
-| 33 | `settings update` | `PUT /admin/settings` → PUT `/admin/settings` | `aigatectl settings update --data @settings.json` |
-| 34 | `webhooks list` | `GET /admin/webhooks` → GET `/admin/webhooks` | `aigatectl webhooks list` |
-| 35 | `webhooks get` | `GET /admin/webhooks/{id}` → GET `/admin/webhooks/{id}` | `aigatectl webhooks get --id 1` |
-| 36 | `webhooks create` | `POST /admin/webhooks` → POST `/admin/webhooks` | `aigatectl webhooks create --data @webhook.json` |
-| 37 | `webhooks update` | `PUT /admin/webhooks/{id}` → PUT `/admin/webhooks/{id}` | `aigatectl webhooks update --id 1 --data @webhook.json` |
-| 38 | `webhooks delete` | `DELETE /admin/webhooks/{id}` → DELETE `/admin/webhooks/{id}` | `aigatectl webhooks delete --id 1` |
-| 39 | `webhooks deliveries` | `GET /admin/webhooks/{id}/deliveries` → GET `/admin/webhooks/{id}/deliveries` | `aigatectl webhooks deliveries --id 1 --page 1` |
-| 40 | `import run` | `POST /admin/import` → POST `/admin/import` | `aigatectl import run --data @import.json` |
-| 41 | `prices list` | `GET /admin/provider-models/{id}/prices` → GET `/admin/provider-models/{id}/prices` | `aigatectl prices list --id 1` |
-| 42 | `prices create` | `POST /admin/provider-models/{id}/prices` → POST `/admin/provider-models/{id}/prices` | `aigatectl prices create --id 1 --data @price.json` |
-| 43 | `prices delete` | `DELETE /admin/model-prices/{id}` → DELETE `/admin/model-prices/{id}` | `aigatectl prices delete --id 7` |
-| 44 | `calendar list` | `GET /admin/billing-calendar` → GET `/admin/billing-calendar` | `aigatectl calendar list --year 2026` |
-| 45 | `calendar set` | `PUT /admin/billing-calendar` → PUT `/admin/billing-calendar` | `aigatectl calendar set --data @days.json` |
-| 46 | `calendar delete` | `DELETE /admin/billing-calendar/{date}` → DELETE `/admin/billing-calendar/{date}` | `aigatectl calendar delete --id 2026-10-01` |
-| 47 | `rates list` | `GET /admin/currency-rates` → GET `/admin/currency-rates` | `aigatectl rates list --from USD --to CNY` |
-| 48 | `rates create` | `POST /admin/currency-rates` → POST `/admin/currency-rates` | `aigatectl rates create --data @rate.json` |
-| 49 | `rates delete` | `DELETE /admin/currency-rates/{id}` → DELETE `/admin/currency-rates/{id}` | `aigatectl rates delete --id 3` |
-| 50 | `self me` | `GET /api/user/me` → GET `/api/user/me` | `aigatectl self me` |
-| 51 | `self quota` | `GET /api/user/quota` → GET `/api/user/quota` | `aigatectl self quota` |
-| 52 | `self usage summary` | `GET /api/user/usage/summary` → GET `/api/user/usage/summary` | `aigatectl self usage summary` |
-| 53 | `self usage logs` | `GET /api/user/usage/logs` → GET `/api/user/usage/logs` | `aigatectl self usage logs` |
-| 54 | `self usage by-model` | `GET /api/user/usage/by-model` → GET `/api/user/usage/by-model` | `aigatectl self usage by-model` |
-| 55 | `self keys list` | `GET /api/user/keys` → GET `/api/user/keys` | `aigatectl self keys list` |
-| 56 | `self keys get` | `GET /api/user/keys/{id}` → GET `/api/user/keys/{id}` | `aigatectl self keys get --id 1` |
-| 57 | `self keys create` | `POST /api/user/keys` → POST `/api/user/keys` | `aigatectl self keys create --data @key.json` |
-| 58 | `self keys update` | `PUT /api/user/keys/{id}` → PUT `/api/user/keys/{id}` | `aigatectl self keys update --id 1 --data @key.json` |
-| 59 | `self keys delete` | `DELETE /api/user/keys/{id}` → DELETE `/api/user/keys/{id}` | `aigatectl self keys delete --id 1` |
-| 60 | `self keys rotate` | `POST /api/user/keys/{id}/rotate` → POST `/api/user/keys/{id}/rotate` | `aigatectl self keys rotate --id 1` |
-| 61 | `self keys usage` | `GET /api/user/keys/{id}/usage` → GET `/api/user/keys/{id}/usage` | `aigatectl self keys usage --id 1` |
-| 62 | `health` | `GET /healthz` → GET `/healthz` | `aigatectl health` |
-| 63 | `build-info` | `GET /version` → GET `/version` | `aigatectl build-info` |
-| 64 | `service-models list` | `GET /admin/service-models` → GET `/admin/service-models` | `aigatectl service-models list` |
-| 65 | `service-models strategies` | `GET /admin/service-models/strategies` → GET `/admin/service-models/strategies` | `aigatectl service-models strategies` |
-| 66 | `service-models get` | `GET /admin/service-models/{id}` → GET `/admin/service-models/{id}` | `aigatectl service-models get --id 1` |
-| 67 | `service-models create` | `POST /admin/service-models` → POST `/admin/service-models` | `aigatectl service-models create --data @service-model.json` |
-| 68 | `service-models update` | `PUT /admin/service-models/{id}` → PUT `/admin/service-models/{id}` | `aigatectl service-models update --id 1 --data @service-model.json` |
-| 69 | `service-models delete` | `DELETE /admin/service-models/{id}` → DELETE `/admin/service-models/{id}` | `aigatectl service-models delete --id 1` |
-| 70 | `service-models preview` | `POST /admin/service-models/{id}/preview` → POST `/admin/service-models/{id}/preview` | `aigatectl service-models preview --id 1 --data @preview.json` |
+| 1 | `health` | `GET /healthz` → GET `/healthz` | `aigatectl health` |
+| 2 | `build-info` | `GET /version` → GET `/version` | `aigatectl build-info` |
+| 3 | `provider-models list` | `GET /admin/provider-models` → GET `/admin/provider-models` | `aigatectl provider-models list` |
+| 4 | `provider-models create` | `POST /admin/provider-models` → POST `/admin/provider-models` | `aigatectl provider-models create --data @payload.json` |
+| 5 | `provider-models get` | `GET /admin/provider-models/{id}` → GET `/admin/provider-models/{id}` | `aigatectl provider-models get --id 1` |
+| 6 | `provider-models update` | `PUT /admin/provider-models/{id}` → PUT `/admin/provider-models/{id}` | `aigatectl provider-models update --id 1 --data @payload.json` |
+| 7 | `provider-models delete` | `DELETE /admin/provider-models/{id}` → DELETE `/admin/provider-models/{id}` | `aigatectl provider-models delete --id 1` |
+| 8 | `provider-models connectivity` | `POST /admin/provider-models/{id}/connectivity` → POST `/admin/provider-models/{id}/connectivity` | `aigatectl provider-models connectivity --id 1` |
+| 9 | `provider-models discover` | `POST /admin/provider-models/discover` → POST `/admin/provider-models/discover` | `aigatectl provider-models discover --data @payload.json` |
+| 10 | `prices list` | `GET /admin/provider-models/{id}/prices` → GET `/admin/provider-models/{id}/prices` | `aigatectl prices list --id 1` |
+| 11 | `prices create` | `POST /admin/provider-models/{id}/prices` → POST `/admin/provider-models/{id}/prices` | `aigatectl prices create --id 1 --data @payload.json` |
+| 12 | `prices delete` | `DELETE /admin/model-prices/{id}` → DELETE `/admin/model-prices/{id}` | `aigatectl prices delete --id 1` |
+| 13 | `prices correct` | `POST /admin/model-prices/{id}/correct` → POST `/admin/model-prices/{id}/correct` | `aigatectl prices correct --id 1 --data @payload.json` |
+| 14 | `provider-model-groups create` | `POST /admin/provider-model-groups` → POST `/admin/provider-model-groups` | `aigatectl provider-model-groups create --data @payload.json` |
+| 15 | `provider-model-groups update` | `PUT /admin/provider-model-groups/{id}` → PUT `/admin/provider-model-groups/{id}` | `aigatectl provider-model-groups update --id 1 --data @payload.json` |
+| 16 | `provider-model-groups delete` | `DELETE /admin/provider-model-groups/{id}` → DELETE `/admin/provider-model-groups/{id}` | `aigatectl provider-model-groups delete --id 1` |
+| 17 | `provider-model-groups prices` | `POST /admin/provider-model-groups/{id}/prices` → POST `/admin/provider-model-groups/{id}/prices` | `aigatectl provider-model-groups prices --id 1 --data @payload.json` |
+| 18 | `provider-model-groups prices-delete` | `DELETE /admin/provider-model-groups/{id}/prices/{price_id}` → DELETE `/admin/provider-model-groups/{id}/prices/{price_id}` | `aigatectl provider-model-groups prices-delete --id 1 --sub-id 2` |
+| 19 | `provider-model-groups prices-correct` | `POST /admin/provider-model-groups/{id}/prices/{price_id}/correct` → POST `/admin/provider-model-groups/{id}/prices/{price_id}/correct` | `aigatectl provider-model-groups prices-correct --id 1 --sub-id 2 --data @payload.json` |
+| 20 | `provider-model-groups variants` | `POST /admin/provider-model-groups/{id}/variants` → POST `/admin/provider-model-groups/{id}/variants` | `aigatectl provider-model-groups variants --id 1 --data @payload.json` |
+| 21 | `service-models list` | `GET /admin/service-models` → GET `/admin/service-models` | `aigatectl service-models list` |
+| 22 | `service-models create` | `POST /admin/service-models` → POST `/admin/service-models` | `aigatectl service-models create --data @payload.json` |
+| 23 | `service-models strategies` | `GET /admin/service-models/strategies` → GET `/admin/service-models/strategies` | `aigatectl service-models strategies` |
+| 24 | `service-models get` | `GET /admin/service-models/{id}` → GET `/admin/service-models/{id}` | `aigatectl service-models get --id 1` |
+| 25 | `service-models update` | `PUT /admin/service-models/{id}` → PUT `/admin/service-models/{id}` | `aigatectl service-models update --id 1 --data @payload.json` |
+| 26 | `service-models delete` | `DELETE /admin/service-models/{id}` → DELETE `/admin/service-models/{id}` | `aigatectl service-models delete --id 1` |
+| 27 | `service-models preview` | `POST /admin/service-models/{id}/preview` → POST `/admin/service-models/{id}/preview` | `aigatectl service-models preview --id 1 --data @preview.json` |
+| 28 | `service-models targets-list` | `GET /admin/service-models/{id}/targets` → GET `/admin/service-models/{id}/targets` | `aigatectl service-models targets-list --id 1` |
+| 29 | `service-models targets-create` | `POST /admin/service-models/{id}/targets` → POST `/admin/service-models/{id}/targets` | `aigatectl service-models targets-create --id 1 --data @payload.json` |
+| 30 | `service-models targets-update` | `PUT /admin/service-models/{id}/targets/{target_id}` → PUT `/admin/service-models/{id}/targets/{target_id}` | `aigatectl service-models targets-update --id 1 --sub-id 2 --data @payload.json` |
+| 31 | `service-models targets-delete` | `DELETE /admin/service-models/{id}/targets/{target_id}` → DELETE `/admin/service-models/{id}/targets/{target_id}` | `aigatectl service-models targets-delete --id 1 --sub-id 2` |
+| 32 | `calendar list` | `GET /admin/billing-calendar` → GET `/admin/billing-calendar` | `aigatectl calendar list` |
+| 33 | `calendar set` | `PUT /admin/billing-calendar` → PUT `/admin/billing-calendar` | `aigatectl calendar set --data @payload.json` |
+| 34 | `calendar delete` | `DELETE /admin/billing-calendar/{date}` → DELETE `/admin/billing-calendar/{date}` | `aigatectl calendar delete --id 2026-10-01` |
+| 35 | `rates list` | `GET /admin/currency-rates` → GET `/admin/currency-rates` | `aigatectl rates list` |
+| 36 | `rates create` | `POST /admin/currency-rates` → POST `/admin/currency-rates` | `aigatectl rates create --data @payload.json` |
+| 37 | `rates delete` | `DELETE /admin/currency-rates/{id}` → DELETE `/admin/currency-rates/{id}` | `aigatectl rates delete --id 1` |
+| 38 | `credentials list` | `GET /admin/credentials` → GET `/admin/credentials` | `aigatectl credentials list` |
+| 39 | `credentials create` | `POST /admin/credentials` → POST `/admin/credentials` | `aigatectl credentials create --data @payload.json` |
+| 40 | `credentials get` | `GET /admin/credentials/{id}` → GET `/admin/credentials/{id}` | `aigatectl credentials get --id 1` |
+| 41 | `credentials update` | `PUT /admin/credentials/{id}` → PUT `/admin/credentials/{id}` | `aigatectl credentials update --id 1 --data @payload.json` |
+| 42 | `credentials delete` | `DELETE /admin/credentials/{id}` → DELETE `/admin/credentials/{id}` | `aigatectl credentials delete --id 1` |
+| 43 | `mcp list` | `GET /admin/mcp/servers` → GET `/admin/mcp/servers` | `aigatectl mcp list` |
+| 44 | `mcp create` | `POST /admin/mcp/servers` → POST `/admin/mcp/servers` | `aigatectl mcp create --data @payload.json` |
+| 45 | `mcp test-form` | `POST /admin/mcp/servers/test` → POST `/admin/mcp/servers/test` | `aigatectl mcp test-form --data @payload.json` |
+| 46 | `mcp get` | `GET /admin/mcp/servers/{id}` → GET `/admin/mcp/servers/{id}` | `aigatectl mcp get --id 1` |
+| 47 | `mcp update` | `PUT /admin/mcp/servers/{id}` → PUT `/admin/mcp/servers/{id}` | `aigatectl mcp update --id 1 --data @payload.json` |
+| 48 | `mcp delete` | `DELETE /admin/mcp/servers/{id}` → DELETE `/admin/mcp/servers/{id}` | `aigatectl mcp delete --id 1` |
+| 49 | `mcp test` | `POST /admin/mcp/servers/{id}/test` → POST `/admin/mcp/servers/{id}/test` | `aigatectl mcp test --id 1` |
+| 50 | `mcp tools` | `GET /admin/mcp/servers/{id}/tools` → GET `/admin/mcp/servers/{id}/tools` | `aigatectl mcp tools --id 1` |
+| 51 | `keys list` | `GET /admin/keys` → GET `/admin/keys` | `aigatectl keys list` |
+| 52 | `keys create` | `POST /admin/keys` → POST `/admin/keys` | `aigatectl keys create --data @payload.json` |
+| 53 | `keys get` | `GET /admin/keys/{id}` → GET `/admin/keys/{id}` | `aigatectl keys get --id 1` |
+| 54 | `keys update` | `PUT /admin/keys/{id}` → PUT `/admin/keys/{id}` | `aigatectl keys update --id 1 --data @payload.json` |
+| 55 | `keys delete` | `DELETE /admin/keys/{id}` → DELETE `/admin/keys/{id}` | `aigatectl keys delete --id 1` |
+| 56 | `keys rotate` | `POST /admin/keys/{id}/rotate` → POST `/admin/keys/{id}/rotate` | `aigatectl keys rotate --id 1` |
+| 57 | `users list` | `GET /admin/users` → GET `/admin/users` | `aigatectl users list` |
+| 58 | `users create` | `POST /admin/users` → POST `/admin/users` | `aigatectl users create --data @payload.json` |
+| 59 | `users update` | `PUT /admin/users/{id}` → PUT `/admin/users/{id}` | `aigatectl users update --id 1 --data @payload.json` |
+| 60 | `users delete` | `DELETE /admin/users/{id}` → DELETE `/admin/users/{id}` | `aigatectl users delete --id 1` |
+| 61 | `users rotate` | `POST /admin/users/{id}/rotate` → POST `/admin/users/{id}/rotate` | `aigatectl users rotate --id 1` |
+| 62 | `groups list` | `GET /admin/user-groups` → GET `/admin/user-groups` | `aigatectl groups list` |
+| 63 | `groups create` | `POST /admin/user-groups` → POST `/admin/user-groups` | `aigatectl groups create --data @payload.json` |
+| 64 | `groups get` | `GET /admin/user-groups/{id}` → GET `/admin/user-groups/{id}` | `aigatectl groups get --id 1` |
+| 65 | `groups update` | `PUT /admin/user-groups/{id}` → PUT `/admin/user-groups/{id}` | `aigatectl groups update --id 1 --data @payload.json` |
+| 66 | `groups delete` | `DELETE /admin/user-groups/{id}` → DELETE `/admin/user-groups/{id}` | `aigatectl groups delete --id 1` |
+| 67 | `usage summary` | `GET /admin/usage/summary` → GET `/admin/usage/summary` | `aigatectl usage summary` |
+| 68 | `usage logs` | `GET /admin/usage/logs` → GET `/admin/usage/logs` | `aigatectl usage logs` |
+| 69 | `usage export` | `GET /admin/usage/export` → GET `/admin/usage/export` | `aigatectl usage export` |
+| 70 | `request-logs list` | `GET /admin/request-logs` → GET `/admin/request-logs` | `aigatectl request-logs list` |
+| 71 | `request-logs get` | `GET /admin/request-logs/{id}` → GET `/admin/request-logs/{id}` | `aigatectl request-logs get --id 0123456789abcdef0123456789abcdef` |
+| 72 | `settings get` | `GET /admin/settings` → GET `/admin/settings` | `aigatectl settings get` |
+| 73 | `settings update` | `PUT /admin/settings` → PUT `/admin/settings` | `aigatectl settings update --data @payload.json` |
+| 74 | `import run` | `POST /admin/import` → POST `/admin/import` | `aigatectl import run --data @payload.json` |
+| 75 | `webhooks list` | `GET /admin/webhooks` → GET `/admin/webhooks` | `aigatectl webhooks list` |
+| 76 | `webhooks create` | `POST /admin/webhooks` → POST `/admin/webhooks` | `aigatectl webhooks create --data @payload.json` |
+| 77 | `webhooks get` | `GET /admin/webhooks/{id}` → GET `/admin/webhooks/{id}` | `aigatectl webhooks get --id 1` |
+| 78 | `webhooks update` | `PUT /admin/webhooks/{id}` → PUT `/admin/webhooks/{id}` | `aigatectl webhooks update --id 1 --data @payload.json` |
+| 79 | `webhooks delete` | `DELETE /admin/webhooks/{id}` → DELETE `/admin/webhooks/{id}` | `aigatectl webhooks delete --id 1` |
+| 80 | `webhooks deliveries` | `GET /admin/webhooks/{id}/deliveries` → GET `/admin/webhooks/{id}/deliveries` | `aigatectl webhooks deliveries --id 1` |
+| 81 | `guardrails list` | `GET /admin/guardrails` → GET `/admin/guardrails` | `aigatectl guardrails list` |
+| 82 | `guardrails create` | `POST /admin/guardrails` → POST `/admin/guardrails` | `aigatectl guardrails create --data @payload.json` |
+| 83 | `guardrails kinds` | `GET /admin/guardrails/kinds` → GET `/admin/guardrails/kinds` | `aigatectl guardrails kinds` |
+| 84 | `guardrails presets` | `GET /admin/guardrails/presets` → GET `/admin/guardrails/presets` | `aigatectl guardrails presets` |
+| 85 | `guardrails templates` | `GET /admin/guardrails/templates` → GET `/admin/guardrails/templates` | `aigatectl guardrails templates` |
+| 86 | `guardrails instantiate` | `POST /admin/guardrails/templates/{id}/instantiate` → POST `/admin/guardrails/templates/{id}/instantiate` | `aigatectl guardrails instantiate --id baseline-pii-protection --data @payload.json` |
+| 87 | `guardrails get` | `GET /admin/guardrails/{id}` → GET `/admin/guardrails/{id}` | `aigatectl guardrails get --id 1` |
+| 88 | `guardrails update` | `PUT /admin/guardrails/{id}` → PUT `/admin/guardrails/{id}` | `aigatectl guardrails update --id 1 --data @payload.json` |
+| 89 | `guardrails delete` | `DELETE /admin/guardrails/{id}` → DELETE `/admin/guardrails/{id}` | `aigatectl guardrails delete --id 1` |
+| 90 | `guardrails bindings` | `GET /admin/guardrails/{id}/bindings` → GET `/admin/guardrails/{id}/bindings` | `aigatectl guardrails bindings --id 1` |
+| 91 | `guardrails bindings-set` | `PUT /admin/guardrails/{id}/bindings` → PUT `/admin/guardrails/{id}/bindings` | `aigatectl guardrails bindings-set --id 1 --data @payload.json` |
+| 92 | `guardrails test` | `POST /admin/guardrails/{id}/test` → POST `/admin/guardrails/{id}/test` | `aigatectl guardrails test --id 1 --data @payload.json` |
+| 93 | `guardrail-runs list` | `GET /admin/guardrail-runs` → GET `/admin/guardrail-runs` | `aigatectl guardrail-runs list` |
+| 94 | `guardrail-runs get` | `GET /admin/guardrail-runs/{id}` → GET `/admin/guardrail-runs/{id}` | `aigatectl guardrail-runs get --id 1` |
+| 95 | `self me` | `GET /api/user/me` → GET `/api/user/me` | `aigatectl self me` |
+| 96 | `self quota` | `GET /api/user/quota` → GET `/api/user/quota` | `aigatectl self quota` |
+| 97 | `self usage summary` | `GET /api/user/usage/summary` → GET `/api/user/usage/summary` | `aigatectl self usage summary` |
+| 98 | `self usage logs` | `GET /api/user/usage/logs` → GET `/api/user/usage/logs` | `aigatectl self usage logs` |
+| 99 | `self usage by-model` | `GET /api/user/usage/by-model` → GET `/api/user/usage/by-model` | `aigatectl self usage by-model` |
+| 100 | `self keys list` | `GET /api/user/keys` → GET `/api/user/keys` | `aigatectl self keys list` |
+| 101 | `self keys create` | `POST /api/user/keys` → POST `/api/user/keys` | `aigatectl self keys create --data @payload.json` |
+| 102 | `self keys get` | `GET /api/user/keys/{id}` → GET `/api/user/keys/{id}` | `aigatectl self keys get --id 1` |
+| 103 | `self keys update` | `PUT /api/user/keys/{id}` → PUT `/api/user/keys/{id}` | `aigatectl self keys update --id 1 --data @payload.json` |
+| 104 | `self keys delete` | `DELETE /api/user/keys/{id}` → DELETE `/api/user/keys/{id}` | `aigatectl self keys delete --id 1` |
+| 105 | `self keys usage` | `GET /api/user/keys/{id}/usage` → GET `/api/user/keys/{id}/usage` | `aigatectl self keys usage --id 1` |
+| 106 | `self keys rotate` | `POST /api/user/keys/{id}/rotate` → POST `/api/user/keys/{id}/rotate` | `aigatectl self keys rotate --id 1` |
 
 `health` 是单 token 命令（`aigatectl health`），不需要任何凭据；其余命令为
 `<resource> <command>` 两级（`self` 子组为三级）。本地命令 `version` 与 `--help`
-不计入这 70 条 HTTP 命令。
+不计入这 106 条 HTTP 命令。
+
+带多段路径参数的命令用全局 flag 传参：`--id` 是前一段路径参数（正整数；`guardrails
+instantiate --id <template>` 与 `request-logs get --id <id>` 是字符串路径段，`calendar
+delete --id` 是日期），`--sub-id` 是末段整数路径参数（如 `targets-update` 的
+`--sub-id` 为 `target_id`、`prices-delete`/`prices-correct` 的 `--sub-id` 为
+`price_id`）。
 
 ## 4. 查询参数（query flag）
 
-只有下列 17 条命令接受查询 flag；契约未声明的参数一律不暴露。flag 名用连字符，
+只有下列 21 条命令接受查询 flag；契约未声明的参数一律不暴露。flag 名用连字符，
 发送时转换为下划线形式（如 `--group-by` → `group_by`）；值不做业务校验，交给服务端。
 
 | CLI 命令 | 方法 · 路径 | 允许的 query flag |
@@ -190,11 +227,16 @@ aigatectl self keys --help             # 子组：list/get/create/update/delete/
 | `self keys delete` | `DELETE /api/user/keys/{id}` | `--user-id` |
 | `self keys rotate` | `POST /api/user/keys/{id}/rotate` | `--user-id` |
 | `self keys usage` | `GET /api/user/keys/{id}/usage` | `--start`, `--end`, `--user-id` |
+| `request-logs list` | `GET /admin/request-logs` | `--start`, `--end`, `--api-key-id`, `--api-key-hash`, `--model`, `--path`, `--status-code`, `--stream`, `--min-latency-ms`, `--max-latency-ms`, `--q`, `--page`, `--page-size` |
+| `mcp list` | `GET /admin/mcp/servers` | `--enabled`, `--keyword` |
+| `guardrail-runs list` | `GET /admin/guardrail-runs` | `--request-id`, `--guardrail-id`, `--action`, `--start`, `--end`, `--page`, `--page-size` |
+| `guardrails templates` | `GET /admin/guardrails/templates` | `--lang` |
 
 要点：
 
 - `--group-by` 只出现在 `usage summary` 与 `self usage summary` 两条命令上。
-- `--page` / `--page-size` 只出现在 `usage logs`、`self usage logs`、`webhooks deliveries` 上。
+- `--page` / `--page-size` 出现在 `usage logs`、`self usage logs`、`webhooks deliveries`、
+  `request-logs list` 与 `guardrail-runs list` 上。
 - `--format` 只出现在 `usage export` 上。
 - `--provider-model-id` 与 `--service-model-id` 是取代已退役 `--ai-model-id` 的两个模型维度：
   前者按上游部署（`model_type='up'` 的 `ai_model` 行）过滤，后者按调用方请求的下游名（`model_type='down'` 的 `ai_model` 行）过滤；
@@ -263,13 +305,14 @@ cat credential.json | aigatectl credentials create --data -     # 或从 stdin �
   请求与 JSON 输出完全相同，只是先加一行标明本地二进制版本与所查询的网关地址，
   避免把两个二进制的版本混为一谈。这一行只在请求成功后写 stdout；网关不可达或返回
   非 2xx 时 stdout 保持为空，失败信息只进 stderr，因此 `| jq` 不会读到多余的一行。
-- `prices list` / `prices create` 的 `--id` 是**上游模型（provider model）** id，而 `prices delete` 的 `--id`
-  是**价目行** id（`/admin/model-prices/{id}`），两者不可混用。
-  价目纠错（`POST /admin/model-prices/{id}/correct`）与模型组价目纠错
-  （`POST /admin/provider-model-groups/{id}/prices/{price_id}/correct`）未封装为 `aigatectl` 命令，
-  请通过管理面 API 或控制台调用。
-- `calendar delete --id` 是唯一 `--id` 不是正整数的命令：它是 `YYYY-MM-DD` 日期字符串，
-  原样作为单个路径段发送；其余命令仍在分发前本地拒绝非整数 `--id`。
+- `prices list` / `prices create` 的 `--id` 是**上游模型（provider model）** id，而 `prices delete` / `prices correct`
+  的 `--id` 是**价目行** id（`/admin/model-prices/{id}`），两者不可混用。模型组价目纠错
+  （`POST /admin/provider-model-groups/{id}/prices/{price_id}/correct`）是
+  `provider-model-groups prices-correct --id <group_id> --sub-id <price_id>`。
+- `calendar delete --id` 是日期字符串（`YYYY-MM-DD`），`guardrails instantiate --id` 是模板标识，
+  `request-logs get --id` 是请求日志 id：这三条命令的 `--id` 按字符串路径段原样发送；
+  其余命令仍在分发前本地拒绝非整数 `--id`。`--sub-id` 只属于声明了第二段路径参数的命令，
+  其它命令给出 `--sub-id` 一律本地报错退出 2。
 - `rates list` 必须同时给出 `--from` 与 `--to`；CLI 原样转发，币种合法性由网关校验
   （缺失或格式错误返回 400）。
 - 2xx 响应体原样写 stdout（不解析、不重排、不加装饰）；非 2xx 的诊断信息只写 stderr。

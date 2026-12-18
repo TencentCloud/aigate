@@ -174,6 +174,17 @@ access are defaults, not add-ons. The full story is in
   and an `mcp_tool_calls` audit table that stores no bodies or credential
   plaintext. Supports Streamable HTTP and legacy SSE; the registry is managed via
   `/admin/mcp/servers` and the WebUI page. See [docs/mcp.md](docs/mcp.md).
+- **Guardrails** — per-request policy checks (`keyword`, `preset`, `llm_judge`,
+  `decision_model`, remote HTTP) bound to ingress and model surfaces; configurable
+  through `/admin/guardrails*` and the WebUI, with template instantiation, test
+  panel and run history.
+- **Embeddings ingress** — `POST /v1/embeddings` with its own `openai-embeddings`
+  upstream protocol, sharing key binding, quota and routing with chat.
+- **Rate limiting** — per-key and per-provider-model fixed-window limits with
+  in-process or shared Redis (`-redis-url`) state.
+- **Routing strategies** — `decision`, `simple-shuffle` (weighted), least-busy,
+  latency-based, usage-based and cost-based strategies with runtime metrics
+  (inflight, latency, TTFT, health) and Redis-backed shared state.
 - **Hardened outbound path** — every upstream request (and every webhook
   delivery) passes through SSRF protection: URL validation, dial-time
   re-resolution, and redirect checks.
@@ -326,6 +337,9 @@ precedence over the default.
 | `-callback` | `AIGATE_CALLBACK` | `none` | Log callback implementation: `none` (default, off), `langfuse` or `langfuse_otel`. An unknown name is rejected at startup. |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | (empty) | Inline JSON object handed verbatim to the callback plugin; a non-empty value must be a valid JSON object. |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-callback-config`. **Put Langfuse credentials here**. |
+| `-redis-url` | `AIGATE_REDIS_URL` | (empty) | Redis URL for shared rate limiting and routing runtime state; empty = in-process |
+| `-mcp-call-retention-days` | `AIGATE_MCP_CALL_RETENTION_DAYS` | `30` | Days to retain `mcp_tool_calls` audit rows (`0` = keep forever) |
+| `-guardrail-run-retention-days` | `AIGATE_GUARDRAIL_RUN_RETENTION_DAYS` | `0` | Days to retain `guardrail_runs` rows (`0` = keep forever) |
 
 Invalid configuration is rejected at startup rather than silently defaulted.
 `-version` prints the version, commit, build time and Go version and exits; the same
@@ -340,6 +354,11 @@ data is served at runtime by `GET /version`. The authoritative table lives in
 | API reference — endpoints, payloads, examples | [docs/API.md](docs/API.md) |
 | Deployment, configuration, encryption, Docker | [docs/deploy.md](docs/deploy.md) |
 | OpenAPI 3.0 document | [docs/openapi.yaml](docs/openapi.yaml) |
+| CLI reference — `aigatectl` commands | [docs/CLI.md](docs/CLI.md) |
+| Guardrails — policies, bindings, runs (Chinese) | [docs/guardrail.zh-CN.md](docs/guardrail.zh-CN.md) |
+| MCP gateway | [docs/mcp.md](docs/mcp.md) |
+| Log callback (Langfuse / OTLP) | [docs/log-callback.md](docs/log-callback.md) |
+| Request logs (SQLite / Elasticsearch) | [docs/request-log.md](docs/request-log.md) |
 | Changelog | [CHANGELOG.md](CHANGELOG.md) |
 
 ## Contributing

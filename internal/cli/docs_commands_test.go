@@ -85,9 +85,9 @@ func helpResourceCommands(t *testing.T, resource string) map[string]bool {
 func TestCLIPathsMatchDocs(t *testing.T) {
 	rows := parseDocsCommands(t)
 
-	// 总数：56 条管理面 + 12 条用户面 + health + build-info = 70。
-	if len(rows) != 70 {
-		t.Fatalf("docs/CLI.md 命令总表 = %d 条, 期望 70", len(rows))
+	// 总数与 docs/openapi.yaml 的控制面操作数一致（TestOpenAPICoverage 逐条断言覆盖）。
+	if len(rows) != 106 {
+		t.Fatalf("docs/CLI.md 命令总表 = %d 条, 期望 106", len(rows))
 	}
 
 	// 资源 → 文档声明的命令集合；同时拒绝退役命令名。
@@ -133,11 +133,17 @@ func TestCLIPathsMatchDocs(t *testing.T) {
 			tokens := strings.Fields(row.command)
 			args := append([]string{}, tokens...)
 			if strings.Contains(row.path, "{") {
-				if strings.Contains(row.path, "{date}") {
+				switch {
+				case strings.Contains(row.path, "{date}"):
 					args = append(args, "--id", "2026-10-01")
-				} else {
+				case strings.Contains(row.path, "/templates/{id}/"):
+					args = append(args, "--id", "baseline-pii-protection")
+				default:
 					args = append(args, "--id", "7")
 				}
+			}
+			if strings.Contains(row.path, "{target_id}") || strings.Contains(row.path, "{price_id}") {
+				args = append(args, "--sub-id", "9")
 			}
 			if row.method == http.MethodPost || row.method == http.MethodPut {
 				args = append(args, "--data", `{}`)
@@ -159,33 +165,39 @@ func TestCLIPathsMatchDocs(t *testing.T) {
 // expandDocPath 把文档里的路径占位符换成测试实际发送的段值。
 func expandDocPath(path string) string {
 	path = strings.ReplaceAll(path, "{date}", "2026-10-01")
-	return strings.ReplaceAll(path, "{id}", "7")
+	if strings.Contains(path, "/templates/{id}/") {
+		path = strings.ReplaceAll(path, "{id}", "baseline-pii-protection")
+	} else {
+		path = strings.ReplaceAll(path, "{id}", "7")
+	}
+	path = strings.ReplaceAll(path, "{target_id}", "9")
+	path = strings.ReplaceAll(path, "{price_id}", "9")
+	return path
 }
 
-// TestCLIDocsDeclareEndpointExclusions 钉住文档对「端点总数 ≠ 命令数」的说明口径：
-// 网关注册的管理面路由多于 aigatectl 暴露的命令，未暴露部分必须在文档里点名，
-// 不能再用「69 个端点变成 69 条命令」这种 1:1 措辞。
-func TestCLIDocsDeclareEndpointExclusions(t *testing.T) {
+// TestCLIDocsDeclareFullCoverage 钉住文档的「命令与 openapi 控制面操作 1:1」口径：
+// 两份 CLI 文档都必须声称 106 条命令，不再出现旧的「端点未暴露 / 故意不在表内」
+// 之类的排除说明，也不得保留退役路径/命令。
+func TestCLIDocsDeclareFullCoverage(t *testing.T) {
 	for _, path := range []string{"../../docs/CLI.md", "../../docs/CLI.zh-CN.md"} {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("读 %s 失败: %v", path, err)
 		}
 		doc := string(data)
-		if strings.Contains(doc, "69 endpoints") || strings.Contains(doc, "69 个端点") ||
-			strings.Contains(doc, "69 条命令") || strings.Contains(doc, "62 条命令") {
-			t.Errorf("%s 仍含过时的 69/62 计数", path)
-		}
-		for _, want := range []string{"70", "85"} {
-			if !strings.Contains(doc, want) {
-				t.Errorf("%s 缺少端点/命令计数 %s", path, want)
+		for _, banned := range []string{
+			"69 endpoints", "69 个端点", "69 条命令", "62 条命令",
+			"intentionally absent", "故意不在表内", "not wrapped as", "未封装为",
+		} {
+			if strings.Contains(doc, banned) {
+				t.Errorf("%s 仍含旧的排除说明 %q", path, banned)
 			}
 		}
-		// 未暴露的 22 条 MCP/护栏端点必须明确说明不进 aigatectl。
-		for _, want := range []string{"MCP", "22"} {
-			if !strings.Contains(doc, want) {
-				t.Errorf("%s 未说明 %s 端点不进 aigatectl", path, want)
-			}
+		if !strings.Contains(doc, "106") {
+			t.Errorf("%s 缺少 106 条命令计数", path)
+		}
+		if strings.Contains(doc, "(70 commands)") || strings.Contains(doc, "（70 条）") {
+			t.Errorf("%s 命令总表标题仍为 70 条", path)
 		}
 		for _, banned := range []string{"/admin/model-routers", "/admin/models/", "`models list`", "`routers list`"} {
 			if strings.Contains(doc, banned) {
