@@ -142,7 +142,10 @@ func TestModeForProtocols_PriorityStable(t *testing.T) {
 	}
 	for _, entry := range entries {
 		id, _ := entry["id"].(string)
-		got, _ := entry["mode"].(string)
+		got, ok := entry["mode"].(string)
+		if !ok {
+			t.Fatalf("entry %s mode = %v, want string", id, entry["mode"])
+		}
 		if got != want[id] {
 			t.Errorf("entry %s mode = %q, want %q", id, got, want[id])
 		}
@@ -156,7 +159,7 @@ func seedMultiProtocolServiceModel(
 	t.Helper()
 	svc := mustCreateServiceModel(t, e.store, name)
 	for i, protocolType := range protocolTypes {
-		m := newProviderModel(upstreamModelID+"-"+protocolType, e.upstream.URL)
+		m := newProviderModel(upstreamModelID+"-"+protocolType, e.upstream.URL+"/v1")
 		m.ProtocolType = protocolType
 		mustCreateProviderModel(t, e.store, m)
 		mustAddTarget(t, e.store, svc.ID, m.ID, i)
