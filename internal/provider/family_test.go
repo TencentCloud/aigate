@@ -28,18 +28,29 @@ func TestProtocolFamily(t *testing.T) {
 		protocol.TypeOpenAIDecisions:       "decision",
 		protocol.TypeSystemOne:             "decision",
 		protocol.TypeOpenAIEmbeddings:      "embedding",
+		protocol.TypeOpenAIImages:          "image",
 		"":                                 "chat",
+		"unknown-protocol":                 "chat",
 	}
 	for mt, want := range cases {
 		if got := provider.ProtocolFamily(mt); got != want {
 			t.Errorf("ProtocolFamily(%q) = %q, want %q", mt, got, want)
 		}
 	}
+	if provider.FamilyImage != "image" {
+		t.Fatalf("FamilyImage = %q, want image", provider.FamilyImage)
+	}
 	if !provider.IsEmbeddingModelType(protocol.TypeOpenAIEmbeddings) {
 		t.Fatal("IsEmbeddingModelType(openai-embeddings) = false")
 	}
 	if provider.IsEmbeddingModelType(protocol.TypeOpenAICompletions) {
 		t.Fatal("IsEmbeddingModelType(openai-completions) = true")
+	}
+	if !provider.IsImageModelType(protocol.TypeOpenAIImages) {
+		t.Fatal("IsImageModelType(openai-images) = false")
+	}
+	if provider.IsImageModelType(protocol.TypeOpenAICompletions) {
+		t.Fatal("IsImageModelType(openai-completions) = true")
 	}
 }
 

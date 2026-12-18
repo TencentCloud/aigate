@@ -598,7 +598,7 @@ func validModelType(t string) bool {
 	switch t {
 	case model.ModelTypeOpenAI, model.ModelTypeAnthropic, model.ModelTypeResponses,
 		model.ModelTypeDecisions, model.ModelTypeSystemOne, model.ModelTypeGemini,
-		model.ModelTypeEmbeddings:
+		model.ModelTypeEmbeddings, model.ModelTypeImages:
 		return true
 	default:
 		return false
@@ -609,7 +609,7 @@ func validModelType(t string) bool {
 func modelTypeList() string {
 	return model.ModelTypeOpenAI + ", " + model.ModelTypeAnthropic + ", " + model.ModelTypeResponses +
 		", " + model.ModelTypeDecisions + ", " + model.ModelTypeSystemOne + ", " + model.ModelTypeGemini +
-		" or " + model.ModelTypeEmbeddings
+		", " + model.ModelTypeEmbeddings + " or " + model.ModelTypeImages
 }
 
 // billingModeOrDefault 把空值按 per_token 回显（加列前的存量行没有该字段）。
@@ -628,10 +628,11 @@ func IsDecisionModelType(t string) bool {
 
 // resolveBillingMode 决定创建模型时的计费口径：
 //   - 显式给出：必须是合法值；
-//   - 未给出：决策模型默认 input_only（决策的输出通常免费），其余默认 per_token。
+//   - 未给出：决策（输出通常免费）、嵌入与生图模型默认 input_only，其余默认 per_token。
 func resolveBillingMode(modelType, requested string) (string, string) {
 	if requested == "" {
-		if IsDecisionModelType(modelType) || modelType == model.ModelTypeEmbeddings {
+		if IsDecisionModelType(modelType) || modelType == model.ModelTypeEmbeddings ||
+			modelType == model.ModelTypeImages {
 			return model.BillingModeInputOnly, ""
 		}
 		return model.BillingModePerToken, ""

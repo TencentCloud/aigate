@@ -13,7 +13,7 @@
 
 package provider
 
-// 本文件定义协议族（chat / decision / embedding）判定与模型类型 mode 的派生：
+// 本文件定义协议族（chat / decision / embedding / image）判定与模型类型 mode 的派生：
 // 入口守卫、候选过滤、跨族变更校验与 /v1/models、管理面响应共用同一口径，
 // 避免散落的布尔判断出现分歧。
 
@@ -29,6 +29,8 @@ const (
 	FamilyDecision = "decision"
 	// FamilyEmbedding 是嵌入协议族（openai-embeddings）。
 	FamilyEmbedding = "embedding"
+	// FamilyImage 是生图协议族（openai-images）。
+	FamilyImage = "image"
 )
 
 // ProtocolFamily 返回协议所属的族。空串与未知协议按 chat 处理（与 GetProvider 的兜底一致）。
@@ -38,6 +40,8 @@ func ProtocolFamily(modelType string) string {
 		return FamilyDecision
 	case protocol.TypeOpenAIEmbeddings:
 		return FamilyEmbedding
+	case protocol.TypeOpenAIImages:
+		return FamilyImage
 	default:
 		return FamilyChat
 	}
@@ -84,4 +88,9 @@ func ModeForProtocols(protocols []string) string {
 // IsEmbeddingModelType 报告 model_type 是否属于嵌入协议族。
 func IsEmbeddingModelType(modelType string) bool {
 	return ProtocolFamily(modelType) == FamilyEmbedding
+}
+
+// IsImageModelType 报告 model_type 是否属于生图协议族。
+func IsImageModelType(modelType string) bool {
+	return ProtocolFamily(modelType) == FamilyImage
 }

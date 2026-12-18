@@ -126,6 +126,47 @@ func TestCreateModel_AliasTypeRejected(t *testing.T) {
 	}
 }
 
+// 生图模型未显式给出 billing_mode 时默认 input_only（与决策、嵌入同口径）。
+func TestCreateModel_ImagesBillingMode(t *testing.T) {
+	srv, _, token := newAdminServer(t)
+
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
+		"provider": "mock", "model_id": "image-gen", "model_name": "Image Gen",
+		"url": "https://api.example.com/v1", "model_type": "openai-images",
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+	created := mustDecode[modelResp](t, body)
+	if created.ModelType != "openai-images" {
+		t.Fatalf("model_type = %q, want openai-images", created.ModelType)
+	}
+	if created.BillingMode != model.BillingModeInputOnly {
+		t.Fatalf("billing_mode = %q, want input_only", created.BillingMode)
+	}
+}
+
+// 管理面 model_type 白名单与错误文案纳入生图协议：
+// 非法值的提示列出 openai-images，且更新路径接受它。
+func TestValidModelType_OpenAIImages(t *testing.T) {
+	srv, _, token := newAdminServer(t)
+
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
+		"model_id": "img-valid", "url": "https://api.example.com/v1", "api_key": "k",
+		"model_type": "bogus-model-type",
+	})
+	assertStatus(t, status, http.StatusBadRequest, body)
+	if !strings.Contains(string(body), "openai-images") {
+		t.Fatalf("error must list openai-images: %s", body)
+	}
+
+	id := createModel(t, srv, token, "img-valid", model.ModelTypeOpenAI)
+	status, body = doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(id), token,
+		map[string]any{"model_type": "openai-images"})
+	assertStatus(t, status, http.StatusOK, body)
+	if got := mustDecode[modelResp](t, body); got.ModelType != "openai-images" {
+		t.Fatalf("model_type = %q, want openai-images", got.ModelType)
+	}
+}
+
 // 上游模型被下游名关联时禁止跨族改 model_type；解除关联后放行。
 //
 // 夹具刻意全部走**生产写路径**（管理面建上游 → 建下游名 → 建关联边）：

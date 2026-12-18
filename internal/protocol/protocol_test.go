@@ -39,3 +39,14 @@ func TestGeminiTypeConstant(t *testing.T) {
 		t.Fatalf("model_type 超出 ai_model.protocol_type 的 VARCHAR(32): %d", len(protocol.TypeGeminiGenerateContent))
 	}
 }
+
+// TestOpenAIImagesTypeConstant 钉死 openai-images 的字面量与 VARCHAR(32) 上限：
+// 它同时出现在 ai_model.protocol_type 落库值、管理面白名单与文档三处。
+func TestOpenAIImagesTypeConstant(t *testing.T) {
+	if protocol.TypeOpenAIImages != "openai-images" {
+		t.Fatalf("TypeOpenAIImages = %q", protocol.TypeOpenAIImages)
+	}
+	if len(protocol.TypeOpenAIImages) > 32 {
+		t.Fatalf("model_type 超出 ai_model.protocol_type 的 VARCHAR(32): %d", len(protocol.TypeOpenAIImages))
+	}
+}

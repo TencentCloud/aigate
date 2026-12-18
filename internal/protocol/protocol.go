@@ -33,6 +33,8 @@ const (
 	TypeGeminiGenerateContent = "gemini-generate-content"
 	// TypeOpenAIEmbeddings 是 OpenAI 兼容嵌入协议（URL 含 /v1，转发时拼 /embeddings）。
 	TypeOpenAIEmbeddings = "openai-embeddings"
+	// TypeOpenAIImages 是 OpenAI 兼容生图协议（URL 含 /v1，转发时拼 /images/generations）。
+	TypeOpenAIImages = "openai-images"
 )
 
 // DecisionFormat 标识上游决策协议说哪种线上格式。

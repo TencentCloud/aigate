@@ -80,6 +80,17 @@ func TestGetProvider_OpenAIEmbeddings(t *testing.T) {
 	}
 }
 
+// TestGetProvider_OpenAIImages 验证 openai-images 分发到 *OpenAIProvider（生图协议只有 OpenAI 兼容实现）。
+func TestGetProvider_OpenAIImages(t *testing.T) {
+	p := provider.GetProvider(protocol.TypeOpenAIImages)
+	if p == nil {
+		t.Fatalf("GetProvider returned nil for %q", protocol.TypeOpenAIImages)
+	}
+	if got, want := fmt.Sprintf("%T", p), "*provider.OpenAIProvider"; got != want {
+		t.Fatalf("GetProvider(%q) returned %s, want %s", protocol.TypeOpenAIImages, got, want)
+	}
+}
+
 // TestGetProvider_DefaultUnknown verifies that GetProvider returns OpenAIProvider for unknown types.
 func TestGetProvider_DefaultUnknown(t *testing.T) {
 	p := provider.GetProvider("unknown-provider")

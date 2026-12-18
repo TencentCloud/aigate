@@ -214,6 +214,10 @@ func GetProvider(modelType string) Provider {
 	case protocol.TypeOpenAIEmbeddings:
 		// 嵌入协议只有 OpenAI 兼容实现（转发时拼 /embeddings）；chat 入口已在协议守卫拒绝它。
 		return &OpenAIProvider{}
+	case protocol.TypeOpenAIImages:
+		// 生图协议只有 OpenAI 兼容实现（转发时拼 /images/generations，供 ImageGenerations 用）；
+		// chat 入口已在协议守卫拒绝它，显式登记以免依赖 default 兜底。
+		return &OpenAIProvider{}
 	default:
 		return &OpenAIProvider{}
 	}
