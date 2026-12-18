@@ -5000,6 +5000,14 @@ components:
             - `openai-embeddings`：转发到 `<url>/embeddings`（`url` 须含 `/v1`；嵌入模型默认 `billing_mode=input_only`）
 
             `url` 末尾的斜杠会被去除。未知或空值按 `openai-completions` 处理（兼容历史数据）。
+        mode:
+          type: string
+          enum: [chat, embedding, decisions]
+          readOnly: true
+          description: |
+            只读模型类型，由 `protocol_type` 的协议族派生（`openai-embeddings` → `embedding`；
+            `openai-decisions` / `systemone` → `decisions`；其余含未知协议 → `chat`）。
+            与 `GET /v1/models` 的 `mode` 同源同值。
         custom_http_headers:
           type: object
           nullable: true
@@ -5080,7 +5088,7 @@ components:
         updated_at:
           type: string
           format: date-time
-      required: [id, kind, provider, model_id, model_name, url, protocol_type, quota_day, rpm_limit, tpm_limit, enabled, credential_id, currency, enable_peak_pricing, use_upstream_cost, context_window, max_output_tokens, supports_image, effort_levels, created_at, updated_at]
+      required: [id, kind, provider, model_id, model_name, url, protocol_type, mode, quota_day, rpm_limit, tpm_limit, enabled, credential_id, currency, enable_peak_pricing, use_upstream_cost, context_window, max_output_tokens, supports_image, effort_levels, created_at, updated_at]
 
     ModelCompatOptions:
       type: object

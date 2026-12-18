@@ -929,6 +929,7 @@ paths (`/admin/provider-models` and `/admin/service-models`); each filters the s
 | `url` | string | Upstream base URL. |
 | `credential_id` | integer | Credential referenced for the upstream key; `0` means none. |
 | `protocol_type` | string | Upstream protocol (`ai_model.protocol_type`, formerly `model_type`): `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone`, `gemini-generate-content` or `openai-embeddings`. It also determines how `url` is joined (see "Upstream URL joining" in §8). |
+| `mode` | string | Read-only model type derived from `protocol_type`: `chat`, `embedding` or `decisions` (`openai-decisions` / `systemone` → `decisions`). Same value domain as `GET /v1/models.mode`. |
 | `billing_mode` | string | Billing basis: `per_token` (default, recorded as reported) or `input_only` (completion recorded as 0). Decision protocol types and `openai-embeddings` default to `input_only` on creation. |
 | `custom_http_headers` | object \| null | Allowed headers for passthrough (string values). |
 | `compat_options` | object | Model compatibility options for `/v1/responses` (see "Model compatibility options" in §2 `POST /v1/responses`); `{}` when unset. |

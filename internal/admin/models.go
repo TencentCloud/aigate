@@ -32,13 +32,16 @@ import (
 type modelResponse struct {
 	ID uint `json:"id"`
 	// Kind 是资源种类（up / down），所有模型响应共用 kindOf；协议值输出在 protocol_type。
-	Kind              string            `json:"kind"`
-	Provider          string            `json:"provider"`
-	ModelID           string            `json:"model_id"`
-	ModelName         string            `json:"model_name"`
-	URL               string            `json:"url"`
-	CredentialID      uint              `json:"credential_id"`
-	ProtocolType      string            `json:"protocol_type"`
+	Kind         string `json:"kind"`
+	Provider     string `json:"provider"`
+	ModelID      string `json:"model_id"`
+	ModelName    string `json:"model_name"`
+	URL          string `json:"url"`
+	CredentialID uint   `json:"credential_id"`
+	ProtocolType string `json:"protocol_type"`
+	// Mode 是只读模型类型（chat / embedding / decisions），由 ProtocolType 派生；
+	// 与 GET /v1/models 的 mode 同源同值。
+	Mode              string            `json:"mode"`
 	BillingMode       string            `json:"billing_mode"`
 	CustomHTTPHeaders map[string]string `json:"custom_http_headers"`
 	QuotaDay          int               `json:"quota_day"`
@@ -405,6 +408,7 @@ func toModelResponse(m *model.AIModel) modelResponse {
 		URL:               m.URL,
 		CredentialID:      m.CredentialID,
 		ProtocolType:      m.ProtocolType,
+		Mode:              provider.ModeForProtocol(m.ProtocolType),
 		BillingMode:       billingModeOrDefault(m.BillingMode),
 		CustomHTTPHeaders: m.GetCustomHTTPHeaders(),
 		QuotaDay:          m.QuotaDay,

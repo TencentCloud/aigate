@@ -344,3 +344,45 @@ func TestProviderModelResponseHasKindUp(t *testing.T) {
 		t.Errorf("list models kind = %+v, want one item with kind up", list.Models)
 	}
 }
+
+// TestProviderModelResponseMode 钉住上游模型响应的只读 mode 由 protocol_type 派生。
+func TestProviderModelResponseMode(t *testing.T) {
+	srv, _, adminToken := newAdminServer(t)
+	cases := map[string]string{
+		model.ModelTypeOpenAI:     "chat",
+		model.ModelTypeEmbeddings: "embedding",
+		model.ModelTypeDecisions:  "decisions",
+		model.ModelTypeSystemOne:  "decisions",
+	}
+	for modelType, want := range cases {
+		status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
+			"provider":   "mock",
+			"model_id":   "mode-" + modelType,
+			"model_name": "mode-" + modelType,
+			"url":        "https://upstream.example/v1",
+			"model_type": modelType,
+		})
+		assertStatus(t, status, http.StatusCreated, body)
+		created := mustDecode[modelResp](t, body)
+		if created.Mode != want {
+			t.Errorf("create mode for %s = %q, want %q", modelType, created.Mode, want)
+		}
+		status, body = doRequest(t, srv, http.MethodGet, "/admin/provider-models/"+itoa(created.ID), adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[modelResp](t, body).Mode; got != want {
+			t.Errorf("get mode for %s = %q, want %q", modelType, got, want)
+		}
+	}
+	// 列表响应同样带 mode。
+	status, body := doRequest(t, srv, http.MethodGet, "/admin/provider-models", adminToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	list := mustDecode[modelListResp](t, body)
+	if len(list.Models) != len(cases) {
+		t.Fatalf("models = %d, want %d", len(list.Models), len(cases))
+	}
+	for _, m := range list.Models {
+		if m.Mode == "" {
+			t.Errorf("model %s has no mode", m.ModelID)
+		}
+	}
+}

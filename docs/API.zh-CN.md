@@ -904,6 +904,7 @@ OpenAI 入口返回 `{"type":"refusal","name":...}`；System One 上游的 422 `
 | `url` | string | 上游基础地址。 |
 | `credential_id` | integer | 引用的凭据 ID；`0` 表示未引用。 |
 | `protocol_type` | string | 上游协议（`ai_model.protocol_type`，原 `model_type`）：`openai-completions`、`anthropic-messages`、`openai-responses`、`openai-decisions`、`systemone`、`gemini-generate-content` 或 `openai-embeddings`。同时决定 `url` 的拼接方式（见 §8「运行须知」）。 |
+| `mode` | string | 只读模型类型，由 `protocol_type` 的协议族派生：`chat`、`embedding` 或 `decisions`（`openai-decisions` / `systemone` → `decisions`）。与 `GET /v1/models` 的 `mode` 同源同值。 |
 | `billing_mode` | string | 计费口径：`per_token`（默认，如实记账）或 `input_only`（completion 记 0）。决策类 `protocol_type` 与 `openai-embeddings` 创建时缺省为 `input_only`。 |
 | `custom_http_headers` | object \| null | 允许透传的头（字符串值）。 |
 | `compat_options` | object | `/v1/responses` 的模型兼容选项（见 §2 `POST /v1/responses`「模型兼容选项」）；未配置时为 `{}`。 |

@@ -199,6 +199,7 @@ type modelResp struct {
 	ModelName         string            `json:"model_name"`
 	URL               string            `json:"url"`
 	ModelType         string            `json:"protocol_type"`
+	Mode              string            `json:"mode"`
 	CustomHTTPHeaders map[string]string `json:"custom_http_headers"`
 	CompatOptions     map[string]any    `json:"compat_options"`
 	QuotaDay          int               `json:"quota_day"`
