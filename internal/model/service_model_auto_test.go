@@ -43,7 +43,7 @@ func TestCreateProviderModelGroupAutoCreatesServiceModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetServiceModelByNameKey: %v", err)
 	}
-	if svc.Name != "openai/gpt-5" || svc.DisplayName != "GPT 5" || !svc.Enabled ||
+	if svc.Name != "openai/gpt-5" || svc.DisplayName != "openai/GPT 5" || !svc.Enabled ||
 		svc.RoutingStrategy != model.AutoServiceModelStrategy || svc.RoutingStrategyArgs != "{}" ||
 		svc.ContextWindow != 128000 || svc.MaxOutputTokens != 8192 || !svc.SupportsImage || svc.EffortLevels != "low,high" ||
 		svc.AutoKey == nil || *svc.AutoKey != model.AutoServiceModelKey("openai", "gpt-5") {
@@ -416,7 +416,8 @@ func TestAutoServiceModelNameTruncatesLongUnicodeNames(t *testing.T) {
 	}
 }
 
-// TestEnsureAutoServiceModelDisplayNameFallback 覆盖模型名为空时回退到 model_id。
+// TestEnsureAutoServiceModelDisplayNameFallback 覆盖模型名为空时回退到 model_id，
+// 展示名一律为 "供应商名/模型名" 口径。
 func TestEnsureAutoServiceModelDisplayNameFallback(t *testing.T) {
 	store := newTestStore(t)
 	ctx := testCtx()
@@ -431,8 +432,56 @@ func TestEnsureAutoServiceModelDisplayNameFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get auto service: %v", err)
 	}
-	if svc.DisplayName != "m" {
-		t.Fatalf("display name = %q, want model_id fallback", svc.DisplayName)
+	if svc.DisplayName != "p/m" {
+		t.Fatalf("display name = %q, want p/m", svc.DisplayName)
+	}
+}
+
+// TestEnsureAutoServiceModelDisplayNameTrimsProvider 覆盖供应商名首尾空白被裁剪后的展示名。
+func TestEnsureAutoServiceModelDisplayNameTrimsProvider(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+	rows := []model.AIModel{{
+		Provider: " acme ", ModelID: " m1 ", ModelName: " Model One ", URL: "https://up/v1", CredentialID: 1,
+		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+	}}
+	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	svc, err := store.GetServiceModelByNameKey(ctx, "acme-m1")
+	if err != nil {
+		t.Fatalf("get auto service: %v", err)
+	}
+	if svc.DisplayName != "acme/Model One" {
+		t.Fatalf("display name = %q, want acme/Model One", svc.DisplayName)
+	}
+}
+
+// TestEnsureAutoServiceModelDisplayNameTruncatesLong 覆盖拼接后的展示名超过列宽（191 rune）时按 rune 截断。
+func TestEnsureAutoServiceModelDisplayNameTruncatesLong(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+	provider := strings.Repeat("p", 60)
+	modelName := strings.Repeat("模", 180)
+	rows := []model.AIModel{{
+		Provider: provider, ModelID: "m1", ModelName: modelName, URL: "https://up/v1", CredentialID: 1,
+		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+	}}
+	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	list, err := store.ListServiceModels(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %+v err=%v", list, err)
+	}
+	if n := len([]rune(list[0].DisplayName)); n != 191 {
+		t.Fatalf("display name runes = %d, want 191", n)
+	}
+	if !utf8.ValidString(list[0].DisplayName) {
+		t.Fatalf("display name is not valid UTF-8: %q", list[0].DisplayName)
+	}
+	if want := provider + "/" + strings.Repeat("模", 130); list[0].DisplayName != want {
+		t.Fatalf("display name = %q, want %q", list[0].DisplayName, want)
 	}
 }
 

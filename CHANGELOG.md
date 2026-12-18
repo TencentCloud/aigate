@@ -186,6 +186,10 @@ affected tables) and SQLite picks the schema up through AutoMigrate.
   removed: `/mcp*` and `/admin/mcp/*` routes are always registered, and an instance with no
   registered upstream MCP servers simply serves an empty server list. `GET /mcp/enabled`
   remains as a boolean probe.
+- **Auto-created service model default display name.** The `display_name` of an auto-created
+  service model is now `<provider>/<model_name>` (falling back to the upstream `model_id` when
+  `model_name` is empty; truncated to 191 runes). Existing auto-created instances and manual
+  edits are not rewritten.
 - **Upstream model lifecycle now maintains service models.** Creating a provider model, model
   group or variant atomically ensures the group's auto-created service model and
   `auto_created=true` edges. Deleting an upstream model, variant or group first removes only

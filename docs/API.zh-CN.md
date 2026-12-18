@@ -2575,7 +2575,7 @@ curl -X POST http://127.0.0.1:8080/admin/currency-rates \
   导入上游模型（在显式 `service_models` / `targets` 导入分节之后），以及启动时的一次性回填。
 - **默认名。** `<provider>/<model_id>`，按普通服务模型规则归一化出 `name_key`。若名字或归一化后的
   `name_key` 超过 191 个 rune，则截断并追加 `-` 加 `auto_key` 前 12 位十六进制作为后缀。
-- **默认值。** `display_name` = 上游 `model_name`（为空则用 `model_id`）、`enabled=true`、
+- **默认值。** `display_name` = `<provider>/<model_name>`（上游 `model_name` 为空则用 `model_id`，超过 191 rune 则截断）、`enabled=true`、
   `routing_strategy=simple-shuffle`、`routing_strategy_args="{}"`；能力字段
   （`context_window`、`max_output_tokens`、`supports_image`、`effort_levels`）复制自上游模型。
   组内变体挂为 `global` / `scope_id=0` / `priority=0` / `enabled=true` /

@@ -106,9 +106,15 @@ func ensureAutoServiceModelsTx(tx *gorm.DB, rows []AIModel) (AutoEnsureResult, e
 			}
 			return out, err
 		}
-		display := strings.TrimSpace(first.ModelName)
-		if display == "" {
-			display = first.ModelID
+		// 展示名默认 "供应商名/模型名"（模型名取 model_name，空则回退 model_id），
+		// 便于在列表中区分不同供应商的同名模型；拼接后超长时按 rune 截断到列宽上限。
+		modelName := strings.TrimSpace(first.ModelName)
+		if modelName == "" {
+			modelName = strings.TrimSpace(first.ModelID)
+		}
+		display := strings.TrimSpace(provider) + "/" + modelName
+		if r := []rune(display); len(r) > serviceModelNameMaxRunes {
+			display = string(r[:serviceModelNameMaxRunes])
 		}
 		svc = AIModel{
 			ModelType: AIModelKindDown,

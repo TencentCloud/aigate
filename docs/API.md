@@ -2740,7 +2740,7 @@ created service models have no `auto_key` and are never claimed by this flow.
 - **Default name.** `<provider>/<model_id>`, normalised to `name_key` like any service model.
   If the name or its normalised key exceeds 191 runes, the name is truncated and suffixed with
   `-` plus the first 12 hex characters of the `auto_key`.
-- **Defaults.** `display_name` = upstream `model_name` (or `model_id` when empty),
+- **Defaults.** `display_name` = `<provider>/<model_name>` (upstream `model_id` when `model_name` is empty; truncated to 191 runes if longer),
   `enabled=true`, `routing_strategy=simple-shuffle`, `routing_strategy_args="{}"`; capability
   fields (`context_window`, `max_output_tokens`, `supports_image`, `effort_levels`) are copied
   from the upstream model. The group's variants are attached as `global` / `scope_id=0` /
