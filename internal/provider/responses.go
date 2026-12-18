@@ -867,3 +867,13 @@ func (p *OpenAIResponsesProvider) Embedding(
 ) (*CompletionResult, int, error) {
 	return nil, 0, ErrEmbeddingNotSupported
 }
+
+// ImageGenerations 不支持该协议的生图请求（/v1/images/generations 只接受 openai-images 模型）。
+func (p *OpenAIResponsesProvider) ImageGenerations(
+	ctx context.Context,
+	apiKey, apiBase, model string,
+	reqBody []byte,
+	customHeaders map[string]string,
+) (*CompletionResult, int, error) {
+	return nil, 0, ErrImageGenerationNotSupported
+}
