@@ -38,13 +38,14 @@ type SecretItem struct {
 // Credential 是上游凭据：一组密钥项，被模型引用后在转发时实时解析（禁止快照）。
 // SecretsJSON 为落库列：配置主密钥时为 `enc:v1:` 密文，未配置时为明文 JSON；不参与 JSON 序列化。
 type Credential struct {
-	ID          uint      `gorm:"primaryKey"`
-	Name        string    `gorm:"size:128;not null;default:''"`
-	Description string    `gorm:"size:1024;not null;default:''"`
-	SecretsJSON string    `gorm:"type:text;not null"            json:"-"`
-	Enabled     bool      `gorm:"not null;default:true"`
-	CreatedAt   time.Time `gorm:"not null"`
-	UpdatedAt   time.Time `gorm:"not null"`
+	ID          uint           `gorm:"primaryKey"`
+	Name        string         `gorm:"size:128;not null;default:''"`
+	Description string         `gorm:"size:1024;not null;default:''"`
+	SecretsJSON string         `gorm:"type:text;not null"            json:"-"`
+	Enabled     bool           `gorm:"not null;default:true"`
+	DeletedAt   gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00"`
+	CreatedAt   time.Time      `gorm:"not null"`
+	UpdatedAt   time.Time      `gorm:"not null"`
 }
 
 // sealIfPresent 加密非空密钥类字段：空串表示「未配置」，原样落空串。

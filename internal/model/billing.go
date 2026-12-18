@@ -40,6 +40,7 @@ import (
 // 单价语义为「每百万 token 的纳元数」，计价时 token × 单价 / 1_000_000 即得纳元；
 // 峰谷时段以 JSON 存在 PeakHours，空对象表示该价目没有时段配置。
 // 表名保持 ai_model_prices：价目与成本只按上游模型归属。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type AIModelPrice struct {
 	ID                  uint      `gorm:"primaryKey"`
 	ProviderModelID     uint      `gorm:"not null;default:0;index;uniqueIndex:uk_ai_model_prices_effective,priority:1"`
@@ -57,6 +58,7 @@ type AIModelPrice struct {
 func (AIModelPrice) TableName() string { return "ai_model_prices" }
 
 // AIModelPriceRate 是一行扩展费率：按（组件、时段、上下文最小 token 档位）覆盖基础价。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type AIModelPriceRate struct {
 	ID               uint   `gorm:"primaryKey"`
 	PriceID          uint   `gorm:"not null;default:0;index;uniqueIndex:uk_ai_model_price_rates_combo,priority:1"`
@@ -70,6 +72,7 @@ type AIModelPriceRate struct {
 func (AIModelPriceRate) TableName() string { return "ai_model_price_rates" }
 
 // AIModelPriceCorrection 是一条价目纠错审计行（append-only，随价目/模型删除保留）。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type AIModelPriceCorrection struct {
 	ID                   uint      `gorm:"primaryKey"`
 	PriceID              uint      `gorm:"not null;default:0;index"`
@@ -131,6 +134,7 @@ func ValidatePriceRates(rates []AIModelPriceRate) error {
 
 // BillingCalendarDay 是计费日历的一天：未登记的日期按星期几推断，登记后以 is_workday 为准。
 // Date 为业务时区日期标签（与 localDate / LocalToday 同口径），作为主键。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type BillingCalendarDay struct {
 	Date      time.Time `gorm:"type:date;primaryKey"`
 	IsWorkday bool      `gorm:"not null;default:true"` // 节假日 false，调休上班 true
@@ -142,6 +146,7 @@ type BillingCalendarDay struct {
 func (BillingCalendarDay) TableName() string { return "billing_calendar" }
 
 // CurrencyRate 是一条汇率快照：1 单位 FromCurrency = RateMicros/1e6 单位 ToCurrency。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type CurrencyRate struct {
 	ID           uint      `gorm:"primaryKey"`
 	FromCurrency string    `gorm:"size:3;not null;uniqueIndex:uk_currency_rates_effective,priority:1"`

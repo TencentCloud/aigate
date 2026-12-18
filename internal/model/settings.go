@@ -31,15 +31,17 @@ type Group struct {
 	//   - 空串/非法 JSON：未配置 → 全局检查回退站点规则（与升级前一致）；
 	//   - "[]"：显式不限（跳过全局检查）；
 	//   - 规则 JSON：命中时该组固定按组计量（组用量 vs 组规则）。
-	GlobalTokenQuotaRules string    `gorm:"type:text;not null"`
-	CreatedAt             time.Time `gorm:"not null"`
-	UpdatedAt             time.Time `gorm:"not null"`
+	GlobalTokenQuotaRules string         `gorm:"type:text;not null"`
+	DeletedAt             gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00"`
+	CreatedAt             time.Time      `gorm:"not null"`
+	UpdatedAt             time.Time      `gorm:"not null"`
 }
 
 // TableName 对齐上游数据接入命名（上游平台 user_groups）。
 func (Group) TableName() string { return "user_groups" }
 
 // Setting 全局设置（单行，id=1）。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type Setting struct {
 	ID                     uint   `gorm:"primaryKey"`
 	DefaultTokenQuotaRules string `gorm:"type:text;not null"` // 全局默认用户配额规则（M2）

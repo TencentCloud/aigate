@@ -45,22 +45,23 @@ var mcpReservedPrefixes = map[string]bool{
 // 不在 Alias 上做唯一索引：MySQL/SQLite 都会把空串当值，两台不填 alias 的服务器会插不进去；
 // 而 Alias 与别的行的 Name 相同时该索引也不报错，前缀却会真冲突。
 type MCPServer struct {
-	ID             uint      `gorm:"primaryKey"`
-	Name           string    `gorm:"size:128;not null;default:'';uniqueIndex:uk_mcp_servers_name"`
-	Alias          string    `gorm:"size:128;not null;default:''"` // 可选展示名；空则用 Name
-	Prefix         string    `gorm:"size:128;not null;default:'';uniqueIndex:uk_mcp_servers_prefix"`
-	Description    string    `gorm:"size:1024;not null;default:''"`
-	Transport      string    `gorm:"size:16;not null;default:'http'"` // http | sse
-	URL            string    `gorm:"size:512;not null;default:''"`
-	AuthMode       string    `gorm:"size:32;not null;default:'none'"` // none | credential | passthrough | oauth2_m2m | oauth2_user
-	CredentialID   uint      `gorm:"not null;default:0;index"`
-	CustomHeaders  string    `gorm:"type:text;not null"` // JSON 对象；不含密钥
-	ToolAllowlist  string    `gorm:"type:text;not null"` // JSON 数组；空 = 不启用白名单
-	ToolDenylist   string    `gorm:"type:text;not null"` // JSON 数组；优先于白名单
-	TimeoutSeconds int       `gorm:"not null;default:60"`
-	Enabled        bool      `gorm:"not null;default:true"`
-	CreatedAt      time.Time `gorm:"not null"`
-	UpdatedAt      time.Time `gorm:"not null"`
+	ID             uint           `gorm:"primaryKey"`
+	Name           string         `gorm:"size:128;not null;default:'';uniqueIndex:uk_mcp_servers_name,priority:1"`
+	Alias          string         `gorm:"size:128;not null;default:''"` // 可选展示名；空则用 Name
+	Prefix         string         `gorm:"size:128;not null;default:'';uniqueIndex:uk_mcp_servers_prefix,priority:1"`
+	Description    string         `gorm:"size:1024;not null;default:''"`
+	Transport      string         `gorm:"size:16;not null;default:'http'"` // http | sse
+	URL            string         `gorm:"size:512;not null;default:''"`
+	AuthMode       string         `gorm:"size:32;not null;default:'none'"` // none | credential | passthrough | oauth2_m2m | oauth2_user
+	CredentialID   uint           `gorm:"not null;default:0;index"`
+	CustomHeaders  string         `gorm:"type:text;not null"` // JSON 对象；不含密钥
+	ToolAllowlist  string         `gorm:"type:text;not null"` // JSON 数组；空 = 不启用白名单
+	ToolDenylist   string         `gorm:"type:text;not null"` // JSON 数组；优先于白名单
+	TimeoutSeconds int            `gorm:"not null;default:60"`
+	Enabled        bool           `gorm:"not null;default:true"`
+	DeletedAt      gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_mcp_servers_name,priority:2;uniqueIndex:uk_mcp_servers_prefix,priority:2"`
+	CreatedAt      time.Time      `gorm:"not null"`
+	UpdatedAt      time.Time      `gorm:"not null"`
 }
 
 // TableName 显式指定表名（与 sql/init.sql 一致）。
@@ -68,17 +69,19 @@ func (MCPServer) TableName() string { return "mcp_servers" }
 
 // APIKeyMCPServer 是一条密钥级服务器授权。
 type APIKeyMCPServer struct {
-	ID           uint      `gorm:"primaryKey"`
-	APIKeyID     uint      `gorm:"not null;uniqueIndex:uk_api_key_mcp_server"`
-	MCPServerID  uint      `gorm:"not null;uniqueIndex:uk_api_key_mcp_server;index:idx_api_key_mcp_servers_mcp_server_id"`
-	AllowedTools string    `gorm:"type:text;not null"` // JSON 数组；空 = 该服务器全部工具（仍受服务器级白黑名单约束）
-	CreatedAt    time.Time `gorm:"not null"`
+	ID           uint           `gorm:"primaryKey"`
+	APIKeyID     uint           `gorm:"not null;uniqueIndex:uk_api_key_mcp_server,priority:1"`
+	MCPServerID  uint           `gorm:"not null;uniqueIndex:uk_api_key_mcp_server,priority:2;index:idx_api_key_mcp_servers_mcp_server_id"`
+	AllowedTools string         `gorm:"type:text;not null"` // JSON 数组；空 = 该服务器全部工具（仍受服务器级白黑名单约束）
+	DeletedAt    gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_api_key_mcp_server,priority:3"`
+	CreatedAt    time.Time      `gorm:"not null"`
 }
 
 // TableName 显式指定表名（与 sql/init.sql 一致）。
 func (APIKeyMCPServer) TableName() string { return "api_key_mcp_servers" }
 
 // MCPToolCall 是一条 append-only 的工具调用审计行。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type MCPToolCall struct {
 	ID                 uint      `gorm:"primaryKey"`
 	RequestID          string    `gorm:"size:64;not null;default:'';index"` // 复用 X-AIGate-Request-Id

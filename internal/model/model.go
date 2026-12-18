@@ -134,6 +134,9 @@ func (s *Store) AutoMigrate() error {
 	return s.db.AutoMigrate(autoMigrateModels...)
 }
 
+// UnscopedDB 返回带 Unscoped 的会话（仅恢复工具与测试使用；生产查询不要用）。
+func (s *Store) UnscopedDB() *gorm.DB { return s.db.Unscoped() }
+
 // WithTx 在事务内执行 fn；fn 拿到的 Store 的所有方法都运行在同一事务上。
 func (s *Store) WithTx(ctx context.Context, fn func(tx *Store) error) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

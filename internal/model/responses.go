@@ -48,6 +48,7 @@ var ErrResponseStateInvalid = errors.New("invalid response state")
 // ResponseState 是 OpenAI Responses API 的一次响应状态：items 为累积的对话快照，
 // 供 previous_response_id / conversation 拼接历史；response_body 为 GET /v1/responses/{id} 的原样回包。
 // 归属用 (owner_user_id, owner_api_key_id) 双键校验，失配按不存在处理。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type ResponseState struct {
 	ID                 string    `gorm:"size:64;primaryKey"`
 	ConversationID     string    `gorm:"size:64;not null;default:'';index:idx_response_states_conversation"`

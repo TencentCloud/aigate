@@ -113,10 +113,11 @@ type AIModel struct {
 	ClassificationFrequency string `gorm:"column:classification_frequency;size:16;not null;default:'every_request'"`
 	// AutoKey 是自动维护的路由实例归属键（sha256(provider+"\x00"+model_id) 的十六进制）；
 	// 手工创建的路由实例为 NULL。唯一索引允许多个 NULL。
-	AutoKey *string `gorm:"size:64;uniqueIndex:uk_ai_model_auto_key"`
+	AutoKey *string `gorm:"size:64;uniqueIndex:uk_ai_model_auto_key,priority:1"`
 
-	CreatedAt time.Time `gorm:"not null"`
-	UpdatedAt time.Time `gorm:"not null"`
+	DeletedAt gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_ai_model_auto_key,priority:2"`
+	CreatedAt time.Time      `gorm:"not null"`
+	UpdatedAt time.Time      `gorm:"not null"`
 }
 
 // TableName 显式指定表名（与 sql/init.sql 一致）。

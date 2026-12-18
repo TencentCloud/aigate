@@ -33,6 +33,7 @@ const (
 )
 
 // LLMUsageLog 请求级用量日志（append-only）。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type LLMUsageLog struct {
 	ID       uint `gorm:"primaryKey"`
 	APIKeyID uint `gorm:"not null;default:0;index"`
@@ -96,6 +97,7 @@ func (e *LLMUsageLog) SetCountTowardQuota(v bool) {
 //
 // 聚合键必须同时含 provider_model_id 与 service_model_id：同一上游经两个下游名
 // 产生的用量是两笔不同的对外消费，合并会让按下游名的报表与配额互相污染。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type DailyUsageSummary struct {
 	ID                     uint      `gorm:"primaryKey"`
 	Date                   time.Time `gorm:"not null;uniqueIndex:uk_daily_usage"`

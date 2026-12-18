@@ -48,33 +48,36 @@ func validGuardrailScope(scope string) bool {
 // FailureMode 刻意不给 default 标签：默认值按类型不同（见设计 §失败策略优先级），
 // 由管理面写入时显式落值，避免 MySQL 侧列默认值与类型语义冲突。
 type Guardrail struct {
-	ID          uint      `gorm:"primaryKey"`
-	Name        string    `gorm:"size:128;not null;default:'';uniqueIndex:uk_guardrails_name"`
-	Kind        string    `gorm:"size:32;not null;default:''"`
-	Enabled     bool      `gorm:"not null"`
-	EventHooks  string    `gorm:"size:255;not null;default:''"`
-	Action      string    `gorm:"size:16;not null;default:'block'"`
-	FailureMode string    `gorm:"size:16;not null"`
-	StreamMode  string    `gorm:"size:16;not null;default:'observe'"`
-	TimeoutMS   int       `gorm:"not null;default:5000"`
-	Config      string    `gorm:"type:text;not null"`
-	CreatedAt   time.Time `gorm:"not null"`
-	UpdatedAt   time.Time `gorm:"not null"`
+	ID          uint           `gorm:"primaryKey"`
+	Name        string         `gorm:"size:128;not null;default:'';uniqueIndex:uk_guardrails_name,priority:1"`
+	Kind        string         `gorm:"size:32;not null;default:''"`
+	Enabled     bool           `gorm:"not null"`
+	EventHooks  string         `gorm:"size:255;not null;default:''"`
+	Action      string         `gorm:"size:16;not null;default:'block'"`
+	FailureMode string         `gorm:"size:16;not null"`
+	StreamMode  string         `gorm:"size:16;not null;default:'observe'"`
+	TimeoutMS   int            `gorm:"not null;default:5000"`
+	Config      string         `gorm:"type:text;not null"`
+	DeletedAt   gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_guardrails_name,priority:2"`
+	CreatedAt   time.Time      `gorm:"not null"`
+	UpdatedAt   time.Time      `gorm:"not null"`
 }
 
 // GuardrailBinding 把一条护栏绑定到站点 / 模型 / 密钥。
 // (guardrail_id, scope, target_id) 唯一；scope=site 时 target_id 恒为 0。
 type GuardrailBinding struct {
-	ID          uint      `gorm:"primaryKey"`
-	GuardrailID uint      `gorm:"not null;default:0;uniqueIndex:uk_guardrail_binding,priority:1"`
-	Scope       string    `gorm:"size:16;not null;default:'site';uniqueIndex:uk_guardrail_binding,priority:2;index:idx_guardrail_bindings_scope_target,priority:1"`
-	TargetID    uint      `gorm:"not null;default:0;uniqueIndex:uk_guardrail_binding,priority:3;index:idx_guardrail_bindings_scope_target,priority:2"`
-	Enabled     bool      `gorm:"not null"`
-	CreatedAt   time.Time `gorm:"not null"`
+	ID          uint           `gorm:"primaryKey"`
+	GuardrailID uint           `gorm:"not null;default:0;uniqueIndex:uk_guardrail_binding,priority:1"`
+	Scope       string         `gorm:"size:16;not null;default:'site';uniqueIndex:uk_guardrail_binding,priority:2;index:idx_guardrail_bindings_scope_target,priority:1"`
+	TargetID    uint           `gorm:"not null;default:0;uniqueIndex:uk_guardrail_binding,priority:3;index:idx_guardrail_bindings_scope_target,priority:2"`
+	Enabled     bool           `gorm:"not null"`
+	DeletedAt   gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_guardrail_binding,priority:4"`
+	CreatedAt   time.Time      `gorm:"not null"`
 }
 
 // GuardrailRun 是一次护栏执行记录（异步写入，见设计 §可观测性与事件）。
 // Detail 是结构化细节 JSON，禁止包含原文；Score 可空（keyword 等类型不产生分数）。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type GuardrailRun struct {
 	ID            uint   `gorm:"primaryKey"`
 	RequestID     string `gorm:"size:64;not null;default:'';index:idx_guardrail_runs_request"`

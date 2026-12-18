@@ -212,15 +212,34 @@ func TestInitSQLMatchesModels(t *testing.T) {
 // 下游实体表与计费快照表的唯一约束：表名 → 唯一键名 → 列集合。
 // TestInitSQLMatchesModels 只比对表与列、不解析 UNIQUE KEY，故在此单独钉住。
 var newTableUniqueKeys = map[string]map[string]map[string]bool{
+	"users": {
+		"uk_users_api_token_hash": {"api_token_hash": true, "deleted_at": true},
+	},
+	"api_keys": {
+		"uk_api_keys_proxy_token_hash": {"proxy_token_hash": true, "deleted_at": true},
+	},
 	"ai_model": {
-		"uk_ai_model_auto_key": {"auto_key": true},
+		"uk_ai_model_auto_key": {"auto_key": true, "deleted_at": true},
+	},
+	"guardrails": {
+		"uk_guardrails_name": {"name": true, "deleted_at": true},
+	},
+	"mcp_servers": {
+		"uk_mcp_servers_name":   {"name": true, "deleted_at": true},
+		"uk_mcp_servers_prefix": {"prefix": true, "deleted_at": true},
+	},
+	"guardrail_bindings": {
+		"uk_guardrail_binding": {"guardrail_id": true, "scope": true, "target_id": true, "deleted_at": true},
+	},
+	"api_key_mcp_servers": {
+		"uk_api_key_mcp_server": {"api_key_id": true, "mcp_server_id": true, "deleted_at": true},
 	},
 	"api_key_service_models": {
-		"uk_api_key_service_model": {"api_key_id": true, "model_id": true},
+		"uk_api_key_service_model": {"api_key_id": true, "model_id": true, "deleted_at": true},
 	},
 	"ai_model_targets": {
 		"uk_ai_model_targets": {
-			"router_id": true, "upstream_id": true, "scope": true, "scope_id": true,
+			"router_id": true, "upstream_id": true, "scope": true, "scope_id": true, "deleted_at": true,
 		},
 	},
 	"ai_model_prices": {
@@ -232,7 +251,7 @@ var newTableUniqueKeys = map[string]map[string]map[string]bool{
 		},
 	},
 	"api_key_model_rate_limits": {
-		"uk_api_key_model_rate_limits": {"api_key_id": true, "model_id": true},
+		"uk_api_key_model_rate_limits": {"api_key_id": true, "model_id": true, "deleted_at": true},
 	},
 }
 

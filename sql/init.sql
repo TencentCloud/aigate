@@ -12,10 +12,11 @@ CREATE TABLE IF NOT EXISTS `users` (
     `api_token_hash`   VARCHAR(64)     NOT NULL DEFAULT '',
     `api_token_prefix` VARCHAR(32)     NOT NULL DEFAULT '',
     `enabled`          TINYINT(1)      NOT NULL DEFAULT 1,
+    `deleted_at`       DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`       DATETIME(3)     NOT NULL,
     `updated_at`       DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_users_api_token_hash` (`api_token_hash`),
+    UNIQUE KEY `uk_users_api_token_hash` (`api_token_hash`, `deleted_at`),
     KEY `idx_users_group_id` (`group_id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
@@ -72,10 +73,11 @@ CREATE TABLE IF NOT EXISTS `ai_model` (
     `classification_frequency` VARCHAR(16) NOT NULL DEFAULT 'every_request',
     -- auto_key: auto-maintained routing-instance ownership key; NULL for manual instances
     `auto_key`            CHAR(64)        NULL,
+    `deleted_at`          DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`          DATETIME(3)     NOT NULL,
     `updated_at`          DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_ai_model_auto_key` (`auto_key`),
+    UNIQUE KEY `uk_ai_model_auto_key` (`auto_key`, `deleted_at`),
     KEY `idx_ai_model_credential_id` (`credential_id`),
     KEY `idx_ai_model_model_type` (`model_type`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
@@ -96,10 +98,11 @@ CREATE TABLE IF NOT EXISTS `api_keys` (
     -- rpm_limit / tpm_limit: per-key requests/tokens per minute; 0 = unlimited
     `rpm_limit`    INT             NOT NULL DEFAULT 0,
     `tpm_limit`    INT             NOT NULL DEFAULT 0,
+    `deleted_at`   DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`   DATETIME(3)     NOT NULL,
     `updated_at`   DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_api_keys_proxy_token_hash` (`proxy_token_hash`),
+    UNIQUE KEY `uk_api_keys_proxy_token_hash` (`proxy_token_hash`, `deleted_at`),
     KEY `idx_api_keys_user_id` (`user_id`),
     KEY `idx_api_keys_group_id` (`group_id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
@@ -178,6 +181,7 @@ CREATE TABLE IF NOT EXISTS `user_groups` (
     `token_quota_rules` TEXT            NOT NULL,
     -- global_token_quota_rules: group-level global quota override ('' = fall back to site rules)
     `global_token_quota_rules` TEXT     NOT NULL,
+    `deleted_at`        DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`        DATETIME(3)     NOT NULL,
     `updated_at`        DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`)
@@ -210,6 +214,7 @@ CREATE TABLE IF NOT EXISTS `credentials` (
     `description`  VARCHAR(1024)   NOT NULL DEFAULT '',
     `secrets_json` TEXT            NOT NULL,
     `enabled`      TINYINT(1)      NOT NULL DEFAULT 1,
+    `deleted_at`   DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`   DATETIME(3)     NOT NULL,
     `updated_at`   DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`)
@@ -223,6 +228,7 @@ CREATE TABLE IF NOT EXISTS `webhooks` (
     `secret`      VARCHAR(512)    NOT NULL DEFAULT '',
     `event_types` TEXT            NOT NULL,
     `enabled`     TINYINT(1)      NOT NULL DEFAULT 1,
+    `deleted_at`  DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`  DATETIME(3)     NOT NULL,
     `updated_at`  DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`)
@@ -362,11 +368,12 @@ CREATE TABLE IF NOT EXISTS `mcp_servers` (
     `tool_denylist`   TEXT            NOT NULL,
     `timeout_seconds` INT             NOT NULL DEFAULT 60,
     `enabled`         TINYINT(1)      NOT NULL DEFAULT 1,
+    `deleted_at`      DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`      DATETIME(3)     NOT NULL,
     `updated_at`      DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_mcp_servers_name` (`name`),
-    UNIQUE KEY `uk_mcp_servers_prefix` (`prefix`),
+    UNIQUE KEY `uk_mcp_servers_name` (`name`, `deleted_at`),
+    UNIQUE KEY `uk_mcp_servers_prefix` (`prefix`, `deleted_at`),
     KEY `idx_mcp_servers_credential_id` (`credential_id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
@@ -376,9 +383,10 @@ CREATE TABLE IF NOT EXISTS `api_key_mcp_servers` (
     `api_key_id`    BIGINT UNSIGNED NOT NULL,
     `mcp_server_id` BIGINT UNSIGNED NOT NULL,
     `allowed_tools` TEXT            NOT NULL,
+    `deleted_at`    DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`    DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_api_key_mcp_server` (`api_key_id`, `mcp_server_id`),
+    UNIQUE KEY `uk_api_key_mcp_server` (`api_key_id`, `mcp_server_id`, `deleted_at`),
     KEY `idx_api_key_mcp_servers_mcp_server_id` (`mcp_server_id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
@@ -425,10 +433,11 @@ CREATE TABLE IF NOT EXISTS `guardrails` (
     `stream_mode`  VARCHAR(16)     NOT NULL DEFAULT 'observe',
     `timeout_ms`   INT             NOT NULL DEFAULT 5000,
     `config`       TEXT            NOT NULL,
+    `deleted_at`   DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`   DATETIME(3)     NOT NULL,
     `updated_at`   DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_guardrails_name` (`name`)
+    UNIQUE KEY `uk_guardrails_name` (`name`, `deleted_at`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
 -- Guardrail bindings: where a guardrail applies. scope is site (target_id = 0),
@@ -443,9 +452,10 @@ CREATE TABLE IF NOT EXISTS `guardrail_bindings` (
     `scope`        VARCHAR(16)     NOT NULL DEFAULT 'site',
     `target_id`    BIGINT UNSIGNED NOT NULL DEFAULT 0,
     `enabled`      TINYINT(1)      NOT NULL DEFAULT 1,
+    `deleted_at`   DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`   DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_guardrail_binding` (`guardrail_id`, `scope`, `target_id`),
+    UNIQUE KEY `uk_guardrail_binding` (`guardrail_id`, `scope`, `target_id`, `deleted_at`),
     KEY `idx_guardrail_bindings_scope_target` (`scope`, `target_id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
@@ -485,10 +495,11 @@ CREATE TABLE IF NOT EXISTS `ai_model_targets` (
     `priority`    INT             NOT NULL DEFAULT 0,
     `enabled`     TINYINT(1)      NOT NULL DEFAULT 1,
     `auto_created` TINYINT(1)     NOT NULL DEFAULT 0,
+    `deleted_at`  DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at`  DATETIME(3)     NOT NULL,
     `updated_at`  DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_ai_model_targets` (`router_id`, `upstream_id`, `scope`, `scope_id`),
+    UNIQUE KEY `uk_ai_model_targets` (`router_id`, `upstream_id`, `scope`, `scope_id`, `deleted_at`),
     KEY `idx_ai_model_targets_router_id` (`router_id`),
     KEY `idx_ai_model_targets_upstream_id` (`upstream_id`),
     KEY `idx_ai_model_targets_scope_id` (`scope_id`)
@@ -499,9 +510,10 @@ CREATE TABLE IF NOT EXISTS `api_key_service_models` (
     `id`         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     `api_key_id` BIGINT UNSIGNED NOT NULL,
     `model_id`   BIGINT UNSIGNED NOT NULL,
+    `deleted_at` DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at` DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_api_key_service_model` (`api_key_id`, `model_id`),
+    UNIQUE KEY `uk_api_key_service_model` (`api_key_id`, `model_id`, `deleted_at`),
     KEY `idx_api_key_service_models_model_id` (`model_id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
@@ -514,9 +526,10 @@ CREATE TABLE IF NOT EXISTS `api_key_model_rate_limits` (
     `model_id`   BIGINT UNSIGNED NOT NULL,
     `rpm_limit`  INT             NOT NULL DEFAULT 0,
     `tpm_limit`  INT             NOT NULL DEFAULT 0,
+    `deleted_at` DATETIME(3)     NOT NULL DEFAULT '1970-01-01 00:00:00.000',
     `created_at` DATETIME(3)     NOT NULL,
     `updated_at` DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_api_key_model_rate_limits` (`api_key_id`, `model_id`),
+    UNIQUE KEY `uk_api_key_model_rate_limits` (`api_key_id`, `model_id`, `deleted_at`),
     KEY `idx_api_key_model_rate_limits_model_id` (`model_id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;

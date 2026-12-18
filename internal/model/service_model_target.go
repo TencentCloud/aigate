@@ -33,18 +33,19 @@ var ErrNoUsableTarget = errors.New("no usable target in most specific scope")
 // upstream_id 可以是 up 或 down 行（down 行参与递归路由，由数据面解析）。
 type AIModelTarget struct {
 	ID         uint   `gorm:"primaryKey"`
-	RouterID   uint   `gorm:"not null;uniqueIndex:uk_ai_model_targets;index:idx_ai_model_targets_router_id"`
-	UpstreamID uint   `gorm:"not null;uniqueIndex:uk_ai_model_targets;index:idx_ai_model_targets_upstream_id"`
-	Scope      string `gorm:"size:16;not null;default:'global';uniqueIndex:uk_ai_model_targets"`
-	ScopeID    uint   `gorm:"not null;default:0;uniqueIndex:uk_ai_model_targets;index:idx_ai_model_targets_scope_id"`
+	RouterID   uint   `gorm:"not null;uniqueIndex:uk_ai_model_targets,priority:1;index:idx_ai_model_targets_router_id"`
+	UpstreamID uint   `gorm:"not null;uniqueIndex:uk_ai_model_targets,priority:2;index:idx_ai_model_targets_upstream_id"`
+	Scope      string `gorm:"size:16;not null;default:'global';uniqueIndex:uk_ai_model_targets,priority:3"`
+	ScopeID    uint   `gorm:"not null;default:0;uniqueIndex:uk_ai_model_targets,priority:4;index:idx_ai_model_targets_scope_id"`
 	Priority   int    `gorm:"not null;default:0"`
 	// 不带 default 标签：显式 false 必须原样落库（GORM 会跳过带默认值的零值字段）。
 	Enabled bool `gorm:"not null"`
 	// AutoCreated 标记该边由自动创建/维护流程产生；删除上游时只自动清理此类边。
 	// 不带 default 标签：显式 false 必须原样落库。
-	AutoCreated bool      `gorm:"not null"`
-	CreatedAt   time.Time `gorm:"not null"`
-	UpdatedAt   time.Time `gorm:"not null"`
+	AutoCreated bool           `gorm:"not null"`
+	DeletedAt   gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_ai_model_targets,priority:5"`
+	CreatedAt   time.Time      `gorm:"not null"`
+	UpdatedAt   time.Time      `gorm:"not null"`
 }
 
 // TableName 显式指定表名（与 sql/init.sql 一致）。

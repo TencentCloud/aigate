@@ -25,13 +25,14 @@ import (
 // APIKeyModelRateLimit 密钥 × 下游模型的限流配置：以 model_id 关联 ai_model 的 down 行，
 // 下游名改名不影响配置；0 = 不限。Go 字段名保留 ServiceModelID 以匹配调用方口径。
 type APIKeyModelRateLimit struct {
-	ID             uint      `gorm:"primaryKey"`
-	APIKeyID       uint      `gorm:"not null;uniqueIndex:uk_api_key_model_rate_limits"`
-	ServiceModelID uint      `gorm:"column:model_id;not null;uniqueIndex:uk_api_key_model_rate_limits;index:idx_api_key_model_rate_limits_model_id"`
-	RPMLimit       int       `gorm:"not null;default:0"` // 0 = 不限
-	TPMLimit       int       `gorm:"not null;default:0"` // 0 = 不限
-	CreatedAt      time.Time `gorm:"not null"`
-	UpdatedAt      time.Time `gorm:"not null"`
+	ID             uint           `gorm:"primaryKey"`
+	APIKeyID       uint           `gorm:"not null;uniqueIndex:uk_api_key_model_rate_limits,priority:1"`
+	ServiceModelID uint           `gorm:"column:model_id;not null;uniqueIndex:uk_api_key_model_rate_limits,priority:2;index:idx_api_key_model_rate_limits_model_id"`
+	RPMLimit       int            `gorm:"not null;default:0"` // 0 = 不限
+	TPMLimit       int            `gorm:"not null;default:0"` // 0 = 不限
+	DeletedAt      gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_api_key_model_rate_limits,priority:3"`
+	CreatedAt      time.Time      `gorm:"not null"`
+	UpdatedAt      time.Time      `gorm:"not null"`
 }
 
 // TableName 显式指定表名（与 sql/init.sql 一致）。

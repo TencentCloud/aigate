@@ -42,18 +42,20 @@ const emptyEventTypes = "[]"
 // EventTypes 为 JSON 字符串数组（"[]" 表示订阅全部）；secret 落库为 enc:v1: 密文
 // （未配置主密钥时明文），读侧一律掩码，明文不落响应。
 type Webhook struct {
-	ID         uint      `gorm:"primaryKey"`
-	Name       string    `gorm:"size:128;not null;default:''"`
-	URL        string    `gorm:"size:512;not null;default:''"`
-	Secret     string    `gorm:"size:512;not null;default:''"`
-	EventTypes string    `gorm:"type:text;not null"`
-	Enabled    bool      `gorm:"not null;default:true"`
-	CreatedAt  time.Time `gorm:"not null"`
-	UpdatedAt  time.Time `gorm:"not null"`
+	ID         uint           `gorm:"primaryKey"`
+	Name       string         `gorm:"size:128;not null;default:''"`
+	URL        string         `gorm:"size:512;not null;default:''"`
+	Secret     string         `gorm:"size:512;not null;default:''"`
+	EventTypes string         `gorm:"type:text;not null"`
+	Enabled    bool           `gorm:"not null;default:true"`
+	DeletedAt  gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00"`
+	CreatedAt  time.Time      `gorm:"not null"`
+	UpdatedAt  time.Time      `gorm:"not null"`
 }
 
 // WebhookDelivery 是一次事件投递的记录：每次尝试更新 attempts/last_status/last_error，
 // 成功或耗尽后落终态 status（success/failed），重试期间保持 pending。
+// 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type WebhookDelivery struct {
 	ID         uint      `gorm:"primaryKey"`
 	WebhookID  uint      `gorm:"not null;index"`
