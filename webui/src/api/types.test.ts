@@ -87,6 +87,10 @@ describe("TestServiceModelTypes", () => {
     expect(down.kind).toBe("down");
     expect(down.protocol_type).toBe("");
     expect(SERVICE_MODEL.id).toBe(1);
+
+    // 服务模型列表响应带只读 mode（由直接 up 候选的上游协议族派生）。
+    const withMode: ServiceModel = { ...SERVICE_MODEL, mode: "decisions" };
+    expect(withMode.mode).toBe("decisions");
   });
 
   it("models target edges with scope and priority", () => {
@@ -155,6 +159,7 @@ describe("TestServiceModelTypes", () => {
       url: "https://api.openai.com/v1",
       credential_id: 3,
       protocol_type: "openai-completions",
+      mode: "embedding",
       billing_mode: "per_token",
       custom_http_headers: null,
       quota_day: 0,
@@ -175,6 +180,7 @@ describe("TestServiceModelTypes", () => {
     expect(model.credential_id).toBe(3);
     // 协议值读响应字段 protocol_type；kind 区分合并后的 up/down 行。
     expect(model.protocol_type).toBe("openai-completions");
+    expect(model.mode).toBe("embedding");
     expect(model.kind).toBe("up");
     // @ts-expect-error 响应不再输出旧协议字段 model_type
     model.model_type = "openai-completions";

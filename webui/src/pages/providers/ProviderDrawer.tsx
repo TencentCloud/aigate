@@ -7,6 +7,7 @@ import { useToast } from "@/components/ui/Toast";
 import { Button, ErrorText, Field, Input, Select } from "@/components/ui/primitives";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { modeLabelKey } from "@/lib/modelMode";
 import { parseTokenCount } from "@/lib/tokens";
 import { CredentialFormDialog } from "@/pages/credentials/CredentialFormDialog";
 
@@ -47,13 +48,6 @@ function modelTypeForMode(mode: string | undefined, fallback: string): string {
   return fallback;
 }
 
-// modeLabelKey 把上游 mode 映射到 i18n 键；未知/缺失返回 null（不展示 mode 标签）。
-function modeLabelKey(mode: string | undefined): "provider.mode.chat" | "provider.mode.embedding" | "provider.mode.decisions" | null {
-  if (mode === "chat") return "provider.mode.chat";
-  if (mode === "embedding") return "provider.mode.embedding";
-  if (mode === "decisions") return "provider.mode.decisions";
-  return null;
-}
 type DiscoverResult = {
   ok: boolean;
   models?: string[];
@@ -401,7 +395,7 @@ export function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null
           {group && distinctURLCount > 1 && !urlDirty ? (
             <p className="-mt-1 text-xs text-amber-600">{t("provider.multiEndpoint", { count: distinctURLCount })}</p>
           ) : null}
-          <Field label={t("model.type")}>
+          <Field label={t("model.protocolType")}>
             <Select
               value={modelType}
               onChange={(e) => {

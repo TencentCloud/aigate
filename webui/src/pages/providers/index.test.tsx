@@ -563,12 +563,12 @@ describe("ProvidersPage", () => {
     });
   });
 
-  it("offers openai-embeddings in the model type select and sends it on create", async () => {
+  it("offers openai-embeddings in the protocol type select and sends it on create", async () => {
     renderPage();
     await screen.findByTestId("provider-row-openai");
     fireEvent.click(screen.getByRole("button", { name: "New provider" }));
     const drawer = await screen.findByRole("dialog", { name: "New provider" });
-    const select = within(drawer).getByLabelText("Model type") as HTMLSelectElement;
+    const select = within(drawer).getByLabelText("Protocol type") as HTMLSelectElement;
     expect([...select.options].map((o) => o.value)).toContain("openai-embeddings");
 
     fireEvent.change(within(drawer).getByTestId("provider-input"), { target: { value: "embed-prov" } });
@@ -610,7 +610,7 @@ describe("ProvidersPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "New provider" }));
     const drawer = await screen.findByRole("dialog", { name: "New provider" });
 
-    const select = within(drawer).getByLabelText("Model type") as HTMLSelectElement;
+    const select = within(drawer).getByLabelText("Protocol type") as HTMLSelectElement;
     expect([...select.options].map((o) => o.value)).not.toContain("systemone");
     expect([...select.options].map((o) => o.value)).toContain("openai-decisions");
 
@@ -646,7 +646,7 @@ describe("ProvidersPage", () => {
     fireEvent.click(within(providerRow).getByRole("button", { name: "Edit" }));
     const drawer = await screen.findByRole("dialog", { name: "Edit provider" });
 
-    const select = within(drawer).getByLabelText("Model type") as HTMLSelectElement;
+    const select = within(drawer).getByLabelText("Protocol type") as HTMLSelectElement;
     expect(select.value).toBe("systemone");
     expect([...select.options].map((o) => o.value)).toContain("systemone");
   });
@@ -691,7 +691,7 @@ describe("ProvidersPage", () => {
 
     fireEvent.change(within(drawer).getByTestId("provider-input"), { target: { value: "renamed" } });
     fireEvent.change(within(drawer).getByLabelText("Endpoint"), { target: { value: "http://renamed/v1" } });
-    fireEvent.change(within(drawer).getByLabelText("Model type"), { target: { value: "anthropic-messages" } });
+    fireEvent.change(within(drawer).getByLabelText("Protocol type"), { target: { value: "anthropic-messages" } });
     fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
 
     await waitFor(() => {

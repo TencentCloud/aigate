@@ -18,6 +18,8 @@ export interface ProviderModel {
   credential_id: ID;
   /** 协议值（openai-completions / anthropic-messages 等）；响应字段名 protocol_type。 */
   protocol_type: string;
+  /** 只读模型类型（chat / embedding / decisions），由 protocol_type 派生。 */
+  mode?: "chat" | "embedding" | "decisions";
   billing_mode: string;
   custom_http_headers: Record<string, string> | null;
   compat_options?: Record<string, unknown>;
@@ -514,6 +516,8 @@ export interface ServiceModel {
   /** 资源种类：down（下游模型）；协议值输出在 protocol_type，down 行为空串。 */
   kind?: string;
   protocol_type?: string;
+  /** 只读模型类型，由直接 up 候选的上游协议族派生；仅列表响应返回。 */
+  mode?: "chat" | "embedding" | "decisions";
   name: string;
   /** 只读派生列：由 name 归一化生成（小写、trim、`/`/`:` → `-`）。 */
   name_key: string;
