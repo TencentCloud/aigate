@@ -411,6 +411,7 @@ export function ProviderDrawer({ group, onClose }: { group: ProviderGroup | null
               {/* 存量 systemone 模型保留当前值可选/展示，但新建时不再暴露第二种决策协议。 */}
               {modelType === "systemone" ? <option value="systemone">systemone</option> : null}
               <option value="openai-embeddings">openai-embeddings</option>
+              <option value="openai-images">openai-images</option>
             </Select>
           </Field>
 

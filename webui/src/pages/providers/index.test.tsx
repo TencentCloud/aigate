@@ -617,6 +617,35 @@ describe("ProvidersPage", () => {
     });
   });
 
+  it("offers openai-images in the model type select and sends it on create", async () => {
+    renderPage();
+    await screen.findByTestId("provider-row-openai");
+    fireEvent.click(screen.getByRole("button", { name: "New provider" }));
+    const drawer = await screen.findByRole("dialog", { name: "New provider" });
+    const select = within(drawer).getByLabelText("Model type") as HTMLSelectElement;
+    expect([...select.options].map((o) => o.value)).toContain("openai-images");
+
+    fireEvent.change(within(drawer).getByTestId("provider-input"), { target: { value: "image-prov" } });
+    fireEvent.change(within(drawer).getByLabelText("Endpoint"), { target: { value: "http://image/v1" } });
+    fireEvent.change(select, { target: { value: "openai-images" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Add model" }));
+    fireEvent.change(within(drawer).getByTestId("manual-model-id"), { target: { value: "gpt-image-1" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    await within(drawer).findByTestId("provider-credential-none");
+    fireEvent.click(within(drawer).getByTestId("provider-credential-none"));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      const calls = apiCalls("/admin/provider-model-groups", "POST");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        provider: "image-prov",
+        model_id: "gpt-image-1",
+        model_type: "openai-images",
+        credential_ids: [0],
+      });
+    });
+  });
+
   it("maps discovered mode to protocol on create and stops offering systemone", async () => {
     installApi(baseModels, [], {
       discover: {
