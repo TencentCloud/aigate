@@ -89,6 +89,34 @@ affected tables) and SQLite picks the schema up through AutoMigrate.
 
 ### Added
 
+- **Image models (end to end).** New upstream protocol `openai-images` (upstream `POST
+  <url>/images/generations`; `url` must include `/v1`) and new data-plane ingress
+  `POST /v1/images/generations`: it resolves the downstream service model through the same
+  chain as `/v1/chat/completions` (key binding, quota, routing strategy, candidates), forwards
+  with only the top-level `model` replaced by the resolved upstream `model_id`, relays the
+  upstream status and **writes the response body back byte-for-byte** (no `model` echo, no
+  `data[].b64_json` re-encoding, no `sanitizeUsage`; non-2xx upstream error bodies pass
+  through as-is), and applies the same 60 s rate-limit buckets, circuit breaker and fallback
+  (fallback candidates are restricted to the image protocol family). An image request has no
+  output tokens, so its TPM reservation is the estimated `prompt` size (UTF-8 chars / 4,
+  rounded up, at least 1) without the default output reserve. Image models default to
+  `billing_mode: input_only`; on a 200 response usage rows record `completion_tokens = 0` and
+  `total_tokens = prompt_tokens`; upstream `usage.input_tokens` maps to `prompt_tokens` while
+  `output_tokens` / `total_tokens` are dropped and `usage.cost` keeps priority, and a missing
+  (or non-token) upstream `usage` is estimated from `prompt`. Chat/Responses/decision/embedding
+  ingresses reject image models, `/v1/images/generations` rejects non-image models
+  (`model type %s does not support image generations`), `guardrail` chat-model resolution
+  rejects image models, `GET /v1/models` gains `mode: image` (priority image > embedding >
+  decisions > chat), and changing `model_type` across families (chat ↔ image ↔ embedding ↔
+  decision) is blocked while a manual target references the model. **Connectivity for an image
+  model is a `/v1/models` reachability check only** (`reachability check only: /v1/models
+  responded, this does not guarantee image generation will succeed`) — no real image request
+  and no real billing. The upstream response is capped at 64 MiB by `ReadUpstreamBody` (an
+  explicit error instead of silent truncation). **Not included in this release**: per-image /
+  per-megapixel billing, an async job layer, any upstream shape normalisation (no
+  `size`/`quality`/`output_format`/`response_format` validation, no `url` ↔ `b64_json`
+  conversion), request-log/callback capture of `/v1/images/generations`, and
+  `/v1/images/edits` / `/v1/images/variations` / streaming image generation.
 - **Embedding models (end to end).** New upstream protocol `openai-embeddings` (upstream
   `POST <url>/embeddings`; `url` must include `/v1`) and new data-plane ingress
   `POST /v1/embeddings`: it resolves the downstream service model through the same chain as
@@ -208,6 +236,13 @@ affected tables) and SQLite picks the schema up through AutoMigrate.
 
 ### Changed
 
+- **Guardrail preset data trimmed to the 3 templates in use.** The preset dataset now
+  ships only `baseline-pii-protection`, `nsfw-content-filter-basic` and
+  `nsfw-content-filter-all-regions` (15 definitions), plus the 14 preset patterns and 8 category
+  files they reference. `GET /admin/guardrails/templates` and `/admin/guardrails/presets` return
+  the reduced sets; the 8 RE2-incompatible lookaround pattern implementations and the
+  `policy_categories/` dataset were removed with them. Existing keyword guardrails that reference
+  a removed preset or category must be reconfigured.
 - **MCP gateway is always on.** The `-mcp-enabled` / `AIGATE_MCP_ENABLED` site-level switch is
   removed: `/mcp*` and `/admin/mcp/*` routes are always registered, and an instance with no
   registered upstream MCP servers simply serves an empty server list. `GET /mcp/enabled`

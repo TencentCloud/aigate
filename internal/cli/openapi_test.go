@@ -20,6 +20,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"aigate/internal/version"
 )
 
 // openapiOp 是 docs/openapi.yaml 里的一个端点操作：方法 + 路径模板。
@@ -194,4 +196,107 @@ func TestOpenAPICoverage(t *testing.T) {
 	if len(unexpected) > 0 {
 		t.Errorf("aigatectl 命令指向了 openapi 之外的控制面端点（%d 条）:\n  %s", len(unexpected), strings.Join(unexpected, "\n  "))
 	}
+}
+
+// TestOpenAPIImageContract 是生图契约的轻量断言：`/v1/images/generations` 的
+// 数据面 path 块存在、`model_type` 的每一处枚举都含 `openai-images`、
+// `/v1/models` 的 `mode` 枚举含 `image`，且 `info.version` 与网关版本号一致。
+// 只按缩进解析 YAML 片段（不引入解析依赖），断言的是枚举集合本身而不是某一行号。
+func TestOpenAPIImageContract(t *testing.T) {
+	data, err := os.ReadFile("../../docs/openapi.yaml")
+	if err != nil {
+		t.Fatalf("读 docs/openapi.yaml 失败: %v", err)
+	}
+	content := string(data)
+
+	// ① 数据面 path 块存在（缩进 2 空格，同 /v1/embeddings 等数据面路径）。
+	if !strings.Contains(content, "\n  /v1/images/generations:\n") {
+		t.Error("docs/openapi.yaml 缺少数据面 path 块 /v1/images/generations")
+	}
+
+	// ② 每一处协议枚举（`model_type:` 属性，以及响应字段 `protocol_type:`）的 enum 都含
+	// openai-images。现有 6 处 model_type + 1 处 protocol_type，共 7 处。
+	lines := strings.Split(content, "\n")
+	modelTypeEnums := 0
+	protocolTypeEnums := 0
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "model_type:" && trimmed != "protocol_type:" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		enum := nextEnumLine(lines, i, indent)
+		if enum == "" {
+			// down 行的 protocol_type 恒为空串、没有 enum；只对带枚举的协议字段断言。
+			if trimmed == "protocol_type:" {
+				continue
+			}
+			t.Errorf("第 %d 行 %s 之后未找到 enum 行", i+1, strings.TrimSpace(line))
+			continue
+		}
+		if trimmed == "model_type:" {
+			modelTypeEnums++
+		} else {
+			protocolTypeEnums++
+		}
+		if !yamlEnumContains(enum, "openai-images") {
+			t.Errorf("第 %d 行 %s 枚举缺少 openai-images: %q", i+1, trimmed, enum)
+		}
+	}
+	if modelTypeEnums != 6 || protocolTypeEnums != 1 {
+		t.Fatalf("docs/openapi.yaml 解析出 %d 处 model_type 枚举 + %d 处 protocol_type 枚举, 期望 6 + 1",
+			modelTypeEnums, protocolTypeEnums)
+	}
+
+	// ③ /v1/models 的 mode 枚举必须含 image。
+	modeEnum := ""
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "                enum: [chat, embedding, decisions") {
+			continue
+		}
+		modeEnum = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "enum:"))
+		break
+	}
+	if modeEnum == "" {
+		t.Fatal("docs/openapi.yaml 未找到 mode 枚举（enum: [chat, embedding, decisions…]）")
+	}
+	if !yamlEnumContains(modeEnum, "image") {
+		t.Errorf("mode 枚举缺少 image: %q", modeEnum)
+	}
+
+	// ④ info.version 与网关版本号同步。
+	if !strings.Contains(content, "\n  version: "+version.Version+"\n") {
+		t.Errorf("docs/openapi.yaml 的 info.version 未与 version.Version=%q 同步", version.Version)
+	}
+}
+
+// nextEnumLine 从 lines[i+1] 起找到该属性块（缩进大于 indent）内的 enum 行，返回其取值部分；
+// 遇到同级或更浅的行说明该属性块已结束。
+func nextEnumLine(lines []string, i, indent int) string {
+	for j := i + 1; j < len(lines); j++ {
+		line := lines[j]
+		if line == "" || !strings.HasPrefix(line, " ") {
+			return ""
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "enum:") {
+			return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "enum:"))
+		}
+		if len(line)-len(strings.TrimLeft(line, " ")) <= indent {
+			return ""
+		}
+	}
+	return ""
+}
+
+// yamlEnumContains 判断 YAML flow 枚举（`[a, b, c]`）是否含指定取值。
+func yamlEnumContains(enum, value string) bool {
+	trimmed := strings.TrimSpace(enum)
+	trimmed = strings.TrimPrefix(trimmed, "[")
+	trimmed = strings.TrimSuffix(trimmed, "]")
+	for _, item := range strings.Split(trimmed, ",") {
+		if strings.TrimSpace(item) == value {
+			return true
+		}
+	}
+	return false
 }

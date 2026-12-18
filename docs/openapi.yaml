@@ -2,7 +2,7 @@ openapi: 3.0.3
 
 info:
   title: Tencent Cloud AIGate
-  version: 0.4.0
+  version: 0.5.0
   description: |
     Tencent Cloud AIGate 是自托管的 LLM API 网关，同一二进制内置 `/ui/` 管理控制台。四个平面：
 
@@ -443,6 +443,65 @@ paths:
         '502':
           $ref: '#/components/responses/BadGateway'
 
+  /v1/images/generations:
+    post:
+      tags: [data-plane]
+      summary: OpenAI 兼容的文生图请求
+      description: |
+        把 OpenAI 兼容的文生图请求（`prompt` 必填，`size` / `quality` / `response_format` 等
+        按上游原生语义填写）转发到 `protocol_type` 为 `openai-images` 的上游模型。入口与
+        `/v1/chat/completions` 使用同一条模型解析链（密钥绑定、配额、路由策略、候选集），
+        再请求 `<url>/images/generations`；请求体只把顶层 `model` 替换为解析出的上游 `model_id`。
+
+        - **协议守卫**：只接受 `openai-images` 模型；chat / 决策 / 嵌入模型在该入口的候选集里
+          被协议族过滤，返回 `400 no available upstream model for this model`，不会到达上游；
+          既有的 non-chat 短路（`strategy_decision.go`）同样对生图请求生效，不会发起决策调用。
+        - **响应**：`Content-Type: application/json`，状态码透传，**响应体原样逐字节写回**
+          （不回显 `model`、不重编码 `data[].b64_json`、不 `sanitizeUsage`）；非 2xx 的上游
+          错误体原样透传。
+        - **限流、熔断与降级**：与 `/v1/chat/completions` 同一套 60 秒窗口桶（密钥整体、
+          密钥 × 下游模型、选中的上游模型）；生图请求没有输出 token，TPM 预留只按 `prompt`
+          估算输入（UTF-8 字符数 / 4，向上取整，至少 1），不叠加默认输出预留；fallback 候选
+          只保留 `openai-images` 协议族。
+        - **计费**：生图模型默认 `billing_mode: input_only`；仅 2xx 时用量记
+          `completion_tokens=0`、`total_tokens=prompt_tokens`。上游 `usage` 的
+          `input_tokens` 映射 `prompt_tokens`，`output_tokens` / `total_tokens` 丢弃；
+          `usage.cost` 仍优先（上游自报成本）。上游未回 `usage`（含只回非 token 字段）时按
+          `prompt` 估算兜底。
+        - **不承诺上游形态**：`url` 与 `b64_json` 由上游决定，网关不做形态归一
+          （不校验 `size` / `quality` / `output_format` / `response_format`，不做
+          url ↔ b64_json 转换）、不做 URL 代理或落盘（上游返回签名 URL 时，有效期与
+          「URL 当作秘密」由调用方负责）。不做 `/v1/images/edits`、`/v1/images/variations`
+          与流式生图；不接护栏；不加无版本别名。
+        - **响应体上限**：上游响应经 `ReadUpstreamBody`，上限 64 MiB；超限返回明确错误，
+          不静默截断（多图 base64 可能触达该上限）。
+        - 不采集请求日志与 callback（与 `/v1/embeddings` 同口径）。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenAIImagesGenerationRequest'
+      responses:
+        '200':
+          description: 生图结果（`data[]` 的 `b64_json` 或 `url` + 可选 `usage`，响应体原样透传）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenAIImagesGenerationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '429':
+          $ref: '#/components/responses/QuotaExceeded'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+
   /v1/decisions:
     post:
       tags: [data-plane]
@@ -877,7 +936,7 @@ paths:
         修改 `provider` / `model_id` 按自动归属规则处理：旧身份仍有其他行时旧组保留自动实例、
         只把该行改挂目的地实例；最后一行且新 key 空闲时迁移 `auto_key`（保留实例名与已有边）并
         给既有目的地行补挂自动边；新 key 冲突时由目的地实例接管该行、旧实例保留并告警。
-        跨 chat/decision 族修改 `model_type` 时，若该模型仍被下游服务模型的手工关联边
+        跨协议族（chat / embedding / decisions / image）修改 `model_type` 时，若该模型仍被下游服务模型的手工关联边
         （`auto_created=false`）引用，
         返回 400 `upstream model is a target of N service model(s); detach it before changing model_type family`。
       security:
@@ -958,6 +1017,11 @@ paths:
         模型没有 `credential_id` 引用时不会发送 `Authorization` 头；上游若因此回 401，
         `error_kind` 仍为 `invalid_api_key`，但 `message` 会补一句「本地未配置上游密钥」的提示。
 
+        按 `protocol_type` 的协议族分派：生图模型（`openai-images`）退化为一次 `/v1/models`
+        **可达性检查**，不发送真实生图请求、不产生真实计费；成功时 `reply` 为固定文案
+        `reachability check only: /v1/models responded, this does not guarantee image generation will succeed`
+        ——**生图模型的连通性 = 可达性检查，不代表模型可成功出图**。其余协议族的探测口径不变。
+
         仅路径 id 非法（400）与模型不存在（404）走统一错误体。
       security:
         - bearerAuth: []
@@ -1007,7 +1071,7 @@ paths:
               properties:
                 model_type:
                   type: string
-                  enum: [openai-completions, anthropic-messages, gemini-generate-content, openai-embeddings]
+                  enum: [openai-completions, anthropic-messages, gemini-generate-content, openai-embeddings, openai-images]
                 url:
                   type: string
                   description: 与上游 ai_model 行 url 语义一致（openai 带 /v1，anthropic 为 host，gemini 带 /v1beta）
@@ -1330,7 +1394,7 @@ paths:
         `{id}` 可为组内任意一行 ID，服务端按 `(provider, model_id)` 定位整组并把模型级字段在同一事务内
         同步到每个变体。请求体不含 `provider`/`model_id`/`url`/`credential_id`/`enabled`
         （组身份与变体级字段）；当任一变体仍被下游服务模型的手工关联边（`auto_created=false`）
-        引用时，跨 chat/decision 族修改 `model_type` 返回 400；自动创建边不阻塞。
+        引用时，跨协议族修改 `model_type` 返回 400；自动创建边不阻塞。
       security:
         - bearerAuth: []
       requestBody:
@@ -4632,8 +4696,8 @@ components:
                 description: 恒为 `["text"]`
               mode:
                 type: string
-                enum: [chat, embedding, decisions]
-                description: 由下游服务模型候选上游的协议族推导：嵌入族 → `embedding`、决策族（openai-decisions / systemone）→ `decisions`，其余（含无候选边）→ `chat`
+                enum: [chat, embedding, decisions, image]
+                description: 由下游服务模型候选上游的协议族推导，按写死优先级 image > embedding > decisions > chat：任一候选为生图族（openai-images）→ `image`；否则任一候选为嵌入族 → `embedding`；否则任一候选为决策族（openai-decisions / systemone）→ `decisions`；其余（含无候选边）→ `chat`。混合族候选的配置不承诺（建议一个下游服务模型只挂同一协议族候选）
               effort:
                 type: object
                 description: 未配置或无可下发档位时省略
@@ -4819,6 +4883,95 @@ components:
           type: object
           description: 上游原值；上游未返回时 provider 按输入估算兜底。
 
+    OpenAIImagesGenerationRequest:
+      type: object
+      description: |
+        OpenAI 兼容的文生图请求。`model` 必填（下游服务模型名，按 `name_key` 解析）；
+        其余字段（`prompt`、`size`、`quality`、`n`、`response_format`、`style`、
+        `output_format`、`background` 等）按上游原生语义填写并原样透传，网关不做枚举校验
+        也不做形态归一（`additionalProperties: true`）。
+      required: [model, prompt]
+      properties:
+        model:
+          type: string
+          description: |
+            下游服务模型名。未给出/空串 → 400 `model is required`；未命中 → 400 `unknown model`；
+            未绑定到该密钥 → 400 `model not allowed for this key`；候选集为空 → 400
+            `no available upstream model for this model`。转发前把顶层 `model` 替换为解析出的
+            上游 `model_id`（逐字节区间替换，其余字段不重排）。
+        prompt:
+          type: string
+          description: 生图提示词；同时用于上游未回 `usage` 时的估算兜底（UTF-8 字符数 / 4，至少 1）。
+        size:
+          type: string
+          description: 输出尺寸（透传上游，不做枚举校验）。
+        quality:
+          type: string
+          description: 质量档位（透传上游，不做枚举校验）。
+        n:
+          type: integer
+          description: 生成张数（透传上游，不做枚举校验）。
+        response_format:
+          type: string
+          description: 响应载体（如 `url` / `b64_json`，透传上游，不做枚举校验或转换）。
+        style:
+          type: string
+          description: 风格（透传上游，不做枚举校验）。
+        output_format:
+          type: string
+          description: 输出格式（透传上游，不做枚举校验）。
+        background:
+          type: string
+          description: 背景（透传上游，不做枚举校验）。
+        user:
+          type: string
+          description: 终端用户标识（透传上游）。
+      additionalProperties: true
+
+    OpenAIImagesGenerationResponse:
+      type: object
+      description: |
+        上游响应体**原样逐字节透传**（不回显 `model`、不重编码 `b64_json`、不 `sanitizeUsage`）；
+        此处仅示意常见 OpenAI Images 结构。
+      properties:
+        created:
+          type: integer
+          format: int64
+          description: 上游返回的 Unix 秒。
+        data:
+          type: array
+          items:
+            type: object
+            properties:
+              b64_json:
+                type: string
+                description: 上游返回的 base64 图片（网关不重编码，逐字节透传）。
+              url:
+                type: string
+                description: 上游返回的图片 URL（可能带签名/有效期，由上游决定；网关不代理、不落盘、不续期）。
+              revised_prompt:
+                type: string
+                description: 上游返回的改写后提示词（原样透传）。
+            additionalProperties: true
+        usage:
+          type: object
+          description: |
+            上游返回的用量。`input_tokens` 映射记账的 `prompt_tokens`；`output_tokens` /
+            `total_tokens` 丢弃（网关只记 `completion_tokens=0`、`total_tokens=prompt_tokens`）；
+            `cost` 存在时仍按上游自报成本计费。
+          properties:
+            input_tokens:
+              type: integer
+            output_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+            cost:
+              type: number
+              description: 上游自报成本（存在且 > 0 时优先，按既有 `UseUpstreamCost` 口径）。
+          additionalProperties: true
+      additionalProperties: true
+
     DecisionsRequest:
       type: object
       required: [model, input, questions]
@@ -4988,7 +5141,7 @@ components:
           type: string
         protocol_type:
           type: string
-          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings, openai-images]
           description: |
             上游协议（`ai_model.protocol_type` 的单一事实源；原字段名 `model_type`）。
             它同时决定 `url` 的拼接方式：
@@ -5002,6 +5155,8 @@ components:
               （`url` 须含 `/v1beta`，如 `https://generativelanguage.googleapis.com/v1beta`；
               流式走 `:streamGenerateContent?alt=sse`）
             - `openai-embeddings`：转发到 `<url>/embeddings`（`url` 须含 `/v1`；嵌入模型默认 `billing_mode=input_only`）
+            - `openai-images`：转发到 `<url>/images/generations`（`url` 须含 `/v1`；生图模型默认 `billing_mode=input_only`；
+              只保证路径与响应字节透传，不承诺上游形态）
 
             `url` 末尾的斜杠会被去除。未知或空值按 `openai-completions` 处理（兼容历史数据）。
         mode:
@@ -5181,7 +5336,7 @@ components:
           type: string
         model_type:
           type: string
-          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings, openai-images]
           description: 协议值（请求字段名；落库到 `ai_model.protocol_type`，响应字段为 `protocol_type`）。
         custom_http_headers:
           type: object
@@ -5256,7 +5411,7 @@ components:
           type: string
         model_type:
           type: string
-          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings, openai-images]
           description: 协议值（请求字段名；落库到 `ai_model.protocol_type`，响应字段为 `protocol_type`）。
         custom_http_headers:
           type: object
@@ -5321,7 +5476,7 @@ components:
           type: string
         model_type:
           type: string
-          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings, openai-images]
         billing_mode:
           type: string
           enum: [per_token, input_only]
@@ -5395,7 +5550,7 @@ components:
           type: string
         model_type:
           type: string
-          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings, openai-images]
           description: 协议值（请求字段名；落库到 `ai_model.protocol_type`）。
         billing_mode:
           type: string
@@ -7630,7 +7785,7 @@ components:
           description: 凭据**名**（可指向库中已有或本次导入的凭据）；空 = 不引用
         model_type:
           type: string
-          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings]
+          enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings, openai-images]
           description: 协议值（写入 `ai_model.protocol_type`）。
         quota_day:
           type: integer

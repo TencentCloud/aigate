@@ -343,7 +343,7 @@ envelope, while chat/responses use the OpenAI-style error body. The messages are
 `Upstream model rate limit exceeded`. No `X-RateLimit-*` headers, no new webhook events.
 
 An upstream whose bucket is full is skipped for the next candidate; all full with no attempt →
-`429` (breaker-only skips keep `502`). `/v1/embeddings` uses the same buckets (key overall, key ×
+`429` (breaker-only skips keep `502`). `/v1/embeddings` and `/v1/images/generations` use the same buckets (key overall, key ×
 service model, upstream model). `/v1/decisions`, `/v1/systemone`, internal routing
 decision calls, the MCP plane and `GET /v1/models` are **not** rate limited.
 
@@ -365,7 +365,7 @@ curl http://127.0.0.1:8080/v1/messages \
 
 ### GET /v1/models
 
-`mode` is derived from the protocol family of the service model's candidate upstreams: any candidate in the embedding family (`openai-embeddings`) → `"embedding"`; otherwise any candidate in the decision family (`openai-decisions` / `systemone`) → `"decisions"`; otherwise (including no candidate edges) → `"chat"`. Downstream rows do not store an upstream protocol; `mode` is computed per request from the `ai_model_targets` edges.
+`mode` is derived from the protocol family of the service model's candidate upstreams with a fixed priority **image > embedding > decisions > chat**: any candidate in the image family (`openai-images`) → `"image"`; otherwise any candidate in the embedding family (`openai-embeddings`) → `"embedding"`; otherwise any candidate in the decision family (`openai-decisions` / `systemone`) → `"decisions"`; otherwise (including no candidate edges) → `"chat"`. Downstream rows do not store an upstream protocol; `mode` is computed per request from the `ai_model_targets` edges. Mixed-family candidates are not committed in this release: attach only candidates of one protocol family to a service model.
 
 List the models available to the presented key, in OpenAI list format.
 
@@ -390,7 +390,7 @@ List the models available to the presented key, in OpenAI list format.
 | `data[].max_input_tokens` | integer | Derived input ceiling: `context_window - max_output_tokens`, or `context_window` when the output limit is absent. Omitted when the subtraction is `<= 0` or nothing is configured. This is a **derived** value, not a pass-through of an upstream number. |
 | `data[].input` / `data[].input_modalities` | string[] | `["text","image"]` when `supports_image`, otherwise `["text"]`. |
 | `data[].output_modalities` | string[] | Always `["text"]`. |
-| `data[].mode` | string | Derived from candidate upstream protocol families: `"embedding"`, `"decisions"`, or `"chat"` (default, including no candidates). |
+| `data[].mode` | string | Derived from candidate upstream protocol families with priority image > embedding > decisions > chat: `"image"`, `"embedding"`, `"decisions"`, or `"chat"` (default, including no candidates). |
 | `data[].effort.supported_levels` | string[] | `effort_levels` without `none`; omitted when unconfigured or when only `none` was configured (nothing left to advertise). |
 | `data[].supported_reasoning_levels` / `data[].reasoning.supported_efforts` | string[] | `effort_levels` without `minimal` (`none` stays as the off switch); omitted when unconfigured or when filtering leaves no level. |
 
@@ -417,6 +417,10 @@ The four capability fields are **declarations only**: they are set on the model 
 plane and passed through verbatim so downstream agents can size their requests. The gateway
 does not enforce them — it does not reject long prompts, image input or an unlisted
 `reasoning_effort`. Output length is still capped solely by the key's `max_tokens`.
+
+`output_modalities` stays `["text"]` — it is not derived from `mode: image` in this release:
+`mode` is what distinguishes an image model, and `output_modalities` remains the downstream
+alias's outward promise (independent of which upstream the request is finally routed to).
 
 ```bash
 curl http://127.0.0.1:8080/v1/models \
@@ -685,7 +689,7 @@ envelope. The messages are `Key rate limit exceeded (rpm|tpm)`,
 
 An upstream whose bucket is full is skipped for the next candidate; all full with no attempt →
 `429` (breaker-only skips keep `502`). `background: true` reserves the primary upstream before
-creating the queued row (full → `429`, no row). `/v1/embeddings` uses the same buckets (key
+creating the queued row (full → `429`, no row). `/v1/embeddings` and `/v1/images/generations` use the same buckets (key
 overall, key × service model, upstream model). `/v1/decisions`, `/v1/systemone`, internal
 routing decision calls, the MCP plane and `GET /v1/models` are **not** rate limited.
 
@@ -847,6 +851,25 @@ curl http://127.0.0.1:8080/v1/embeddings \
   -d '{"model":"text-embedding-3-small","input":"hello world"}'
 ```
 
+### POST /v1/images/generations (image models)
+
+Forward an OpenAI-compatible images request (`prompt` required; `size`, `quality`, `n`, `response_format`, etc. are forwarded as the upstream expects) to an upstream whose `protocol_type` is `openai-images`. The endpoint resolves the downstream service model exactly like `/v1/chat/completions` (model binding, quota, routing strategy, candidates), then posts to `<url>/images/generations` with only the top-level `model` replaced by the resolved upstream `model_id`.
+
+- **Acceptance baseline**: this protocol only guarantees the `POST {base}/images/generations` path, the auth/custom headers and byte-for-byte response pass-through — it does not commit to any particular upstream shape (gpt-image family vs dall-e-2/3). There is no shape normalisation: `size` / `quality` / `output_format` / `response_format` are not validated and no `url` ↔ `b64_json` conversion is done; fill parameters according to the upstream's native semantics. The upstream `url` is registered **with `/v1`** (same convention as `openai-embeddings`, see §8 "Upstream URL joining").
+- **Protocol guard**: only `openai-images` models are accepted; a chat, decision or embedding model resolves to `400 no available upstream model for this model` (its protocol family is filtered out of the image ingress's candidates) and never reaches an upstream. The existing non-chat short-circuit in `strategy_decision.go` (a request with no messages) also applies to image requests, so no decision call is made.
+- **Response**: `Content-Type: application/json`, upstream status code relayed, **response body written back byte-for-byte** (no `model` echo, no `data[].b64_json` re-encoding, no `sanitizeUsage`); non-2xx upstream error bodies pass through as-is. Streaming is not supported; `/v1/images/edits` and `/v1/images/variations` are not exposed, and there is no unversioned alias.
+- **Rate limit, circuit breaker and fallback**: the same 60 s window buckets as `/v1/chat/completions` (key overall, key × service model, upstream model) apply; an image request has no output tokens, so the TPM reservation is the estimated input size only (UTF-8 chars of `prompt` / 4, rounded up, at least 1; no default output reserve). Fallback candidates are limited to the `openai-images` protocol family.
+- **Billing**: image models default to `billing_mode: input_only`; for a 200 response usage rows record `completion_tokens = 0` and `total_tokens = prompt_tokens`. Upstream `usage.input_tokens` maps to `prompt_tokens`; `output_tokens` / `total_tokens` are dropped; `usage.cost` keeps priority when present (upstream-reported cost). If the upstream omits `usage` (or returns only non-token fields), the provider estimates it from `prompt`.
+- **Large responses**: the upstream response goes through `ReadUpstreamBody` with a **64 MiB** cap; over the cap returns an explicit error rather than silent truncation (multi-image base64 can reach it). The `url` or `b64_json` carrier is decided by the upstream: the gateway performs no URL proxying, no persistence, no URL renewal and no format conversion. Signed URLs expire on the upstream's schedule, and a returned URL should be treated as a secret.
+- **Not captured**: request log and callback capture do not include `/v1/images/generations` (same policy as `/v1/embeddings`).
+
+```bash
+curl http://127.0.0.1:8080/v1/images/generations \
+  -H "Authorization: Bearer sk-your-data-plane-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-image-1","prompt":"a red fox in snow"}'
+```
+
 ### POST /v1/decisions and POST /v1/systemone (decision models)
 
 Decision models do not generate text. They answer typed questions and return
@@ -861,7 +884,7 @@ either upstream format (cross-protocol calls are translated by the gateway).
 Neither ingress streams: `stream: true` is rejected with `400`.
 
 These ingresses (and the internal routing decision calls made by the `decision` strategy) are
-**not** rate limited; only `/v1/chat/completions`, `/v1/messages` and `/v1/responses` are.
+**not** rate limited; only `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/embeddings` and `/v1/images/generations` are.
 
 **OpenAI Decisions request** — `model`, `input` (string or message array) and
 `questions` (1..128 items, `type` = `predicate` | `choice` | `score` | `box`;
@@ -932,9 +955,9 @@ paths (`/admin/provider-models` and `/admin/service-models`); each filters the s
 | `model_name` | string | Display name. |
 | `url` | string | Upstream base URL. |
 | `credential_id` | integer | Credential referenced for the upstream key; `0` means none. |
-| `protocol_type` | string | Upstream protocol (`ai_model.protocol_type`, formerly `model_type`): `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone`, `gemini-generate-content` or `openai-embeddings`. It also determines how `url` is joined (see "Upstream URL joining" in §8). |
-| `mode` | string | Read-only model type derived from `protocol_type`: `chat`, `embedding` or `decisions` (`openai-decisions` / `systemone` → `decisions`). Same value domain as `GET /v1/models.mode`. |
-| `billing_mode` | string | Billing basis: `per_token` (default, recorded as reported) or `input_only` (completion recorded as 0). Decision protocol types and `openai-embeddings` default to `input_only` on creation. |
+| `protocol_type` | string | Upstream protocol (`ai_model.protocol_type`, formerly `model_type`): `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone`, `gemini-generate-content`, `openai-embeddings` or `openai-images`. It also determines how `url` is joined (see "Upstream URL joining" in §8). |
+| `mode` | string | Read-only model type derived from `protocol_type`: `chat`, `embedding`, `decisions` or `image` (`openai-decisions` / `systemone` → `decisions`; `openai-images` → `image`). Same value domain as `GET /v1/models.mode`. |
+| `billing_mode` | string | Billing basis: `per_token` (default, recorded as reported) or `input_only` (completion recorded as 0). Decision protocol types, `openai-embeddings` and `openai-images` default to `input_only` on creation. |
 | `custom_http_headers` | object \| null | Allowed headers for passthrough (string values). |
 | `compat_options` | object | Model compatibility options for `/v1/responses` (see "Model compatibility options" in §2 `POST /v1/responses`); `{}` when unset. |
 | `quota_day` | integer | Model-level daily token quota; `-1` means unlimited. |
@@ -979,7 +1002,7 @@ cascade-deleted together with its dependent rows (key bindings, key-level rate l
 | `model_name` | string | no | `""` | |
 | `url` | string | **yes** | — | Must be non-empty after trimming. |
 | `credential_id` | integer | no | `0` | Must reference an existing credential, else `400 credential <id> not found`. |
-| `model_type` | string | **yes** | — | Protocol value of the new upstream row (stored in `ai_model.protocol_type`; the **response** field is `protocol_type`). Must be `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone`, `gemini-generate-content` or `openai-embeddings`. |
+| `model_type` | string | **yes** | — | Protocol value of the new upstream row (stored in `ai_model.protocol_type`; the **response** field is `protocol_type`). Must be `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone`, `gemini-generate-content`, `openai-embeddings` or `openai-images`. |
 | `billing_mode` | string | no | derived | `per_token` or `input_only`; decision models default to `input_only`. |
 | `custom_http_headers` | object | no | none | JSON object of string values; `null` stores an empty value. |
 | `compat_options` | object | no | `{}` | Strictly validated: unknown fields or out-of-range values yield `400` with a message naming the field (e.g. `compat_options.responses_route must be one of: chat, messages`). |
@@ -1080,7 +1103,7 @@ Response `200 OK` — the updated model object.
 | Status | Condition |
 |--------|-----------|
 | 200 | Updated. |
-| 400 | Invalid JSON; empty `model_id`/`url`; invalid `model_type` (protocol value); malformed `custom_http_headers`; unknown `credential_id`; negative `rpm_limit` / `tpm_limit` (`... must not be negative`); invalid id; changing the protocol (`model_type` request field) across the chat/decision family while the model still has a manual target edge (`upstream model is a target of N service model(s); detach it before changing model_type family`). Auto-created edges do not block the change. |
+| 400 | Invalid JSON; empty `model_id`/`url`; invalid `model_type` (protocol value); malformed `custom_http_headers`; unknown `credential_id`; negative `rpm_limit` / `tpm_limit` (`... must not be negative`); invalid id; changing the protocol (`model_type` request field) across protocol families (chat / embedding / decisions / image) while the model still has a manual target edge (`upstream model is a target of N service model(s); detach it before changing model_type family`). Auto-created edges do not block the change. |
 | 404 | Model not found. |
 
 #### DELETE /admin/provider-models/{id}
@@ -1114,6 +1137,8 @@ Response `200 OK`:
 #### POST /admin/provider-models/{id}/connectivity
 
 Probe an upstream with a minimal request — one user message asking the model to reply with the single word `hello`, `max_tokens=8` — to check that the address is reachable, the credential is valid, and the model actually answers.
+
+The probe is dispatched by the model's protocol family. For an image model (`openai-images`) it degrades to a `/v1/models` **reachability check** only: no real image-generation request is sent and no real billing is incurred. On success `reply` is the fixed text `reachability check only: /v1/models responded, this does not guarantee image generation will succeed` — **connectivity for an image model is a reachability check and does not mean the model can generate images**. Other families keep their existing probe.
 
 **The probe result is always returned with HTTP `200`**; success or failure lives in the body's `ok` field:
 
@@ -1160,7 +1185,7 @@ Request body:
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `model_type` | string, required | `openai-completions`, `anthropic-messages` or `gemini-generate-content`. |
+| `model_type` | string, required | `openai-completions`, `anthropic-messages`, `gemini-generate-content`, `openai-embeddings` or `openai-images`. |
 | `url` | string, required | Same semantics as an upstream `ai_model` row's `url`: `openai-completions` is a base ending in `/v1`, `anthropic-messages` is the host. |
 | `api_key` | string, optional | Used directly — for a key that has not been stored yet. Retained for compatibility. |
 | `credential_id` | number, optional | Resolve the credential's first header secret instead of passing a key. `0` means no credential. |
@@ -1257,7 +1282,7 @@ ensured in the same transaction; a name clash is skip-and-warn only (see §3.11)
 Applies model-level fields from the request body to every variant in the group in one
 transaction and returns the updated group. The request body accepts the same fields as `PUT /admin/provider-models/{id}` minus `provider`, `model_id`, `url`, `credential_id` and
 `enabled` (the identity fields and variant-level fields are omitted and not modified).
-Changing `model_type` across the chat/decision family is rejected with `400` while any variant is a
+Changing `model_type` across protocol families (chat / embedding / decisions / image) is rejected with `400` while any variant is a
 target of a manual service-model edge (`auto_created=false`); auto-created edges do not block it.
 
 Response `200 OK`:
@@ -2157,7 +2182,7 @@ name-key clash records a `service_model` `skipped` warning with message
 | `provider_models[].provider` / `model_id` | string | `model_id` required; `(provider, model_id)` is the key. |
 | `provider_models[].url` | string | Required. |
 | `provider_models[].credential` | string | Credential **name**; empty = no credential. Must resolve to an existing/planned credential. |
-| `provider_models[].model_type` | string | Protocol value (stored in `ai_model.protocol_type`): `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone`, `gemini-generate-content` or `openai-embeddings`. |
+| `provider_models[].model_type` | string | Protocol value (stored in `ai_model.protocol_type`): `openai-completions`, `anthropic-messages`, `openai-responses`, `openai-decisions`, `systemone`, `gemini-generate-content`, `openai-embeddings` or `openai-images`. |
 | `provider_models[].model_name` | string | Optional display name. |
 | `provider_models[].quota_day` / `enabled` | integer / bool | Optional; defaults `-1` / `true`. |
 | `provider_models[].context_window` | integer | Optional capability declaration; must be `>= 0` (validated like `POST /admin/provider-models`) and is copied to the auto-created service model. |
@@ -2608,6 +2633,15 @@ every request names a service model, and each service model is 1:1 with its rout
 configuration. A candidate edge may target an `up` row or another `down` row (recursive
 routing, §2).
 
+**Configuration advice: attach only candidates of one protocol family to a service model**
+(chat / embedding / decisions / image). Mixed-family candidates (a service model with both
+image and other-family candidates, or with a `down` row) are not committed in this release:
+each ingress filters candidates by protocol family (the image ingress keeps image-family
+candidates only), the "all candidates same family" rule of `candidatesKind` classifies a mixed
+pool as chat family, routing preview may drop image candidates, and `/v1/models`'s `mode` gives
+a single value by the fixed priority. The admin plane does not enforce this (same treatment as
+existing decision / embedding mixed pools).
+
 **Service model object**
 
 | Field | Type | Notes |
@@ -2658,7 +2692,7 @@ auto-created instances look like ordinary service models in the response.
 | `PUT /admin/service-models/{id}` | Partial update; absent fields unchanged. Strategy config is re-validated; normalised config is written back. |
 | `DELETE /admin/service-models/{id}` | Delete: `204`. In the same transaction clears its target edges, key bindings and `guardrail_bindings.scope=model` bindings. |
 | `GET /admin/service-models/strategies` | Available strategies and their config fields: `{"strategies": [...]}`. `503` when the data plane is not wired. |
-| `POST /admin/service-models/{id}/preview` | Run this service model's strategy for a real key without sending a forwarding request: `{"api_key_id", "request": {...}}` → `{"service_model_id", "strategy", "provider_model_id", "model_id", "model_name", "cause", "detail"}`. `cause` is one of `single_candidate` / `short_circuit` / `llm_classifier` / `non-chat request` / `simple_shuffle` / `least_busy` / `latency_based` / `usage_based` / `cost_based` / `first_candidate` (`first_candidate`: the strategy produced no usable answer, so the first candidate by `(priority, upstream_id)` is used; `non-chat request`: the request carries no chat messages (e.g. an embedding request), so `decision` skips the decision model and returns the first priced candidate). For the `decision` strategy this really calls the decision model. |
+| `POST /admin/service-models/{id}/preview` | Run this service model's strategy for a real key without sending a forwarding request: `{"api_key_id", "request": {...}}` → `{"service_model_id", "strategy", "provider_model_id", "model_id", "model_name", "cause", "detail"}`. `cause` is one of `single_candidate` / `short_circuit` / `llm_classifier` / `non-chat request` / `simple_shuffle` / `least_busy` / `latency_based` / `usage_based` / `cost_based` / `first_candidate` (`first_candidate`: the strategy produced no usable answer, so the first candidate by `(priority, upstream_id)` is used; `non-chat request`: the request carries no chat messages (e.g. an embedding or image request), so `decision` skips the decision model and returns the first priced candidate). For the `decision` strategy this really calls the decision model. |
 | `GET /admin/service-models/{id}/targets` | List edges: `{"targets": [...]}`. |
 | `POST /admin/service-models/{id}/targets` | Create an edge: `{"provider_model_id", "scope", "scope_id", "priority", "enabled"}` → `201`. `provider_model_id` may reference an `up` row or another `down` row (`ai_model.id`). Duplicate four-tuple → `409 this upstream model is already a target in the same scope`; unknown `provider_model_id` → `400 upstream model N not found`. |
 | `PUT /admin/service-models/{id}/targets/{target_id}` | Partial update of an edge owned by service model `{id}`; a target belonging to another service model yields `404 target not found`. |
@@ -2709,7 +2743,7 @@ and have their config normalised on write.
   `decision model is not a decision-protocol model`. It is a site-level ID that is not itself
   a candidate), `max_candidates`, `max_short_tokens`, `max_context_tokens`, `max_chars`,
   `timeout_ms`, `cooldown_seconds`, `short_circuit_enabled`. Causes: `single_candidate`,
-  `short_circuit`, `llm_classifier`, `non-chat request` (embedding or other non-chat request skips the decision model).
+  `short_circuit`, `llm_classifier`, `non-chat request` (embedding, image or other non-chat request skips the decision model).
 - `simple-shuffle` — weighted random among the candidates. Config: `weights` (JSON object
   mapping the canonical positive base-10 `provider_model_id` string — e.g. `"12"`, not `"0"`,
   `"+1"`, `"01"` or whitespace-padded — to an integer 1..10000) and `default_weight` (integer
@@ -3520,7 +3554,7 @@ Response `200 OK`:
 | 404 | admin / user planes | Target resource does not exist (or is not owned). |
 | 409 | admin plane | Credential is still referenced by a model or MCP server and cannot be deleted; duplicate MCP server name/prefix; a price or currency rate already exists at that `effective_at`. |
 | 429 / 403 | data plane | Quota exceeded; the exact status is `-quota-exceeded-status` (default `429`) and a `Retry-After` header is set. The body carries `unit` (`token` / `cost`) and, for cost rules, `currency` (§3.10). |
-| 429 | data plane | Rate limit exceeded (three ingresses only); **always** `429` regardless of `-quota-exceeded-status`, with `Retry-After` in seconds (≥ 1). OpenAI-style body on chat/responses, Anthropic `rate_limit_error` on `/v1/messages` (§2 "429 rate limiting"). |
+| 429 | data plane | Rate limit exceeded (five ingresses only: `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/embeddings`, `/v1/images/generations`); **always** `429` regardless of `-quota-exceeded-status`, with `Retry-After` in seconds (≥ 1). OpenAI-style body on chat/responses, Anthropic `rate_limit_error` on `/v1/messages` (§2 "429 rate limiting"). |
 | 500 | all planes | Internal error. |
 | 503 | data plane / guardrail admin test | A `fail_closed` guardrail failed (`guardrail_unavailable`), or the guardrail engine is unavailable. |
 | 502 | data plane | Upstream connection failure or an untranslatable upstream response. |
@@ -3609,7 +3643,7 @@ See [docs/deploy.md](deploy.md) for the full runbook, including the warning to b
 
 | Topic | Detail |
 |-------|--------|
-| Request log / callback capture | Request/response capture (request log and callback middleware) covers `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/decisions`, `/v1/systemone`; `/v1/embeddings` is **not** captured in this release. |
+| Request log / callback capture | Request/response capture (request log and callback middleware) covers `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/decisions`, `/v1/systemone`; `/v1/embeddings` and `/v1/images/generations` are **not** captured in this release. |
 | Upstream URL joining | See "Upstream URL joining" below. Trailing slashes on `url` are trimmed. |
 | SSRF policy | Outbound requests (upstreams and webhook receivers) always run through URL, dial and redirect validation. Private/loopback targets are **allowed by default**; start with `-allow-private-upstreams=false` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=false`) for strict mode. The permanently denied set (cloud metadata, link-local, unspecified, multicast, TEST-NET) is blocked in every configuration. |
 | Body size | 200 MiB per request on the data plane by default (`-max-request-body-mb`), 1 MiB on the admin/user planes; larger bodies are rejected (`413` on the data plane, `400` on the admin/user planes) — never truncated. |
@@ -3632,6 +3666,7 @@ other** — check them one by one when configuring a model:
 | `systemone` | `<host>/v1` | `<url>/systemone` |
 | `gemini-generate-content` | `https://generativelanguage.googleapis.com/v1beta` | `<url>/models/{model}:generateContent` (streaming: `<url>/models/{model}:streamGenerateContent?alt=sse`) |
 | `openai-embeddings` | `<host>/v1` | `<url>/embeddings` |
+| `openai-images` | `<host>/v1` | `<url>/images/generations` |
 
 Trailing slashes on `url` are trimmed. Hence `https://api.openai.com/v1` with `openai-responses`
 becomes `https://api.openai.com/v1/responses`, while the same `url` with `anthropic-messages`
