@@ -117,7 +117,7 @@ func TestServiceModelClassificationFrequencyImport(t *testing.T) {
 
 	payload := map[string]any{
 		"dry_run": false,
-		"service_models": []map[string]any{
+		"service_models": []map[string]any{ // renamed:asserts-absence
 			{"name": "chat-session", "routing_strategy": "decision",
 				"routing_strategy_args":    `{"decision_model_id":1}`,
 				"classification_frequency": "per_session"},
