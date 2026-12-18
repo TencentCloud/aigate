@@ -1002,27 +1002,9 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 		if m.Name == "" {
 			continue
 		}
-		data = append(data, modelEntry(m.Name, created, m, modeForProtocols(protocols[m.ID])))
+		data = append(data, modelEntry(m.Name, created, m, provider.ModeForProtocols(protocols[m.ID])))
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
-}
-
-// modeForProtocols 把下游模型候选上游协议列表映射为 /v1/models 的 mode：
-// 任一候选属嵌入族 → "embedding"；否则任一属决策族 → "decisions"；否则 "chat"（含无候选）。
-func modeForProtocols(protocols []string) string {
-	hasDecision := false
-	for _, p := range protocols {
-		switch provider.ProtocolFamily(p) {
-		case provider.FamilyEmbedding:
-			return "embedding"
-		case provider.FamilyDecision:
-			hasDecision = true
-		}
-	}
-	if hasDecision {
-		return "decisions"
-	}
-	return "chat"
 }
 
 // writeQuotaExceeded 写出配额超限响应：按配置的状态码（默认 429）+ Retry-After 头；

@@ -42,3 +42,43 @@ func TestProtocolFamily(t *testing.T) {
 		t.Fatal("IsEmbeddingModelType(openai-completions) = true")
 	}
 }
+
+func TestModeForProtocol(t *testing.T) {
+	cases := map[string]string{
+		protocol.TypeOpenAICompletions:     "chat",
+		protocol.TypeAnthropicMessages:     "chat",
+		protocol.TypeOpenAIResponses:       "chat",
+		protocol.TypeGeminiGenerateContent: "chat",
+		protocol.TypeOpenAIDecisions:       "decisions",
+		protocol.TypeSystemOne:             "decisions",
+		protocol.TypeOpenAIEmbeddings:      "embedding",
+		"":                                 "chat",
+		"unknown-protocol":                 "chat",
+	}
+	for mt, want := range cases {
+		if got := provider.ModeForProtocol(mt); got != want {
+			t.Errorf("ModeForProtocol(%q) = %q, want %q", mt, got, want)
+		}
+	}
+}
+
+func TestModeForProtocols(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want string
+	}{
+		{"empty", nil, "chat"},
+		{"chat only", []string{protocol.TypeOpenAICompletions}, "chat"},
+		{"decision wins over chat", []string{protocol.TypeOpenAICompletions, protocol.TypeSystemOne}, "decisions"},
+		{"decision wins over chat (reversed)", []string{protocol.TypeSystemOne, protocol.TypeOpenAICompletions}, "decisions"},
+		{"embedding wins over decision", []string{protocol.TypeOpenAIDecisions, protocol.TypeOpenAIEmbeddings}, "embedding"},
+		{"embedding wins over decision (reversed)", []string{protocol.TypeOpenAIEmbeddings, protocol.TypeOpenAIDecisions}, "embedding"},
+		{"unknown", []string{"unknown-protocol"}, "chat"},
+	}
+	for _, c := range cases {
+		if got := provider.ModeForProtocols(c.in); got != c.want {
+			t.Errorf("ModeForProtocols(%s) = %q, want %q", c.name, got, c.want)
+		}
+	}
+}

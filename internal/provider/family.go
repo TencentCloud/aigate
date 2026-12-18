@@ -13,8 +13,9 @@
 
 package provider
 
-// 本文件定义协议族（chat / decision / embedding）判定：入口守卫、候选过滤与
-// 跨族变更校验共用同一口径，避免散落的布尔判断出现分歧。
+// 本文件定义协议族（chat / decision / embedding）判定与模型类型 mode 的派生：
+// 入口守卫、候选过滤、跨族变更校验与 /v1/models、管理面响应共用同一口径，
+// 避免散落的布尔判断出现分歧。
 
 import (
 	"aigate/internal/protocol"
@@ -40,6 +41,44 @@ func ProtocolFamily(modelType string) string {
 	default:
 		return FamilyChat
 	}
+}
+
+// 模型类型（mode）的对外取值，与 GET /v1/models 的 mode 契约一致。
+const (
+	ModeChat      = "chat"
+	ModeEmbedding = "embedding"
+	ModeDecisions = "decisions"
+)
+
+// ModeForProtocol 把单个上游协议映射为模型类型 mode。
+// ProtocolFamily 返回单数 "decision"，对外契约沿用复数 "decisions"，转换只此一处。
+func ModeForProtocol(protocolType string) string {
+	switch ProtocolFamily(protocolType) {
+	case FamilyEmbedding:
+		return ModeEmbedding
+	case FamilyDecision:
+		return ModeDecisions
+	default:
+		return ModeChat
+	}
+}
+
+// ModeForProtocols 把下游模型候选上游的协议列表映射为 mode：任一嵌入 → embedding；
+// 否则任一决策 → decisions；其余（含无候选、未知协议）→ chat。
+func ModeForProtocols(protocols []string) string {
+	hasDecision := false
+	for _, p := range protocols {
+		switch ModeForProtocol(p) {
+		case ModeEmbedding:
+			return ModeEmbedding
+		case ModeDecisions:
+			hasDecision = true
+		}
+	}
+	if hasDecision {
+		return ModeDecisions
+	}
+	return ModeChat
 }
 
 // IsEmbeddingModelType 报告 model_type 是否属于嵌入协议族。
