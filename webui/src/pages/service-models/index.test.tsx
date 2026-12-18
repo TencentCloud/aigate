@@ -369,7 +369,7 @@ describe("service model page", () => {
     });
   });
 
-    it("keeps the saved classification_frequency in the routing drawer", async () => {
+  it("keeps the saved classification_frequency in the routing drawer", async () => {
     // 路由设置抽屉回填并提交分类频率：用无必填字段的策略，避免 Save 被必填项挡住。
     SERVICE_MODELS = [
       {

@@ -2671,8 +2671,11 @@ either header is routed as `every_request`. `every_request` runs the strategy on
 `per_message` replays the cached candidate while the same turn is continuing — a turn is
 identified by `X-Conversation-Request-ID`, or, when that header is absent, by the newest
 non-system message in the request body being a new human user message (a new turn re-runs the
-strategy and overwrites the cache). A replayed candidate must still be in the current healthy
-candidate set, otherwise the strategy runs again and refreshes the cache. The decision cache
+strategy and overwrites the cache). A replayed candidate must still be in the current candidate
+set and, for runtime-aware strategies (`least-busy`, `latency-based`, `usage-based`,
+`cost-based`, `simple-shuffle`), must not be cooling down and must pass the same upstream
+RPM/TPM limit pre-filter the strategy path uses; otherwise the strategy runs again and
+refreshes the cache. The decision cache
 lives in-process and, with `-redis-url`, in the shared Redis with a one-hour idle TTL; reads and
 writes are fail-open. Only the data plane reads the cache: a replay is logged with
 `cause = cache_replay`. The preview endpoint (`POST /admin/service-models/{id}/preview`) always

@@ -18,9 +18,12 @@ package admin_test
 // 以及导入路径同一校验口径。
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
+
+	"aigate/internal/model"
 )
 
 // TestServiceModelClassificationFrequencyDefault 验证创建时省略分类频率补 every_request，
@@ -162,5 +165,41 @@ func TestServiceModelClassificationFrequencyImport(t *testing.T) {
 	}
 	if seen["chat-session"] != "per_session" || seen["chat-default"] != "every_request" {
 		t.Fatalf("list classification frequencies = %+v", seen)
+	}
+}
+
+// TestServiceModelClassificationFrequencyLegacyEmptyRow 验证存量行（库里分类频率为空串，
+// 如升级前写入或绕开写路径直接落库）在 GET / 列表响应里规范化为 every_request。
+func TestServiceModelClassificationFrequencyLegacyEmptyRow(t *testing.T) {
+	srv, store, token := newAdminServer(t)
+
+	// 经 store 落一行下游模型，再用 store 的更新把分类频率写成空串（模拟存量/绕过写路径的数据：
+	// 插入时 GORM 会套列默认值，空值只能经显式更新落库）。
+	legacy := &model.AIModel{
+		ModelType:           model.AIModelKindDown,
+		Name:                "legacy-svc",
+		Enabled:             true,
+		RoutingStrategy:     "simple-shuffle",
+		RoutingStrategyArgs: "{}",
+	}
+	if err := store.CreateServiceModel(context.Background(), legacy); err != nil {
+		t.Fatalf("create legacy service model: %v", err)
+	}
+	if _, err := store.UpdateServiceModel(context.Background(), legacy.ID,
+		map[string]any{"classification_frequency": ""}); err != nil {
+		t.Fatalf("blank legacy classification frequency: %v", err)
+	}
+
+	status, body := doRequest(t, srv, http.MethodGet, "/admin/service-models/"+itoa(legacy.ID), token, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	if got := mustDecode[serviceModelResp](t, body); got.ClassificationFrequency != "every_request" {
+		t.Fatalf("GET legacy classification_frequency = %q, want every_request", got.ClassificationFrequency)
+	}
+
+	status, body = doRequest(t, srv, http.MethodGet, "/admin/service-models", token, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	list := mustDecode[serviceModelListResp](t, body)
+	if len(list.ServiceModels) != 1 || list.ServiceModels[0].ClassificationFrequency != "every_request" {
+		t.Fatalf("list legacy classification_frequency = %+v, want every_request", list.ServiceModels)
 	}
 }

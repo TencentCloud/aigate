@@ -2525,7 +2525,9 @@ curl -X POST http://127.0.0.1:8080/admin/currency-rates \
 请求按 `every_request` 处理。`every_request` 每次请求都跑策略；`per_session` 每个会话只跑一次，
 后续请求复用缓存的候选；`per_message` 在同一轮次内复用缓存——轮次由
 `X-Conversation-Request-ID` 识别，该头缺失时看请求体最新一条非 system 消息是否新的真人提问
-（新一轮会重判并覆盖缓存）。复用的候选必须仍在当前健康候选集内，否则重新跑策略并刷新缓存。
+（新一轮会重判并覆盖缓存）。复用的候选必须仍在当前候选集内，且对运行态策略
+（`least-busy`、`latency-based`、`usage-based`、`cost-based`、`simple-shuffle`）必须不在冷却中、
+并通过与策略路径同一口径的上游 RPM/TPM 限额预过滤，否则重新跑策略并刷新缓存。
 决策缓存是进程内的；配置 `-redis-url` 时使用共享 Redis，空闲 TTL 一小时；读写一律 fail-open。
 只有数据面读取缓存：命中时日志记 `cause = cache_replay`。预览接口
 （`POST /admin/service-models/{id}/preview`）总是跑策略、不读缓存。

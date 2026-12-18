@@ -165,6 +165,17 @@ type serviceModelTargetUpdateRequest struct {
 	Enabled         *bool   `json:"enabled"`
 }
 
+// normalizeClassificationFrequency 归一化读路径的分类频率：空串与未知值按 every_request 返回，
+// 与写路径（applyServiceModelValidation）和数据面 classifyFrequency 同一口径。
+func normalizeClassificationFrequency(freq string) string {
+	switch freq {
+	case model.ClassificationFrequencyPerMessage, model.ClassificationFrequencyPerSession:
+		return freq
+	default:
+		return model.ClassificationFrequencyEveryRequest
+	}
+}
+
 func toServiceModelResponse(m *model.AIModel) serviceModelResponse {
 	return serviceModelResponse{
 		ID:                      m.ID,
@@ -177,7 +188,7 @@ func toServiceModelResponse(m *model.AIModel) serviceModelResponse {
 		Enabled:                 m.Enabled,
 		RoutingStrategy:         m.RoutingStrategy,
 		RoutingStrategyArgs:     m.RoutingStrategyArgs,
-		ClassificationFrequency: m.ClassificationFrequency,
+		ClassificationFrequency: normalizeClassificationFrequency(m.ClassificationFrequency),
 		ContextWindow:           m.ContextWindow,
 		MaxOutputTokens:         m.MaxOutputTokens,
 		SupportsImage:           m.SupportsImage,
