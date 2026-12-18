@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `guardrails instantiate --id` take string path segments. A new
   `TestOpenAPICoverage` fails if either side drifts.
 
+- **Model type in the management WebUI.** `/admin/provider-models*` and the
+  `GET /admin/service-models` list now return a read-only `mode` (`chat`, `embedding`,
+  `decisions`) derived from protocol families (for service models: direct `up` targets
+  only), and both WebUI model lists show a "Model Type" column. The value domain matches
+  `GET /v1/models.mode`. The provider drawer's protocol selector is relabelled
+  "Protocol type" so "Model type" now unambiguously means the derived `mode` column.
+
 ### ⚠️ Breaking
 
 **The model tables are merged back into a single `ai_model` table, and downstream candidates
