@@ -12,7 +12,7 @@
   <a href="https://github.com/TencentCloud/aigate/actions/workflows/ci.yml"><img src="https://github.com/TencentCloud/aigate/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8.svg" alt="Go 1.27+"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.1.0-informational.svg" alt="v0.1.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.3.0-informational.svg" alt="v0.3.0"></a>
 </p>
 
 **Tencent Cloud AIGate is a self-hosted, single-binary LLM gateway.** It puts
@@ -37,7 +37,7 @@ Docker is the fastest path:
 docker run --rm -p 8080:8080 \
   -e AIGATE_INIT_ADMIN_TOKEN=dev-admin-token \
   -v aigate-data:/data \
-  ghcr.io/tencentcloud/aigate:0.1.0
+  ghcr.io/tencentcloud/aigate:0.3.0
 ```
 
 For a self-contained end-to-end run — model, user, key and a chat completion

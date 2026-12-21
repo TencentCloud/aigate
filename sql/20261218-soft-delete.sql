@@ -1,7 +1,7 @@
 -- ---------------------------------------------------------------------------
 -- 软删除（Soft Delete）：13 张配置实体表加 `deleted_at` 列，11 个既有唯一键追加该列。
 --
--- 升级脚本：仅适用于已部署且 `deleted_at` 尚未加上的实例（例如由 0.4.0 版 sql/init.sql
+-- 升级脚本：仅适用于已部署且 `deleted_at` 尚未加上的实例（例如由 0.3.0 之前版本的 sql/init.sql
 -- 安装的库）；全新安装只导入 sql/init.sql（已包含全部列与唯一键），不要跑本文件。
 -- 执行方式：mysql -u... -p dbname < sql/20261218-soft-delete.sql
 --
@@ -18,7 +18,7 @@
 --   * 含 `ADD COLUMN` 与索引重建的语句均为单条 `ALTER TABLE`（MySQL 8 支持多子句）。
 --   * `user_groups`、`credentials`、`webhooks` 没有唯一键，只有 `ADD COLUMN`。
 --   * `api_key_model_rate_limits.model_id` 为当前列名（`sql/20261216-rate-limit.sql` 的
---     `service_model_id` 是 0.4.0 合并表前的旧口径，不可照抄）。
+--     `service_model_id` 是合并表前的旧口径，不可照抄）。
 -- ---------------------------------------------------------------------------
 
 ALTER TABLE `users`

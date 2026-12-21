@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-21
 
 ### Added
 
@@ -301,8 +301,6 @@ affected tables) and SQLite picks the schema up through AutoMigrate.
   AutoMigrate. On first start the one-time backfill creates the auto-created service models
   (name clashes are skipped with a warning; failure leaves the marker false to retry).
 
-## [0.4.0] - 2026-12-16
-
 ### ⚠️ Breaking
 
 **Billing amounts moved from micros (10^-6) to nanos (10^-9), and the price API contract
@@ -355,16 +353,16 @@ migration and no dual-write or legacy JSON compatibility layer.
   columns). If a model only configured `peak`/`offpeak` rows while its base price is `0`,
   requests are now billed `0`. With `enable_peak_pricing=true`, peak/off-peak resolution is
   unchanged and an unevaluable schedule still fails closed to `peak`.
-- **Schema: 26 tables, no in-place upgrade.** `sql/init.sql` now creates **26 tables**
-  (was 24 in 0.3.1): the 23 base tables, `api_key_model_rate_limits` shipped in 0.3.0, and the
+- **Schema: 26 tables, no in-place upgrade.** `sql/init.sql` now creates **26 tables**:
+  the 23 base tables, `api_key_model_rate_limits`, and the
   new `ai_model_price_rates` and `ai_model_price_corrections`;
   `llm_usage_logs` adds `price_id`, `pricing_period`, `pricing_source`, and
-  `fx_rate_micros`; cost columns are renamed as above. MySQL instances (0.3.x or older) are
+  `fx_rate_micros`; cost columns are renamed as above. MySQL instances (0.2.x or older) are
   **not supported for in-place upgrade** — back up, re-initialize from the new
   `sql/init.sql`, and recreate downstream data. SQLite dev databases are rebuilt from
-  AutoMigrate (delete the old file). 0.4.0 is fresh-install only: the incremental scripts
-  shipped up to 0.4.0 (including `sql/20261216-rate-limit.sql`, which applies to pre-0.3.0
-  instances only) must not be run against a 0.3.0 or 0.4.0 schema.
+  AutoMigrate (delete the old file). 0.3.0 is fresh-install only: the incremental scripts
+  shipped up to 0.3.0 (including `sql/20261216-rate-limit.sql`, which applies to pre-0.3.0
+  instances only) must not be run against a 0.3.0 schema.
 
 ### Added
 
@@ -410,8 +408,6 @@ migration and no dual-write or legacy JSON compatibility layer.
   confirmation dialog, and disables deleting snapshots with `usage_count > 0`. Usage and
   quota views render nanos using string/BigInt arithmetic.
 
-## [0.3.1] - 2026-12-16
-
 ### Added
 
 - **Credentials page and reference counts.** The console adds a credentials page (list with name,
@@ -438,8 +434,6 @@ migration and no dual-write or legacy JSON compatibility layer.
   with an empty `api_key` to query the upstream `/models` anonymously without sending an
   `Authorization` header; `api_key` is retained for compatibility.
 
-## [0.3.0] - 2026-12-16
-
 ### ⚠️ Breaking
 
 **The model routing contract is replaced: a public service model (`service_models`) now
@@ -464,7 +458,7 @@ automatic migration and no dual-write compatibility layer.
   (`20261123-cost-billing.sql`, `20261124-auto-routing.sql`, `20261124-model-capabilities.sql`,
   `20261130-model-compat-options.sql`, `20261214-guardrails.sql`, `20261214-mcp-gateway.sql`)
   and `sql/20261216-rate-limit.sql` apply to **pre-0.3.0 (0.2.x) only** and must not be run
-  against a 0.3.0 or 0.4.0 schema. SQLite dev databases are rebuilt from AutoMigrate (reset
+  against a 0.3.0 schema. SQLite dev databases are rebuilt from AutoMigrate (reset
   the file).
 - **Endpoints**: `/admin/models` → `/admin/provider-models` (CRUD, `/discover`,
   `/{id}/connectivity`, `/{id}/prices`); the seven `/admin/model-routers*` endpoints are
@@ -554,7 +548,7 @@ automatic migration and no dual-write compatibility layer.
 - **Schema, admin fields and console.** `sql/init.sql` now creates **24 tables** (was 23),
   adding `api_key_model_rate_limits` (so it shipped in 0.3.0); `sql/20261216-rate-limit.sql`
   is the upgrade-only, non-idempotent MySQL script for pre-0.3.0 instances (0.3.0 fresh
-  installs already include it; 0.4.0 is fresh-install only). Admin key CRUD accepts/returns `rpm_limit`, `tpm_limit`,
+  installs already include it). Admin key CRUD accepts/returns `rpm_limit`, `tpm_limit`,
   `model_rpm_limit`, `model_tpm_limit` (negatives → 400 with English messages, unknown
   downstream names → 400; PUT maps are per-metric whole replacements), provider-model CRUD
   accepts `rpm_limit` / `tpm_limit`, the keys page gains RPM/TPM inputs plus a per-model
@@ -569,8 +563,6 @@ automatic migration and no dual-write compatibility layer.
 - `model_routers` table/endpoints, `ai_models` table, `api_key_models`, `auto` pseudo-model,
   `user_key_required`/BYOK, `role`/`sort_order`, per-binding `api_key`, `llm_usage_logs.router_id`,
   `settings.auto_router_*`, `X-AIGate-Router-Id`, and the `provider/model_id` prefix matching.
-
-## [0.2.11] - 2026-12-15
 
 ### Added
 
@@ -588,7 +580,7 @@ automatic migration and no dual-write compatibility layer.
   are omitted when unconfigured, identity/constant aliases are always present. No schema change.
   See `docs/API.md` §2 (`GET /v1/models`) and §3.1 (`POST /admin/models/discover`).
 - **MCP gateway (M1).** `/mcp`, `/mcp/{name}`, `/mcp/sse` and `/mcp/enabled` (originally behind
-  a `-mcp-enabled` / `AIGATE_MCP_ENABLED` switch, default `false`; removed in Unreleased)
+  a `-mcp-enabled` / `AIGATE_MCP_ENABLED` switch, default `false`; removed in 0.3.0)
   aggregate registered upstream
   MCP servers behind `sk-` key authentication with per-key server/tool grants, server-prefixed
   tool names, Streamable HTTP and legacy SSE, and session-to-key binding. Admin CRUD, connectivity
@@ -684,8 +676,6 @@ automatic migration and no dual-write compatibility layer.
   blocked in every configuration, and URL, dial-time and redirect validation still run on every
   outbound request (upstreams and webhook receivers alike).
 
-## [0.2.10] - 2026-12-09
-
 ### Added
 
 - **Upstream failures no longer surface as user-visible errors** — three layers, all opt-in per
@@ -717,8 +707,6 @@ automatic migration and no dual-write compatibility layer.
   - `4xx` responses never trigger a retry or a fallback — the request itself is at fault, and
     switching models would only mask the defect.
 
-## [0.2.9] - 2026-12-09
-
 ### Fixed
 
 - **Tool results containing images no longer blow past the upstream context window** — tools such
@@ -735,8 +723,6 @@ automatic migration and no dual-write compatibility layer.
   the same 2 MB request drops from about 1.13 M prompt tokens to 110,299 and returns `200`.
   Images are flushed only after the whole run of tool results, so an assistant message's parallel
   `tool_calls` stay answered by contiguous `tool` messages.
-
-## [0.2.8] - 2026-12-09
 
 ### Fixed
 
@@ -759,8 +745,6 @@ automatic migration and no dual-write compatibility layer.
   the placeholder says explicitly that no result was recorded, so the model does not mistake it for
   a real tool run. Already balanced sequences are left untouched.
 
-## [0.2.7] - 2026-12-08
-
 ### Fixed
 
 - **Codex MCP and `apply_patch` tools reach chat-completions upstreams** — when `/v1/responses`
@@ -781,8 +765,6 @@ automatic migration and no dual-write compatibility layer.
   read error after the upstream already finished is recorded as `200` with its usage (and the
   round is persisted when `store` is on).
 
-## [0.2.6] - 2026-12-08
-
 ### Fixed
 
 - **WebP screenshots no longer break Anthropic conversations** — Anthropic intermittently
@@ -797,8 +779,6 @@ automatic migration and no dual-write compatibility layer.
   are forwarded unchanged, and conversions are cached so a repeated history image is
   decoded once.
 
-## [0.2.5] - 2026-12-08
-
 ### Changed
 
 - **The data-plane request body limit now defaults to 200 MiB** (was 1 MiB) —
@@ -809,8 +789,6 @@ automatic migration and no dual-write compatibility layer.
   history) failed for the same reason. Deployments that set the variable explicitly are
   unaffected.
 
-## [0.2.4] - 2026-12-07
-
 ### Fixed
 
 - **`developer` messages no longer break OpenAI-compatible chat upstreams** — Codex sends
@@ -820,8 +798,6 @@ automatic migration and no dual-write compatibility layer.
   every turn with `400001 request parameters are malformed`. The gateway now rewrites
   `developer` to `system` before calling a chat-completions upstream; `developer` already
   has system-level priority, so the prompt meaning is unchanged.
-
-## [0.2.1] - 2026-12-07
 
 ### Fixed
 

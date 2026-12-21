@@ -71,14 +71,13 @@ DSN 结构为 `user:password@tcp(host:port)/database?params`。请保留 `parseT
 以保证时间列正确扫描，并设置 `charset=utf8mb4`。
 
 schema 变更需在 GORM 模型与 `sql/init.sql` 两处同步（`init.sql` 是全新安装的单一
-事实源）：直接修改 `sql/init.sql`。**0.4.0 不提供从 0.3.x 及更早的就地升级**（0.3.0 起也不支持）：既有
-MySQL 实例（0.3.x 及更早）请先备份，再按新的 `sql/init.sql` 重新初始化并重新创建业务数据
-（模型、路由、密钥等）；旧库无法原地推导新价目表与纳元化列。SQLite 开发库由启动时
-AutoMigrate 重建（删除旧数据库文件）。0.4.0 相对 0.2.x/0.3.x 仅支持全新安装：截至 0.4.0 的
-增量脚本（含仅适用于 pre-0.3.0 实例的 `sql/20261216-rate-limit.sql`）不得对 0.3.0 或 0.4.0
-schema 执行。唯一适用于 0.4.0 MySQL schema 的增量脚本是自动服务模型发布新增的
-`sql/20261216-auto-service-model.sql`（见下文「自动服务模型 schema 升级」）；用更新后的
-`sql/init.sql` 全新安装的实例已包含这些列。
+事实源）：直接修改 `sql/init.sql`。**0.3.0 不提供从 0.2.x 的就地升级**：既有
+MySQL 实例（0.2.x 及更早）请先备份，再按新的 `sql/init.sql` 重新初始化并重新创建业务数据
+（模型、路由、密钥、价格等）；旧库无法原地推导合并后的 `ai_model` 表、软删除列、限流表与纳元化列。
+SQLite 开发库由启动时 AutoMigrate 重建（删除旧数据库文件）。0.3.0 相对 0.2.x 仅支持全新安装：截至
+0.3.0 的增量脚本（含仅适用于 pre-0.3.0 实例的 `sql/20261216-rate-limit.sql`）不得对 0.3.0
+schema 执行。增量升级脚本见 `CHANGELOG.md` 的 0.3.0 → Database migration 段；用更新后的
+`sql/init.sql` 全新安装的实例已包含所有列与表。
 
 ## 配置项
 
@@ -399,7 +398,7 @@ Docker；宿主机没有 `mysql` 客户端时会自动 `docker exec` 进容器�
 `aigate_e2e` 库、导入 `sql/init.sql` 后跑同一套用例；设置 `AIGATE_E2E_MYSQL_USE_EXISTING=1`
 可改为复用已有 MySQL 实例。前置条件与环境变量覆盖见 `test/e2e/README.md`。
 
-### 历史版本：从 0.1.0 升级到 0.2.0（仅适用于 0.2.x；0.4.0 仅支持全新安装）
+### 历史版本：从 0.1.0 升级到 0.2.0（仅适用于 0.2.x；0.3.0 仅支持全新安装）
 
 MySQL 部署**不会**自动迁移；SQLite 部署由 AutoMigrate 在启动时补齐。MySQL 请在启动新版本前
 按下面顺序执行五个增量脚本。全新安装只导入 `sql/init.sql` 就够了；前四个脚本不可重复执行，
@@ -430,14 +429,13 @@ MCP 面路由始终注册，没有单独开关；未登记任何上游服务器�
 ### 限流相关的 schema 升级（仅 pre-0.3.0）
 
 > 历史说明：执行当时模型表还是 `provider_models` / `service_models`。在当前（合并为 `ai_model` 的）
-> 版本上，唯一受支持的安装路径是全新导入 `sql/init.sql`（0.4.0 起的全新安装口径）；本脚本仅保留其
+> 版本上，唯一受支持的安装路径是全新导入 `sql/init.sql`（0.3.0 起的全新安装口径）；本脚本仅保留其
 > 历史升级窗口。
 
-`api_key_model_rate_limits` 与限流列随 **0.3.0** 发布（当时 `sql/init.sql` 为 24 张表；
-0.4.0 为 26 张表并已包含）。`sql/20261216-rate-limit.sql` 仅适用于 0.3.0 之前创建
-（pre-0.3.0 / 20261216 前）的 MySQL 实例，不得对 0.3.0 或 0.4.0 schema 执行；
-**0.4.0 相对 0.2.x/0.3.x 仅支持全新安装**，请直接导入 `sql/init.sql`；下文的自动服务模型
-脚本才是适用于 0.4.0 schema 的升级脚本。
+`api_key_model_rate_limits` 与限流列随 **0.3.0** 发布（`sql/init.sql` 共 26 张表并已包含）。
+`sql/20261216-rate-limit.sql` 仅适用于 0.3.0 之前创建
+（pre-0.3.0 / 20261216 前）的 MySQL 实例，不得对 0.3.0 schema 执行；
+**0.3.0 相对 0.2.x 仅支持全新安装**，请直接导入 `sql/init.sql`。
 
 ```bash
 mysql -u... -p dbname < sql/20261216-rate-limit.sql     # （历史，仅 pre-0.3.0）api_keys / provider_models 的 rpm_limit + tpm_limit，以及 api_key_model_rate_limits 表
@@ -447,10 +445,10 @@ mysql -u... -p dbname < sql/20261216-rate-limit.sql     # （历史，仅 pre-0.
 会以 `Duplicate column name` 报错，这是刻意为之。SQLite 由 AutoMigrate 补齐列与新表。
 脚本只加列/建表、不改写已有行，因此未配置上限时（全部为 0 = 不限）数据面行为与之前一致。
 
-### 自动服务模型 schema 升级（仅 MySQL；0.4.0 schema → 自动服务模型版本）
+### 自动服务模型 schema 升级（仅 MySQL；pre-0.3.0 模型 schema）
 
-> 历史说明：本脚本面向 0.4.0 schema，当时的模型表是 `provider_models` 与 `service_models` /
-> `service_model_targets`。当前版本已将它们合并为 `ai_model` + `ai_model_targets`；请在新库上全新
+> 历史说明：本脚本面向 pre-0.3.0 模型 schema，当时的模型表是 `provider_models` 与 `service_models` /
+> `service_model_targets`。0.3.0 版本已将它们合并为 `ai_model` + `ai_model_targets`；请在新库上全新
 > 导入当前 `sql/init.sql`，不要执行这些增量脚本。
 
 自动创建服务模型能力新增 `service_models.auto_key`（`CHAR(64) NULL`，唯一键
@@ -462,7 +460,7 @@ MySQL 请在启动新二进制前执行一次新增的增量脚本：
 mysql -u... -p dbname < sql/20261216-auto-service-model.sql # auto_key + uk_service_models_auto_key、目标边 auto_created、回填标记
 ```
 
-这是适用于**尚未包含这些列的 0.4.0 `sql/init.sql` 安装实例**的升级脚本。用更新后的
+这是适用于**尚未包含这些列的 pre-0.3.0 `sql/init.sql` 安装实例**的升级脚本。用更新后的
 `sql/init.sql` 全新安装的实例已包含这三项，**不得**再执行该脚本。脚本仅用于升级、不可重复
 执行（`ALTER TABLE ... ADD COLUMN` 与新增唯一索引）；第二次执行会以
 `Duplicate column name` 报错，这是刻意为之。SQLite 由启动时 AutoMigrate 补齐列。脚本只加

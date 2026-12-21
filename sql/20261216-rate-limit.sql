@@ -3,7 +3,7 @@
 --
 -- 升级脚本：仅适用于 0.3.0 之前（pre-0.3.0 / 20261216 前创建）的实例，执行一次即可；
 -- 重复执行会因列已存在报错。api_key_model_rate_limits 已随 0.3.0 的 sql/init.sql 发布；
--- 0.3.0 及 0.4.0 的全新安装只导入 sql/init.sql（0.4.0 仅支持全新安装），不要跑本文件。
+-- 0.3.0 的全新安装只导入 sql/init.sql，不要跑本文件。
 -- 执行方式：mysql -u... -p dbname < sql/20261216-rate-limit.sql
 --
 -- rpm_limit / tpm_limit 以 INT NOT NULL DEFAULT 0 落库，0 表示不限；本设计不新增 TEXT 列

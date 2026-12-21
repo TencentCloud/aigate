@@ -11,19 +11,16 @@
 - **v0.1.x** —— 能力基座：双协议数据面（OpenAI + Anthropic）、分层 token 配额与用量记账、
   凭据保险柜与 BYOK、签名 Webhook 事件、幂等导入与自助密钥。
 - **v0.2.x** —— 模型降级、Anthropic 流式与转换修正、密钥生命周期、用户分组等。
-- **v0.3.x** —— MCP 网关（始终启用）、下游服务模型与 1:N 路由、模型组（多凭据变体）、
-  手动添加模型、连通性测试与模型发现、请求日志与日志回调（Langfuse / OTLP）。
-- **v0.4.0** —— 护栏（策略、绑定、模板、测试面板与运行记录）、Embeddings 入口与
-  `openai-embeddings` 上游协议、按密钥/上游模型限流（进程内或 Redis）、路由策略
-  （加权 simple-shuffle、least-busy、延迟/用量/成本感知）与运行态指标、
-  可逆 PII 令牌化与日志掩码。
+- **v0.3.0** —— MCP 网关（始终启用）、下游服务模型与 1:N 路由、模型组（多凭据变体）、
+  手动添加模型、连通性测试与模型发现、请求日志与日志回调（Langfuse / OTLP）、
+  护栏（策略、绑定、模板、测试面板与运行记录）、Embeddings 入口与 `openai-embeddings`
+  上游协议、按密钥/上游模型限流（进程内或 Redis）、路由策略（加权 simple-shuffle、
+  least-busy、延迟/用量/成本感知）与运行态指标、可逆 PII 令牌化与日志掩码、
+  `aigatectl` 全量封装控制面端点（106 条命令一一对应 `docs/openapi.yaml` 的管理面、
+  用户面与 `/healthz`、`/version`）、配置实体软删除、合并后的 `ai_model` 表与图像生成
+  （`/v1/images/generations` + `openai-images`）。
 
 明细见 [CHANGELOG.md](../CHANGELOG.md)。
-
-## 待发布（Unreleased）
-
-- **`aigatectl` 全量封装控制面端点** —— 106 条命令一一对应 `docs/openapi.yaml` 的
-  管理面、用户面与 `/healthz`、`/version`；明细见 changelog 的 Unreleased 段。
 
 ## 下一步 — 候选
 

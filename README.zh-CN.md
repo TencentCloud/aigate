@@ -12,7 +12,7 @@
   <a href="https://github.com/TencentCloud/aigate/actions/workflows/ci.yml"><img src="https://github.com/TencentCloud/aigate/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8.svg" alt="Go 1.27+"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.1.0-informational.svg" alt="v0.1.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.3.0-informational.svg" alt="v0.3.0"></a>
 </p>
 
 **腾讯云 AIGate 是自托管、单二进制的 LLM 网关。** 它把 OpenAI 与 Anthropic
@@ -34,7 +34,7 @@ Docker 最快：
 docker run --rm -p 8080:8080 \
   -e AIGATE_INIT_ADMIN_TOKEN=dev-admin-token \
   -v aigate-data:/data \
-  ghcr.io/tencentcloud/aigate:0.1.0
+  ghcr.io/tencentcloud/aigate:0.3.0
 ```
 
 想看完整闭环——建模型、建用户、发 Key，并通过本地 mock 上游完成一次对话，

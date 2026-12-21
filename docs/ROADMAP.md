@@ -14,22 +14,19 @@ Day-to-day work is tracked in issues, and shipped work is recorded in
   idempotent import plus self-service keys.
 - **v0.2.x** — model fallback, Anthropic streaming and conversion fixes, key lifecycle,
   user groups and related work.
-- **v0.3.x** — MCP gateway (always enabled), service models with 1:N routing, provider
+- **v0.3.0** — MCP gateway (always enabled), service models with 1:N routing, provider
   model groups (multi-credential variants), manual model entry, connectivity/discovery,
-  request logs and log callbacks (Langfuse / OTLP).
-- **v0.4.0** — guardrails (policies, bindings, templates, test panel and run history),
-  embeddings ingress and the `openai-embeddings` upstream protocol, per-key and
-  per-provider-model rate limiting (in-process or Redis), routing strategies (weighted
-  simple-shuffle, least-busy, latency/usage/cost-aware) with runtime metrics, reversible
-  PII tokenization and log masking.
+  request logs and log callbacks (Langfuse / OTLP), guardrails (policies, bindings,
+  templates, test panel and run history), embeddings ingress and the `openai-embeddings`
+  upstream protocol, per-key and per-provider-model rate limiting (in-process or Redis),
+  routing strategies (weighted simple-shuffle, least-busy, latency/usage/cost-aware) with
+  runtime metrics, reversible PII tokenization and log masking, full `aigatectl` coverage
+  of the control-plane endpoints (106 commands mapping one-to-one to the admin, user-plane,
+  `/healthz` and `/version` operations in `docs/openapi.yaml`), soft delete for config
+  entities, the merged `ai_model` table and image generation (`/v1/images/generations` +
+  `openai-images`).
 
 See [CHANGELOG.md](../CHANGELOG.md) for details.
-
-## Unreleased
-
-- **Full `aigatectl` coverage of the control-plane endpoints** — 106 commands mapping
-  one-to-one to the admin, user-plane, `/healthz` and `/version` operations in
-  `docs/openapi.yaml`; see the Unreleased section of the changelog.
 
 ## Next — candidates
 
