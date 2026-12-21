@@ -63,6 +63,7 @@ func TestModeForProtocol(t *testing.T) {
 		protocol.TypeOpenAIDecisions:       "decisions",
 		protocol.TypeSystemOne:             "decisions",
 		protocol.TypeOpenAIEmbeddings:      "embedding",
+		protocol.TypeOpenAIImages:          "image",
 		"":                                 "chat",
 		"unknown-protocol":                 "chat",
 	}
@@ -85,6 +86,9 @@ func TestModeForProtocols(t *testing.T) {
 		{"decision wins over chat (reversed)", []string{protocol.TypeSystemOne, protocol.TypeOpenAICompletions}, "decisions"},
 		{"embedding wins over decision", []string{protocol.TypeOpenAIDecisions, protocol.TypeOpenAIEmbeddings}, "embedding"},
 		{"embedding wins over decision (reversed)", []string{protocol.TypeOpenAIEmbeddings, protocol.TypeOpenAIDecisions}, "embedding"},
+		{"image wins over embedding", []string{protocol.TypeOpenAIEmbeddings, protocol.TypeOpenAIImages}, "image"},
+		{"image wins over embedding (reversed)", []string{protocol.TypeOpenAIImages, protocol.TypeOpenAIEmbeddings}, "image"},
+		{"image wins over decision and chat", []string{protocol.TypeOpenAICompletions, protocol.TypeSystemOne, protocol.TypeOpenAIImages}, "image"},
 		{"unknown", []string{"unknown-protocol"}, "chat"},
 	}
 	for _, c := range cases {

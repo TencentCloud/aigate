@@ -52,6 +52,7 @@ const (
 	ModeChat      = "chat"
 	ModeEmbedding = "embedding"
 	ModeDecisions = "decisions"
+	ModeImage     = "image"
 )
 
 // ModeForProtocol 把单个上游协议映射为模型类型 mode。
@@ -62,27 +63,41 @@ func ModeForProtocol(protocolType string) string {
 		return ModeEmbedding
 	case FamilyDecision:
 		return ModeDecisions
+	case FamilyImage:
+		return ModeImage
 	default:
 		return ModeChat
 	}
 }
 
-// ModeForProtocols 把下游模型候选上游的协议列表映射为 mode：任一嵌入 → embedding；
-// 否则任一决策 → decisions；其余（含无候选、未知协议）→ chat。
+// ModeForProtocols 把下游模型候选上游的协议列表映射为 mode，按写死优先级
+// image > embedding > decisions > chat 返回（含无候选、未知协议）。
+// 必须先收集各族命中标记再按优先级返回：协议列表顺序不确定，任一命中立即返回
+// 会让同一配置在不同库上得到不同 mode。
 func ModeForProtocols(protocols []string) string {
+	hasImage := false
+	hasEmbedding := false
 	hasDecision := false
 	for _, p := range protocols {
 		switch ModeForProtocol(p) {
+		case ModeImage:
+			hasImage = true
 		case ModeEmbedding:
-			return ModeEmbedding
+			hasEmbedding = true
 		case ModeDecisions:
 			hasDecision = true
 		}
 	}
-	if hasDecision {
+	switch {
+	case hasImage:
+		return ModeImage
+	case hasEmbedding:
+		return ModeEmbedding
+	case hasDecision:
 		return ModeDecisions
+	default:
+		return ModeChat
 	}
-	return ModeChat
 }
 
 // IsEmbeddingModelType 报告 model_type 是否属于嵌入协议族。

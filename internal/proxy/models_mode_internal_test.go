@@ -13,11 +13,15 @@
 
 package proxy
 
-// 白盒单测：modeForProtocols 的族优先级必须由写死优先级决定、不依赖入参切片顺序。
+// 白盒单测：provider.ModeForProtocols 的族优先级必须由写死优先级决定、不依赖入参切片顺序。
 // 黑盒 HTTP 用例（models_mode_test.go）的入参顺序由库的 Distinct 查询决定，无法稳定区分
 // 「任一命中立即返回」的旧实现；这里直接构造两种排列钉住核心不变量。
 
-import "testing"
+import (
+	"testing"
+
+	"aigate/internal/provider"
+)
 
 // TestModeForProtocols_PriorityMatrix 覆盖族优先级矩阵 image > embedding > decisions > chat：
 // 每个混合池都按两种排列断言同一结果，空池与纯 chat 兜底为 chat。
@@ -47,8 +51,8 @@ func TestModeForProtocols_PriorityMatrix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := modeForProtocols(tc.protocols); got != tc.want {
-				t.Errorf("modeForProtocols(%v) = %q, want %q", tc.protocols, got, tc.want)
+			if got := provider.ModeForProtocols(tc.protocols); got != tc.want {
+				t.Errorf("ModeForProtocols(%v) = %q, want %q", tc.protocols, got, tc.want)
 			}
 		})
 	}
