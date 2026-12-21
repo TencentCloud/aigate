@@ -622,7 +622,7 @@ describe("ProvidersPage", () => {
     await screen.findByTestId("provider-row-openai");
     fireEvent.click(screen.getByRole("button", { name: "New provider" }));
     const drawer = await screen.findByRole("dialog", { name: "New provider" });
-    const select = within(drawer).getByLabelText("Model type") as HTMLSelectElement;
+    const select = within(drawer).getByLabelText("Protocol type") as HTMLSelectElement;
     expect([...select.options].map((o) => o.value)).toContain("openai-images");
 
     fireEvent.change(within(drawer).getByTestId("provider-input"), { target: { value: "image-prov" } });
