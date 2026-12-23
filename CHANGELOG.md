@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-23
+
+### Fixed
+
+- **Responses output-budget protocol isolation.** `/v1/responses` no longer guesses the
+  wire protocol from whether `max_output_tokens` is present. Legal Codex requests that
+  omit every output budget no longer gain a top-level `max_tokens` field, and model
+  declarations never inject a new `max_output_tokens` when the client omitted it.
+- **Strict Responses upstream compatibility (HaiHub DeepSeek).** Chat-only output fields
+  (`max_tokens`, `max_completion_tokens`) are stripped at the Responses boundary and
+  normalized aliases migrate to valid `max_output_tokens`; passthrough strips them again
+  as a final guard across sync, background, and fallback paths. Explicit key-level
+  `max_tokens` policy continues to enforce a valid `max_output_tokens` cap.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

@@ -556,6 +556,31 @@ func TestResponseBackground_PollUntilCompleted(t *testing.T) {
 	}
 }
 
+// TestResponseBackground_PassthroughNeverInjectsChatMaxTokens 覆盖后台直通路径：
+// 后台任务的请求体也必须满足 Responses 协议，不能因模型 max_output_tokens 设置被注入
+// chat 专用的 max_tokens。
+func TestResponseBackground_PassthroughNeverInjectsChatMaxTokens(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, okResponsesBody))
+	m := newResponsesProviderModel("deepseek-flash", e.upstream.URL)
+	m.ContextWindow = 1000000
+	m.MaxOutputTokens = 65535
+	m = mustCreateProviderModel(t, e.store, m)
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+	resp := e.postResponses(t, token, `{"model":"deepseek-flash","input":"hello bg","background":true}`)
+	assertStatus(t, resp, http.StatusOK)
+	initial := decodeResponsesBody(t, readBody(t, resp))
+	id, _ := initial["id"].(string)
+	_ = waitResponseStatus(t, e, token, id, model.ResponseStateStatusCompleted)
+
+	up := waitUpstreamBody(t, e, 1)
+	for _, field := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if _, ok := up[field]; ok {
+			t.Fatalf("background Responses upstream gained unexpected field %q: %v", field, up)
+		}
+	}
+}
+
 // TestResponseBackground_StreamingCompletes：stream:true + background:true——上游 SSE 被后台
 // 完整消费后落库为 completed（后台任务不向客户端写任何事件，只写终态行）。
 func TestResponseBackground_StreamingCompletes(t *testing.T) {

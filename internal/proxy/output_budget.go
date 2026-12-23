@@ -47,6 +47,28 @@ func capOutputBudgetByModel(reqBody map[string]any, resolved *model.Resolved) {
 	}
 }
 
+// capResponsesOutputBudgetByModel 在 Responses 入口按模型声明收敛客户端已给出的
+// max_output_tokens。
+//
+// 不能复用 capOutputBudgetByModel：后者依赖 isResponsesShaped 从字段猜协议，而合法
+// Responses 请求（例如 Codex）可以既没有 max_output_tokens 也没有 max_tokens。按字段猜
+// 会把这类请求当 chat，往顶层注入非法的 max_tokens；同时模型声明来自管理端配置，
+// 可能远高于上游真实能力，客户端未给预算时绝不能主动新增 max_output_tokens。
+func capResponsesOutputBudgetByModel(reqBody map[string]any, resolved *model.Resolved) {
+	if resolved == nil || reqBody == nil {
+		return
+	}
+	v, ok := reqBody["max_output_tokens"].(float64)
+	if !ok || v <= 0 {
+		return
+	}
+	limit := outputBudgetLimit(reqBody, resolved)
+	if limit <= 0 || v <= float64(limit) {
+		return
+	}
+	reqBody["max_output_tokens"] = float64(limit)
+}
+
 // outputBudgetLimit 结合模型声明算出一个安全的输出上限；0 表示不限制。
 func outputBudgetLimit(reqBody map[string]any, resolved *model.Resolved) int {
 	limit := resolved.MaxOutputTokens
