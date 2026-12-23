@@ -288,6 +288,29 @@ func TestCleanPassthroughHistory(t *testing.T) {
 	}
 }
 
+// TestCleanPassthroughHistoryDropsNullFields 覆盖历史项顶层 null 字段的删除（与兼容选项无关）。
+func TestCleanPassthroughHistoryDropsNullFields(t *testing.T) {
+	req := map[string]any{"input": []any{
+		map[string]any{"type": "reasoning", "id": "rs_1", "summary": []any{}, "content": nil, "encrypted_content": nil},
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "hi"}}},
+	}}
+	cleanPassthroughHistory(req, model.CompatOptions{})
+	items := req["input"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("items = %d: %v", len(items), items)
+	}
+	r := items[0].(map[string]any)
+	if _, ok := r["content"]; ok {
+		t.Fatalf("null content kept: %v", r)
+	}
+	if _, ok := r["encrypted_content"]; ok {
+		t.Fatalf("null encrypted_content kept: %v", r)
+	}
+	if r["id"] != "rs_1" || r["type"] != "reasoning" {
+		t.Fatalf("non-null fields must be kept: %v", r)
+	}
+}
+
 // TestApplyResponsesCompatDefaults 覆盖默认值补齐与模型级封顶。
 func TestApplyResponsesCompatDefaults(t *testing.T) {
 	compat := model.CompatOptions{DefaultMaxOutputTokens: 100, MaxOutputTokensLimit: 200, DefaultReasoningEffort: "high"}

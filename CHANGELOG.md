@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-23
+
+### Fixed
+
+- **Null history fields on Responses passthrough.** Codex replays reasoning items with
+  `content: null` / `encrypted_content: null`. Strict upstreams (e.g. HaiHub DeepSeek)
+  reject the whole request with `data did not match any variant of ResponseInput`, so a
+  conversation could never switch to such a model. Top-level null fields on history items
+  are now dropped before any `openai-responses` passthrough (null and absent are equivalent
+  in the Responses spec). History cleaning on the primary path no longer depends on the
+  model having `compat_options`, matching the fallback path.
+
 ## [0.3.2] - 2026-12-23
 
 ### Added

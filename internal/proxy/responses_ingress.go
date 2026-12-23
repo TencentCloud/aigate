@@ -164,9 +164,11 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if !resolved.Compat.IsZero() {
 		applyResponsesCompatDefaults(reqBody, resolved.Compat)
 		prepareResponsesTokens(key, reqBody)
-		if resolved.ModelType == model.ModelTypeResponses {
-			cleanPassthroughHistory(reqBody, resolved.Compat)
-		}
+	}
+	// 直通历史清洗不依赖兼容选项：null 字段、网关自有思考封装对任何直通上游都要处理，
+	// 与 fallback 换模型时 prepareBodyForTarget 的行为保持一致。
+	if resolved.ModelType == model.ModelTypeResponses {
+		cleanPassthroughHistory(reqBody, resolved.Compat)
 	}
 	// 模型声明的输出/上下文上限是转发约束，不只是展示字段：客户端按「能力表」自报的
 	// max_output_tokens 常常大于上游真实上限（管理端把最大输出配成 1024000 时尤其如此），

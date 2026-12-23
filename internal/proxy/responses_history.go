@@ -71,6 +71,7 @@ func cleanPassthroughHistory(reqBody map[string]any, compat model.CompatOptions)
 	out := items[:0]
 	for _, raw := range items {
 		item, _ := raw.(map[string]any)
+		dropNullItemFields(item)
 		if itemType(item) == "reasoning" && !keepPassthroughReasoning(item, compat.ReasoningHistory) {
 			continue
 		}
@@ -82,6 +83,20 @@ func cleanPassthroughHistory(reqBody map[string]any, compat model.CompatOptions)
 	reqBody["input"] = out
 	if compat.RepairHistory {
 		repairHistory(reqBody, false)
+	}
+}
+
+// dropNullItemFields 删除历史项顶层取值为 null 的字段。
+//
+// Responses 规范里可选字段写 null 与省略等价，Codex 回放推理项时就会带上
+// `content: null`、`encrypted_content: null`。严格校验的上游（如 HaiHub DeepSeek 的
+// 反序列化器）不接受 null，会整单 400「data did not match any variant of ResponseInput」，
+// 会话一旦切到这类模型就再也发不出去。删掉 null 字段对宽松上游没有任何语义变化。
+func dropNullItemFields(item map[string]any) {
+	for k, v := range item {
+		if v == nil {
+			delete(item, k)
+		}
 	}
 }
 

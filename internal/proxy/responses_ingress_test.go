@@ -1104,3 +1104,53 @@ func TestResponsesIngress_DropToolFieldsForStrictUpstream(t *testing.T) {
 		})
 	}
 }
+
+// TestResponsesIngress_NullHistoryFieldsForStrictUpstream：Codex 回放的推理项带
+// `content: null` / `encrypted_content: null`，严格上游拒收 null；网关必须在直通前删掉，
+// 且不依赖模型是否配置了 compat_options。
+func TestResponsesIngress_NullHistoryFieldsForStrictUpstream(t *testing.T) {
+	const raw = `{"model":"deepseek-flash","input":[` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},` +
+		`{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"s"}],"content":null,"encrypted_content":null},` +
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"again"}]}]}`
+	strict := func(envRef **env) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if hasNullItemField((*envRef).rec.Body()["input"]) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"input: data did not match any variant of untagged enum ResponseInput","type":"invalid_request_error","param":"input","code":"invalid_type"}}`)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, okResponsesBody)
+		}
+	}
+	for _, compat := range []string{`{}`, `{"repair_history":true}`} {
+		t.Run(compat, func(t *testing.T) {
+			var e *env
+			e = newEnv(t, strict(&e))
+			m := newResponsesProviderModel("deepseek-flash", e.upstream.URL)
+			m.CompatOptions = compat
+			m = mustCreateProviderModel(t, e.store, m)
+			_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+			resp := e.postResponses(t, token, raw)
+			assertStatus(t, resp, http.StatusOK)
+			_ = readBody(t, resp)
+		})
+	}
+}
+
+func hasNullItemField(input any) bool {
+	items, _ := input.([]any)
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		for _, v := range item {
+			if v == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
