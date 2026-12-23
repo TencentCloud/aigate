@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-23
+
+### Added
+
+- **`compat_options.drop_tool_fields`.** `openai-responses` models can declare, per tool
+  `type`, which tool-definition fields to delete before passthrough (nested `namespace`
+  tools included). Strict upstreams that validate the tool schema (e.g. HaiHub DeepSeek
+  rejecting Codex's `web_search.search_content_types` with `unknown field`) can now be
+  adapted by configuration; unconfigured models forward tools unchanged.
+
 ## [0.3.1] - 2026-12-23
 
 ### Fixed

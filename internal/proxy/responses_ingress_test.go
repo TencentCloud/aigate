@@ -15,6 +15,7 @@ package proxy_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -1042,5 +1043,64 @@ func TestResponsesIngress_StreamingPassthroughNeverInjectsChatMaxTokens(t *testi
 		if _, ok := up[field]; ok {
 			t.Fatalf("streaming Responses upstream gained unexpected field %q: %v", field, up)
 		}
+	}
+}
+
+// TestResponsesIngress_DropToolFieldsForStrictUpstream 复现 HaiHub DeepSeek 的严格工具校验：
+// Codex 给托管 web_search 工具带上 search_content_types，严格上游回
+// 400 unknown field。模型配置 drop_tool_fields 后，网关在直通前删除该字段，工具本身保留；
+// 未配置时请求体原样转发（向后兼容）。
+func TestResponsesIngress_DropToolFieldsForStrictUpstream(t *testing.T) {
+	const raw = `{"model":"deepseek-flash","input":"hi","tools":[` +
+		`{"type":"function","name":"shell","parameters":{"type":"object","properties":{}}},` +
+		`{"type":"web_search","external_web_access":true,"search_content_types":["text","image"]},` +
+		`{"type":"namespace","name":"ns","tools":[{"type":"web_search","search_content_types":["text"]}]}]}`
+	strict := func(envRef **env) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			body := (*envRef).rec.Body()
+			if strings.Contains(fmt.Sprint(body["tools"]), "search_content_types") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"tools[1]: unknown field `+"`search_content_types`"+`",`+
+					`"type":"invalid_request_error","param":"tools[1].search_content_types","code":"unknown_parameter"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, okResponsesBody)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		compat string
+		want   int
+	}{
+		{"configured drops the field", `{"drop_tool_fields":{"web_search":["search_content_types"]}}`, http.StatusOK},
+		{"unconfigured passes through unchanged", `{}`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var e *env
+			e = newEnv(t, strict(&e))
+			m := newResponsesProviderModel("deepseek-flash", e.upstream.URL)
+			m.CompatOptions = tc.compat
+			m = mustCreateProviderModel(t, e.store, m)
+			_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+			resp := e.postResponses(t, token, raw)
+			assertStatus(t, resp, tc.want)
+			_ = readBody(t, resp)
+			if tc.want != http.StatusOK {
+				return
+			}
+			up := waitUpstreamBody(t, e, 1)
+			tools, _ := up["tools"].([]any)
+			if len(tools) != 3 {
+				t.Fatalf("tools must be kept, got %v", up["tools"])
+			}
+			ws := tools[1].(map[string]any)
+			if ws["type"] != "web_search" || ws["external_web_access"] != true {
+				t.Fatalf("other web_search fields must be kept: %v", ws)
+			}
+		})
 	}
 }

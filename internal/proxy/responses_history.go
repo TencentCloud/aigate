@@ -18,7 +18,8 @@ package proxy
 // Agent 客户端每轮都会带上完整历史，而历史可能来自另一个模型（会话中途切换）或另一条路线，
 // 直接转发给新上游常会 400。这里按目标模型的兼容选项，在转发前对请求体做最小必要的修补：
 //   - 默认值 / 封顶：max_output_tokens、reasoning.effort；
-//   - openai-responses 直通：丢弃网关自有思考封装、按 reasoning_history 过滤推理项、按需剥离图片；
+//   - openai-responses 直通：丢弃网关自有思考封装、按 reasoning_history 过滤推理项、按需剥离图片、
+//     按 drop_tool_fields 删除严格上游不认识的工具字段；
 //   - messages 路线：修复工具调用历史（非法参数、重复 call_id、孤立调用/结果）。
 
 import (
@@ -62,6 +63,7 @@ func applyResponsesCompatDefaults(reqBody map[string]any, compat model.CompatOpt
 
 // cleanPassthroughHistory 在 openai-responses 直通前修补历史 input。
 func cleanPassthroughHistory(reqBody map[string]any, compat model.CompatOptions) {
+	dropToolFields(reqBody, compat.DropToolFields)
 	items, ok := reqBody["input"].([]any)
 	if !ok {
 		return
@@ -80,6 +82,34 @@ func cleanPassthroughHistory(reqBody map[string]any, compat model.CompatOptions)
 	reqBody["input"] = out
 	if compat.RepairHistory {
 		repairHistory(reqBody, false)
+	}
+}
+
+// dropToolFields 按 drop_tool_fields 删除工具定义上的字段（只动 tools，不动历史 input）。
+// namespace 工具内嵌的子工具同样处理。
+func dropToolFields(reqBody map[string]any, spec map[string][]string) {
+	if len(spec) == 0 {
+		return
+	}
+	tools, _ := reqBody["tools"].([]any)
+	for _, raw := range tools {
+		dropToolFieldsOne(raw, spec)
+	}
+}
+
+func dropToolFieldsOne(raw any, spec map[string][]string) {
+	tool, _ := raw.(map[string]any)
+	if tool == nil {
+		return
+	}
+	t, _ := tool["type"].(string)
+	for _, f := range spec[t] {
+		delete(tool, f)
+	}
+	if nested, ok := tool["tools"].([]any); ok {
+		for _, sub := range nested {
+			dropToolFieldsOne(sub, spec)
+		}
 	}
 }
 
