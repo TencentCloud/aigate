@@ -121,6 +121,115 @@ func TestAlertItemFormatting(t *testing.T) {
 	}
 }
 
+// TestAlertItemCostKinds 断言成本燃烧率与成本突增告警的触发/恢复文案、辅助函数与缺值容错。
+func TestAlertItemCostKinds(t *testing.T) {
+	burn := map[string]any{
+		"rule": "cost_burn:project:5:0", "kind": "cost_burn_rate",
+		"scope_type": "project", "scope_name": "Alpha", "currency": "CNY",
+		"value": 9.0, "threshold": 9.0, "spent": 4.5, "threshold_percent": 90,
+		"window": "day", "window_start": "2026-12-27T00:00:00Z", "window_end": "2026-12-28T00:00:00Z",
+		"triggered_at": "2026-12-27T12:00:00Z",
+	}
+	item, ok := alertItem(event.TypeAlertTriggered, burn)
+	if !ok {
+		t.Fatal("cost_burn_rate 触发应返回 ok=true")
+	}
+	if item.Type != event.TypeAlertTriggered {
+		t.Errorf("Type = %q, want %q", item.Type, event.TypeAlertTriggered)
+	}
+	if item.Title != "成本燃烧率告警：项目 Alpha" {
+		t.Errorf("Title = %q, want 成本燃烧率告警：项目 Alpha", item.Title)
+	}
+	wantBurnBody := "规则 cost_burn:project:5:0：预计期末花费 9.00 CNY，阈值 9.00 CNY（90% 预算），当前已花 4.50 CNY，窗口 day 2026-12-27T00:00:00Z ~ 2026-12-28T00:00:00Z"
+	if item.Body != wantBurnBody {
+		t.Errorf("Body = %q, want %q", item.Body, wantBurnBody)
+	}
+	if item.Link != "" {
+		t.Errorf("burn Link = %q, want 空串", item.Link)
+	}
+
+	resolved, ok := alertItem(event.TypeAlertResolved, burn)
+	if !ok {
+		t.Fatal("cost_burn_rate 恢复应返回 ok=true")
+	}
+	if resolved.Type != event.TypeAlertResolved {
+		t.Errorf("Type = %q, want %q", resolved.Type, event.TypeAlertResolved)
+	}
+	if resolved.Title != "成本燃烧率告警恢复：项目 Alpha" {
+		t.Errorf("Title = %q, want 成本燃烧率告警恢复：项目 Alpha", resolved.Title)
+	}
+	wantBurnResolved := "项目 Alpha 的规则 cost_burn:project:5:0 已恢复；触发时间：2026-12-27T12:00:00Z，窗口：day 2026-12-27T00:00:00Z ~ 2026-12-28T00:00:00Z"
+	if resolved.Body != wantBurnResolved {
+		t.Errorf("Body = %q, want %q", resolved.Body, wantBurnResolved)
+	}
+
+	spike := map[string]any{
+		"rule": "cost_spike:group:3", "kind": "cost_spike",
+		"scope_type": "group", "scope_name": "研发", "currency": "CNY",
+		"value": 5.0, "baseline": 1.0, "multiplier": 2.0, "min_amount": 1,
+		"metric_date": "2026-12-26", "triggered_at": "2026-12-27T00:05:00Z",
+	}
+	item, ok = alertItem(event.TypeAlertTriggered, spike)
+	if !ok {
+		t.Fatal("cost_spike 触发应返回 ok=true")
+	}
+	if item.Title != "成本突增告警：分组 研发" {
+		t.Errorf("Title = %q, want 成本突增告警：分组 研发", item.Title)
+	}
+	wantSpikeBody := "规则 cost_spike:group:3：日期 2026-12-26 花费 5.00 CNY，基线（前 7 天日均）1.00 CNY，倍率 2，最小金额 1 CNY"
+	if item.Body != wantSpikeBody {
+		t.Errorf("Body = %q, want %q", item.Body, wantSpikeBody)
+	}
+
+	resolved, ok = alertItem(event.TypeAlertResolved, spike)
+	if !ok {
+		t.Fatal("cost_spike 恢复应返回 ok=true")
+	}
+	if resolved.Type != event.TypeAlertResolved {
+		t.Errorf("Type = %q, want %q", resolved.Type, event.TypeAlertResolved)
+	}
+	if resolved.Title != "成本突增告警恢复：分组 研发" {
+		t.Errorf("Title = %q, want 成本突增告警恢复：分组 研发", resolved.Title)
+	}
+	wantSpikeResolved := "分组 研发 的规则 cost_spike:group:3 已恢复；触发时间：2026-12-27T00:05:00Z，日期：2026-12-26"
+	if !strings.Contains(resolved.Body, "已恢复；触发时间：") {
+		t.Errorf("spike resolved Body = %q, 应含 已恢复；触发时间：", resolved.Body)
+	}
+	if resolved.Body != wantSpikeResolved {
+		t.Errorf("Body = %q, want %q", resolved.Body, wantSpikeResolved)
+	}
+
+	// 成本 kind 缺字段、data 为 nil 与类型不符均不 panic。
+	for _, et := range []string{event.TypeAlertTriggered, event.TypeAlertResolved} {
+		for _, data := range []map[string]any{
+			nil,
+			{"kind": "cost_burn_rate"},
+			{"kind": "cost_spike", "value": "bad", "currency": 123, "min_amount": true},
+		} {
+			if _, ok := alertItem(et, data); !ok {
+				t.Errorf("eventType=%s data=%v 应返回 ok=true", et, data)
+			}
+		}
+	}
+
+	// scopeLabel 与 formatCostAmount 的映射与空币种回退。
+	if got := scopeLabel("group"); got != "分组" {
+		t.Errorf("scopeLabel(group) = %q, want 分组", got)
+	}
+	if got := scopeLabel("project"); got != "项目" {
+		t.Errorf("scopeLabel(project) = %q, want 项目", got)
+	}
+	if got := scopeLabel("team"); got != "team" {
+		t.Errorf("scopeLabel(team) = %q, want team", got)
+	}
+	if got := formatCostAmount(1.5, "CNY"); got != "1.50 CNY" {
+		t.Errorf("formatCostAmount(1.5, CNY) = %q, want 1.50 CNY", got)
+	}
+	if got := formatCostAmount(1.5, ""); got != "1.50" {
+		t.Errorf("formatCostAmount(1.5, 空) = %q, want 1.50", got)
+	}
+}
+
 // TestNotifyAlertCreatesAdminRowsOnly 断言告警通知只落库到启用的 admin 用户，未知类型不产生通知。
 func TestNotifyAlertCreatesAdminRowsOnly(t *testing.T) {
 	store := newNotifStore(t)
