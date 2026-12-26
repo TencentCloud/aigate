@@ -46,6 +46,7 @@ docker run -d --name "$CONTAINER" \
   "$IMAGE" \
   -db-type sqlite -db-dsn /data/aigate.db \
   -init-admin-token "$ADMIN_TOKEN" \
+  -dev \
   -allow-private-upstreams >/dev/null
 
 for _ in $(seq 1 30); do
