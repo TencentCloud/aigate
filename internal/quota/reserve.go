@@ -27,6 +27,10 @@ import (
 // ReservationTTL 是一次配额预占的默认租约；请求结束时未结算的预占由退回或过期释放。
 const ReservationTTL = 2 * time.Minute
 
+// reservationTxAttempts 是准入/退回事务的最大尝试次数（初次 + 最多 2 次重试）；
+// 只对死锁/锁等待/序列化冲突类瞬时错误重试，重试耗尽仍按 fail-closed 返回错误。
+const reservationTxAttempts = 3
+
 // CostEstimator 在准入前把估算 token 折算为平台结算币种纳元。
 // 实现失败必须返回错误（fail-closed），不得按 0 放行。
 type CostEstimator interface {
@@ -359,7 +363,11 @@ func executeReservation(
 			keys = append(keys, c.bucket)
 		}
 	}
-	txErr := store.WithTx(ctx, func(tx *model.Store) error {
+	txErr := store.WithTxRetry(ctx, reservationTxAttempts, func(tx *model.Store) error {
+		// 每次重试都重新读取 used/reserved；清空上一次尝试可能写入的捕获结果。
+		reject = Status{}
+		general = nil
+		modelDaily = nil
 		if err := tx.EnsureQuotaBuckets(ctx, keys); err != nil {
 			return err
 		}
@@ -525,7 +533,7 @@ func ReleaseReservations(ctx context.Context, store *model.Store, reservations [
 		return nil
 	}
 	keys := reservationBucketKeys(reservations)
-	if err := store.WithTx(ctx, func(tx *model.Store) error {
+	if err := store.WithTxRetry(ctx, reservationTxAttempts, func(tx *model.Store) error {
 		if err := tx.LockQuotaBuckets(ctx, keys); err != nil {
 			return err
 		}
