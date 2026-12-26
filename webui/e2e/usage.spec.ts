@@ -29,6 +29,20 @@ test("records a proxied request in the usage page", async ({ page, request }) =>
     })
     .toMatchObject({ provider_model_id: modelID, service_model_id: serviceModelID });
 
+  // 日聚合由 outbox worker 异步投影，页面加载后不会自动刷新；先等 Models 聚合行可见，
+  // 否则会在投影完成前加载页面并拿到空表（账本已同步落库，但看板读的是聚合表）。
+  await expect
+    .poll(async () => {
+      const res = await request.get(
+        `/admin/usage/dashboard?group_by=model&service_model_id=${serviceModelID}&start=2020-01-01&end=2999-01-01`,
+        { headers: HEADERS },
+      );
+      if (!res.ok()) return 0;
+      const rows = (await res.json()) as { rows: { request_count: number }[] };
+      return rows.rows.reduce((sum, row) => sum + row.request_count, 0);
+    })
+    .toBeGreaterThanOrEqual(1);
+
   await login(page);
   await page.getByRole("link", { name: "Usage", exact: true }).click();
   await page.getByRole("tab", { name: "Models" }).click();
