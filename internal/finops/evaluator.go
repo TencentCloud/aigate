@@ -142,6 +142,7 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) {
 		return
 	}
 	e.evaluateBurn(ctx, now, st)
+	e.evaluateSpike(ctx, now, st)
 }
 
 // emitAlert 按既有告警出口顺序投递事件再通知；通知失败只记警告。
