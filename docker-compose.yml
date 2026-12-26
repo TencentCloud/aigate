@@ -1,11 +1,12 @@
 services:
   aigate:
-    image: ghcr.io/tencentcloud/aigate:0.1.0
+    image: ghcr.io/tencentcloud/aigate:0.4.0
     container_name: aigate
     ports:
       - "8080:8080"
     environment:
-      AIGATE_INIT_ADMIN_TOKEN: ${AIGATE_INIT_ADMIN_TOKEN:-dev-admin-token}
+      AIGATE_MASTER_KEY: ${AIGATE_MASTER_KEY:?set AIGATE_MASTER_KEY (openssl rand -hex 32)}
+      AIGATE_INIT_ADMIN_TOKEN: ${AIGATE_INIT_ADMIN_TOKEN:-}
     volumes:
       - aigate-data:/data
     command:
