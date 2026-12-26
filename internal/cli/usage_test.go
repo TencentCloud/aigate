@@ -71,7 +71,7 @@ func recvQueryRecorded(t *testing.T, ch <-chan queryRecorded) queryRecorded {
 	}
 }
 
-// TestUsageCommands 逐字覆盖 §5 表格的 7 条 usage 命令（不带 query flag）。
+// TestUsageCommands 逐字覆盖 §5 表格的 9 条 usage 命令（不带 query flag）。
 func TestUsageCommands(t *testing.T) {
 	runCommandCases(t, []commandCase{
 		{
@@ -115,6 +115,18 @@ func TestUsageCommands(t *testing.T) {
 			args:       []string{"usage", "budgets"},
 			wantMethod: http.MethodGet,
 			wantPath:   "/admin/usage/budgets",
+		},
+		{
+			name:       "usage reconciliation",
+			args:       []string{"usage", "reconciliation"},
+			wantMethod: http.MethodGet,
+			wantPath:   "/admin/usage/reconciliation",
+		},
+		{
+			name:       "usage outbox-retry",
+			args:       []string{"usage", "outbox-retry"},
+			wantMethod: http.MethodPost,
+			wantPath:   "/admin/usage/outbox/retry",
 		},
 	})
 }
@@ -260,4 +272,51 @@ func TestUsageExportCSV(t *testing.T) {
 	if rec.auth != adminAuth {
 		t.Errorf("Authorization = %q, 期望管理面令牌 %q", rec.auth, adminAuth)
 	}
+}
+
+// outboxRetryDataBody 是 outbox-retry 用例经 --data 传入并期望逐字节送达的请求体。
+var outboxRetryDataBody = []byte(`{"usage_ids":["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}`)
+
+// TestCLIUsageReconciliation 覆盖两条新 usage 命令的查询参数与请求体：
+// reconciliation 的 --start/--end 精确进入 URL；outbox-retry 的 --data 原样作为
+// POST 请求体并带 application/json（缺 --data 时不带请求体，见 TestUsageCommands）。
+func TestCLIUsageReconciliation(t *testing.T) {
+	t.Run("reconciliation start/end query flags", func(t *testing.T) {
+		srv, ch := newQueryRecordingServer(t, http.StatusOK, []byte(`{"ok":true}`), "")
+		got := runCLI(t, "--url", srv.URL, "usage", "reconciliation", "--start", "2026-01-01", "--end", "2026-01-31")
+		if got.code != 0 {
+			t.Fatalf("code = %d, stderr=%q", got.code, got.stderr)
+		}
+		rec := recvQueryRecorded(t, ch)
+		if rec.method != http.MethodGet || rec.path != "/admin/usage/reconciliation" {
+			t.Fatalf("request = %s %s, want GET /admin/usage/reconciliation", rec.method, rec.path)
+		}
+		if rec.query.Encode() != "end=2026-01-31&start=2026-01-01" {
+			t.Fatalf("query = %q, want end=2026-01-31&start=2026-01-01", rec.query.Encode())
+		}
+		if rec.auth != adminAuth {
+			t.Errorf("Authorization = %q, want admin token", rec.auth)
+		}
+	})
+
+	t.Run("outbox-retry --data body", func(t *testing.T) {
+		srv, ch := newRecordingServer(t, http.StatusOK, []byte(`{"retried":1}`))
+		got := runCLI(t, "--url", srv.URL, "usage", "outbox-retry", "--data", string(outboxRetryDataBody))
+		if got.code != 0 {
+			t.Fatalf("code = %d, stderr=%q", got.code, got.stderr)
+		}
+		rec := recvRecorded(t, ch)
+		if rec.method != http.MethodPost || rec.path != "/admin/usage/outbox/retry" {
+			t.Fatalf("request = %s %s, want POST /admin/usage/outbox/retry", rec.method, rec.path)
+		}
+		if string(rec.body) != string(outboxRetryDataBody) {
+			t.Fatalf("body = %q, want %q", rec.body, outboxRetryDataBody)
+		}
+		if rec.contentType != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", rec.contentType)
+		}
+		if rec.auth != adminAuth {
+			t.Errorf("Authorization = %q, want admin token", rec.auth)
+		}
+	})
 }

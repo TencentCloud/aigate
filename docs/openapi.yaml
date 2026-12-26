@@ -4418,6 +4418,77 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /admin/usage/reconciliation:
+    get:
+      tags: [admin]
+      summary: 用量对账报表
+      description: |
+        返回账本、预占、outbox 三组对账数据（一致性异常计数落在 `reservations` 组内）。
+        `start`/`end` 为可选查询参数，沿用请求日志的时间语义（`YYYY-MM-DD` 按业务时区整天、
+        日期形式的 `end` 含当日；或 RFC 3339 时刻），统一归一为半开 UTC 区间 `[start, end)`；
+        非法值返回 400 `invalid start` / `invalid end`，倒置区间返回 `invalid time range`。
+        **时间区间只过滤 `ledger` 组**（按 `llm_usage_logs.created_at`）；`reservations` 与
+        `outbox` 反映查询时刻的当前状态，不随时间区间变化。
+        `reservations.active_reserved_amount` 汇总整单 `active` 且未过期预占的明细
+        `reserved_amount` 合计（`token` 与 `cost` 两种单位按原值相加）；`overshoot_count` /
+        `overshoot_total` 只统计 `settled` 预占明细中 `actual_amount > reserved_amount` 的
+        项数与超出总量。`outbox.dead_samples` 按 `updated_at` 倒序，最多 20 条。
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StartDateTime'
+        - $ref: '#/components/parameters/EndDateTime'
+      responses:
+        '200':
+          description: 对账报表（无数据时各组计数为 0、`dead_samples` 为空数组）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageReconciliation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/usage/outbox/retry:
+    post:
+      tags: [admin]
+      summary: 重驱动 outbox 死信
+      description: |
+        把 `usage_outbox` 中 `status = 'dead'` 的行置回 `pending`、清零 `attempts`，使其在
+        下一轮被 worker 重新投递。请求体可省略或为空（等价于 `{}`）；`usage_ids` 省略、为空
+        数组或 `null` 时重驱动全部死信，否则只匹配给定 `usage_id`。非法 JSON 返回 400
+        `invalid json body: ...`。
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UsageOutboxRetryRequest'
+      responses:
+        '200':
+          description: 重驱动结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageOutboxRetryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /admin/request-logs:
     get:
       tags: [admin]
@@ -10700,6 +10771,157 @@ components:
           type: string
           description: '`total_cost_platform_nanos` 的币种，取自 `settings.platform_currency`'
       required: [group_by, rows, total_cost_platform_nanos, platform_currency]
+
+    UsageReconciliation:
+      type: object
+      properties:
+        ledger:
+          $ref: '#/components/schemas/UsageReconciliationLedger'
+        reservations:
+          $ref: '#/components/schemas/UsageReconciliationReservations'
+        outbox:
+          $ref: '#/components/schemas/UsageReconciliationOutbox'
+      required: [ledger, reservations, outbox]
+
+    UsageReconciliationLedger:
+      type: object
+      properties:
+        rows:
+          type: integer
+          format: int64
+          description: 时间区间内 `llm_usage_logs` 行数
+        count_toward_quota_rows:
+          type: integer
+          format: int64
+        non_quota_rows:
+          type: integer
+          format: int64
+        total_tokens:
+          type: integer
+          format: int64
+          description: '`total_tokens` 合计'
+        total_cost_platform_nanos:
+          type: string
+          pattern: '^[0-9]+$'
+          description: 平台结算币种金额合计（纳元，十进制字符串）
+        unpriced_rows:
+          type: integer
+          format: int64
+          description: '`price_id = 0`（未选中价目/计价失败）的行数'
+      required: [rows, count_toward_quota_rows, non_quota_rows, total_tokens, total_cost_platform_nanos, unpriced_rows]
+
+    UsageReconciliationStatusCounts:
+      type: object
+      properties:
+        active:
+          type: integer
+          format: int64
+        settled:
+          type: integer
+          format: int64
+        released:
+          type: integer
+          format: int64
+        expired:
+          type: integer
+          format: int64
+      required: [active, settled, released, expired]
+
+    UsageReconciliationReservations:
+      type: object
+      properties:
+        status_counts:
+          $ref: '#/components/schemas/UsageReconciliationStatusCounts'
+        active_reserved_amount:
+          type: integer
+          format: int64
+          description: 整单 `active` 且未过期预占的明细 `reserved_amount` 合计（`token` 与 `cost` 单位按原值相加）
+        overshoot_count:
+          type: integer
+          format: int64
+          description: '`settled` 预占明细中 `actual_amount > reserved_amount` 的项数'
+        overshoot_total:
+          type: integer
+          format: int64
+          description: 上述项的 `actual_amount - reserved_amount` 合计
+        settled_missing_usage_id:
+          type: integer
+          format: int64
+          description: '`settled` 预占缺 `usage_id` 的条数'
+        settled_missing_usage_row:
+          type: integer
+          format: int64
+          description: '`settled` 预占有 `usage_id` 但关联账本行不存在的条数'
+        released_with_usage_row:
+          type: integer
+          format: int64
+          description: '`released` 预占仍关联存在账本行的条数'
+        expired_with_usage_row:
+          type: integer
+          format: int64
+          description: '`expired` 预占仍关联存在账本行的条数'
+        active_overdue:
+          type: integer
+          format: int64
+          description: '`active` 且 `expires_at` 已过但尚未被清理改写成 `expired` 的条数（不计入 `active_reserved_amount`）'
+      required:
+        - status_counts
+        - active_reserved_amount
+        - overshoot_count
+        - overshoot_total
+        - settled_missing_usage_id
+        - settled_missing_usage_row
+        - released_with_usage_row
+        - expired_with_usage_row
+        - active_overdue
+
+    UsageReconciliationOutbox:
+      type: object
+      properties:
+        pending:
+          type: integer
+          format: int64
+        dead:
+          type: integer
+          format: int64
+        dead_samples:
+          type: array
+          description: 死信样本，按 `updated_at` 倒序，最多 20 条
+          items:
+            $ref: '#/components/schemas/UsageReconciliationDeadSample'
+      required: [pending, dead, dead_samples]
+
+    UsageReconciliationDeadSample:
+      type: object
+      properties:
+        usage_id:
+          type: string
+        attempts:
+          type: integer
+        last_error:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+      required: [usage_id, attempts, last_error, updated_at]
+
+    UsageOutboxRetryRequest:
+      type: object
+      properties:
+        usage_ids:
+          type: array
+          description: 要重驱动的 `usage_id` 列表；省略、空数组或 `null` 表示全部 `dead`
+          items:
+            type: string
+
+    UsageOutboxRetryResponse:
+      type: object
+      properties:
+        retried:
+          type: integer
+          format: int64
+          description: 本次置回 `pending` 的行数
+      required: [retried]
 
     UsageLog:
       type: object

@@ -37,6 +37,8 @@ func TestAdminRoutes_RequireAdminToken(t *testing.T) {
 		{http.MethodGet, "/admin/usage/summary"},
 		{http.MethodGet, "/admin/usage/logs"},
 		{http.MethodGet, "/admin/usage/turns"},
+		{http.MethodGet, "/admin/usage/reconciliation"},
+		{http.MethodPost, "/admin/usage/outbox/retry"},
 		{http.MethodGet, "/admin/settings"},
 		{http.MethodPost, "/admin/provider-models/probe-protocols"},
 	}

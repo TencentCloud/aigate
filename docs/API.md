@@ -2939,6 +2939,66 @@ Response `200 OK`:
 Each `usages[]` entry has the same `RuleUsage` shape as the per-rule view in §4.2. Errors: `500`
 on a database error.
 
+#### GET /admin/usage/reconciliation
+
+Reconciliation report over the durable usage ledger (`llm_usage_logs`), quota reservations
+(`quota_reservations` / `quota_reservation_items`) and the projection outbox (`usage_outbox`).
+Requires the admin bearer token.
+
+| Parameter | Type | Notes |
+|-----------|------|-------|
+| `start` / `end` | string | Optional half-open UTC interval `[start, end)`: `YYYY-MM-DD` in the business timezone (`end` includes the whole day) or an RFC 3339 timestamp. Invalid values return `400 invalid start` / `invalid end`; a reversed range returns `400 invalid time range`. **The interval filters only `ledger`** (by `llm_usage_logs.created_at`); `reservations` and `outbox` describe the state at query time and do not change with the range. |
+
+Response `200 OK`:
+
+```json
+{
+  "ledger": {
+    "rows": 3,
+    "count_toward_quota_rows": 2,
+    "non_quota_rows": 1,
+    "total_tokens": 150,
+    "total_cost_platform_nanos": "750",
+    "unpriced_rows": 1
+  },
+  "reservations": {
+    "status_counts": {"active": 2, "settled": 4, "released": 1, "expired": 1},
+    "active_reserved_amount": 30,
+    "overshoot_count": 1,
+    "overshoot_total": 5,
+    "settled_missing_usage_id": 0,
+    "settled_missing_usage_row": 0,
+    "released_with_usage_row": 0,
+    "expired_with_usage_row": 0,
+    "active_overdue": 1
+  },
+  "outbox": {
+    "pending": 2,
+    "dead": 1,
+    "dead_samples": [
+      {"usage_id": "…", "attempts": 10, "last_error": "…", "updated_at": "2026-12-27T04:00:00Z"}
+    ]
+  }
+}
+```
+
+- `ledger.rows` counts `llm_usage_logs` rows in the range; `count_toward_quota_rows` / `non_quota_rows` split them by `count_toward_quota`; `total_tokens` sums `total_tokens`; `total_cost_platform_nanos` sums `cost_platform_nanos` (decimal-string nanos in the platform settlement currency); `unpriced_rows` counts rows with `price_id = 0`.
+- `reservations.status_counts` counts reservations by status (`active` / `settled` / `released` / `expired`). `active_reserved_amount` sums the item `reserved_amount` of reservations that are `active` and unexpired (`expires_at > now`); `token` and `cost` units are added as raw values. `overshoot_count` / `overshoot_total` count and sum `actual_amount - reserved_amount` over `settled` items whose `actual_amount > reserved_amount` (an estimation deviation, not a concurrent oversell).
+- `reservations` consistency anomalies: `settled_missing_usage_id` (`settled` without `usage_id`), `settled_missing_usage_row` (`settled` with a `usage_id` that has no ledger row), `released_with_usage_row` / `expired_with_usage_row` (`released` / `expired` still linked to an existing ledger row), and `active_overdue` (`active` with `expires_at` in the past but not yet rewritten to `expired`; not included in `active_reserved_amount`).
+- `outbox.pending` / `outbox.dead` count outbox rows in that status. `outbox.dead_samples` lists up to 20 dead rows ordered by `updated_at` descending, each with `usage_id`, `attempts`, `last_error` and `updated_at`; it is `[]` when there are no dead rows.
+
+Errors: `400` for an invalid time range, `401` without a credential, `403` for a non-admin token, `500` on a database error.
+
+#### POST /admin/usage/outbox/retry
+
+Re-drives dead outbox rows: matched `status='dead'` rows are set back to `pending`, `attempts` is reset to 0, and `next_attempt_at` is set to now so the worker retries them. Request body (optional; omitted or empty is equivalent to `{}`):
+
+```json
+{"usage_ids": ["0123…cdef"]}
+```
+
+`usage_ids` omitted, `[]` or `null` retries all dead rows; otherwise only dead rows whose `usage_id` is listed are retried. Returns `200 OK` with `{"retried": n}` (the number of rows moved back to `pending`). Invalid JSON returns `400 invalid json body: ...`; `401` without a credential, `403` for a non-admin token, `500` on a database error.
+
 ### 3.7 Settings
 
 Global settings, stored as a single row.

@@ -69,6 +69,25 @@ must switch to the service-model fields.
 
 ### Added
 
+- **Usage reconciliation report and dead-letter retry.** New admin endpoint
+  `GET /admin/usage/reconciliation` returns a JSON report over the durable usage ledger
+  (`llm_usage_logs`), quota reservations (`quota_reservations` / `quota_reservation_items`) and
+  the projection outbox (`usage_outbox`): ledger row counts (total / counted toward quota /
+  excluding quota), token and platform-amount totals, unpriced (`price_id = 0`) row count;
+  reservation status counts, in-flight reserved amount, estimation overshoot count and total,
+  and overdue active leases; pending/dead outbox counts with up to 20 dead-letter samples
+  (`usage_id`, `attempts`, `last_error`, `updated_at`); and consistency anomalies (`settled`
+  missing `usage_id` or its ledger row, `released`/`expired` still linked to a ledger row,
+  `active` past `expires_at`). Optional `start`/`end` query parameters (half-open UTC;
+  `YYYY-MM-DD` in the business time zone or RFC 3339) filter only the ledger section; the
+  reservation and outbox sections reflect the current state. New admin endpoint
+  `POST /admin/usage/outbox/retry` moves matching `dead` outbox rows back to `pending`
+  (resetting `attempts` and scheduling them now); the optional JSON body
+  `{"usage_ids": [...]}` limits the retry, and an omitted body, empty array or `null` retries
+  all dead rows; it returns `{"retried": n}`. Wrapped by `aigatectl usage reconciliation`
+  (`--start`/`--end`) and `aigatectl usage outbox-retry` (`--data`), documented in the API/CLI
+  references and `docs/openapi.yaml`.
+
 - **Agent summary page.** Clicking an Agent name in `/ui/agents` opens a read-only summary at
   `/ui/agents/:agentId`: basic info, card skills, the latest card-probe health, the current key
   authorizations (whole-Agent granularity, no tool scope), and interval call totals (default last

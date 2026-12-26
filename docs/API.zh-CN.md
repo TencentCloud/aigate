@@ -2781,6 +2781,65 @@ curl -OJ "http://127.0.0.1:8080/admin/usage/export?format=csv&start=2026-09-01" 
 
 每条 `usages[]` 与 §4.2 的规则视图同形（`RuleUsage`）。错误：数据库错误返回 `500`。
 
+#### GET /admin/usage/reconciliation
+
+对账报表：汇总持久账本（`llm_usage_logs`）、配额预占（`quota_reservations` /
+`quota_reservation_items`）与派生投影队列（`usage_outbox`）。需管理员访问 token。
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `start` / `end` | string | 可选，半开 UTC 区间 `[start, end)`：`YYYY-MM-DD` 按业务时区解释（日期形式的 `end` 含当日整天），或 RFC 3339 时刻。非法值返回 `400 invalid start` / `invalid end`；倒置区间返回 `400 invalid time range`。**时间区间只过滤 `ledger`**（按 `llm_usage_logs.created_at`）；`reservations` 与 `outbox` 反映查询时刻的当前状态，不随时间范围变化。 |
+
+响应 `200 OK`：
+
+```json
+{
+  "ledger": {
+    "rows": 3,
+    "count_toward_quota_rows": 2,
+    "non_quota_rows": 1,
+    "total_tokens": 150,
+    "total_cost_platform_nanos": "750",
+    "unpriced_rows": 1
+  },
+  "reservations": {
+    "status_counts": {"active": 2, "settled": 4, "released": 1, "expired": 1},
+    "active_reserved_amount": 30,
+    "overshoot_count": 1,
+    "overshoot_total": 5,
+    "settled_missing_usage_id": 0,
+    "settled_missing_usage_row": 0,
+    "released_with_usage_row": 0,
+    "expired_with_usage_row": 0,
+    "active_overdue": 1
+  },
+  "outbox": {
+    "pending": 2,
+    "dead": 1,
+    "dead_samples": [
+      {"usage_id": "…", "attempts": 10, "last_error": "…", "updated_at": "2026-12-27T04:00:00Z"}
+    ]
+  }
+}
+```
+
+- `ledger.rows` 是区间内 `llm_usage_logs` 行数；`count_toward_quota_rows` / `non_quota_rows` 按 `count_toward_quota` 拆分；`total_tokens` 是 `total_tokens` 合计；`total_cost_platform_nanos` 是 `cost_platform_nanos` 合计（平台结算币种纳元，十进制字符串）；`unpriced_rows` 统计 `price_id = 0`（未选中价目/计价失败）的行数。
+- `reservations.status_counts` 按状态统计预占条数（`active` / `settled` / `released` / `expired`）。`active_reserved_amount` 汇总整单 `active` 且未过期预占（`expires_at > now`）的明细 `reserved_amount`；`token` 与 `cost` 两种单位按原值相加。`overshoot_count` / `overshoot_total` 统计 `settled` 预占明细中 `actual_amount > reserved_amount` 的项数与 `actual_amount - reserved_amount` 合计（属估算偏差，不是并发超卖）。
+- `reservations` 一致性异常：`settled_missing_usage_id`（`settled` 缺 `usage_id`）、`settled_missing_usage_row`（`settled` 的 `usage_id` 关联不到账本行）、`released_with_usage_row` / `expired_with_usage_row`（`released` / `expired` 仍关联存在账本行）、`active_overdue`（`active` 且 `expires_at` 已过但尚未被清理改写成 `expired`，不计入 `active_reserved_amount`）。
+- `outbox.pending` / `outbox.dead` 分别统计该状态的 outbox 条数。`outbox.dead_samples` 按 `updated_at` 倒序最多列出 20 条死信，每条含 `usage_id`、`attempts`、`last_error`、`updated_at`；无死信时为 `[]`。
+
+错误：时间非法 `400`、无凭据 `401`、非管理员 `403`、数据库错误 `500`。
+
+#### POST /admin/usage/outbox/retry
+
+重驱动 outbox 死信：命中的 `status='dead'` 行置回 `pending`、`attempts` 清零、`next_attempt_at` 设为当前时刻，供 worker 重新投递。请求体可选（省略或为空等价于 `{}`）：
+
+```json
+{"usage_ids": ["0123…cdef"]}
+```
+
+`usage_ids` 省略、为空数组或 `null` 时重驱动全部死信，否则只匹配列出的 `usage_id`。返回 `200 OK` 与 `{"retried": n}`（本次置回 `pending` 的行数）。非法 JSON 返回 `400 invalid json body: ...`；无凭据 `401`、非管理员 `403`、数据库错误 `500`。
+
 ### 3.7 全局设置
 
 全局设置以单行存储。
