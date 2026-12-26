@@ -33,7 +33,7 @@ error; see `cliExitOK` … `cliExitTransport` in `helpers_test.go`.
 | `webhook_test.go` | `TestE2E_Webhook_*` — subscriptions, signed delivery, events |
 | `webui_test.go` | `TestE2E_WebUI_*` — static hosting contract for `/ui/` |
 | `cli_test.go` | `TestE2E_CLI_*` — CLI closed loop and exit-code contract |
-| `reconciliation_e2e_test.go` | `TestE2E_UsageLedgerBeforeSuccessTerminal` (ledger row and outbox exist when the non-streaming body / streaming `data: [DONE]` arrives), `TestE2E_QuotaConcurrencyNoOversell` (two concurrent requests under a 20-token key quota admit exactly one), `TestE2E_UsageReconciliationAndRetry` (reconciliation counts match the database, both endpoints require an admin token, outbox retry re-drives all dead rows) |
+| `reconciliation_e2e_test.go` | `TestE2E_UsageLedgerBeforeSuccessTerminal` (ledger row and outbox exist when the non-streaming body / streaming `data: [DONE]` arrives), `TestE2E_QuotaConcurrencyNoOversell` (two concurrent requests under a 20-token key quota admit exactly one), `TestE2E_UsageReconciliationAndRetry` (reconciliation counts match the database, both endpoints require an admin token, outbox retry re-drives a seeded dead row via empty body and `usage_ids: null` and the worker reprocesses it) |
 | `version_test.go` | `TestE2E_Version` / `TestE2E_CLI_VersionCommands` — public `GET /version` and the gateway-vs-CLI version distinction |
 | `billing_test.go` | `TestE2E_Billing_*` — cost billing: prices, currency rates, settlement currency, cost quotas |
 | `billing_correction_test.go` | `TestE2E_BillingPriceCorrection` — price snapshot correction: recalculates historical computed usage, syncs the daily summary and audit row |

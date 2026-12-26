@@ -91,7 +91,8 @@ type billingCosts struct {
 	CompletionTokens  int64
 }
 
-// waitForKeyUsageCosts 等待某把密钥出现 n 条用量明细（异步落库），返回它们按主键倒序的金额。
+// waitForKeyUsageCosts 等待某把密钥出现 n 条用量明细（账本在成功终态前同步落库；保留轮询以等待读写观测一致），
+// 返回它们按主键倒序的金额。
 // 金额一起读，保证「行数已达 n」与「金额已算完」是同一个快照。
 func waitForKeyUsageCosts(t *testing.T, db *sql.DB, apiKeyID int64, n int) []billingCosts {
 	t.Helper()
@@ -252,7 +253,7 @@ func TestE2E_BillingCostLoop(t *testing.T) {
 
 	t.Run("3. daily_usage_summaries agrees for the same dimension", func(t *testing.T) {
 		// 日聚合是 UpsertDailyUsage 的累加结果；密钥是本次新建的，所以它的行只有上面这一笔。
-		// 明细先于日聚合异步落库，这里等日聚合行出现后再断言金额。
+		// 账本同步落库，日聚合经 outbox 异步投影；这里等日聚合行出现后再断言金额。
 		waitFor(t, "daily_usage_summaries row for the billed request", usagePollTimeout, func() error {
 			var rowsCount int
 			if err := db.QueryRow(

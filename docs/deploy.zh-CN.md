@@ -219,15 +219,19 @@ Ping 失败只产生告警。运行期 Redis 命令出错按 fail-open 处理：
   用户/项目、密钥；token 与 cost 两种计量）按
   `已入账 + 在途预占 + 本次估算 <= 上限` 判定，判定与写入在锁住对应 `quota_buckets`
   行的事务内完成。桶行不存计数：已入账用量由 `llm_usage_logs` 求和，在途预占只算
-  `active` 且 `expires_at > now` 的预占（过期租约自动不再计入）。估算为输入估算加上按
-  请求 `max_tokens`（缺省 `1024`）的输出预留，**不按限额封顶**。实际用量超过估算时，
+  `active` 且 `expires_at > now` 的预占（过期租约自动不再计入）。对话类入口
+  （`/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/decisions`、
+  `/v1/systemone`）的估算为输入估算加上按请求 `max_tokens`（缺省 `1024`）的输出预留；
+  embeddings、images、rerank 只预留输入。估算**不按限额封顶**。实际用量超过估算时，
   结算差额会把已入账用量一次性推过上限——这是估算偏差，不是并发超卖。cost 规则按本地
   价目估算平台纳元；缺价目/币种/汇率的任何情形都 fail-closed。
-- **默认 fail-closed。** 规则解析失败、桶事务失败、死锁重试耗尽、cost 估算拿不到可用
-  平台金额、记账事务失败都会拒绝请求（基础设施失败 `503`；配额超限仍沿用
-  `-quota-exceeded-status` 与既有文案/Retry-After）。`-quota-fail-open`（默认 `false`）
-  显式打开后，配额基础设施失败退回旧行为：仅告警并放行且不预占；此时不保证不超卖。
-  软预算告警与读取/展示接口不受开关影响。
+- **默认 fail-closed。** 解析配额规则或汇总已入账用量时的数据库读取失败、cost 估算拿不到
+  可用平台金额（缺价目/币种/汇率）、桶事务失败、死锁重试耗尽、预占/结算/记账事务失败都会
+  拒绝请求（基础设施失败 `503`；配额超限仍沿用 `-quota-exceeded-status` 与既有文案/
+  Retry-After）。`-quota-fail-open`（默认 `false`）显式打开后，配额基础设施失败退回旧行为：
+  仅告警并放行且不预占；此时不保证不超卖。软预算告警与读取/展示接口不受开关影响。历史
+  遗留或外部直接写入的畸形配额规则 JSON 沿用既有「视为未配置（跳过）」语义，不按
+  fail-closed 报错；API 写入会校验规则 JSON，正常不会产生这类数据。
 - **派生投影异步。** 记账事务同时插入一条 `usage_outbox`；后台 worker 在同一事务内完成
   派生投影（User-Agent 样本、维度日表、旧日汇总）并把该行置 `done`。失败按指数退避重试，
   达最大次数后置 `dead` 并保留 `last_error`，可经 `POST /admin/usage/outbox/retry` 重驱动。
@@ -236,8 +240,9 @@ Ping 失败只产生告警。运行期 Redis 命令出错按 fail-open 处理：
 - **对账。** `GET /admin/usage/reconciliation` 返回账本计数/合计、未定价（`price_id = 0`）
   行数、预占状态计数与一致性异常、在途金额与估算超出、outbox 的 pending/dead 计数与死信
   样本（CLI：`aigatectl usage reconciliation` / `aigatectl usage outbox-retry`）。算不出的
-  金额按零值或部分结果入账、绝不丢行，并在报表中体现为 `price_id = 0`；网关仍不等同于
-  上游账单。
+  金额仍会入账、绝不丢行：无生效价目或计价失败时两个金额都为 0 且 `price_id = 0`（计入
+  未定价行数）；只缺汇率时保留模型币种金额、仅平台金额为 0（该类行仍可能保留非零
+  `price_id`）。网关仍不等同于上游账单。
 - **记账时间取准入时刻。** `llm_usage_logs.created_at` 固定为请求准入时刻（不是完成
   时刻），配额窗口归属、峰谷计费时段与日聚合归属都以它为准；跨零点请求归属准入那一日。
   窗口键在准入时定下并随预占明细保存，结算不重新计算。

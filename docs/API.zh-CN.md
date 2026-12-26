@@ -5787,7 +5787,7 @@ Agent 未登记或已停用返回 `404 agent not found`，密钥未被授予该 
 | SSRF 策略 | 出站请求（上游与 webhook 接收端）始终经 URL、拨号与重定向校验。私网/回环地址**默认放行**；以 `-allow-private-upstreams=false`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=false`）启动收紧为严格模式。永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET）在任何配置下都拦截。 |
 | 请求体大小 | 数据面默认每请求 200 MiB（可用 `-max-request-body-mb` 调整）、管理面与用户面 1 MiB；超限直接拒绝（数据面 413、管理面/用户面 400），不截断。 |
 | 业务时区 | 仅影响配额窗口与用量/日期记账口径，不改变 API 响应。 |
-| 用量写入 | 用量账本行在成功终态响应之前同步提交；记账失败时请求失败而不是返回成功。派生日聚合经 usage outbox 异步投影。算不出的金额按零值或部分结果入账，并在 `GET /admin/usage/reconciliation` 中记为 `price_id = 0`；网关仍不承担上游账单真源职责。 |
+| 用量写入 | 用量账本行在成功终态响应之前同步提交；记账失败时请求失败而不是返回成功。派生日聚合经 usage outbox 异步投影。算不出的金额仍会按零值或部分结果入账：无生效价目或计价失败时两个金额都为 0 且 `price_id = 0`（计入 `GET /admin/usage/reconciliation` 的 `ledger.unpriced_rows`）；只缺汇率时保留模型币种金额、仅平台金额为 0（该类行仍可能保留非零 `price_id`）。网关仍不承担上游账单真源职责。 |
 | 投递保留 | `webhook_deliveries` 记录无限保留——没有 TTL、裁剪或表容量上限。 |
 
 #### 上游 URL 拼接规则

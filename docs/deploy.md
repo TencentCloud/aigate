@@ -278,18 +278,24 @@ Usage accounting and hard budgets are synchronous and backed by the database led
   `booked + in-flight reservations + this request's estimate <= limit` inside a transaction
   that locks the relevant `quota_buckets` rows. Bucket rows hold no counters: booked usage is
   summed from `llm_usage_logs`, and in-flight reservations are the `active` reservations with
-  `expires_at > now` (expired leases stop counting automatically). The estimate is input
-  estimate plus output reserve from the request's `max_tokens` (default `1024`), never capped by
-  the limit. Actual usage above the estimate pushes the settled usage past the limit once:
-  this is an estimation deviation, not a concurrent oversell. Cost rules estimate platform
-  nanos from the local prices; any missing price/currency/rate fails closed.
-- **Fail-closed by default.** Rule parsing errors, bucket transaction failures, exhausted
-  deadlock retries, cost estimation without a usable platform amount, and accounting
+  `expires_at > now` (expired leases stop counting automatically). For conversation-type
+  ingresses (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/decisions`,
+  `/v1/systemone`) the estimate is input estimate plus output reserve from the request's
+  `max_tokens` (default `1024`); embeddings, images, and rerank reserve input only. The estimate
+  is never capped by the limit. Actual usage above the estimate pushes the settled usage past
+  the limit once: this is an estimation deviation, not a concurrent oversell. Cost rules
+  estimate platform nanos from the local prices; any missing price/currency/rate fails closed.
+- **Fail-closed by default.** Database failures while resolving quota rules or summing ledger
+  usage, cost estimation without a usable platform amount (missing price, currency or rate),
+  bucket transaction failures, exhausted deadlock retries, and reservation/settlement/accounting
   transaction failures reject the request (`503` for infrastructure failures; quota rejections
   keep `-quota-exceeded-status` and its messages/Retry-After). `-quota-fail-open` (default
   `false`) restores the legacy fail-open behavior for quota infrastructure failures: warn and
   admit without a reservation; when enabled, oversell is no longer guaranteed to be prevented.
-  Soft-budget alerts and read/display APIs are unaffected.
+  Soft-budget alerts and read/display APIs are unaffected. Malformed quota-rule JSON already
+  stored in the database keeps its legacy semantics and is treated as unconfigured (skipped)
+  rather than a fail-closed error; API writes validate rule JSON, so this applies only to
+  legacy or externally edited data.
 - **Derived projections are asynchronous.** The accounting transaction also inserts one
   `usage_outbox` row. A worker applies the derived projections (User-Agent sample, daily
   dimension tables, legacy daily summary) and marks the row `done` in the same transaction.
@@ -301,8 +307,10 @@ Usage accounting and hard budgets are synchronous and backed by the database led
   rows (`price_id = 0`), reservation status counts and consistency anomalies, in-flight amount
   and estimation overshoot, and outbox pending/dead counts with dead-letter samples (CLI:
   `aigatectl usage reconciliation` / `aigatectl usage outbox-retry`). Amounts that cannot be
-  computed are booked as zero/partial values, never dropped, and show up as `price_id = 0`
-  rows; the gateway is still not the upstream bill's source of truth.
+  computed are still booked, never dropped: with no effective price or a pricing failure both
+  amounts are zero and `price_id = 0` (the unpriced row count); when only the FX rate is missing,
+  the model-currency amount is kept and the platform amount is zero (such rows may still keep a
+  non-zero `price_id`). The gateway is still not the upstream bill's source of truth.
 - **Admission-time timestamps.** `llm_usage_logs.created_at` is fixed at admission, not
   completion, so quota-window attribution, peak/off-peak pricing and daily grouping follow
   admission time; a request crossing midnight belongs to the admission day. Window keys are

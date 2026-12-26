@@ -109,8 +109,10 @@ must switch to the service-model fields.
   Fixed defaults: reservation lease TTL `2m` with heartbeat renewal every TTL/3 (~40s);
   admission/release/settlement transaction retries `3`; outbox poll `1s`, batch `50`, claim
   lease `1m`, maintenance `1m`, bucket/terminal-reservation/`done`-outbox retention `7d`.
-  Amounts that cannot be computed are still booked as zero/partial values (never dropped) and
-  surface as `price_id = 0` in the reconciliation report.
+  Amounts that cannot be computed are still booked as zero/partial values (never dropped): no
+  effective price or a pricing failure gives zero amounts and `price_id = 0` (the reconciliation
+  report's unpriced rows), while a missing FX rate keeps the model-currency amount and sets only
+  the platform amount to zero (the row may keep a non-zero `price_id`).
 
 - **FinOps cost alerts (burn rate and daily spike).** `GET/PUT /admin/settings` gain four fields:
   `cost_alert_enabled` (bool, default `true`), `cost_burn_threshold_percent` (1..100, default
@@ -590,13 +592,17 @@ must switch to the service-model fields.
   admission day), and window keys are fixed at admission and stored on reservation items.
   Successful responses wait for the accounting transaction, so streaming requests add one
   database transaction before the terminal frame and non-streaming requests before the body.
-  Quota read/parse/reservation failures now reject the request with `503` instead of admitting
-  it; `-quota-fail-open` (`AIGATE_QUOTA_FAIL_OPEN`, default `false`) restores the old warn-and-
-  admit behavior without a reservation, which no longer guarantees no oversell. Quota
+  Database failures while reading quota rules or summing ledger usage, cost estimation without a
+  usable platform amount, bucket/deadlock failures, and reservation/settlement/accounting
+  transaction failures now reject the request with `503` instead of admitting it (malformed
+  quota-rule JSON already stored in the database keeps the legacy "treated as unconfigured"
+  semantics; API writes validate rules); `-quota-fail-open` (`AIGATE_QUOTA_FAIL_OPEN`, default
+  `false`) restores the old warn-and-admit behavior without a reservation, which no longer
+  guarantees no oversell. Quota
   admissions reserve every hard rule (including a model daily candidate's own bucket before
   switching candidates) and settle or release the whole reservation atomically. `-usage-buffer`
-  is deprecated/no-op (still parsed and must be `>= 1`); the `usage_dropped` startup/stopped log
-  field and the asynchronous usage queue are removed. Quota limit rejections keep
+  is deprecated/no-op (still parsed and must be `>= 1`); the `usage_dropped` field in the stopped
+  log line and the asynchronous usage queue are removed. Quota limit rejections keep
   `-quota-exceeded-status` and the existing messages/Retry-After. Public APIs and the user/display
   usage views still read from the ledger; soft-budget alerts keep their semantics.
 - **Responses API protocol field alignment.** `/v1/responses` output (sync, SSE, background, and
