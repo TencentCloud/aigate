@@ -9,6 +9,7 @@ import type {
   GroupUsageMetrics,
   Project,
   ServiceModel,
+  Settings,
   User,
   UserGroup,
 } from "@/api/types";
@@ -356,6 +357,13 @@ function GroupDrawer({
   const [costMinAmount, setCostMinAmount] = useState(
     group?.cost_spike_min_amount == null ? "" : String(group.cost_spike_min_amount),
   );
+  // 覆盖字段只在编辑且可改时展示，故仅此时请求全站设置供空白继承提示使用。
+  const showCostOverride = group !== null && canEditCostOverride;
+  const settings = useQuery({
+    queryKey: ["settings"],
+    queryFn: () => api<Settings>("/admin/settings"),
+    enabled: showCostOverride,
+  });
 
   const parentOptions = useMemo(() => {
     const blocked = group ? excludedGroupIds(groups, group.id) : new Set<number>();
@@ -468,12 +476,19 @@ function GroupDrawer({
           <QuotaRuleEditor value={globalQuota} onChange={setGlobalQuota} />
         </div>
         <ModelScopeField value={allowedModels} onChange={setAllowedModels} models={models} />
-        {group && canEditCostOverride ? (
+        {showCostOverride ? (
           <div>
             <div className="mb-1 text-sm font-medium text-slate-700">{t("settings.costAlert")}</div>
             <p className="mb-2 text-xs text-slate-500">{t("finops.overrideHint")}</p>
             <div className="grid gap-3 sm:grid-cols-2">
-              <Field label={t("finops.overrideMultiplier")}>
+              <Field
+                label={t("finops.overrideMultiplier")}
+                hint={
+                  costMultiplier.trim() === "" && settings.data
+                    ? t("finops.inheritGlobalMultiplier", { value: settings.data.cost_spike_multiplier })
+                    : undefined
+                }
+              >
                 <Input
                   type="number"
                   min={1}
@@ -484,7 +499,14 @@ function GroupDrawer({
                   data-testid="group-cost-spike-multiplier"
                 />
               </Field>
-              <Field label={t("finops.overrideMinAmount")}>
+              <Field
+                label={t("finops.overrideMinAmount")}
+                hint={
+                  costMinAmount.trim() === "" && settings.data
+                    ? t("finops.inheritGlobalMinAmount", { value: settings.data.cost_spike_min_amount })
+                    : undefined
+                }
+              >
                 <Input
                   type="number"
                   min={0}

@@ -39,6 +39,12 @@ const groups = [{ id: 2, name: "team-b", token_quota_rules: "", global_token_quo
 
 const keys = [{ id: 11, name: "k1", user_id: 7 }, { id: 12, name: "k2", user_id: 7 }, { id: 13, name: "k3", user_id: 1 }];
 const serviceModels = [{ id: 2, name: "chat-a", display_name: "", enabled: true }];
+const settings = {
+  platform_currency: "CNY",
+  quota_unit: "token",
+  cost_spike_multiplier: 3,
+  cost_spike_min_amount: 50,
+};
 const users = [
   { id: 11, username: "pat", role: "project_admin", group_id: 0, enabled: true },
   { id: 12, username: "pam", role: "project_admin", group_id: 0, enabled: true },
@@ -56,6 +62,7 @@ vi.mock("@/lib/api", () => ({
     if (path === "/admin/user-groups") return Promise.resolve({ user_groups: groups });
     if (path === "/admin/keys") return Promise.resolve({ keys });
     if (path === "/admin/service-models") return Promise.resolve({ service_models: serviceModels });
+    if (path === "/admin/settings") return Promise.resolve(settings);
     if (path === "/admin/users") return Promise.resolve({ users });
     if (path === "/admin/projects/7/admins") {
       if (init?.method === "PUT") return Promise.resolve({ admins: apiState.projectAdmins });
@@ -175,12 +182,14 @@ describe("ProjectsPage", () => {
     fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
     const drawer = await screen.findByRole("dialog", { name: "Edit project" });
     expect(within(drawer).queryByTestId("project-cost-spike-multiplier")).toBeNull();
+    expect(within(drawer).queryByText("Blank inherits global multiplier: 3")).toBeNull();
     fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(projectCall("PUT")).toBeTruthy());
     const body = JSON.parse(String(projectCall("PUT")?.[1]?.body));
     expect(body).not.toHaveProperty("cost_spike_multiplier");
     expect(body).not.toHaveProperty("cost_spike_min_amount");
+    expect(vi.mocked(api).mock.calls.some(([path]) => path === "/admin/settings")).toBe(false);
   });
 
   it("shows project cost spike overrides when the role is unavailable", async () => {
@@ -223,6 +232,21 @@ describe("ProjectsPage", () => {
     await waitFor(() => expect(projectCall("PUT")).toBeTruthy());
     const body = JSON.parse(String(projectCall("PUT")?.[1]?.body));
     expect(body).toMatchObject({ cost_spike_multiplier: 6.5, cost_spike_min_amount: 120 });
+  });
+
+  it("shows inherited global cost spike values while project overrides are blank", async () => {
+    renderPage();
+    const row = await findProjectRow();
+    fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
+    const drawer = await screen.findByRole("dialog", { name: "Edit project" });
+    expect(within(drawer).queryByText("Blank inherits global multiplier: 3")).toBeNull();
+
+    fireEvent.change(within(drawer).getByTestId("project-cost-spike-multiplier"), { target: { value: "" } });
+    expect(await within(drawer).findByText("Blank inherits global multiplier: 3")).toBeTruthy();
+    expect(within(drawer).queryByText("Blank inherits global minimum amount: 50")).toBeNull();
+    fireEvent.change(within(drawer).getByTestId("project-cost-spike-min-amount"), { target: { value: "" } });
+    expect(await within(drawer).findByText("Blank inherits global minimum amount: 50")).toBeTruthy();
+    expect(vi.mocked(api).mock.calls.some(([path]) => path === "/admin/settings")).toBe(true);
   });
 
   it("clears project cost spike overrides to null when both inputs are emptied", async () => {

@@ -136,6 +136,12 @@ const serviceModels = [
   { id: 2, name: "chat-a", display_name: "", enabled: true },
   { id: 3, name: "chat-b", display_name: "", enabled: true },
 ];
+const settings = {
+  platform_currency: "CNY",
+  quota_unit: "token",
+  cost_spike_multiplier: 2,
+  cost_spike_min_amount: 1,
+};
 
 const projects = [
   {
@@ -168,6 +174,9 @@ vi.mock("@/lib/api", () => ({
     }
     if (path === "/admin/service-models") {
       return Promise.resolve({ service_models: serviceModels });
+    }
+    if (path === "/admin/settings") {
+      return Promise.resolve(settings);
     }
     if (path.endsWith("/admins") && (!init?.method || init.method === "GET")) {
       return Promise.resolve({ admins: [] });
@@ -369,6 +378,23 @@ describe("GroupsPage", () => {
     expect(body).toMatchObject({ cost_spike_multiplier: 6.5, cost_spike_min_amount: 100 });
   });
 
+  it("shows inherited global cost spike values while group overrides are blank", async () => {
+    renderPage();
+    await screen.findByText("platform");
+    fireEvent.click(within(rowOf("platform")).getByRole("button", { name: "Expand" }));
+    await screen.findByText("team-a");
+    fireEvent.click(within(rowOf("team-a")).getByRole("button", { name: "Edit" }));
+    const drawer = await screen.findByRole("dialog", { name: "Edit group" });
+
+    expect(await within(drawer).findByText("Blank inherits global multiplier: 2")).toBeTruthy();
+    expect(within(drawer).getByText("Blank inherits global minimum amount: 1")).toBeTruthy();
+    expect(vi.mocked(api).mock.calls.some(([path]) => path === "/admin/settings")).toBe(true);
+
+    fireEvent.change(within(drawer).getByTestId("group-cost-spike-multiplier"), { target: { value: "5" } });
+    expect(within(drawer).queryByText("Blank inherits global multiplier: 2")).toBeNull();
+    expect(within(drawer).getByText("Blank inherits global minimum amount: 1")).toBeTruthy();
+  });
+
   it("clears group cost spike overrides to null when both inputs are emptied", async () => {
     state.groups = groups.map((g) =>
       g.id === 2 ? { ...g, cost_spike_multiplier: 4, cost_spike_min_amount: 25 } : g,
@@ -489,6 +515,7 @@ describe("GroupsPage", () => {
       "tpm_limit",
     ]);
     expect(body.allowed_model_ids).toEqual([2]);
+    expect(vi.mocked(api).mock.calls.some(([path]) => path === "/admin/settings")).toBe(false);
   });
 
   it("lets an admin assign group admins from the group row", async () => {

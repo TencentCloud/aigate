@@ -820,6 +820,8 @@ export const en = {
   "finops.overrideMultiplier": "Spike multiplier override",
   "finops.overrideMinAmount": "Minimum spike amount override",
   "finops.overrideHint": "Leave both blank to inherit the site-wide cost-alert settings.",
+  "finops.inheritGlobalMultiplier": "Blank inherits global multiplier: {value}",
+  "finops.inheritGlobalMinAmount": "Blank inherits global minimum amount: {value}",
   "webhook.title": "Webhooks",
   "webhook.new": "New webhook",
   "webhook.edit": "Edit webhook",

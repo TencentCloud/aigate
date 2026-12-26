@@ -820,6 +820,8 @@ export const zhCN: Record<MessageKey, string> = {
   "finops.overrideMultiplier": "成本突增倍数覆盖",
   "finops.overrideMinAmount": "成本突增最小金额覆盖",
   "finops.overrideHint": "两项均留空时继承全站成本告警设置。",
+  "finops.inheritGlobalMultiplier": "留空继承全局倍数：{value}",
+  "finops.inheritGlobalMinAmount": "留空继承全局最小金额：{value}",
   "webhook.title": "Webhook",
   "webhook.new": "新建 Webhook",
   "webhook.edit": "编辑 Webhook",
