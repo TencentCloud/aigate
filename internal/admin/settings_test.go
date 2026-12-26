@@ -41,6 +41,131 @@ func readSettingsQuotaUnit(t *testing.T, srv *httptest.Server, adminToken string
 	return mustDecode[settingsQuotaUnitResp](t, body)
 }
 
+// settingsCostAlertResp 在既有的 settingsResp 上补充成本告警字段。
+type settingsCostAlertResp struct {
+	settingsResp
+	CostAlertEnabled         bool    `json:"cost_alert_enabled"`
+	CostBurnThresholdPercent int     `json:"cost_burn_threshold_percent"`
+	CostSpikeMultiplier      float64 `json:"cost_spike_multiplier"`
+	CostSpikeMinAmount       int64   `json:"cost_spike_min_amount"`
+}
+
+// readSettingsCostAlert 读取 GET /admin/settings 并解码含成本告警字段的响应。
+func readSettingsCostAlert(t *testing.T, srv *httptest.Server, adminToken string) settingsCostAlertResp {
+	t.Helper()
+	status, body := doRequest(t, srv, http.MethodGet, "/admin/settings", adminToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	return mustDecode[settingsCostAlertResp](t, body)
+}
+
+// TestSettingsCostAlertFields 覆盖成本告警四字段的默认值、范围校验、局部更新与审计记录。
+func TestSettingsCostAlertFields(t *testing.T) {
+	srv, store, adminToken := newAdminServer(t)
+
+	assertDefaults := func(t *testing.T) {
+		t.Helper()
+		got := readSettingsCostAlert(t, srv, adminToken)
+		if !got.CostAlertEnabled || got.CostBurnThresholdPercent != 90 ||
+			got.CostSpikeMultiplier != 2 || got.CostSpikeMinAmount != 1 {
+			t.Errorf("cost alert defaults want true/90/2/1, got %v/%d/%v/%d",
+				got.CostAlertEnabled, got.CostBurnThresholdPercent, got.CostSpikeMultiplier, got.CostSpikeMinAmount)
+		}
+	}
+	assertDefaults(t)
+
+	invalid := []struct {
+		name    string
+		payload map[string]any
+		want    string
+	}{
+		{"burn threshold zero", map[string]any{"cost_burn_threshold_percent": 0},
+			"cost_burn_threshold_percent must be between 1 and 100"},
+		{"burn threshold above 100", map[string]any{"cost_burn_threshold_percent": 101},
+			"cost_burn_threshold_percent must be between 1 and 100"},
+		{"spike multiplier below 1", map[string]any{"cost_spike_multiplier": 0.5},
+			"cost_spike_multiplier must be between 1 and 1000"},
+		{"spike multiplier above 1000", map[string]any{"cost_spike_multiplier": 1001},
+			"cost_spike_multiplier must be between 1 and 1000"},
+		{"spike min amount negative", map[string]any{"cost_spike_min_amount": -1},
+			"cost_spike_min_amount must not be negative"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid "+tc.name, func(t *testing.T) {
+			status, body := doRequest(t, srv, http.MethodPut, "/admin/settings", adminToken, tc.payload)
+			assertStatus(t, status, http.StatusBadRequest, body)
+			if msg := decodeError(t, body).Error.Message; msg != tc.want {
+				t.Errorf("error message = %q, want %q", msg, tc.want)
+			}
+			assertDefaults(t)
+		})
+	}
+
+	status, body := doRequest(t, srv, http.MethodPut, "/admin/settings", adminToken, map[string]any{
+		"cost_alert_enabled":          true,
+		"cost_burn_threshold_percent": 80,
+		"cost_spike_multiplier":       3.5,
+		"cost_spike_min_amount":       500,
+	})
+	assertStatus(t, status, http.StatusOK, body)
+	got := mustDecode[settingsCostAlertResp](t, body)
+	if !got.CostAlertEnabled || got.CostBurnThresholdPercent != 80 ||
+		got.CostSpikeMultiplier != 3.5 || got.CostSpikeMinAmount != 500 {
+		t.Errorf("update response want true/80/3.5/500, got %v/%d/%v/%d",
+			got.CostAlertEnabled, got.CostBurnThresholdPercent, got.CostSpikeMultiplier, got.CostSpikeMinAmount)
+	}
+
+	status, body = doRequest(t, srv, http.MethodPut, "/admin/settings", adminToken, map[string]any{
+		"cost_alert_enabled": false,
+	})
+	assertStatus(t, status, http.StatusOK, body)
+	got = mustDecode[settingsCostAlertResp](t, body)
+	if got.CostAlertEnabled || got.CostBurnThresholdPercent != 80 ||
+		got.CostSpikeMultiplier != 3.5 || got.CostSpikeMinAmount != 500 {
+		t.Errorf("partial update want false/80/3.5/500, got %v/%d/%v/%d",
+			got.CostAlertEnabled, got.CostBurnThresholdPercent, got.CostSpikeMultiplier, got.CostSpikeMinAmount)
+	}
+	readBack := readSettingsCostAlert(t, srv, adminToken)
+	if readBack.CostAlertEnabled || readBack.CostBurnThresholdPercent != 80 ||
+		readBack.CostSpikeMultiplier != 3.5 || readBack.CostSpikeMinAmount != 500 {
+		t.Errorf("read-back want false/80/3.5/500, got %v/%d/%v/%d",
+			readBack.CostAlertEnabled, readBack.CostBurnThresholdPercent, readBack.CostSpikeMultiplier, readBack.CostSpikeMinAmount)
+	}
+
+	rows := loadAuditRows(t, store, model.AdminAuditLogFilter{
+		Action:       "update",
+		ResourceType: "settings",
+	})
+	fields := make(map[string]map[string]any)
+	for _, row := range rows {
+		for _, change := range decodeAuditChanges(t, row) {
+			field, _ := change["field"].(string)
+			fields[field] = change
+		}
+	}
+	for _, field := range []string{
+		"cost_alert_enabled",
+		"cost_burn_threshold_percent",
+		"cost_spike_multiplier",
+		"cost_spike_min_amount",
+	} {
+		if _, ok := fields[field]; !ok {
+			t.Errorf("audit changes missing field %q: %+v", field, fields)
+		}
+	}
+	if change := fields["cost_alert_enabled"]; change["before"] != true || change["after"] != false {
+		t.Errorf("cost_alert_enabled audit change = %+v, want before=true after=false", change)
+	}
+	if change := fields["cost_burn_threshold_percent"]; change["before"] != float64(90) || change["after"] != float64(80) {
+		t.Errorf("cost_burn_threshold_percent audit change = %+v, want before=90 after=80", change)
+	}
+	if change := fields["cost_spike_multiplier"]; change["before"] != float64(2) || change["after"] != float64(3.5) {
+		t.Errorf("cost_spike_multiplier audit change = %+v, want before=2 after=3.5", change)
+	}
+	if change := fields["cost_spike_min_amount"]; change["before"] != float64(1) || change["after"] != float64(500) {
+		t.Errorf("cost_spike_min_amount audit change = %+v, want before=1 after=500", change)
+	}
+}
+
 // newAgentUAServer 装配带真实 User-Agent 规范化规则引擎的管理面服务：
 // 引擎在构造时同步 Start（写入初始规则并启动后台 TTL 刷新），并预置管理员。
 func newAgentUAServer(t *testing.T) (*httptest.Server, *model.Store, string, *agentua.Engine) {
