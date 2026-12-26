@@ -321,7 +321,7 @@ precedence over the default.
 | `-db-type` | `AIGATE_DB_TYPE` | `sqlite` | `sqlite` or `mysql` |
 | `-db-dsn` | `AIGATE_DB_DSN` | `aigate.db` | SQLite file path or MySQL DSN |
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | IANA timezone for quota windows and daily aggregates |
-| `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | Capacity of the async usage-write queue (must be >= 1) |
+| `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | Deprecated no-op (must still be >= 1); usage accounting is synchronous |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | Capacity of the webhook event queue (must be >= 1) |
 | `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | Days to retain `webhook_deliveries` rows (`0` = keep forever; must be >= 0) |
 | `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | Responses storage switch; `false` makes `store`/`previous_response_id`/`conversation`/`background` return 400 |
@@ -329,6 +329,7 @@ precedence over the default.
 | `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | Run-time cap for `background:true` jobs (timed-out or restart-orphaned rows become `failed`; must be positive) |
 | `-max-request-body-mb` | `AIGATE_MAX_REQUEST_BODY_MB` | `200` | Data-plane request body limit in MiB (1–1024) |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | Status code for quota rejection (`429` or `403`) |
+| `-quota-fail-open` | `AIGATE_QUOTA_FAIL_OPEN` | `false` | Admit requests when quota reservation infrastructure fails (`false` = fail-closed with `503`) |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | (empty) | Bootstrap admin token; generated and printed once when empty |
 | `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `true` | Allow private/loopback upstreams (default; set `false` for SSRF strict mode) |
 | `-master-key` | `AIGATE_MASTER_KEY` | (empty) | 64-hex or base64 32-byte key for AES-256-GCM; empty = plaintext + warning |

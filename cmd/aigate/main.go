@@ -215,8 +215,10 @@ func run() error {
 
 	// 计价数据源：数据面与计费写操作共用同一个实例，管理面写入后经它失效进程内缓存。
 	billingSource := billing.NewStoreSource(store)
+	// 同一个计价引擎同时用于同步记账与配额 cost 估算，避免两条路径的计价口径分叉。
+	biller := billing.NewEngine(billingSource, loc)
 	// 同步记账入口：计价、账本、outbox 与预占结算在同一事务内完成；派生投影由后台 worker 负责。
-	usage := accounting.NewRecorder(store, billing.NewEngine(billingSource, loc))
+	usage := accounting.NewRecorder(store, biller)
 
 	// 事件出口：装配进程内默认投递器（埋点方只调 event.Emit，未装配时为 no-op）。
 	dispatcher := event.NewDispatcher(store, cfg.WebhookBuffer)
@@ -372,6 +374,8 @@ func run() error {
 	proxyHandler.SetAgentUAEngine(agentUAEng)
 	// auto 伪模型路由取价目：与记账共用同一个 billingSource，复用其缓存与失效机制。
 	proxyHandler.SetAutoPriceSource(billingSource)
+	proxyHandler.SetQuotaCostEstimator(biller)
+	proxyHandler.SetQuotaFailOpen(cfg.QuotaFailOpen)
 	proxyHandler.SetMaxRequestBodyBytes(int64(cfg.MaxRequestBodyMB) << 20)
 	if err := proxyHandler.SetResponseStorage(cfg.AllowResponseStorage); err != nil {
 		return fmt.Errorf("configure response storage: %w", err)
@@ -394,6 +398,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// 派生投影 worker 放所有可能失败的初始化之后再启动，启动失败路径不会遗留后台 goroutine；
+	// 停机时在共享 shutdownCtx 下于数据面排空后停止（见下方 stopGuardrail 之后）。
+	usageWorker := accounting.NewWorker(store)
+	usageWorker.Start()
 	userapi.Register(mux, store, loginLimiter)
 
 	// 管控 WebUI：静态资源挂在 /ui/，根路径跳转过去；其余未匹配路径保持 404。
@@ -454,6 +462,8 @@ func run() error {
 			cfg.Callback,
 			"metrics_public",
 			cfg.MetricsPublic,
+			"quota_fail_open",
+			cfg.QuotaFailOpen,
 			// 配置条数；评估器还会剔除带模型过滤的规则，故不等于实际生效条数。
 			"alert_rules_configured",
 			len(rules),
@@ -474,7 +484,7 @@ func run() error {
 
 	// 优雅停机：停新请求 → 关闭 MCP 下游会话并排空审计队列 → 排空请求日志与回调事件 →
 	// 停告警评估循环 → 卸载事件投递器 → 卸载通知服务并等待邮件 worker 退出 →
-	// 排空护栏运行记录、用量与事件队列（共用同一 10s 停机预算）→ 退出。
+	// 排空护栏运行记录、停止用量派生投影 worker 并排空事件队列（共用同一 10s 停机预算）→ 退出。
 	slog.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -504,6 +514,8 @@ func run() error {
 	// 共用同一 10s 预算，且排在 srv.Shutdown 排空数据面 handler 之后：
 	// 先排空 logging_only 队列，再停引擎运行记录写入器（顺序见 stopGuardrail）。
 	stopGuardrail(shutdownCtx, eng)
+	// 派生投影 worker 放在 srv.Shutdown 排空数据面 handler 之后停止，仍共用同一 10s 预算。
+	usageWorker.Stop(shutdownCtx)
 	dispatcher.Stop(shutdownCtx)
 	slog.Info("stopped",
 		"webhook_dropped", dispatcher.Dropped(),

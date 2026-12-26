@@ -34,6 +34,7 @@ func TestLoad_InvalidValues(t *testing.T) {
 		{"empty addr", []string{"-addr", ""}, "addr must not be empty"},
 		{"bad timezone", []string{"-timezone", "Mars/Olympus"}, "invalid timezone"},
 		{"bad usage buffer", []string{"-usage-buffer", "0"}, "usage-buffer must be >= 1"},
+		{"bad quota fail-open flag", []string{"-quota-fail-open=maybe"}, "for -quota-fail-open"},
 		{"bad webhook buffer", []string{"-webhook-buffer", "0"}, "webhook-buffer must be >= 1"},
 		{
 			"bad delivery retention",
@@ -179,6 +180,38 @@ func TestLoad_AllowPrivateUpstreams(t *testing.T) {
 	}
 	if cfg, err = config.Load([]string{"-allow-private-upstreams=true"}); err != nil || !cfg.AllowPrivateUpstreams {
 		t.Fatalf("flag must win over env: allow=%v (err=%v)", cfg.AllowPrivateUpstreams, err)
+	}
+}
+
+// TestLoad_QuotaFailOpen：配额基础设施失败默认 fail-closed（false）；env 与 flag
+// 都能改为 true/false，flag 优先；非法环境变量在解析阶段拒绝启动。
+func TestLoad_QuotaFailOpen(t *testing.T) {
+	t.Setenv("AIGATE_QUOTA_FAIL_OPEN", "")
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load() err = %v", err)
+	}
+	if cfg.QuotaFailOpen {
+		t.Fatalf("default QuotaFailOpen = true, want false")
+	}
+
+	t.Setenv("AIGATE_QUOTA_FAIL_OPEN", "true")
+	if cfg, err = config.Load(nil); err != nil || !cfg.QuotaFailOpen {
+		t.Fatalf("env value not applied: failOpen=%v (err=%v)", cfg.QuotaFailOpen, err)
+	}
+	if cfg, err = config.Load([]string{"-quota-fail-open=false"}); err != nil || cfg.QuotaFailOpen {
+		t.Fatalf("flag must win over env: failOpen=%v (err=%v)", cfg.QuotaFailOpen, err)
+	}
+
+	t.Setenv("AIGATE_QUOTA_FAIL_OPEN", "false")
+	if cfg, err = config.Load([]string{"-quota-fail-open=true"}); err != nil || !cfg.QuotaFailOpen {
+		t.Fatalf("flag must win over env: failOpen=%v (err=%v)", cfg.QuotaFailOpen, err)
+	}
+
+	t.Setenv("AIGATE_QUOTA_FAIL_OPEN", "not-a-bool")
+	if _, err := config.Load(nil); err == nil ||
+		!strings.Contains(err.Error(), "invalid boolean in environment variable AIGATE_QUOTA_FAIL_OPEN") {
+		t.Fatalf("Load() err = %v, want invalid boolean error", err)
 	}
 }
 

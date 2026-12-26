@@ -88,7 +88,7 @@ schema 执行。增量升级脚本见 `CHANGELOG.md` 的 0.3.0 → Database migr
 **flag > 环境变量 > 默认值**。配置在启动阶段校验；非法取值（未知 `db-type`、非法
 `timezone`、`usage-buffer < 1`、`webhook-buffer < 1`、`webhook-delivery-retention-days` 为负、
 `response-retention-days` 为负或超过 36500、`response-background-timeout` 非正数、`redis-url` 非法、`quota-exceeded-status` 非
-429/403、`mcp-call-retention-days` 或 `agent-call-retention-days` 或 `notification-retention-days` 为负或超过 36500、`addr`/`db-dsn` 为空、主密钥格式错误）会让进程直接退出，而不是静默兜底。
+429/403、`quota-fail-open` 非布尔值、`mcp-call-retention-days` 或 `agent-call-retention-days` 或 `notification-retention-days` 为负或超过 36500、`addr`/`db-dsn` 为空、主密钥格式错误）会让进程直接退出，而不是静默兜底。
 
 | Flag | 环境变量 | 默认值 | 校验 / 说明 |
 |------|----------|--------|-------------|
@@ -96,7 +96,7 @@ schema 执行。增量升级脚本见 `CHANGELOG.md` 的 0.3.0 → Database migr
 | `-db-type` | `AIGATE_DB_TYPE` | `sqlite` | 取值 `sqlite` 或 `mysql`。 |
 | `-db-dsn` | `AIGATE_DB_DSN` | `aigate.db` | SQLite 文件路径或 MySQL DSN，不能为空。 |
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | IANA 名称，用于配额窗口与日聚合标签；必须可加载。 |
-| `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | 用量异步写入队列容量，须 >= 1。 |
+| `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | 已废弃（no-op），仅为向后兼容保留。仍会解析并校验 >= 1；用量已改为同步记账，不再使用该队列。 |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | webhook 事件投递队列容量，须 >= 1；非法取值在启动阶段直接拒绝，不做静默归一。 |
 | `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | `webhook_deliveries` 记录的保留天数（`0` = 永久保留）；投递器启动时清理一次、此后每小时清理过期记录；须 >= 0。 |
 | `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | 站点级 Responses 存储开关。为 `false` 时全部请求按 `store:false` 处理，`store` / `previous_response_id` / `conversation` / `background` 一律返回 `400`（显式 `store:true` 明确拒绝，不静默改写）。 |
@@ -104,6 +104,7 @@ schema 执行。增量升级脚本见 `CHANGELOG.md` 的 0.3.0 → Database migr
 | `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | `background:true` 任务的总时长上限；超时或进程重启遗留的行被置为 `failed`；须为正数。 |
 | `-max-request-body-mb` | `AIGATE_MAX_REQUEST_BODY_MB` | `200` | 数据面（`/v1/*`）请求体上限（MiB，1–1024）。默认 200 MiB 已覆盖 Codex 等每轮携带完整历史与截图的 Agent 客户端；管理面与用户面固定 1 MiB。 |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | 仅支持 `429` 或 `403`；配额校验拒绝请求时使用的状态码。 |
+| `-quota-fail-open` | `AIGATE_QUOTA_FAIL_OPEN` | `false` | 配额预占基础设施失败（如数据库错误）时默认 fail-closed 返回 `503`；置 `true` 时仅告警并放行请求（不保留预占）。配额超限仍照常拒绝。须为布尔值。 |
 | `-redis-url` | `AIGATE_REDIS_URL` | （空） | 限流与路由运行态（在途、延迟、健康冷却）共用的 Redis 连接串：`redis://` 或 `rediss://`（如 `redis://user:pass@host:6379/0`）。为空则用进程内限流器且路由指标仅在单实例生效，**只对单实例有效**；生产多副本**必须**配置 Redis，否则各副本各算各的、各自按本实例状态路由。非法 URL 拒绝启动（`invalid redis-url: ...`）；启动时 Ping 失败只告警。见「限流」与「路由运行态指标」。 |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | （空） | 引导管理员 token；为空表示「自动生成并打印一次」。 |
 | `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `true` | 放行私网/回环上游；置 false 收紧为 SSRF 严格模式。 |

@@ -53,8 +53,19 @@ func newDeploymentMux(t *testing.T) *http.ServeMux {
 
 	src := billing.NewStoreSource(store)
 	mux := http.NewServeMux()
-	usage := accounting.NewRecorder(store, billing.NewEngine(src, time.UTC))
-	proxy.NewHandler(store, usage, 429).Register(mux)
+	biller := billing.NewEngine(src, time.UTC)
+	usage := accounting.NewRecorder(store, biller)
+	worker := accounting.NewWorker(store)
+	worker.Start()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		worker.Stop(ctx)
+	})
+	proxyHandler := proxy.NewHandler(store, usage, 429)
+	proxyHandler.SetQuotaCostEstimator(biller)
+	proxyHandler.SetQuotaFailOpen(false)
+	proxyHandler.Register(mux)
 	mux.Handle("GET /metrics", metricsHandler(store, true, metrics.NewCollector()))
 
 	agw := agentgw.NewGateway(store)
@@ -81,6 +92,105 @@ func newDeploymentMux(t *testing.T) *http.ServeMux {
 	// 与 run() 一致：未匹配路径保持 404。
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	return mux
+}
+
+// TestDeploymentAccountingWorkerLifecycle 钉死 main 的用量投影装配：worker 启动后处理到期
+// outbox；停机时 Stop 在预算内返回且可重复调用；Stop 后后台循环已退出（不再处理新任务）。
+func TestDeploymentAccountingWorkerLifecycle(t *testing.T) {
+	store, err := model.Open(model.DBTypeSQLite, filepath.Join(t.TempDir(), "worker-lifecycle.db"))
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	if err := store.AutoMigrate(); err != nil {
+		_ = store.Close()
+		t.Fatalf("auto migrate: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// 与 run() 一致：同一个 billing engine 传给同步记账器与配额估算器。
+	biller := billing.NewEngine(billing.NewStoreSource(store), time.UTC)
+	_ = accounting.NewRecorder(store, biller)
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	insertDueOutbox := func(id string) {
+		t.Helper()
+		entry := model.LLMUsageLog{
+			UsageID:      &id,
+			UserID:       7,
+			Endpoint:     "/v1/chat/completions",
+			PromptTokens: 1,
+			TotalTokens:  1,
+			StatusCode:   200,
+			CreatedAt:    now,
+		}
+		payload, err := json.Marshal(&entry)
+		if err != nil {
+			t.Fatalf("marshal outbox payload: %v", err)
+		}
+		if _, err := store.InsertUsageLogIdempotent(ctx, &entry); err != nil {
+			t.Fatalf("insert usage ledger: %v", err)
+		}
+		row := &model.UsageOutbox{
+			UsageID:       id,
+			Status:        model.UsageOutboxPending,
+			NextAttemptAt: now.Add(-time.Minute),
+			Payload:       string(payload),
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		if err := store.InsertUsageOutbox(ctx, row); err != nil {
+			t.Fatalf("insert usage outbox: %v", err)
+		}
+	}
+	outboxStatus := func(id string) string {
+		t.Helper()
+		var row model.UsageOutbox
+		if err := store.UnscopedDB().Where("usage_id = ?", id).First(&row).Error; err != nil {
+			t.Fatalf("read outbox %q: %v", id, err)
+		}
+		return row.Status
+	}
+
+	firstID := strings.Repeat("d", 64)
+	insertDueOutbox(firstID)
+	worker := accounting.NewWorker(store)
+	worker.Start()
+	deadline := time.Now().Add(5 * time.Second)
+	for outboxStatus(firstID) != model.UsageOutboxDone {
+		if time.Now().After(deadline) {
+			t.Fatalf("worker did not process due outbox in time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	worker.Stop(stopCtx)
+	if stopCtx.Err() != nil {
+		t.Fatalf("worker.Stop did not return within shutdown budget: %v", stopCtx.Err())
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("worker.Stop took %v, want prompt return", elapsed)
+	}
+
+	// Stop 之后后台循环不再处理新任务。
+	secondID := strings.Repeat("e", 64)
+	insertDueOutbox(secondID)
+	time.Sleep(1200 * time.Millisecond)
+	if got := outboxStatus(secondID); got != model.UsageOutboxPending {
+		t.Fatalf("outbox processed after Stop: status = %s", got)
+	}
+
+	// 停机序列与 defer 可能重复调用 Stop：第二次必须立即返回。
+	againCtx, cancelAgain := context.WithTimeout(context.Background(), time.Second)
+	defer cancelAgain()
+	start = time.Now()
+	worker.Stop(againCtx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("second Stop took %v, want immediate return", elapsed)
+	}
 }
 
 // deploymentRequest 走真实 mux 发一次请求（不经网络，仅用 httptest 录制响应）。

@@ -56,7 +56,7 @@ type Config struct {
 	DBType                       string        // sqlite | mysql
 	DBDSN                        string        // SQLite 文件路径；MySQL DSN
 	Timezone                     string        // IANA 时区名（配额窗口与日聚合的业务口径）
-	UsageBuffer                  int           // 用量异步写入队列容量
+	UsageBuffer                  int           // 已废弃的异步用量队列容量；为兼容保留解析与 >= 1 校验（当前 no-op）
 	WebhookBuffer                int           // webhook 事件投递队列容量
 	WebhookDeliveryRetentionDays int           // webhook 投递记录保留天数（0 = 不清理）
 	AllowResponseStorage         bool          // Responses 站点级存储开关（默认 true；false 时有状态能力整体不可用）
@@ -68,6 +68,7 @@ type Config struct {
 	NotificationRetentionDays    int           // 通知保留天数（默认 90；0 = 不清理）
 	MaxRequestBodyMB             int           // 数据面请求体上限（MiB，默认 200；Codex 等带完整历史与截图的客户端需调大）
 	QuotaExceededStatus          int           // 配额超限状态码（M2 使用；默认 429）
+	QuotaFailOpen                bool          // 配额预占基础设施失败时是否放行（默认 false = fail-closed）
 	InitAdminToken               string        // 初始管理员 token（为空时首次启动自动生成并打印一次）
 	AllowPrivateUpstreams        bool          // 是否放行私网/回环上游地址（SSRF 严格模式开关，默认 true；置 false 收紧）
 	MasterKey                    string        // 主密钥（64 位 hex 或 base64，解码后 32 字节）；空 = 禁用加密
@@ -145,6 +146,10 @@ func Load(args []string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	quotaFailOpenDefault, err := envBool("AIGATE_QUOTA_FAIL_OPEN", false)
+	if err != nil {
+		return nil, err
+	}
 
 	fs := flag.NewFlagSet("aigate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -158,7 +163,7 @@ func Load(args []string) (*Config, error) {
 		envOr("AIGATE_TIMEZONE", "Asia/Shanghai"),
 		"IANA timezone name (quota windows and daily aggregation)",
 	)
-	fs.IntVar(&cfg.UsageBuffer, "usage-buffer", usageBufferDefault, "capacity of the async usage-write queue")
+	fs.IntVar(&cfg.UsageBuffer, "usage-buffer", usageBufferDefault, "deprecated no-op; retained for compatibility (must be >= 1)")
 	fs.IntVar(&cfg.WebhookBuffer, "webhook-buffer", webhookBufferDefault, "capacity of the webhook event queue")
 	fs.IntVar(
 		&cfg.WebhookDeliveryRetentionDays,
@@ -219,6 +224,12 @@ func Load(args []string) (*Config, error) {
 		"quota-exceeded-status",
 		quotaStatusDefault,
 		"quota-exceeded status code (429 or 403)",
+	)
+	fs.BoolVar(
+		&cfg.QuotaFailOpen,
+		"quota-fail-open",
+		quotaFailOpenDefault,
+		"allow requests when quota reservation infrastructure fails (default false = fail-closed)",
 	)
 	fs.StringVar(
 		&cfg.InitAdminToken,
@@ -305,6 +316,7 @@ func (c *Config) validate() error {
 	if _, err := time.LoadLocation(c.Timezone); err != nil {
 		return fmt.Errorf("invalid timezone %q: %w", c.Timezone, err)
 	}
+	// usage-buffer 已废弃（用量改为同步记账），但仍保留解析与校验以兼容旧配置。
 	if c.UsageBuffer < 1 {
 		return fmt.Errorf("usage-buffer must be >= 1")
 	}
