@@ -35,10 +35,12 @@ const (
 // LLMUsageLog 请求级用量日志（append-only）。
 // 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type LLMUsageLog struct {
-	ID       uint `gorm:"primaryKey"`
-	APIKeyID uint `gorm:"not null;default:0;index"`
-	UserID   uint `gorm:"not null;default:0;index"`
-	GroupID  uint `gorm:"not null;default:0;index"`
+	ID uint `gorm:"primaryKey"`
+	// UsageID 是记账幂等键（32 字节随机数的 64 位十六进制）；历史行为 NULL。
+	UsageID  *string `gorm:"size:64;uniqueIndex:uk_llm_usage_logs_usage_id"`
+	APIKeyID uint    `gorm:"not null;default:0;index"`
+	UserID   uint    `gorm:"not null;default:0;index"`
+	GroupID  uint    `gorm:"not null;default:0;index"`
 	// ProviderModelID 是本次请求实际转发到的上游模型（价目与成本按它归属）。
 	ProviderModelID uint `gorm:"not null;default:0"`
 	// ServiceModelID 是本次请求命中的下游对外模型（0 表示未经过下游名，如护栏内部直连）。

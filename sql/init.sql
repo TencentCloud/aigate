@@ -152,6 +152,8 @@ CREATE TABLE IF NOT EXISTS `api_keys` (
 
 CREATE TABLE IF NOT EXISTS `llm_usage_logs` (
     `id`                        BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    -- usage_id: accounting idempotency key (64-hex); NULL for legacy rows.
+    `usage_id`                  VARCHAR(64)     NULL DEFAULT NULL,
     `api_key_id`                BIGINT UNSIGNED NOT NULL DEFAULT 0,
     `user_id`                   BIGINT UNSIGNED NOT NULL DEFAULT 0,
     `group_id`                  BIGINT UNSIGNED NOT NULL DEFAULT 0,
@@ -200,6 +202,7 @@ CREATE TABLE IF NOT EXISTS `llm_usage_logs` (
     `count_toward_quota`        TINYINT(1)      NOT NULL DEFAULT 1,
     `created_at`                DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_llm_usage_logs_usage_id` (`usage_id`),
     KEY `idx_llm_usage_logs_api_key_id` (`api_key_id`),
     KEY `idx_llm_usage_logs_user_id` (`user_id`),
     KEY `idx_llm_usage_logs_group_id` (`group_id`),
@@ -207,6 +210,70 @@ CREATE TABLE IF NOT EXISTS `llm_usage_logs` (
     KEY `idx_llm_usage_logs_turn_key` (`turn_key`),
     KEY `idx_llm_usage_logs_request_id` (`request_id`),
     KEY `idx_llm_usage_logs_created_at` (`created_at`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- Quota ledger row-lock buckets: one row per (scope, scope_id, unit, window_start, window_end).
+-- window_end = 0 means the window has no upper bound. Model: internal/model/quota_ledger.go.
+CREATE TABLE IF NOT EXISTS `quota_buckets` (
+    `id`           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `scope`        VARCHAR(16)     NOT NULL DEFAULT '',
+    `scope_id`     BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    `unit`         VARCHAR(16)     NOT NULL DEFAULT '',
+    `window_start` BIGINT          NOT NULL DEFAULT 0,
+    `window_end`   BIGINT          NOT NULL DEFAULT 0,
+    `created_at`   DATETIME(3)     NOT NULL,
+    `updated_at`   DATETIME(3)     NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_quota_buckets` (`scope`, `scope_id`, `unit`, `window_start`, `window_end`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- Quota reservations: one in-flight admission (active -> settled/released/expired).
+-- Model: internal/model/quota_ledger.go.
+CREATE TABLE IF NOT EXISTS `quota_reservations` (
+    `id`          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `status`      VARCHAR(16)     NOT NULL DEFAULT '',
+    `admitted_at` DATETIME(3)     NOT NULL,
+    `expires_at`  DATETIME(3)     NOT NULL,
+    `settled_at`  DATETIME(3)     NULL DEFAULT NULL,
+    `usage_id`    VARCHAR(64)     NULL DEFAULT NULL,
+    `created_at`  DATETIME(3)     NOT NULL,
+    `updated_at`  DATETIME(3)     NOT NULL,
+    PRIMARY KEY (`id`),
+    KEY `idx_quota_reservations_status_expires_at` (`status`, `expires_at`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- Quota reservation items: per-bucket reserved and actual amounts of one reservation.
+-- Model: internal/model/quota_ledger.go.
+CREATE TABLE IF NOT EXISTS `quota_reservation_items` (
+    `id`              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `reservation_id`  BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    `scope`           VARCHAR(16)     NOT NULL DEFAULT '',
+    `scope_id`        BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    `unit`            VARCHAR(16)     NOT NULL DEFAULT '',
+    `window_start`    BIGINT          NOT NULL DEFAULT 0,
+    `window_end`      BIGINT          NOT NULL DEFAULT 0,
+    `reserved_amount` BIGINT          NOT NULL DEFAULT 0,
+    `actual_amount`   BIGINT          NOT NULL DEFAULT 0,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_quota_reservation_items` (`reservation_id`, `scope`, `scope_id`, `unit`, `window_start`, `window_end`),
+    KEY `idx_quota_reservation_items_bucket` (`scope`, `scope_id`, `unit`, `window_start`, `window_end`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- Usage outbox: pending/done/dead delivery rows for usage-derived projections, keyed by usage_id.
+-- Model: internal/model/usage_outbox.go.
+CREATE TABLE IF NOT EXISTS `usage_outbox` (
+    `id`              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `usage_id`        VARCHAR(64)     NOT NULL DEFAULT '',
+    `status`          VARCHAR(16)     NOT NULL DEFAULT '',
+    `attempts`        INT             NOT NULL DEFAULT 0,
+    `next_attempt_at` DATETIME(3)     NOT NULL,
+    `last_error`      TEXT            NOT NULL,
+    `payload`         TEXT            NOT NULL,
+    `created_at`      DATETIME(3)     NOT NULL,
+    `updated_at`      DATETIME(3)     NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_usage_outbox_usage_id` (`usage_id`),
+    KEY `idx_usage_outbox_status_next_attempt_at` (`status`, `next_attempt_at`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `daily_usage_summaries` (

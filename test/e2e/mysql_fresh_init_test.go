@@ -99,6 +99,10 @@ func TestE2E_MySQLFreshInit(t *testing.T) {
 			"user_project_admins":       true,
 			"notifications":             true,
 			"agent_ua_samples":          true,
+			"quota_buckets":             true,
+			"quota_reservations":        true,
+			"quota_reservation_items":   true,
+			"usage_outbox":              true,
 		}
 		rows, err := freshDBHandle.Query("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()")
 		if err != nil {
@@ -197,6 +201,7 @@ func TestE2E_MySQLFreshInit(t *testing.T) {
 			"quota_requests",
 			"user_group_admins",
 			"user_project_admins", "notifications",
+			"quota_buckets", "quota_reservations", "quota_reservation_items", "usage_outbox",
 		} {
 			rows, err := freshDBHandle.Query("SELECT * FROM `" + table + "` LIMIT 0")
 			if err != nil {
@@ -209,6 +214,7 @@ func TestE2E_MySQLFreshInit(t *testing.T) {
 		}
 		for _, q := range []string{
 			"SELECT cost_vendor_nanos, cost_platform_nanos, price_id, pricing_period, pricing_source, fx_rate_micros FROM llm_usage_logs LIMIT 0",
+			"SELECT usage_id FROM llm_usage_logs LIMIT 0",
 			"SELECT cost_nanos FROM mcp_tool_calls LIMIT 0",
 			"SELECT base_input_nanos, base_output_nanos, base_cache_read_nanos, base_cache_write_nanos FROM ai_model_prices LIMIT 0",
 			"SELECT cost_vendor_nanos, cost_platform_nanos FROM daily_usage_summaries LIMIT 0",

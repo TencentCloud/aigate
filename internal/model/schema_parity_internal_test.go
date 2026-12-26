@@ -32,6 +32,7 @@ const (
 	groupHierarchySQLPath  = "../../sql/20261224-group-hierarchy.sql"
 	userAccessTokenSQLPath = "../../sql/20261225-user-access-token.sql"
 	usageTurnsSQLPath      = "../../sql/20261225-usage-turns.sql"
+	quotaLedgerSQLPath     = "../../sql/20261226-quota-accounting.sql"
 )
 
 // TestInitSQLRenameIsComplete 断言 ai_model 合并后的表集合在 MySQL 建表脚本侧完成：
@@ -305,6 +306,23 @@ var newTableUniqueKeys = map[string]map[string]map[string]bool{
 	"daily_usage_errors": {
 		"uk_daily_usage_errors": {"date": true, "endpoint": true, "status_code": true},
 	},
+	"llm_usage_logs": {
+		"uk_llm_usage_logs_usage_id": {"usage_id": true},
+	},
+	"quota_buckets": {
+		"uk_quota_buckets": {
+			"scope": true, "scope_id": true, "unit": true, "window_start": true, "window_end": true,
+		},
+	},
+	"quota_reservation_items": {
+		"uk_quota_reservation_items": {
+			"reservation_id": true, "scope": true, "scope_id": true, "unit": true,
+			"window_start": true, "window_end": true,
+		},
+	},
+	"usage_outbox": {
+		"uk_usage_outbox_usage_id": {"usage_id": true},
+	},
 }
 
 // initSQLUniqueKeys 解析 sql/init.sql 的 UNIQUE KEY 声明（只保留有唯一键的表）。
@@ -577,6 +595,75 @@ func TestInitSQLUsageTurnIndexes(t *testing.T) {
 		wantStmt := "ADD KEY `" + idx.name + "` (`" + idx.column + "`)"
 		if !strings.Contains(string(raw), wantStmt) {
 			t.Errorf("sql/20261225-usage-turns.sql 缺少 %q", wantStmt)
+		}
+	}
+}
+
+// TestInitSQLQuotaLedgerIndexes 断言配额预占/明细与 outbox 的普通索引在 MySQL 建表脚本、
+// SQLite AutoMigrate 与增量升级脚本三侧同名同列；同时钉住增量脚本对 llm_usage_logs 的
+// usage_id 列与唯一键变更。
+func TestInitSQLQuotaLedgerIndexes(t *testing.T) {
+	store, err := Open(DBTypeSQLite, "file:"+filepath.Join(t.TempDir(), "schema.db")+"?_pragma=foreign_keys(0)")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.AutoMigrate(); err != nil {
+		t.Fatalf("auto migrate: %v", err)
+	}
+
+	indexes := []struct {
+		table string
+		name  string
+		cols  map[string]bool
+	}{
+		{
+			table: "quota_reservations",
+			name:  "idx_quota_reservations_status_expires_at",
+			cols:  map[string]bool{"status": true, "expires_at": true},
+		},
+		{
+			table: "quota_reservation_items",
+			name:  "idx_quota_reservation_items_bucket",
+			cols: map[string]bool{
+				"scope": true, "scope_id": true, "unit": true, "window_start": true, "window_end": true,
+			},
+		},
+		{
+			table: "usage_outbox",
+			name:  "idx_usage_outbox_status_next_attempt_at",
+			cols:  map[string]bool{"status": true, "next_attempt_at": true},
+		},
+	}
+	for _, idx := range indexes {
+		if got := initSQLIndexKeys(t, idx.table)[idx.name]; !sameCols(got, idx.cols) {
+			t.Errorf("sql/init.sql 表 %q 的普通索引 %q 列集合不符：got %v, want %v", idx.table, idx.name, got, idx.cols)
+		}
+		if got := sqliteIndexKeys(t, store, idx.table)[idx.name]; !sameCols(got, idx.cols) {
+			t.Errorf("GORM 模型（SQLite）表 %q 的普通索引 %q 列集合不符：got %v, want %v", idx.table, idx.name, got, idx.cols)
+		}
+	}
+
+	path, err := filepath.Abs(quotaLedgerSQLPath)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", quotaLedgerSQLPath, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	for _, stmt := range []string{
+		"ADD COLUMN `usage_id` VARCHAR(64) NULL DEFAULT NULL",
+		"ADD UNIQUE KEY `uk_llm_usage_logs_usage_id` (`usage_id`)",
+		"UNIQUE KEY `uk_quota_buckets` (`scope`, `scope_id`, `unit`, `window_start`, `window_end`)",
+		"UNIQUE KEY `uk_quota_reservation_items` (`reservation_id`, `scope`, `scope_id`, `unit`, `window_start`, `window_end`)",
+		"UNIQUE KEY `uk_usage_outbox_usage_id` (`usage_id`)",
+		"KEY `idx_quota_reservations_status_expires_at` (`status`, `expires_at`)",
+		"KEY `idx_quota_reservation_items_bucket` (`scope`, `scope_id`, `unit`, `window_start`, `window_end`)",
+		"KEY `idx_usage_outbox_status_next_attempt_at` (`status`, `next_attempt_at`)",
+	} {
+		if !strings.Contains(string(raw), stmt) {
+			t.Errorf("sql/20261226-quota-accounting.sql 缺少 %q", stmt)
 		}
 	}
 }

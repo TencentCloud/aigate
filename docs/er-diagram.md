@@ -1,6 +1,6 @@
 # AIGate 数据库 ER 图
 
-> 事实源：`sql/init.sql`（43 张表，与 `internal/model` 的 GORM 模型一一对应）。
+> 事实源：`sql/init.sql`（47 张表，与 `internal/model` 的 GORM 模型一一对应）。
 > 说明：表间仅通过逻辑外键（`*_id` 列）关联，**未建立物理 FOREIGN KEY 约束**；下表用中文注释标注字段含义。
 > 软删除：16 张配置实体表带 `deleted_at` 列，零值哨兵 `1970-01-01 00:00:00.000` 表示「未删除」；这些表的唯一键均包含 `deleted_at`，使软删后可同名重建。`ai_model` 的活跃下游 `name_key` 另由生成列 `active_name_key` 的唯一索引约束（非活跃行与 up 行为 `NULL`）。
 
@@ -265,6 +265,7 @@ erDiagram
 
     llm_usage_logs {
         bigint id "主键"
+        varchar usage_id "记账幂等键(64位十六进制，历史行NULL)"
         bigint api_key_id "密钥ID"
         bigint user_id "用户ID"
         bigint group_id "分组ID"
@@ -458,6 +459,62 @@ erDiagram
         varchar endpoint "数据面接口"
         bigint status_code "响应状态码"
         bigint request_count "请求次数"
+    }
+```
+
+## 配额预占、账本桶与派生投递
+
+```mermaid
+erDiagram
+    quota_reservations ||--o{ quota_reservation_items : "预占明细"
+    quota_buckets ||--o{ quota_reservation_items : "桶键"
+    llm_usage_logs ||--o| quota_reservations : "结算关联(usage_id)"
+    llm_usage_logs ||--o| usage_outbox : "派生投递(usage_id)"
+
+    quota_buckets {
+        bigint id "主键"
+        varchar scope "维度(global/group/user/key/model)"
+        bigint scope_id "维度对象ID"
+        varchar unit "计量单位(token/cost)"
+        bigint window_start "窗口起点(Unix秒)"
+        bigint window_end "窗口终点(Unix秒，0=无上界)"
+        datetime created_at "创建时间"
+        datetime updated_at "更新时间"
+    }
+
+    quota_reservations {
+        bigint id "主键"
+        varchar status "状态(active/settled/released/expired)"
+        datetime admitted_at "准入时间"
+        datetime expires_at "预占过期时间"
+        datetime settled_at "结算时间(NULL=未结算)"
+        varchar usage_id "结算关联的记账幂等键"
+        datetime created_at "创建时间"
+        datetime updated_at "更新时间"
+    }
+
+    quota_reservation_items {
+        bigint id "主键"
+        bigint reservation_id "预占ID"
+        varchar scope "维度(global/group/user/key/model)"
+        bigint scope_id "维度对象ID"
+        varchar unit "计量单位(token/cost)"
+        bigint window_start "窗口起点(Unix秒)"
+        bigint window_end "窗口终点(Unix秒，0=无上界)"
+        bigint reserved_amount "准入时预占额度"
+        bigint actual_amount "结算时实际额度"
+    }
+
+    usage_outbox {
+        bigint id "主键"
+        varchar usage_id "记账幂等键(唯一)"
+        varchar status "状态(pending/done/dead)"
+        int attempts "已尝试次数"
+        datetime next_attempt_at "下次尝试时间"
+        text last_error "最近失败信息"
+        text payload "账本行JSON快照"
+        datetime created_at "创建时间"
+        datetime updated_at "更新时间"
     }
 ```
 
