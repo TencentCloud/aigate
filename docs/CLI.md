@@ -273,7 +273,7 @@ segments), and `--sub-id` is the trailing integer path parameter (e.g. `target_i
 
 ## 4. Query flags
 
-Only the following 37 commands accept query flags; parameters not declared in the contract
+Only the following 38 commands accept query flags; parameters not declared in the contract
 are never exposed. Flag names use hyphens and are converted to underscores when sent
 (e.g. `--group-by` → `group_by`); values are passed through without business validation.
 
