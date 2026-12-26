@@ -2288,6 +2288,8 @@ Project objects returned by the API (they omit `token`, `role` and `type`):
 | `tpm_limit` | integer | Project-wide tokens per minute (`0` = unlimited). |
 | `max_parallel_requests` | integer | Project-wide maximum concurrent in-flight requests (`0` = unlimited). |
 | `allowed_model_ids` | array of integer | Downstream service model allowlist for project-owned keys; `[]` = not restricted. |
+| `cost_spike_multiplier` | number \| null | Cost-spike alert multiplier override for this project; `null` = inherit `settings.cost_spike_multiplier`. Always present in responses. |
+| `cost_spike_min_amount` | integer \| null | Cost-spike alert minimum amount override for this project (whole settlement-currency units); `null` = inherit `settings.cost_spike_min_amount`. Always present in responses. |
 | `created_at` / `updated_at` | string | RFC 3339 timestamps. |
 
 ##### GET /admin/projects
@@ -2326,6 +2328,16 @@ Partial update of `name`, `group_id`, `enabled`, `token_quota_rules` (`""` clear
 Response `200 OK` — the updated project object. `400 invalid project id` for a non-numeric or zero id;
 `404 project not found` when the id is absent **or names a normal user** (the two APIs never cross
 over).
+
+`PUT` also accepts the two cost-alert override fields `cost_spike_multiplier` (number, 1..1000) and
+`cost_spike_min_amount` (integer, `>= 0`): omitted keeps the current override, explicit `null`
+clears it (once both fields are `null` the override row is dropped), and a number replaces it. Only
+a system administrator may send either field — a `group_admin` submitting either one, even `null`,
+gets `403 only admin can update cost alert overrides`; invalid values return `400`
+(`cost_spike_multiplier must be a number`, `cost_spike_multiplier must be between 1 and 1000`,
+`cost_spike_min_amount must be an integer`, `cost_spike_min_amount must not be negative`).
+`POST /admin/projects` ignores override fields; create the project, then set them with `PUT`. See
+§3.19 for how overrides are applied.
 
 ##### DELETE /admin/projects/{id}
 
@@ -2408,6 +2420,8 @@ Group objects returned by the API:
 | `rpm_limit_cap` | integer | Admin-only RPM ceiling; `0` = no ceiling. |
 | `tpm_limit_cap` | integer | Admin-only TPM ceiling; `0` = no ceiling. |
 | `max_parallel_requests_cap` | integer | Admin-only concurrency ceiling; `0` = no ceiling. |
+| `cost_spike_multiplier` | number \| null | Cost-spike alert multiplier override for this group; `null` = inherit `settings.cost_spike_multiplier`. Always present in responses. |
+| `cost_spike_min_amount` | integer \| null | Cost-spike alert minimum amount override for this group (whole settlement-currency units); `null` = inherit `settings.cost_spike_min_amount`. Always present in responses. |
 | `created_at` / `updated_at` | string | RFC 3339 timestamps. |
 
 #### POST /admin/user-groups
@@ -2506,6 +2520,12 @@ For a `group_admin`, the list above is limited to `name`, `token_quota_rules`,
 `allowed_model_ids`; submitting `parent_group_id` or any cap field returns `403 only admin can
 update parent_group_id or quota and rate caps`. Allocations above a cap are not rejected at
 write time; the cap is enforced at runtime.
+
+`PUT` also accepts `cost_spike_multiplier` (number, 1..1000) and `cost_spike_min_amount` (integer,
+`>= 0`) with the same omitted / `null` / numeric semantics as projects (§3.4). Either field is
+admin-only: a `group_admin` submitting either one (even `null`) returns `403 only admin can update
+cost alert overrides`, which is checked before the other admin-only fields.
+`POST /admin/user-groups` ignores override fields; create the group, then set them with `PUT`.
 
 #### POST /admin/user-groups/{id}/members
 
@@ -2962,13 +2982,19 @@ Global settings, stored as a single row.
 | `smtp_from` | string | Sender address (`a@b` or `Display Name <a@b>`); required when `smtp_host` is set. |
 | `smtp_security` | string | Connection security: `none`, `starttls` (default) or `tls`; certificates are always verified. |
 | `public_base_url` | string | Site access URL prefix used to build absolute links in emails (for example `https://aigate.example.com/ui`); may be `""`. |
+| `cost_alert_enabled` | bool | Cost-alert master switch; default `true`. When `false`, cost burn-rate and cost-spike evaluation are skipped (overrides and showback are unaffected; see §3.19). |
+| `cost_burn_threshold_percent` | integer | Burn-rate threshold percent in 1..100; default `90`. See §3.19 for the trigger rule. |
+| `cost_spike_multiplier` | number | Cost-spike multiplier in 1..1000; default `2`. |
+| `cost_spike_min_amount` | integer | Cost-spike minimum spend (whole settlement-currency units, `>= 0`); default `1`; `0` = no minimum. |
 
 #### GET /admin/settings
 
 When the service starts, the default row is created and, if `agent_ua_rules` is not yet initialized,
 the 9 initial rules (the previous built-in recognition rules) are seeded at that point. Aside from
 `agent_ua_rules`, defaults are `"[]"`, `"[]"`, `token`, `site`, `0`, `0`, `0`, `5`, `CNY`; SMTP fields
-default to `smtp_security = "starttls"` and empty/`0` otherwise (so `smtp_password_set` is `false`).
+default to `smtp_security = "starttls"` and empty/`0` otherwise (so `smtp_password_set` is `false`);
+the cost-alert fields default to `cost_alert_enabled = true`, `cost_burn_threshold_percent = 90`,
+`cost_spike_multiplier = 2`, `cost_spike_min_amount = 1`.
 `GET` therefore always returns the stored `agent_ua_rules`; it is `[]` only after an administrator
 explicitly clears it.
 
@@ -2993,7 +3019,11 @@ explicitly clears it.
   "smtp_password_set": false,
   "smtp_from": "",
   "smtp_security": "starttls",
-  "public_base_url": ""
+  "public_base_url": "",
+  "cost_alert_enabled": true,
+  "cost_burn_threshold_percent": 90,
+  "cost_spike_multiplier": 2,
+  "cost_spike_min_amount": 1
 }
 ```
 
@@ -3020,6 +3050,10 @@ Partial update.
 | `smtp_from` | string | Required when `smtp_host` is non-empty and must parse with `net/mail.ParseAddress` to a non-empty address. |
 | `smtp_security` | string | Must be `none`, `starttls` or `tls`; validated even when `smtp_host` is empty. |
 | `public_base_url` | string | `""` is allowed. Non-empty must be an absolute `http`/`https` URL with a host name and no query or fragment; a trailing `/` is trimmed on save. |
+| `cost_alert_enabled` | bool | Optional; omitted keeps the current value. |
+| `cost_burn_threshold_percent` | integer | Optional; must be in 1..100. Other values → `400 cost_burn_threshold_percent must be between 1 and 100`. |
+| `cost_spike_multiplier` | number | Optional; must be in 1..1000. Other values → `400 cost_spike_multiplier must be between 1 and 1000`. |
+| `cost_spike_min_amount` | integer | Optional; must be `>= 0`. Negative → `400 cost_spike_min_amount must not be negative`. |
 
 `agent_ua_rules` validation failures return `400` with a message starting with `agent_ua_rules`; element errors include the rule index (for example `agent_ua_rules[0].pattern is not a valid regular expression: …`).
 
@@ -3030,6 +3064,9 @@ Host-dependent checks (port, sender, and the username-requires-password rule) ap
 length limit and `public_base_url` are validated.
 `smtp_password_set` is read-only — if present in the request it is ignored. Audit records log field
 changes, with `smtp_password` always recorded as `***`/`***`.
+
+Invalid cost-alert values reject the whole request before anything is written; changes to the four
+cost-alert fields are audited on the `settings` resource like other fields.
 
 ```bash
 curl -X PUT http://127.0.0.1:8080/admin/settings \
@@ -3043,7 +3080,7 @@ Response `200 OK` — the full settings object.
 | Status | Condition |
 |--------|-----------|
 | 200 | Updated. |
-| 400 | Invalid JSON; quota rules not a JSON array; invalid scope; negative limits; invalid `platform_currency`; `agent_ua_rules` not an array, unknown fields, invalid regular expression, wrong capture-group count or invalid fixed name; invalid SMTP configuration (security value, host/port, sender, password length, password requirement when `smtp_host` is set, `public_base_url`); invalid `quota_unit` or rules blocked by the switching guard (see below). |
+| 400 | Invalid JSON; quota rules not a JSON array; invalid scope; negative limits; invalid `platform_currency`; `agent_ua_rules` not an array, unknown fields, invalid regular expression, wrong capture-group count or invalid fixed name; invalid SMTP configuration (security value, host/port, sender, password length, password requirement when `smtp_host` is set, `public_base_url`); invalid cost-alert values (`cost_burn_threshold_percent`, `cost_spike_multiplier`, `cost_spike_min_amount`); invalid `quota_unit` or rules blocked by the switching guard (see below). |
 | 500 | Database error; or the settings were saved but this instance failed to reload the User-Agent rules (`settings saved, but this instance failed to reload user-agent rules: …`). |
 
 ##### Global quota unit
@@ -5110,6 +5147,213 @@ Errors:
 | 409 | `monthly quota rule changed` | Approve only: target user gone, or the monthly rule was removed, unlimited, or changed unit. |
 | 409 | `amount exceeds maximum allowed limit` | Approve only: the requested amount no longer fits the current limit. |
 
+### 3.19 FinOps cost alerts and monthly showback
+
+Throughout this section the **business time zone** is the one used for quota windows and billing
+natural days/months (`-timezone`), and `_nanos` fields are integer nanos of the settlement
+currency (`platform_currency`, 1 unit = 1,000,000,000 nanos).
+
+#### Alert evaluation
+
+The gateway starts a cost-alert evaluator at startup. It evaluates once immediately and then every
+**5 minutes** (fixed; not configurable). Evaluation runs off the request path: it never blocks
+traffic, and any read/write failure is logged with a warning and the affected evaluation is skipped
+without emitting an event. Both alert kinds, `cost_burn_rate` and `cost_spike`, share the global
+settings in §3.7, the same `alert.triggered` / `alert.resolved` event names (§8,
+§9 "Webhook event delivery") and the same in-site/email notification channel as threshold alerts.
+
+**Cost burn-rate alerts (`cost_burn_rate`)** evaluate every active cost budget rule:
+
+- group rules from `user_groups.global_token_quota_rules`, with usage counted over the whole
+  subtree (the group itself plus all descendants);
+- project rules from `users.token_quota_rules`, with the project's own usage.
+
+Only rules whose unit is `cost` and whose `limit` is `> 0` participate, and only while their window
+is active and has an end time. A project monthly rule whose approved monthly increase is eligible
+uses the raised limit. Spent amount is the sum of `cost_platform_nanos` over usage rows with
+`count_toward_quota = true` in the rule's current window `[window_start, window_end)`.
+
+An evaluation runs only after at least **10%** of the window has elapsed. The alert is hit when
+`spent / budget >= (elapsed / total) × threshold_percent / 100` (computed in integers), which is
+equivalent to *projected end-of-window spend ≥ `budget × threshold_percent / 100`*, where the
+projection is `spent × total / elapsed` truncated to whole nanos. With the default 90%, an alert
+triggers once spend reaches 90% of the budget scaled by the elapsed fraction of the window.
+
+State is kept per `alert_key = cost_burn:<scope_type>:<scope_id>:<rule_index>` (rule index is the
+0-based index in that scope's rule array) and per window:
+
+- First hit inserts an `active` state and emits `alert.triggered`; further evaluations in the same
+  window do not re-notify while the condition holds.
+- A later evaluation that is no longer hit resolves the state and emits `alert.resolved`; the
+  window stays resolved and does not re-trigger.
+- When the window rolls over, an `active` alert for the old window is resolved first (emitting
+  `alert.resolved` from the old snapshot) and the old state row is removed; the new window starts
+  fresh.
+- When the rule or its scope disappears, an `active` alert is resolved and the state row removed.
+
+Payload fields for both `alert.triggered` and `alert.resolved`:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `kind` | string | `cost_burn_rate`. |
+| `rule` | string | `cost_burn:<scope_type>:<scope_id>:<rule_index>`. |
+| `scope_type` | string | `group` or `project`. |
+| `scope_id` | integer | Group or project id. |
+| `scope_name` | string | Group name or project name at trigger time. |
+| `currency` | string | Settlement currency. |
+| `window` | string | Rule window mode (`day`, `month`, `year`, `custom`). |
+| `window_start` / `window_end` | string | RFC3339 UTC window bounds. |
+| `triggered_at` | string | RFC3339 UTC time of the original trigger. |
+| `value` | number | Projected end-of-window spend in settlement-currency units. |
+| `threshold` | number | `budget × threshold_percent / 100` in settlement-currency units. |
+| `spent` | number | Spend so far in settlement-currency units. |
+| `threshold_percent` | integer | Threshold percent in force at the trigger. |
+| `spent_nanos` | string | Spent amount as integer nanos. |
+| `projected_nanos` | string | Projected end-of-window spend as integer nanos. |
+| `budget_nanos` | string | Rule limit × 1,000,000,000. |
+
+`alert.resolved` carries the trigger snapshot's identity fields (the same `rule`, `scope_type`,
+`scope_id`, `scope_name`, `window`, `window_start`, `window_end` and original `triggered_at`), adds
+`resolved_at` (RFC3339 UTC), and overlays the current numeric fields (`value`, `threshold`,
+`spent`, `threshold_percent`, `spent_nanos`, `projected_nanos`, `budget_nanos`).
+
+**Daily cost-spike alerts (`cost_spike`)** cover every active group and project regardless of
+budget. The target day is the last **complete** calendar day in the business time zone; the
+baseline is the sum of the seven previous complete days divided by **7** (a fixed denominator).
+Group spend is the subtree sum (the group plus all descendants); project spend is its own usage;
+both count only rows with `count_toward_quota = true`. Thresholds come from the project's or
+group's override when set (`cost_spike_multiplier`, `cost_spike_min_amount`; §3.4/§3.5), otherwise
+from the global settings. An alert hits when the baseline is `> 0`, target-day spend **strictly
+exceeds** `baseline × multiplier`, and target-day spend is at least `min_amount` whole currency
+units (`min_amount = 0` means no minimum). A zero baseline never triggers.
+
+State is kept per `alert_key = cost_spike:<scope_type>:<scope_id>`:
+
+- A hit with no state row inserts `active` and emits `alert.triggered`.
+- Consecutive hit days keep the state `active` without a new notification (only the stored metric
+  date advances).
+- A later target day that is no longer hit resolves the state and emits `alert.resolved`.
+- A resolved state ignores the same or an earlier target day and re-triggers only when a strictly
+  later target day hits again.
+- When the entity disappears, an `active` alert is resolved and the state row removed.
+
+Payload fields for both event types:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `kind` | string | `cost_spike`. |
+| `rule` | string | `cost_spike:<scope_type>:<scope_id>`. |
+| `scope_type` / `scope_id` / `scope_name` | string / integer / string | As above. |
+| `currency` | string | Settlement currency. |
+| `window` | string | Always `day`. |
+| `window_start` / `window_end` | string | RFC3339 UTC bounds of the target day. |
+| `metric_date` | string | Target day as `YYYY-MM-DD` in the business time zone. |
+| `triggered_at` | string | RFC3339 UTC time of the original trigger. |
+| `value` | number | Target-day spend in settlement-currency units. |
+| `threshold` | number | `baseline × multiplier` in settlement-currency units. |
+| `baseline` | number | Seven-day average in settlement-currency units. |
+| `cost_nanos` | string | Target-day spend as integer nanos. |
+| `baseline_nanos` | string | Seven-day average as integer nanos, truncated. |
+| `multiplier` | number | Multiplier in force. |
+| `min_amount` | integer | Minimum amount in force, whole settlement-currency units. |
+
+`alert.resolved` preserves the trigger snapshot's identity fields, `metric_date`, window and original
+`triggered_at`, adds `resolved_at`, and overlays the current numeric fields (`value`, `threshold`,
+`baseline`, `cost_nanos`, `baseline_nanos`, `multiplier`, `min_amount`). A resolve caused by entity
+removal has no current numbers and only adds `resolved_at` to the snapshot.
+
+**Delivery and notifications.** On each successful state transition the evaluator emits
+`alert.triggered` / `alert.resolved` on the signed webhook channel with the payload above and turns
+the same payload into an in-site notification (plus an email mirror when SMTP is configured) for
+administrators. Cost-alert notifications use their own titles (`成本燃烧率告警` /
+`成本燃烧率告警恢复` / `成本突增告警` / `成本突增告警恢复`) and show the scope, rule, amount and
+threshold in the settlement currency. A failed notification is only logged and does not change the
+state transition.
+
+**Disabling and shutdown.** With `settings.cost_alert_enabled = false`, both evaluations are skipped
+entirely: no state transition, no event, no notification. Existing state rows (including `active`
+ones) are left untouched, so disabling does not emit `alert.resolved`; re-enabling resumes from the
+stored state. Showback and the override configuration are unaffected. On graceful shutdown the
+evaluator is stopped before the webhook and notification machinery is torn down; the stop waits for
+the evaluation loop within the shutdown budget and logs a warning if it does not finish in time.
+
+#### GET /admin/finops/showback
+
+Admin-only monthly cost showback report. A `group_admin` or lower role gets `403 insufficient role`;
+missing or invalid credentials return 401.
+
+Query parameters (validated in this order; all validation happens before any response header is
+written):
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| `scope` | string | yes | — | `project` or `group`; anything else → `400 scope must be project or group`. |
+| `period` | string | no | current business month | `YYYY-MM` in the business time zone; malformed → `400 period must be YYYY-MM`. The same `now` resolves the default period and `generated_at`, so they always agree. |
+| `format` | string | no | `json` | `json` or `csv`; anything else → `400 format must be json or csv`. |
+
+`500` (database error) is returned as JSON before any download headers are set.
+
+**JSON** (`application/json`, `format=json` or omitted): `200 OK`
+
+```json
+{
+  "scope": "project",
+  "period": "2026-12",
+  "period_start": "2026-11-30T16:00:00Z",
+  "period_end": "2026-12-31T16:00:00Z",
+  "generated_at": "2026-12-27T03:00:00Z",
+  "currency": "CNY",
+  "rows": [
+    {"project_id": 7, "project_name": "team-a", "cost": "12.345678000"}
+  ]
+}
+```
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `scope` | string | `project` or `group`. |
+| `period` | string | The resolved `YYYY-MM` period. |
+| `period_start` / `period_end` | string | The business-time-zone natural month converted to UTC, RFC3339; the range is half-open `[period_start, period_end)`. In `Asia/Shanghai` a month starts at 16:00 UTC on the previous day (as in the example). |
+| `generated_at` | string | Report generation time, UTC RFC3339. |
+| `currency` | string | `settings.platform_currency`. |
+| `rows` | array | Project rows or group rows by `scope`; `[]` when there is no data, never `null`. |
+
+Row shapes:
+
+- `scope=project`: `{"project_id": uint, "project_name": string, "cost": string}` — current
+  `type=project` rows with a nonzero cost, sorted by `project_id` ascending; `project_name` is the
+  project name. Ordinary users never appear.
+- `scope=group`: `{"group_id": uint, "group_name": string, "parent_group_id": uint, "direct_cost":
+  string, "subtree_cost": string}` — active groups in preorder (roots and siblings by ascending
+  `group_id`; a dangling parent is treated as a root and a cycle falls back to `group_id` order).
+  A row appears only when its direct cost or subtree cost is nonzero; `direct_cost` is the group's
+  own usage and `subtree_cost` includes all active descendants. Costs on `group_id = 0`, on deleted
+  groups and on groups outside the active tree are aggregated into one final row with
+  `group_id = 0`, `group_name = "未归属"`, `parent_group_id = 0` and
+  `direct_cost = subtree_cost =` that sum, appended only when the sum is nonzero.
+
+Amounts are **fixed 9-decimal strings** in the settlement currency (for example `"3.456789000"`),
+never JSON numbers. The aggregation covers every usage row in the window, including rows with
+`count_toward_quota = false` (the full ledger).
+
+**CSV** (`text/csv; charset=utf-8`, `format=csv`): `Content-Disposition: attachment;
+filename="showback-projects-<period>.csv"` (or `showback-groups-<period>.csv`). Every data row
+repeats the period, period bounds, generation time and currency.
+
+- project header: `period,period_start,period_end,generated_at,project_id,project_name,currency,cost`
+- group header: `period,period_start,period_end,generated_at,group_id,group_name,parent_group_id,currency,direct_cost,subtree_cost`
+
+| Status | Condition |
+|--------|-----------|
+| 200 | Report (JSON) or CSV attachment. |
+| 400 | Invalid `scope`, `period` or `format` (messages above; JSON error body, no CSV headers). |
+| 401 | Not authenticated. |
+| 403 | Insufficient role (`insufficient role`): only a system administrator may call this endpoint. |
+| 500 | Database error. |
+
+The same report is available through `aigatectl finops showback` (`--scope`, `--period`, `--format`;
+see [docs/CLI.md](CLI.md)) and in the WebUI at `/ui/finops` ([docs/WEBUI.zh-CN.md](WEBUI.zh-CN.md)).
+
 ## 4. User plane
 
 Prefix `/api/user/*`. Any enabled user token (`user`, `group_admin`, `project_admin`, or `admin`) may authenticate; these routes also accept the `aigate_session` cookie issued by `POST /api/auth/login` (§4.8). A `user`-, `group_admin`-, or `project_admin`-role token is forced to act on its own data (its `user_id` is ignored); an `admin`-role token may target another user with `?user_id=`.
@@ -5787,6 +6031,10 @@ records at `/admin/webhooks/{id}/deliveries`; the usual signature and at-least-o
 delivery semantics (§9 "Webhook event delivery") apply. Triggering also flips
 `aigate_alert_state{rule}` to 1 and increments `aigate_alerts_triggered_total{rule}`.
 
+Cost alerts (§3.19) reuse both event types with `kind` = `cost_burn_rate` or `cost_spike` and a
+different payload (scope, amounts, windows); that section lists every field for both directions.
+The metrics above apply to the built-in threshold rules only.
+
 ## 9. Appendix
 
 ### Status code summary
@@ -5878,8 +6126,8 @@ Verify the signature by computing HMAC-SHA256 over the **raw request body** with
 | `guardrail.blocked` | A `pre_call` or `post_call` guardrail rejects content. | `request_id`, `guardrail`, `kind`, `stage`, `model`, `categories` |
 | `guardrail.flagged` | A guardrail matches but only records the hit (`log` / `flag`). | `request_id`, `guardrail`, `kind`, `stage`, `model`, `categories` |
 | `guardrail.error` | A guardrail fails (including `fail_closed` unavailability). | `request_id`, `guardrail`, `kind`, `stage`, `model`, `categories`, `error_type` |
-| `alert.triggered` | A built-in threshold rule's condition is met (§8). | `rule`, `kind`, `value`, `threshold`, `window`, `model`, `instance`, `triggered_at` |
-| `alert.resolved` | An active built-in threshold rule's condition recovers (§8). | `rule`, `kind`, `value`, `threshold`, `window`, `model`, `instance`, `triggered_at` |
+| `alert.triggered` | A built-in threshold rule's condition is met (§8), or a cost burn-rate/spike alert triggers (§3.19). | Threshold rules: `rule`, `kind`, `value`, `threshold`, `window`, `model`, `instance`, `triggered_at`; cost alerts: the payload in §3.19. |
+| `alert.resolved` | A triggered built-in threshold rule's condition recovers (§8), or a cost burn-rate/spike alert resolves (§3.19). | Threshold rules: `rule`, `kind`, `value`, `threshold`, `window`, `model`, `instance`, `triggered_at`; cost alerts: the payload in §3.19. |
 
 Only enabled subscriptions whose `event_types` is empty or contains the event type receive it.
 
