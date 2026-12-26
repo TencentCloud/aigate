@@ -12,7 +12,7 @@
   <a href="https://github.com/TencentCloud/aigate/actions/workflows/ci.yml"><img src="https://github.com/TencentCloud/aigate/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8.svg" alt="Go 1.27+"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.3.0-informational.svg" alt="v0.3.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.4.0-informational.svg" alt="v0.4.0"></a>
 </p>
 
 **Tencent Cloud AIGate is a self-hosted, single-binary LLM gateway.** It puts
@@ -31,14 +31,18 @@ webhooks, SSRF-hardened egress — default behavior instead of add-ons.
 
 ## Quick start
 
-Docker is the fastest path:
+Docker is the fastest path. `AIGATE_MASTER_KEY` is required (generate one with
+`openssl rand -hex 32`):
 
 ```bash
 docker run --rm -p 8080:8080 \
-  -e AIGATE_INIT_ADMIN_TOKEN=dev-admin-token \
+  -e AIGATE_MASTER_KEY='<64-hex-or-base64-key>' \
   -v aigate-data:/data \
-  ghcr.io/tencentcloud/aigate:0.3.0
+  ghcr.io/tencentcloud/aigate:0.4.0
 ```
+
+The first start generates an admin token and prints it once (`initial admin token
+(shown once): ...`); set `AIGATE_INIT_ADMIN_TOKEN` to choose your own.
 
 For a self-contained end-to-end run — model, user, key and a chat completion
 through a local mock upstream, no external API key required:
@@ -53,8 +57,12 @@ Or build from source:
 make run
 ```
 
-Then open <http://localhost:8080/ui/> in a browser and sign in with the
-`-init-admin-token` value to manage models, credentials, keys and usage.
+`make run` and the demo start the gateway in development mode (`-dev`), which
+relaxes the fail-closed defaults for local evaluation.
+
+Then open <http://localhost:8080/ui/> in a browser and sign in with the admin
+token (`make run` sets the development token `dev-admin-token`; the Docker image
+prints a generated token once) to manage models, credentials, keys and usage.
 
 Full configuration, MySQL, credential encryption and container details:
 [docs/deploy.md](docs/deploy.md).
@@ -201,31 +209,39 @@ Requires Go 1.27+.
 make run
 ```
 
-`make run` builds `bin/aigate` and starts it over a local SQLite file. The
-equivalent explicit invocation is:
+`make run` builds `bin/aigate` and starts it in development mode (`-dev`) over a
+local SQLite file. The equivalent explicit invocation is:
 
 ```bash
-go run ./cmd/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token
+go run ./cmd/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token -dev
 ```
+
+`-dev` relaxes only two defaults: a missing master key is allowed (plaintext
+storage plus a startup warning) and `-allow-private-upstreams` defaults to
+`true`. `dev-admin-token` is the local development token set by `make run` and
+this example, not a production default.
 
 With `-init-admin-token`, the first boot creates an admin with exactly that
 token. Boots after the first one are idempotent: an existing admin makes the
 flag a no-op. Omit the flag instead and the gateway generates an admin token
 and prints it once on stdout.
 
-`-master-key` / `AIGATE_MASTER_KEY` is **optional**. When it is not set,
-credential secrets (`credentials.secrets_json`) and webhook secrets are stored in
-plaintext and the gateway logs a startup warning; set it to encrypt them at rest
-(see [docs/deploy.md](docs/deploy.md)).
+`-master-key` / `AIGATE_MASTER_KEY` is **required** unless `-dev` is set: without
+either, the gateway refuses to start. In `-dev` it may be omitted, which stores
+credential secrets (`credentials.secrets_json`), webhook secrets and the SMTP
+password in plaintext and logs a startup warning. Set it to encrypt them at rest
+as `enc:v2` ciphertexts, with online rotation via `-previous-master-key` (see
+[docs/deploy.md](docs/deploy.md)).
 
 ### Minimal end-to-end example
 
 The IDs `1` (credential), `2` (provider model), `3` (service model), `4` (target), `5` (user)
 below are the ones this flow creates on a fresh database; substitute whatever your own calls
-return.
+return. Run it against the local `-dev` gateway started above; `dev-admin-token`
+below is that local admin token, not a production default.
 
 ```bash
-ADMIN=dev-admin-token
+ADMIN=dev-admin-token   # local -dev quickstart token set by `make run`
 BASE=http://127.0.0.1:8080
 
 # 1) Store the upstream key in a credential. Upstream keys live only in
@@ -320,6 +336,7 @@ precedence over the default.
 | `-addr` | `AIGATE_ADDR` | `:8080` | Listen address |
 | `-db-type` | `AIGATE_DB_TYPE` | `sqlite` | `sqlite` or `mysql` |
 | `-db-dsn` | `AIGATE_DB_DSN` | `aigate.db` | SQLite file path or MySQL DSN |
+| `-dev` | `AIGATE_DEV` | `false` | Development mode: allows a missing master key (plaintext + warning) and defaults `-allow-private-upstreams` to `true`; not for production |
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | IANA timezone for quota windows and daily aggregates |
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | Capacity of the async usage-write queue (must be >= 1) |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | Capacity of the webhook event queue (must be >= 1) |
@@ -330,8 +347,9 @@ precedence over the default.
 | `-max-request-body-mb` | `AIGATE_MAX_REQUEST_BODY_MB` | `200` | Data-plane request body limit in MiB (1–1024) |
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | Status code for quota rejection (`429` or `403`) |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | (empty) | Bootstrap admin token; generated and printed once when empty |
-| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `true` | Allow private/loopback upstreams (default; set `false` for SSRF strict mode) |
-| `-master-key` | `AIGATE_MASTER_KEY` | (empty) | 64-hex or base64 32-byte key for AES-256-GCM; empty = plaintext + warning |
+| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false` (`true` with `-dev`) | Allow private/loopback upstreams; opt in explicitly with `true` |
+| `-master-key` | `AIGATE_MASTER_KEY` | (empty) | 64-hex or base64 32-byte key for AES-256-GCM; required unless `-dev` is set (`-dev`: empty = plaintext + warning) |
+| `-previous-master-key` | `AIGATE_PREVIOUS_MASTER_KEY` | (empty) | Old key for an online rotation window; requires `-master-key` and must differ from it |
 | `-migrate-encrypt` | — | `false` | One-off: encrypt existing plaintext secret rows, then exit (requires a master key) |
 | `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite` or `es` |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON config passed verbatim to the request-log plugin |

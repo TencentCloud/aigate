@@ -1413,7 +1413,7 @@ need no auth).
 
 A 2xx response alone is not treated as success: the body must parse into a non-empty assistant message, otherwise the probe fails with `upstream_client`. This keeps a gateway that answers 200 without actually calling the model from looking reachable.
 
-The outbound request uses the same SSRF protection as the data plane: a private/loopback upstream is allowed by default; start with `-allow-private-upstreams=false` for strict mode, which blocks it and classifies the failure as `network_unreachable`. The upstream key is resolved live from the credential's first header secret; a resolution failure is a server-configuration error and returns `500` rather than a probe result.
+The outbound request uses the same SSRF protection as the data plane: a private/loopback upstream is blocked by default; pass `-allow-private-upstreams=true` (or run with `-dev`) to allow it. A blocked target is classified as `network_unreachable`. The upstream key is resolved live from the credential's first header secret; a resolution failure is a server-configuration error and returns `500` rather than a probe result.
 
 An invalid path id (`400`), a missing model (`404`), and a credential/secret resolution failure (`500`) use the standard error envelope.
 
@@ -1463,7 +1463,7 @@ manually in the console for those models. When creating a provider in the consol
 model protocol automatically: `embedding` → `openai-embeddings`, `decisions` → `openai-decisions`,
 and anything else keeps the protocol chosen in the form.
 
-Outbound requests use the data-plane SSRF protection: private/loopback targets are allowed by default; with `-allow-private-upstreams=false` they are blocked and reported as `network_unreachable`.
+Outbound requests use the data-plane SSRF protection: private/loopback targets are blocked by default; pass `-allow-private-upstreams=true` (or run with `-dev`) to allow them. A blocked target is reported as `network_unreachable`.
 
 | Status | Condition |
 |--------|-----------|
@@ -1511,8 +1511,8 @@ A completed probe returns HTTP `200` (invalid input returns `400`; a missing cre
 is supported. `results` always contains the three endpoints in the same order; one endpoint failing does not
 affect the others.
 
-Outbound requests use the data-plane SSRF protection: private/loopback targets are allowed by default; with
-`-allow-private-upstreams=false` they are rejected.
+Outbound requests use the data-plane SSRF protection: private/loopback targets are blocked by default;
+pass `-allow-private-upstreams=true` (or run with `-dev`) to allow them, otherwise they are rejected.
 
 | Status | Condition |
 |--------|-----------|
@@ -5889,14 +5889,16 @@ The gateway can encrypt secret columns at rest with AES-256-GCM:
 
 | Topic | Detail |
 |-------|--------|
-| Covered columns | `credentials.secrets_json`, `webhooks.secret`. Model rows carry no key of their own; upstream keys live only in the credential vault. |
-| Ciphertext format | `enc:v1:` + base64(nonce ‖ ciphertext); a value with the prefix is treated as ciphertext, anything else as plaintext. |
-| Master key | 64 hex characters or base64 decoding to 32 bytes (`-master-key` / `AIGATE_MASTER_KEY`). |
-| Not configured | Values are stored in plaintext and a warning is logged at startup; reads still work. |
-| Configured | New/updated values are encrypted; existing plaintext rows are left as-is until migrated. |
+| Covered columns | `credentials.secrets_json`, `webhooks.secret`, `settings.smtp_password`. Model rows carry no key of their own; upstream keys live only in the credential vault. |
+| Ciphertext format | `enc:v2:<key-id>:<base64(nonce ‖ ciphertext)>`, where `key-id` is the first 8 bytes of SHA-256 over the raw 32-byte key as 16 lowercase hex characters. Legacy `enc:v1:` + base64(nonce ‖ ciphertext) remains readable (no key id: tried with the current key, then the previous key). A value with neither prefix is plaintext. |
+| Master key | 64 hex characters or base64 decoding to 32 bytes (`-master-key` / `AIGATE_MASTER_KEY`). **Required unless `-dev` is set**; a missing key without `-dev` refuses startup (`master key is required unless -dev is set...`). |
+| Not configured | Only allowed with `-dev`: values are stored in plaintext and a warning is logged at startup; reads still work. |
+| Configured | New/updated values are encrypted under the current key; existing plaintext rows are left as-is until migrated. |
+| Rotation | Set `-previous-master-key` / `AIGATE_PREVIOUS_MASTER_KEY` (requires `-master-key`, must differ). Background rotation rewrites the three columns from `enc:v1:` / old-key `enc:v2:` to current-key `enc:v2:`, reporting `migrated` / `skipped` / `unrecoverable` / `failed` (`unrecoverable` is permanent; `failed` retries every minute). Clear old tokenvault entries (`aigate:pii:` Redis keys) before removing the previous key. |
 | Migration | `-migrate-encrypt` encrypts existing plaintext rows in place and exits, printing `migrated`/`skipped`/`failed`; it is idempotent and requires a master key. |
+| Startup self-check | Startup logs a `security self-check` report (mode, encryption + key ids, SSRF value/source, admin bootstrap outcome, per-column `plaintext`/`current_key`/`legacy_v1`/`unknown_key` counts, `metrics_public`) ending with `security self-check complete`; plaintext rows warn but do not block startup. |
 
-See [docs/deploy.md](deploy.md) for the full runbook, including the warning to back up the master key (a lost key makes every encrypted value unreadable).
+See [docs/deploy.md](deploy.md) for the full runbook, including the warning to back up the master key (every encrypted value becomes unreadable if the key is lost) and the upgrade/rotation steps. Do not run 0.3.0 and 0.4.0 replicas together (0.3.0 treats `enc:v2:` as plaintext).
 
 ### Operational notes
 
@@ -5904,7 +5906,7 @@ See [docs/deploy.md](deploy.md) for the full runbook, including the warning to b
 |-------|--------|
 | Request log / callback capture | Request/response capture (request log and callback middleware) covers `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/decisions`, `/v1/systemone`; `/v1/embeddings`, `/v1/images/generations` and `/v1/rerank` are **not** captured in this release. |
 | Upstream URL joining | See "Upstream URL joining" below. Trailing slashes on `url` are trimmed. |
-| SSRF policy | Outbound requests (upstreams and webhook receivers) always run through URL, dial and redirect validation. Private/loopback targets are **allowed by default**; start with `-allow-private-upstreams=false` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=false`) for strict mode. The permanently denied set (cloud metadata, link-local, unspecified, multicast, TEST-NET) is blocked in every configuration. |
+| SSRF policy | Outbound requests (upstreams and webhook receivers) always run through URL, dial and redirect validation. Private/loopback targets are **blocked by default**; allow them explicitly with `-allow-private-upstreams=true` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`), or run with `-dev` where the default is `true`. The permanently denied set (cloud metadata, link-local, unspecified, multicast, TEST-NET) is blocked in every configuration. |
 | Body size | 200 MiB per request on the data plane by default (`-max-request-body-mb`), 1 MiB on the admin/user planes; larger bodies are rejected (`413` on the data plane, `400` on the admin/user planes) — never truncated. |
 | Business timezone | Affects quota windows and usage/date bookkeeping only; it does not change API responses. |
 | Usage write path | Usage is written asynchronously; under extreme load a small number of entries can be dropped and the gateway is not the billing source of truth. |

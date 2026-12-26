@@ -16,11 +16,15 @@ SQLite 用于本地开发与体验。它是单写数据库，无法以多副本�
 make run
 ```
 
-`make run` 会构建 `bin/aigate` 并基于 SQLite 文件启动：
+`make run` 会构建 `bin/aigate`，并以开发模式（`-dev`）基于 SQLite 文件启动：
 
 ```bash
-bin/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token
+bin/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token -dev
 ```
+
+`-dev` 仅用于本地体验：它只放宽两项默认值——允许缺主密钥（明文存储 + 启动告警），且
+`-allow-private-upstreams` 默认 `true`。`dev-admin-token` 是 `make run` 传入的本地开发
+token，不是生产默认凭据；不传 `-init-admin-token` 时网关会自动生成管理员 token 并打印一次。
 
 走 SQLite 时，网关在启动阶段自动建表，无需任何 schema 步骤。`make build` 单独产出
 二进制，`make test` 运行单测。执行 `bin/aigate -version` 会在不触碰数据库的情况下
@@ -88,13 +92,14 @@ schema 执行。增量升级脚本见 `CHANGELOG.md` 的 0.3.0 → Database migr
 **flag > 环境变量 > 默认值**。配置在启动阶段校验；非法取值（未知 `db-type`、非法
 `timezone`、`usage-buffer < 1`、`webhook-buffer < 1`、`webhook-delivery-retention-days` 为负、
 `response-retention-days` 为负或超过 36500、`response-background-timeout` 非正数、`redis-url` 非法、`quota-exceeded-status` 非
-429/403、`mcp-call-retention-days` 或 `agent-call-retention-days` 或 `notification-retention-days` 为负或超过 36500、`addr`/`db-dsn` 为空、主密钥格式错误）会让进程直接退出，而不是静默兜底。
+429/403、`mcp-call-retention-days` 或 `agent-call-retention-days` 或 `notification-retention-days` 为负或超过 36500、`addr`/`db-dsn` 为空、主密钥格式错误、未传 `-dev` 时缺主密钥、只配 `-previous-master-key` 而无 `-master-key`）会让进程直接退出，而不是静默兜底。
 
 | Flag | 环境变量 | 默认值 | 校验 / 说明 |
 |------|----------|--------|-------------|
 | `-addr` | `AIGATE_ADDR` | `:8080` | 监听地址，不能为空。 |
 | `-db-type` | `AIGATE_DB_TYPE` | `sqlite` | 取值 `sqlite` 或 `mysql`。 |
 | `-db-dsn` | `AIGATE_DB_DSN` | `aigate.db` | SQLite 文件路径或 MySQL DSN，不能为空。 |
+| `-dev` | `AIGATE_DEV` | `false` | 开发模式。只放宽两项默认值：允许缺主密钥（明文存储 + 启动告警），`-allow-private-upstreams` 默认 `true`；其余一律严格，显式 flag/环境变量仍优先。不要用于生产。 |
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | IANA 名称，用于配额窗口与日聚合标签；必须可加载。 |
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | 用量异步写入队列容量，须 >= 1。 |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | webhook 事件投递队列容量，须 >= 1；非法取值在启动阶段直接拒绝，不做静默归一。 |
@@ -106,8 +111,9 @@ schema 执行。增量升级脚本见 `CHANGELOG.md` 的 0.3.0 → Database migr
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | 仅支持 `429` 或 `403`；配额校验拒绝请求时使用的状态码。 |
 | `-redis-url` | `AIGATE_REDIS_URL` | （空） | 限流与路由运行态（在途、延迟、健康冷却）共用的 Redis 连接串：`redis://` 或 `rediss://`（如 `redis://user:pass@host:6379/0`）。为空则用进程内限流器且路由指标仅在单实例生效，**只对单实例有效**；生产多副本**必须**配置 Redis，否则各副本各算各的、各自按本实例状态路由。非法 URL 拒绝启动（`invalid redis-url: ...`）；启动时 Ping 失败只告警。见「限流」与「路由运行态指标」。 |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | （空） | 引导管理员 token；为空表示「自动生成并打印一次」。 |
-| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `true` | 放行私网/回环上游；置 false 收紧为 SSRF 严格模式。 |
-| `-master-key` | `AIGATE_MASTER_KEY` | （空） | AES-256-GCM 主密钥：64 位 hex 或 base64（解码后 32 字节）。为空则禁用加密（明文存储 + 启动告警）。见「密钥加密」。 |
+| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false`（`-dev` 下 `true`） | 是否放行私网/回环上游。未传 `-dev` 时默认 `false`（拒绝）；显式写 `true` 或使用 `-dev` 才放行。显式 flag/环境变量始终优先于模式默认。见「上游 SSRF 策略」。 |
+| `-master-key` | `AIGATE_MASTER_KEY` | （空） | AES-256-GCM 主密钥：64 位 hex 或 base64（解码后 32 字节）。**未传 `-dev` 时为必填**：两者皆无时进程拒绝启动。`-dev` 下为空则禁用加密（明文存储 + 启动告警）。见「密钥加密」。 |
+| `-previous-master-key` | `AIGATE_PREVIOUS_MASTER_KEY` | （空） | 轮换窗口期的旧主密钥。需同时配置 `-master-key` 且必须与之不同。配置后启动即后台轮换三列密文为当前密钥；清完旧 tokenvault 条目后才能移除。见「密钥加密」。 |
 | `-migrate-encrypt` | — | `false` | 一次性启动开关：加密存量明文密钥行后退出（不起服务）。需同时配置 `-master-key`。见「密钥加密」。 |
 | `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite` 或 `es`；未知名字在启动阶段拒绝。启用后注册 `GET /admin/request-logs` 与 `GET /admin/request-logs/{id}`。 |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | （空） | 内联 JSON 对象，原样交给请求日志插件；非空时必须是合法 JSON 对象。 |
@@ -227,10 +233,10 @@ SMTP 在管理后台 **设置 → 邮件通知** 中配置（或通过 `PUT /adm
   `public_base_url`（邮件里拼绝对链接的站点地址前缀）。
 - 保存时对「当前配置 + 本次字段」合并后的生效配置整体校验；非法值返回 `400` 且不写库。
   `smtp_host` 为空表示停用邮件通道。
-- **SMTP 同样受 SSRF 策略约束。** SMTP 连接与其他出站请求一致走 SSRF 防护拨号。默认
-  `-allow-private-upstreams=true` 放行私网/回环 SMTP 中继；严格模式
-  （`-allow-private-upstreams=false`）下私网/回环 SMTP 主机在拨号时被拒绝：邮件记录为失败，
-  站内通知不受影响。请使用可达的公网 SMTP 中继，或对内网中继保持非严格模式。
+- **SMTP 同样受 SSRF 策略约束。** SMTP 连接与其他出站请求一致走 SSRF 防护拨号。私网/回环
+  SMTP 中继默认被拒绝；显式 `-allow-private-upstreams=true`（或 `-dev` 下的默认 `true`）才
+  放行。未放开时私网/回环 SMTP 主机在拨号时被拒绝：邮件记录为失败，站内通知不受影响。
+  请使用可达的公网 SMTP 中继，或对内网中继显式放开本开关。
 
 ## 密钥加密
 
@@ -240,9 +246,15 @@ SMTP 在管理后台 **设置 → 邮件通知** 中配置（或通过 `PUT /adm
 
 | 状态 | 行为 |
 |------|------|
-| 未配置主密钥 | 明文存储。启动时输出告警：`AIGATE_MASTER_KEY is not configured: credential secrets and upstream api keys will be stored in plaintext...`。 |
-| 已配置主密钥 | 新写入以 AES-256-GCM 加密，落库形态为 `enc:v1:<base64(nonce‖ciphertext)>`；读取与转发时透明解密为明文发给上游。 |
+| 未配置主密钥、未传 `-dev` | 进程拒绝启动：`master key is required unless -dev is set: pass -master-key or AIGATE_MASTER_KEY, or use -dev`。 |
+| 未配置主密钥、已传 `-dev` | 明文存储。启动时输出告警：`AIGATE_MASTER_KEY is not configured: credential secrets and upstream api keys will be stored in plaintext...`。 |
+| 已配置主密钥 | 新写入以 AES-256-GCM 加密，落库形态为 `enc:v2:<key-id>:<base64(nonce‖ciphertext)>`；读取与转发时透明解密为明文发给上游。 |
 | 主密钥非法 | 进程拒绝启动并给出原因。 |
+
+**密文格式。** `key-id` 为主密钥原始 32 字节做 SHA-256 后取前 8 字节的 16 位小写 hex。
+`v2` 密文按 `key-id` 匹配密钥解密——当前密钥，或轮换窗口内的旧密钥。历史
+`enc:v1:<base64(nonce‖ciphertext)>` 继续可读：它不带 key id，网关依次用当前密钥、旧密钥尝试。
+两种前缀都不带的值按明文处理。
 
 **主密钥格式。** 必须解码为恰好 32 字节，形态为 64 位 hex 或 base64（标准或 URL-safe、
 带或不带填充均可）。可用如下方式生成：
@@ -252,8 +264,8 @@ openssl rand -hex 32
 ```
 
 **「配置后新写入加密」。** 开启 `-master-key` 只改变*新增与更新*值的写入方式，**不会**
-改写已明文落库的存量行。过渡期转发不受影响：读取端把不带 `enc:v1:` 前缀的值一律按
-明文处理（带前缀的则解密）。要把存量行就地加密，执行一次性迁移：
+改写已明文落库的存量行。过渡期转发不受影响：读取端把不带 `enc:v1:`/`enc:v2:` 前缀的值
+一律按明文处理（带前缀的则解密）。要把存量行就地加密，执行一次性迁移：
 
 ```bash
 # 加密存量明文密钥行后退出（不会启动服务）
@@ -270,15 +282,42 @@ encryption migration finished: migrated=<n> skipped=<n> failed=<n>
 ```
 
 - `migrated` —— 本次被加密的明文行数。
-- `skipped` —— 已是 `enc:v1:` 密文（或为空）而被跳过的行数。
+- `skipped` —— 已是密文（任意密钥的 `enc:v1:` 或 `enc:v2:`）或为空而被跳过的行数。该迁移
+  不做换钥；换钥请用下方轮换流程。
 - `failed` —— 加密失败的行数；迁移不会因单行失败而中断，请查看日志。
 
 迁移是**幂等**的：重复执行会跳过已加密行，不会二次加密。它要求已配置主密钥；未配置
 时会报错退出：`-migrate-encrypt requires a master key`。
 
+**在线换钥。** 把新密钥配为 `-master-key`，旧密钥配为 `-previous-master-key`（或
+`AIGATE_MASTER_KEY` / `AIGATE_PREVIOUS_MASTER_KEY`）。旧密钥要求同时有当前密钥且必须与
+当前密钥不同（格式相同）；非法或相同的一对会拒绝启动。两者都配置后，启动即在后台对
+`credentials.secrets_json`、`webhooks.secret` 与 `settings.smtp_password` 执行轮换；每个
+副本都会跑。行从 `enc:v1:` 或旧密钥 `enc:v2:` 通过条件更新改写为当前密钥 `enc:v2:`，不会
+覆盖并发写入，多副本并发安全。结果计数：
+
+- `migrated` —— 已改写为当前密钥 `enc:v2:` 的行。
+- `skipped` —— 已是当前密钥密文、明文、空行，或因并发改写而条件更新未命中的行。
+- `unrecoverable` —— 已封存但用当前或旧密钥都解不开的行（未知 `key-id` 或密文损坏）。
+  逐行记日志（含表名与行 ID，绝不记录值）后永久跳过、不重试；处置方式是找回能解密该行的
+  密钥，或重新录入该条凭据 / webhook 密钥 / SMTP 密码。移除 `-previous-master-key` 前必须
+  处理这些行。
+- `failed` —— 单行更新失败或扫描失败，按每分钟重试，直到成功或进程停机。
+
+轮换完成会输出日志
+`master key rotation finished: remove -previous-master-key only after clearing old tokenvault entries (see docs/deploy)`，
+带 `migrated`、`skipped`、`unrecoverable` 计数；`unrecoverable > 0` 时追加 `WARN`。未配置
+旧密钥时不启动后台轮换（`enc:v1:` 仍可读）。
+
+**移除旧密钥前先清理 tokenvault 旧条目。** Guardrail `tokenize` 的映射由主密钥加密，**不在**
+DB 轮换范围内。使用 Redis 时位于 `aigate:pii:` 前缀下；未使用 Redis 时在进程内，重启即清空。
+双密钥窗口内这些旧条目仍可读；在旧条目仍在时移除 `-previous-master-key` 会使它们无法解密，
+这些令牌的还原降级为掩码（新写入不受影响）。请在维护窗口清理 `aigate:pii:*` key（或确认
+已过期）后再移除旧密钥。
+
 > **务必备份并妥善保管主密钥。** 没有密钥托管或找回路径：主密钥一旦丢失，所有密文都
-> 无法解密、上游调用会失败。请放入密钥管理服务，不要写进仓库或数据库。当前版本不支持
-> 换钥——换用新主密钥需要专门的迁移。
+> 无法解密、上游调用会失败。请放入密钥管理服务，不要写进仓库或数据库。换钥需按上述方式
+> 同时配置新旧密钥；步骤见「升级到 0.4.0 与主密钥轮换」。
 
 ## Docker
 
@@ -289,6 +328,8 @@ encryption migration finished: migrated=<n> skipped=<n> failed=<n>
 docker build -t aigate .
 ```
 
+发布镜像打 `0.4.0` 标签（`ghcr.io/tencentcloud/aigate:0.4.0`）。
+
 用 SQLite（默认）运行。默认 DSN 为 `/data/aigate.db`，镜像已为非 root 用户预建可写的
 `/data`，因此把宿主目录挂载到该处以持久化数据：
 
@@ -296,23 +337,32 @@ docker build -t aigate .
 docker run -d --name aigate \
   -p 8080:8080 \
   -v "$PWD/gateway-data:/data" \
-  -e AIGATE_INIT_ADMIN_TOKEN='<引导管理员 token>' \
   -e AIGATE_MASTER_KEY='<64 hex 或 base64 主密钥>' \
   aigate
 ```
+
+`AIGATE_MASTER_KEY` 是必填项：不传时容器启动即退出（`master key is required unless -dev is set...`），
+不要在生产的容器上加 `-dev`。首次启动且尚无管理员时，网关会自动生成管理员 token 并在 stdout
+**只打印一次**——用 `docker logs aigate` 查看；也可用 `AIGATE_INIT_ADMIN_TOKEN` 指定自己的 token。
 
 说明：
 
 - **端口** —— 镜像暴露 `8080`，按需发布（`-p 8080:8080`）。
 - **数据目录** —— SQLite 默认落在容器工作目录下的 `/data/aigate.db`。把 volume 挂到
   `/data` 才能跨重启保留数据库；不挂载则容器重启即丢失全部数据。
-- **主密钥** —— 传 `-e AIGATE_MASTER_KEY=…` 启用加密；不传则以明文运行（带启动告警），
-  见「密钥加密」。
+- **主密钥** —— 必须传 `-e AIGATE_MASTER_KEY=…`；见「密钥加密」。
+- **管理员 token** —— `AIGATE_INIT_ADMIN_TOKEN` 可选。为空时首次启动自动生成并打印一次
+  （见上）；服务端只存哈希。
 - **健康检查** —— 镜像声明了 `HEALTHCHECK`，每 30s 通过 `wget` 调用 `GET /healthz`，
   超时 3s、启动期 5s。`docker ps` 会显示 `healthy`/`unhealthy`；健康响应为
   `{"status":"ok"}`。
 - **MySQL** —— 覆盖启动命令以指向外部数据库：
   `docker run ... aigate -db-type mysql -db-dsn '<DSN>' -master-key '<主密钥>'`。
+
+**Docker Compose。** 仓库的 `docker-compose.yml` 使用
+`ghcr.io/tencentcloud/aigate:0.4.0`，并从环境读取 `AIGATE_MASTER_KEY`；未设置时
+`docker compose up` 会直接报错。compose 不传 `-dev`，且 `AIGATE_INIT_ADMIN_TOKEN` 没有默认值：
+为空时首次启动自动生成管理员 token 并打印一次到容器日志（`docker compose logs aigate`）。
 
 ## 上游 SSRF 策略
 
@@ -329,23 +379,26 @@ HTTP 客户端、不经过 SSRF 拨号器，也不受 `-allow-private-upstreams`
    （`169.254.0.0/16`、`fe80::/10`）、未指定地址（`0.0.0.0`、`::`）、多播/广播、
    `0.0.0.0/8`、`192.0.0.0/24`、`240.0.0.0/4`，以及 TEST-NET 网段
    （`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）。
-2. **仅严格模式拒绝** —— 默认放行，置 `-allow-private-upstreams=false` 后拒绝。
-   包含回环（`127.0.0.0/8`、`::1`）、RFC1918（`10/8`、`172.16/12`、`192.168/16`）、
+2. **私网/回环档** —— 默认拒绝。仅显式设置 `-allow-private-upstreams=true`（或
+   `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`）才放行，或使用 `-dev`（该模式下本开关默认
+   `true`）。包含回环（`127.0.0.0/8`、`::1`）、RFC1918（`10/8`、`172.16/12`、`192.168/16`）、
    CGNAT（`100.64.0.0/10`）、`198.18.0.0/15`、ULA（`fc00::/7`）与
    `2001:db8::/32`。
 
-因此指向本机或内网的上游开箱可用（本机的 Ollama/vLLM、内网自建的模型服务、本地
-API 代理等）。当上游与 webhook 目标只允许公网时，显式收紧：
+生产（未传 `-dev`）下，私网与回环上游默认被拒绝，需要显式放开。启动安全自检会报告本开关
+的生效值及其来源（显式 flag / 环境变量 / 模式默认）。要放行本机的 Ollama/vLLM、内网自建的
+模型服务或本地 API 代理：
 
 ```bash
-bin/aigate ... -allow-private-upstreams=false
+bin/aigate ... -allow-private-upstreams=true
 # 或
-AIGATE_ALLOW_PRIVATE_UPSTREAMS=false bin/aigate ...
+AIGATE_ALLOW_PRIVATE_UPSTREAMS=true bin/aigate ...
 ```
 
-收紧后，解析到私网或回环地址的上游会被拒绝，报 `target address not allowed`。
-该开关只控制这一档；永久拒绝集（含云元数据地址）在任何配置下都保持拦截。
-同一策略也作用于 webhook 投递——内网接收端受同一开关控制。
+本地开发可整体使用 `-dev` 同时放宽本开关与主密钥要求。未放开时，解析到私网或回环地址的
+上游会被拒绝，报 `target address not allowed`。该开关只控制这一档；永久拒绝集（含云元数据
+地址）在任何配置下都保持拦截。同一策略也作用于 webhook 投递（以及 SMTP）——内网接收端受
+同一开关控制。
 
 上游请求**不使用环境变量代理**（`HTTP_PROXY` / `HTTPS_PROXY`）：一旦走代理，拨号层
 校验的将是代理地址而非真实目标，与「SSRF 全链硬化」冲突。需要代理出口时请使用透明
@@ -362,12 +415,32 @@ AIGATE_ALLOW_PRIVATE_UPSTREAMS=false bin/aigate ...
 （后者只统计 `Submit` 侧丢弃）。队列都是异步写入，极端负载下可能丢失少量条目；网关
 不承担计费真源职责，webhook 投递也是「尽力而为 + 重试」语义。
 
+### 启动安全自检
+
+初始管理员就绪后、HTTP 开始监听前，网关会输出一次结构化启动安全自检报告。它不阻断启动，
+也绝不打印密钥材料或令牌。每项结论是一条 `security self-check` 结构化日志，带 `check`、
+`warn` 与下表字段；末尾一条 `security self-check complete` 给出 `warnings` 条数。
+
+| `check` | 字段 | 告警条件 |
+|---------|------|----------|
+| `mode` | `dev` | —（报告是否启用 `-dev`） |
+| `encryption` | `enabled`、`key_id`、`previous_key_id` | 未启用加密（未配置时 `key_id` / `previous_key_id` 为空） |
+| `ssrf` | `allow_private_upstreams`、`source`（`flag` / `env` / `default`） | 私网/回环上游被放行 |
+| `admin_bootstrap` | `outcome`（`existing` / `configured` / `generated`） | —（`generated` 表示 token 已在前述位置打印一次） |
+| `secret_rows` | `table`、`column`、`plaintext`、`current_key`、`legacy_v1`、`unknown_key`（逐列一条） | 存在明文、历史 `enc:v1:` 或未知 key-id 行；或加密未启用却存在密文；扫描失败则输出一条带 `error` 的告警 |
+| `risky_flags` | `metrics_public` | `-metrics-public=true` |
+
+扫描的三列是 `credentials.secrets_json`、`webhooks.secret` 与 `settings.smtp_password`。生产中的
+明文行只告警、不阻断启动：执行 `-migrate-encrypt` 或重新保存相关配置即可加密。`legacy_v1` 行在
+封存它的密钥（当前或旧密钥）仍配置时可读，双密钥轮换会将其改写为当前密钥 `enc:v2:`。`unknown_key`
+行无法解密，需要找回对应密钥。扫描失败只记一条告警，不阻断启动。
+
 ### 日志
 
-日志为结构化输出，经 `log/slog` 写到 stderr。启动日志包含监听地址、DB 类型、时区与
-SSRF 设置（未配置主密钥时含安全告警）；`stopped` 日志包含上述四个丢弃计数。请求
-链路中的失败（模型解析、上游错误、用量写入失败）与 webhook 投递失败都会连同相关标识
-一起记录。
+日志为结构化输出，经 `log/slog` 写到 stderr。启动日志包含监听地址、DB 类型、时区，以及
+启动安全自检报告（其中包含 SSRF 设置与未启用加密的告警）；`stopped` 日志包含上述四个丢弃
+计数。请求链路中的失败（模型解析、上游错误、用量写入失败）与 webhook 投递失败都会连同
+相关标识一起记录。
 
 ### 首次启动的管理员 token
 
@@ -424,6 +497,52 @@ AutoMigrate 建表，跑完删除）。`make test-e2e-mysql` 默认启动一次�
 Docker；宿主机没有 `mysql` 客户端时会自动 `docker exec` 进容器执行 SQL），重置专用
 `aigate_e2e` 库、导入 `sql/init.sql` 后跑同一套用例；设置 `AIGATE_E2E_MYSQL_USE_EXISTING=1`
 可改为复用已有 MySQL 实例。前置条件与环境变量覆盖见 `test/e2e/README.md`。
+
+## 升级到 0.4.0 与主密钥轮换
+
+0.4.0 对 0.3.0 部署没有 schema 变更，但默认值与密文格式有变化。**0.3.0 与 0.4.0 副本不得
+混跑**：0.3.0 只识别 `enc:v1:`，会把 `enc:v2:` 当作明文，从而把密文本身当凭据发给上游。
+必须一次性替换全部副本。
+
+现有部署升级到 0.4.0 时，必须满足其一：
+
+- 配置主密钥（`-master-key` 或 `AIGATE_MASTER_KEY`；0.3.0 当时配了主密钥就沿用那把，
+  否则现在配置一把）；或
+- 传 `-dev`（仅开发用途，绝不能用于生产部署）。
+
+依赖私网/回环上游的部署还必须显式设置 `-allow-private-upstreams=true`（或
+`AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`），因为生产默认值已是 `false`。
+
+### 从 0.3.0 升级到 0.4.0（沿用主密钥）
+
+1. 停掉所有 0.3.0 副本。
+2. 所有副本用 0.3.0 当时的同一把主密钥启动 0.4.0，若它当时未配主密钥则现在配置一把（这一步
+   不需要旧密钥）。
+3. 确认启动自检报告显示加密已启用、`key_id` 符合预期，且告警符合你的意图；随后验证请求正常。
+
+存量 `enc:v1:` 行仍可读（该行被更新时会重新加密为 `enc:v2:`，其余由双密钥轮换改写）。明文行
+只告警；需要加密请执行 `-migrate-encrypt`。
+
+### 主密钥在线轮换
+
+所有副本都必须运行 0.4.0，且密钥环一致。
+
+1. 在每个副本上把新密钥配为 `-master-key`、旧密钥配为 `-previous-master-key`（或
+   `AIGATE_MASTER_KEY` / `AIGATE_PREVIOUS_MASTER_KEY`），然后逐个滚动或一次性重启。不要只给
+   部分副本配旧密钥。
+2. 网关会在后台轮换 `credentials.secrets_json`、`webhooks.secret` 与
+   `settings.smtp_password`；更新是条件更新，多副本并发安全。在每个副本上等待
+   `master key rotation finished: remove -previous-master-key only after clearing old tokenvault entries (see docs/deploy)`。
+   `migrated` 与 `skipped` 属正常。若 `unrecoverable > 0`，这些行会记日志并永久跳过：找回
+   能解密它们的密钥，或重新录入该条凭据 / webhook 密钥 / SMTP 密码，然后重启副本让轮换重跑
+   （幂等）。`failed` 行与扫描错误会每分钟自动重试。
+3. 在维护窗口清理旧密钥封存的 tokenvault 条目（Redis 的 `aigate:pii:` 前缀下），或确认已过期。
+   未使用 Redis 时条目在进程内，重启网关即可清空。
+4. 完成上述步骤后，才从所有副本移除 `-previous-master-key` 并重启。
+
+旧 tokenvault 条目仍在时移除旧密钥会使这些条目无法解密：这些令牌的还原降级为掩码，新写入
+不受影响。`-previous-master-key` 需要同时配置 `-master-key`，格式相同且必须不同；非法或相同
+的密钥会拒绝启动。再次换钥按同一流程执行。
 
 ### 历史版本：从 0.1.0 升级到 0.2.0（仅适用于 0.2.x；0.3.0 仅支持全新安装）
 
