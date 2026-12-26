@@ -49,18 +49,28 @@ func buildSecurityFindings(
 	countsErr error,
 ) []securityFinding {
 	enabled := crypto.Enabled()
+	encryptionAttrs := []any{
+		"enabled", enabled,
+		"key_id", crypto.KeyID(),
+		"previous_key_id", crypto.PreviousKeyID(),
+	}
+	if crypto.PreviousKeyID() != "" {
+		// 旧密钥在场时启动即会运行后台轮换，提示运维等待完成后再移除旧密钥。
+		encryptionAttrs = append(encryptionAttrs, "rotation", "on-startup")
+	}
+	adminAttrs := []any{"outcome", string(boot)}
+	if boot == bootstrapGenerated {
+		// 自动生成的管理员令牌只在启动 stdout 打印一次，这里只记录提示，绝不回显令牌。
+		adminAttrs = append(adminAttrs, "token", "printed once")
+	}
 	findings := []securityFinding{
 		{Check: "mode", Attrs: []any{"dev", cfg.Dev}},
-		{Check: "encryption", Warn: !enabled, Attrs: []any{
-			"enabled", enabled,
-			"key_id", crypto.KeyID(),
-			"previous_key_id", crypto.PreviousKeyID(),
-		}},
+		{Check: "encryption", Warn: !enabled, Attrs: encryptionAttrs},
 		{Check: "ssrf", Warn: cfg.AllowPrivateUpstreams, Attrs: []any{
 			"allow_private_upstreams", cfg.AllowPrivateUpstreams,
 			"source", cfg.AllowPrivateUpstreamsSource,
 		}},
-		{Check: "admin_bootstrap", Attrs: []any{"outcome", string(boot)}},
+		{Check: "admin_bootstrap", Attrs: adminAttrs},
 	}
 	if countsErr != nil {
 		// 扫描失败时 counts 可能只是部分结果，逐列结论不可信，只保留错误告警。
@@ -70,17 +80,22 @@ func buildSecurityFindings(
 	} else {
 		for _, c := range counts {
 			hasCiphertext := c.CurrentKey+c.LegacyV1+c.UnknownKey > 0
+			attrs := []any{
+				"table", c.Table,
+				"column", c.Column,
+				"plaintext", c.Plaintext,
+				"current_key", c.CurrentKey,
+				"legacy_v1", c.LegacyV1,
+				"unknown_key", c.UnknownKey,
+			}
+			if c.Plaintext > 0 {
+				// 明文行不会自动加密：提示运维执行一次性迁移，不打印任何明文值。
+				attrs = append(attrs, "action", "run -migrate-encrypt")
+			}
 			findings = append(findings, securityFinding{
 				Check: "secret_rows",
 				Warn:  c.Plaintext > 0 || c.LegacyV1 > 0 || c.UnknownKey > 0 || (hasCiphertext && !enabled),
-				Attrs: []any{
-					"table", c.Table,
-					"column", c.Column,
-					"plaintext", c.Plaintext,
-					"current_key", c.CurrentKey,
-					"legacy_v1", c.LegacyV1,
-					"unknown_key", c.UnknownKey,
-				},
+				Attrs: attrs,
 			})
 		}
 	}

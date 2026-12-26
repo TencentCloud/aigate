@@ -1260,8 +1260,8 @@ paths:
           `network_unreachable` / `invalid_api_key` / `forbidden` / `rate_limited` /
           `upstream_server` / `upstream_client`。
 
-        出站复用数据面一致的 SSRF 防护；私网/回环地址默认放行，置
-        `-allow-private-upstreams=false` 收紧后才会被拦截并归类为 `network_unreachable`。
+        出站复用数据面一致的 SSRF 防护；私网/回环地址默认拒绝（仅 `-dev` 下默认放行），
+        显式置 `-allow-private-upstreams=true` 才放行；被拦截时归类为 `network_unreachable`。
 
         模型没有 `credential_id` 引用时不会发送 `Authorization` 头；上游若因此回 401，
         `error_kind` 仍为 `invalid_api_key`，但 `message` 会补一句「本地未配置上游密钥」的提示。
@@ -1311,8 +1311,8 @@ paths:
         （`api_key` 为空且 `credential_id=0`）时匿名请求上游 `/models`，不发送 `Authorization` 头；
         `api_key` 保留兼容。
 
-        出站复用数据面 SSRF 防护；私网/回环地址默认放行，置
-        `-allow-private-upstreams=false` 收紧后才会被拦截并归类为 `network_unreachable`。
+        出站复用数据面 SSRF 防护；私网/回环地址默认拒绝（仅 `-dev` 下默认放行），
+        显式置 `-allow-private-upstreams=true` 才放行；被拦截时归类为 `network_unreachable`。
       security:
         - bearerAuth: []
         - cookieAuth: []

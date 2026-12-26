@@ -521,7 +521,8 @@ first start with an empty init token generates and prints one instead of accepti
   minute while a run fails or any row fails to update. A completed run logs `migrated`, `skipped`,
   and `unrecoverable` (damaged or unknown-key values are left unchanged with a warning) counts, and
   the completion message reminds operators to clean up old tokenvault entries before removing
-  `-previous-master-key`.
+  `-previous-master-key`. Every replica must switch its key ring together: take all old-ring
+  replicas out of service before any new-ring replica serves requests.
 - **Startup security self-check.** Startup logs `security self-check` findings for `mode`
   (`dev`), `encryption` (`enabled`, `key_id`, `previous_key_id`), `ssrf`
   (`allow_private_upstreams`, `source`), `admin_bootstrap` (`outcome`: `existing` / `configured`

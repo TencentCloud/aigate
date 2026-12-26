@@ -44,7 +44,7 @@ type SecretColumnCounts struct {
 // crypto.Reencrypt 重加密后按「id + 原值」条件更新，条件不匹配（并发改写）计入 Skipped，
 // 单行 DB 更新失败计入 Failed 并告警、不中断；损坏或未知 key-id 的行计入 Unrecoverable
 // 并告警（绝不记录密文值），不重试也不阻断整体完成。未启用主密钥返回 ErrMasterKeyNotConfigured；
-// 仅扫描失败时返回 (result, err)。
+// 扫描失败或 ctx 取消时返回 (result, err)（ctx 取消后不再处理剩余行）。
 func RotateSecrets(ctx context.Context, store *Store) (RotateResult, error) {
 	var result RotateResult
 	if !crypto.Enabled() {
@@ -89,6 +89,10 @@ func rotateSecretColumn[T any](
 		return fmt.Errorf("scan %s for secret rotation: %w", table, err)
 	}
 	for i := range rows {
+		// 停机/取消后立即停止，不再对剩余行逐条告警并拖延退出。
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		row := &rows[i]
 		id := idOf(row)
 		oldValue := valueOf(row)

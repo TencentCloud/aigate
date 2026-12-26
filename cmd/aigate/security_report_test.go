@@ -128,6 +128,9 @@ func TestBuildSecurityFindingsWarnings(t *testing.T) {
 		if em["previous_key_id"] != "" {
 			t.Errorf("encryption.previous_key_id = %v, want empty", em["previous_key_id"])
 		}
+		if _, ok := em["rotation"]; ok {
+			t.Errorf("encryption.rotation = %v, want absent without previous key", em["rotation"])
+		}
 
 		ssrf := findings[2]
 		if ssrf.Warn {
@@ -148,6 +151,9 @@ func TestBuildSecurityFindingsWarnings(t *testing.T) {
 		if got := findingAttrMap(t, admin)["outcome"]; got != string(bootstrapExisting) {
 			t.Errorf("admin_bootstrap.outcome = %v, want %q", got, bootstrapExisting)
 		}
+		if _, ok := findingAttrMap(t, admin)["token"]; ok {
+			t.Error("admin_bootstrap.token must be absent unless a token was generated")
+		}
 
 		for i, want := range emptySecretCounts() {
 			f := findings[4+i]
@@ -163,6 +169,10 @@ func TestBuildSecurityFindingsWarnings(t *testing.T) {
 				if v, ok := m[key].(int); !ok || v != 0 {
 					t.Errorf("secret_rows[%s.%s].%s = %v, want 0", want.Table, want.Column, key, m[key])
 				}
+			}
+			if _, ok := m["action"]; ok {
+				t.Errorf("secret_rows[%s.%s].action = %v, want absent without plaintext rows",
+					want.Table, want.Column, m["action"])
 			}
 		}
 
@@ -207,13 +217,22 @@ func TestBuildSecurityFindingsWarnings(t *testing.T) {
 			t.Errorf("encryption.previous_key_id = %v, want previous key id %q",
 				em["previous_key_id"], crypto.PreviousKeyID())
 		}
+		if em["rotation"] != "on-startup" {
+			t.Errorf("encryption.rotation = %v, want on-startup", em["rotation"])
+		}
 
 		if got := findingAttrMap(t, findings[3])["outcome"]; got != string(bootstrapGenerated) {
 			t.Errorf("admin_bootstrap.outcome = %v, want %q", got, bootstrapGenerated)
 		}
+		if got := findingAttrMap(t, findings[3])["token"]; got != "printed once" {
+			t.Errorf("admin_bootstrap.token = %v, want printed once", got)
+		}
 		for i := range counts {
 			if findings[4+i].Warn {
 				t.Errorf("secret_rows[%d] must not warn when all rows use the current key", i)
+			}
+			if _, ok := findingAttrMap(t, findings[4+i])["action"]; ok {
+				t.Errorf("secret_rows[%d].action must be absent when no plaintext rows exist", i)
 			}
 		}
 		if !findings[7].Warn {
@@ -236,6 +255,14 @@ func TestBuildSecurityFindingsWarnings(t *testing.T) {
 		}
 		if findings[5].Warn || findings[6].Warn {
 			t.Error("secret_rows must only warn for the column holding plaintext rows")
+		}
+		if got := findingAttrMap(t, findings[4])["action"]; got != "run -migrate-encrypt" {
+			t.Errorf("secret_rows[0].action = %v, want run -migrate-encrypt", got)
+		}
+		for i := 1; i < 3; i++ {
+			if _, ok := findingAttrMap(t, findings[4+i])["action"]; ok {
+				t.Errorf("secret_rows[%d].action must be absent without plaintext rows", i)
+			}
 		}
 	})
 
@@ -383,6 +410,32 @@ func TestLogSecurityFindingsReportsWarningsCount(t *testing.T) {
 	}
 	if last["warnings"] != float64(2) {
 		t.Errorf("summary warnings = %v, want 2", last["warnings"])
+	}
+}
+
+// TestLogSecurityFindingsNeverLogsKeyMaterial 断言自检报告只输出分类计数与处置提示，
+// 绝不把当前/旧主密钥或自动生成的管理员令牌写进日志。
+func TestLogSecurityFindingsNeverLogsKeyMaterial(t *testing.T) {
+	configureReportCrypto(t, reportTestKey, reportTestPreviousKey)
+	counts := emptySecretCounts()
+	counts[0].Plaintext = 1
+
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	cfg := &config.Config{AllowPrivateUpstreamsSource: config.AllowPrivateSourceDefault}
+	logSecurityFindings(buildSecurityFindings(cfg, bootstrapGenerated, counts, nil))
+
+	out := buf.String()
+	for name, secret := range map[string]string{
+		"current master key":  reportTestKey,
+		"previous master key": reportTestPreviousKey,
+	} {
+		if strings.Contains(out, secret) {
+			t.Errorf("security self-check log leaked the %s", name)
+		}
 	}
 }
 

@@ -434,7 +434,7 @@ CREATE TABLE IF NOT EXISTS `settings` (
     -- agent_ua_rules: ordered User-Agent normalization rules JSON ('' = not yet initialized; engine seeds defaults on first start)
     `agent_ua_rules`                 TEXT            NOT NULL DEFAULT (''),
     `auto_service_model_backfill_v1` TINYINT(1)      NOT NULL DEFAULT 0,
-    -- SMTP email channel for notifications; smtp_password is write-only and encrypted (enc:v1:)
+    -- SMTP email channel for notifications; smtp_password is write-only and encrypted (default enc:v2:<key-id>:...; legacy enc:v1: readable)
     `smtp_host`                      VARCHAR(255)    NOT NULL DEFAULT '',
     `smtp_port`                      INT             NOT NULL DEFAULT 0,
     `smtp_username`                  VARCHAR(255)    NOT NULL DEFAULT '',
@@ -454,7 +454,7 @@ INSERT IGNORE INTO `settings` (`id`, `default_token_quota_rules`, `global_token_
 VALUES (1, '[]', '[]', 'site', 5, NOW(3));
 
 -- Upstream credentials: a set of secret items, referenced by ai_model.credential_id (up rows) and resolved at forward time.
--- secrets_json is encrypted per the master-key policy (AES-256-GCM, ciphertext prefix enc:v1:); plaintext JSON when no master key is configured.
+-- secrets_json is encrypted per the master-key policy (AES-256-GCM, default format enc:v2:<key-id>:...; legacy enc:v1: readable); plaintext JSON only in -dev without a master key.
 CREATE TABLE IF NOT EXISTS `credentials` (
     `id`           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     `name`         VARCHAR(128)    NOT NULL DEFAULT '',

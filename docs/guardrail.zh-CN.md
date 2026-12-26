@@ -52,10 +52,11 @@
 重解析、重定向校验），**与上游 URL 共用 `-allow-private-upstreams` /
 `AIGATE_ALLOW_PRIVATE_UPSTREAMS` 开关**：
 
-- 默认 `true`：私网/回环地址放行，内网自建的护栏服务可用。
-- 置 `false` 收紧为严格模式时，**内网护栏服务会一起被挡掉**（表现是护栏失败，`fail_closed`
-  下变成 503 `guardrail_unavailable`），不只是上游模型被挡。收紧前先确认所有
-  `http` 类型护栏 `config.url` 指向公网可达地址，或把该护栏停用/改成 `fail_open`。
+- 默认 `false`（仅 `-dev` 下默认 `true`）：私网/回环地址被拒绝。内网自建的护栏服务必须显式
+  opt-in 才能使用：`-allow-private-upstreams=true`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`）；
+  未放行时**内网护栏服务会一起被挡掉**（表现是护栏失败，`fail_closed` 下变成 503
+  `guardrail_unavailable`），不只是上游模型被挡。使用默认严格模式前，确认所有 `http`
+  类型护栏 `config.url` 指向公网可达地址，或把该护栏停用/改成 `fail_open`。
 - 永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET、`0.0.0.0/8`、
   `192.0.0.0/24` 等）在任何配置下都拦截；`http` 类型的 `url` 还禁止指向本网关自身的
   `/v1/*` 数据面路径，防止护栏调用递归进入数据面。

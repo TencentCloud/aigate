@@ -495,8 +495,10 @@ mappings are sealed with the master key and are **not** part of the DB rotation.
 With Redis they live under the `aigate:pii:` key prefix; without Redis they are
 in-process and cleared by a restart. During the current+previous window these
 entries remain readable. Removing `-previous-master-key` while old entries still
-exist makes them undecryptable and restoration of those tokens degrades to
-masking (new writes are unaffected). Clear the `aigate:pii:*` keys in a
+exist makes them undecryptable: a scope's `Snapshot` fails if any entry in it
+cannot be decrypted, so restoration degrades to masking for that entire scope
+(including current-key tokens newly written in that scope) until the old entries
+are cleaned up; new writes still succeed. Clear the `aigate:pii:*` keys in a
 maintenance window (or confirm they have expired) before removing the previous
 key.
 
@@ -774,12 +776,16 @@ warned about; encrypt them with `-migrate-encrypt`.
 
 ### Rotate the master key (online)
 
-Every replica must run 0.4.0 and agree on the same key ring.
+Every replica must run 0.4.0, and the key ring must switch on all replicas together.
 
 1. On every replica, set the new key as `-master-key` and the old key as
    `-previous-master-key` (or `AIGATE_MASTER_KEY` / `AIGATE_PREVIOUS_MASTER_KEY`),
-   then restart the replicas (rolling or all at once). Do not configure the
-   previous key on only some replicas.
+   then restart all replicas together. **The key ring must switch on all replicas
+   together**: a replica still on the old ring alone (`current=A`, no previous
+   key) cannot decrypt rows already re-sealed under the new key B. Take all
+   old-ring replicas out of service before any new-ring replica starts serving
+   requests; never roll the key-ring change replica by replica. Do not configure
+   the previous key on only some replicas.
 2. The gateway starts background rotation of `credentials.secrets_json`,
    `webhooks.secret` and `settings.smtp_password`; concurrent replicas are safe
    because updates are conditional. On every replica wait for
@@ -795,10 +801,12 @@ Every replica must run 0.4.0 and agree on the same key ring.
 4. Only after that, remove `-previous-master-key` from every replica and restart.
 
 Removing the previous key while old tokenvault entries still exist makes those
-entries undecryptable: restoration of those specific tokens degrades to masking.
-New writes are unaffected. `-previous-master-key` requires `-master-key`, uses the
-same format, and must differ from it; an invalid or identical key refuses startup.
-Rotating again uses the same procedure.
+entries undecryptable: a scope's `Snapshot` fails if any entry in it cannot be
+decrypted, so restoration degrades to masking for that entire scope — including
+current-key tokens newly written in that scope — until the old entries are
+cleaned up. New writes still succeed. `-previous-master-key` requires `-master-key`,
+uses the same format, and must differ from it; an invalid or identical key refuses
+startup. Rotating again uses the same procedure.
 
 ## Historical: upgrading from 0.1.0 to 0.2.0 (0.2.x only; 0.3.0 is fresh-install only)
 

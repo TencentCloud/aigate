@@ -312,9 +312,10 @@ encryption migration finished: migrated=<n> skipped=<n> failed=<n>
 
 **移除旧密钥前先清理 tokenvault 旧条目。** Guardrail `tokenize` 的映射由主密钥加密，**不在**
 DB 轮换范围内。使用 Redis 时位于 `aigate:pii:` 前缀下；未使用 Redis 时在进程内，重启即清空。
-双密钥窗口内这些旧条目仍可读；在旧条目仍在时移除 `-previous-master-key` 会使它们无法解密，
-这些令牌的还原降级为掩码（新写入不受影响）。请在维护窗口清理 `aigate:pii:*` key（或确认
-已过期）后再移除旧密钥。
+双密钥窗口内这些旧条目仍可读；在旧条目仍在时移除 `-previous-master-key` 会使它们无法解密：
+只要某个 scope 内有一条条目无法解密，该 scope 的 `Snapshot` 就会失败，整个 scope 的还原都
+降级为掩码（包括该 scope 内新写入的当前密钥令牌），直到旧条目被清理；新写入仍然成功。请在
+维护窗口清理 `aigate:pii:*` key（或确认已过期）后再移除旧密钥。
 
 > **务必备份并妥善保管主密钥。** 没有密钥托管或找回路径：主密钥一旦丢失，所有密文都
 > 无法解密、上游调用会失败。请放入密钥管理服务，不要写进仓库或数据库。换钥需按上述方式
@@ -537,11 +538,13 @@ schema 迁移仍以 `CHANGELOG.md` 的 0.4.0 Breaking 段与下方「仅 MySQL�
 
 ### 主密钥在线轮换
 
-所有副本都必须运行 0.4.0，且密钥环一致。
+所有副本都必须运行 0.4.0，且密钥环必须在所有副本上一起切换。
 
 1. 在每个副本上把新密钥配为 `-master-key`、旧密钥配为 `-previous-master-key`（或
-   `AIGATE_MASTER_KEY` / `AIGATE_PREVIOUS_MASTER_KEY`），然后逐个滚动或一次性重启。不要只给
-   部分副本配旧密钥。
+   `AIGATE_MASTER_KEY` / `AIGATE_PREVIOUS_MASTER_KEY`），然后所有副本一起重启。**密钥环必须
+   在所有副本上一起切换**：仍停留在旧密钥环（`current=A` 且无旧密钥）的副本无法解密已被新
+   密钥 B 重新封存的行。必须先让全部旧环副本退出服务，再让新环副本开始提供服务；不得逐个
+   滚动切换密钥环。不要只给部分副本配旧密钥。
 2. 网关会在后台轮换 `credentials.secrets_json`、`webhooks.secret` 与
    `settings.smtp_password`；更新是条件更新，多副本并发安全。在每个副本上等待
    `master key rotation finished: remove -previous-master-key only after clearing old tokenvault entries (see docs/deploy)`。
@@ -552,9 +555,10 @@ schema 迁移仍以 `CHANGELOG.md` 的 0.4.0 Breaking 段与下方「仅 MySQL�
    未使用 Redis 时条目在进程内，重启网关即可清空。
 4. 完成上述步骤后，才从所有副本移除 `-previous-master-key` 并重启。
 
-旧 tokenvault 条目仍在时移除旧密钥会使这些条目无法解密：这些令牌的还原降级为掩码，新写入
-不受影响。`-previous-master-key` 需要同时配置 `-master-key`，格式相同且必须不同；非法或相同
-的密钥会拒绝启动。再次换钥按同一流程执行。
+旧 tokenvault 条目仍在时移除旧密钥会使这些条目无法解密：只要某个 scope 内有一条条目无法
+解密，该 scope 的 `Snapshot` 就会失败，整个 scope 的还原都降级为掩码（包括该 scope 内新写入
+的当前密钥令牌），直到旧条目被清理；新写入仍然成功。`-previous-master-key` 需要同时配置
+`-master-key`，格式相同且必须不同；非法或相同的密钥会拒绝启动。再次换钥按同一流程执行。
 
 ### 历史版本：从 0.1.0 升级到 0.2.0（仅适用于 0.2.x；0.3.0 仅支持全新安装）
 

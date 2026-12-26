@@ -26,7 +26,7 @@ import (
 
 // testMasterKey 是测试用的固定主密钥（64 个十六进制字符）：生产模式下缺主密钥会拒绝启动，
 // 因此除专门验证该拒绝行为的用例之外，统一由 TestMain 提供。
-const testMasterKey = "[REDACTED]"
+const testMasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 // TestMain 为全部配置测试设置默认主密钥，并清空会影响默认值断言的环境变量。
 func TestMain(m *testing.M) {
