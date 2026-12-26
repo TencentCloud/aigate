@@ -188,6 +188,10 @@ func run() error {
 	counts, countsErr := model.CountSecretRows(context.Background(), store)
 	logSecurityFindings(buildSecurityFindings(cfg, boot, counts, countsErr))
 
+	// 配置了旧主密钥时启动后台在线轮换：在监听前开始，把旧密文逐步重加密为当前密钥。
+	// defer 注册晚于 store.Close，LIFO 保证先停止轮换（cancel + 等待退出）再关库。
+	defer startSecretRotation(store, secretRotationRetryInterval)()
+
 	// 护栏引擎：全进程唯一实例。Start 首次加载快照失败必须拒绝启动——
 	// 否则引擎会带着空快照静默运行（既没有 TTL 刷新，也没有运行记录写入器）。
 	eng := guardrail.NewEngine(store)
