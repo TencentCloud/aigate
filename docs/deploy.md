@@ -472,8 +472,9 @@ concurrent writes are never overwritten; every replica can run it safely.
 The rotation result counts:
 
 - `migrated` — rows rewritten to a current-key `enc:v2:`.
-- `skipped` — rows already sealed with the current key, plaintext, empty, or
-  concurrently rewritten (the conditional update did not match).
+- `skipped` — rows already sealed with the current key, plaintext, or
+  concurrently rewritten (the conditional update did not match). Empty rows are
+  not scanned by the rotation.
 - `unrecoverable` — rows that are sealed but cannot be decrypted with the
   current or previous key (unknown `key-id` or corrupt ciphertext). They are
   logged with the table and row ID (never the value) and skipped permanently;
@@ -638,7 +639,7 @@ never prints key material or tokens. Each finding is one structured slog line
 | `encryption` | `enabled`, `key_id`, `previous_key_id` | encryption is disabled (`key_id` / `previous_key_id` are empty when not configured) |
 | `ssrf` | `allow_private_upstreams`, `source` (`flag` / `env` / `default`) | private/loopback upstreams are allowed |
 | `admin_bootstrap` | `outcome` (`existing` / `configured` / `generated`) | — (`generated` means the token was printed once at startup) |
-| `secret_rows` | `table`, `column`, `plaintext`, `current_key`, `legacy_v1`, `unknown_key` (one line per column) | any plaintext, legacy `enc:v1:`, or unknown-key-id row; or ciphertext rows while encryption is disabled; a failed scan is one line with `error` |
+| `secret_rows` | `table`, `column`, `plaintext`, `current_key`, `legacy_v1`, `unknown_key` (one line per column) | any plaintext, legacy `enc:v1:`, or `unknown_key` row (any `enc:v2:` row not sealed by the current key, including old-key rows during a rotation window); or ciphertext rows while encryption is disabled; a failed scan is one line with `error` |
 | `risky_flags` | `metrics_public` | `-metrics-public=true` |
 
 The three scanned columns are `credentials.secrets_json`, `webhooks.secret` and
@@ -646,9 +647,13 @@ The three scanned columns are `credentials.secrets_json`, `webhooks.secret` and
 do not block startup: run `-migrate-encrypt` or re-save the configuration to
 encrypt them. `legacy_v1` rows remain readable while the key that sealed them is
 configured (current or previous); the dual-key rotation rewrites them to
-current-key `enc:v2:`. `unknown_key` rows cannot be decrypted and need the key
-that sealed them restored. A failed scan is reported as one warning and does not
-block startup.
+current-key `enc:v2:`. `unknown_key` counts every `enc:v2:` row not sealed by the
+current key: old-key `enc:v2:` rows in a rotation window are included and will be
+rewritten by the background rotation. Only a truly unknown key-id or corrupt
+ciphertext cannot be decrypted and needs the sealing key restored or that
+configuration re-entered. The self-check runs before the background rotation
+starts, so those rows warn on that startup. A failed scan is reported as one
+warning and does not block startup.
 
 ### Logging
 
@@ -728,8 +733,14 @@ dedicated `aigate_e2e` database, imports `sql/init.sql`, and runs the same suite
 
 ## Upgrading to 0.4.0 and rotating the master key
 
-0.4.0 makes no schema change for 0.3.0 deployments, but it changes defaults and the
-ciphertext format. **0.3.0 and 0.4.0 replicas must not run at the same time**: 0.3.0
+This section covers only the 0.4.0 defaults, ciphertext format and master-key
+switching. It does not replace the schema work: 0.4.0 MySQL schema migrations still
+follow the 0.4.0 Breaking section of `CHANGELOG.md` and the MySQL sections below
+(including the `protocol_type` JSON-array change, which has no compatibility with
+legacy bare-string rows — rebuild from the updated `sql/init.sql` when upgrading).
+SQLite picks up schema changes through AutoMigrate at startup.
+
+**0.3.0 and 0.4.0 replicas must not run at the same time**: 0.3.0
 only recognises `enc:v1:` and treats an `enc:v2:` value as plaintext, so it would
 forward the ciphertext itself as a credential. Replace every replica in one step.
 
@@ -746,9 +757,15 @@ the production default is now `false`.
 ### Upgrade from 0.3.0 to 0.4.0 (keeping the master key)
 
 1. Stop all 0.3.0 replicas.
-2. Start 0.4.0 on all replicas with the same master key the 0.3.0 deployment used,
+2. On MySQL, run the schema migrations required by 0.4.0 — in particular
+   `sql/20261223-remove-routing-scope.sql`, `sql/20261225-user-access-token.sql`
+   and `sql/20261225-quota-unit.sql`, plus any other script required by the
+   `CHANGELOG.md` 0.4.0 notes and the MySQL sections below — and rebuild from the
+   updated `sql/init.sql` for the `protocol_type` JSON-array change. SQLite uses
+   AutoMigrate at startup.
+3. Start 0.4.0 on all replicas with the same master key the 0.3.0 deployment used,
    or set a master key now if it had none (no previous key is needed in this step).
-3. Confirm the startup self-check reports encryption enabled with the expected
+4. Confirm the startup self-check reports encryption enabled with the expected
    `key_id`, and that its warnings match your intent; then verify requests work.
 
 Existing `enc:v1:` rows stay readable (any row that is updated is re-encrypted as

@@ -297,7 +297,8 @@ encryption migration finished: migrated=<n> skipped=<n> failed=<n>
 覆盖并发写入，多副本并发安全。结果计数：
 
 - `migrated` —— 已改写为当前密钥 `enc:v2:` 的行。
-- `skipped` —— 已是当前密钥密文、明文、空行，或因并发改写而条件更新未命中的行。
+- `skipped` —— 已是当前密钥密文、明文，或因并发改写而条件更新未命中的行。空行不会被
+  轮换扫描。
 - `unrecoverable` —— 已封存但用当前或旧密钥都解不开的行（未知 `key-id` 或密文损坏）。
   逐行记日志（含表名与行 ID，绝不记录值）后永久跳过、不重试；处置方式是找回能解密该行的
   密钥，或重新录入该条凭据 / webhook 密钥 / SMTP 密码。移除 `-previous-master-key` 前必须
@@ -427,13 +428,15 @@ AIGATE_ALLOW_PRIVATE_UPSTREAMS=true bin/aigate ...
 | `encryption` | `enabled`、`key_id`、`previous_key_id` | 未启用加密（未配置时 `key_id` / `previous_key_id` 为空） |
 | `ssrf` | `allow_private_upstreams`、`source`（`flag` / `env` / `default`） | 私网/回环上游被放行 |
 | `admin_bootstrap` | `outcome`（`existing` / `configured` / `generated`） | —（`generated` 表示 token 已在前述位置打印一次） |
-| `secret_rows` | `table`、`column`、`plaintext`、`current_key`、`legacy_v1`、`unknown_key`（逐列一条） | 存在明文、历史 `enc:v1:` 或未知 key-id 行；或加密未启用却存在密文；扫描失败则输出一条带 `error` 的告警 |
+| `secret_rows` | `table`、`column`、`plaintext`、`current_key`、`legacy_v1`、`unknown_key`（逐列一条） | 存在明文、历史 `enc:v1:` 或 `unknown_key` 行（任何非当前密钥封存的 `enc:v2:`，含轮换窗口内的旧密钥行）；或加密未启用却存在密文；扫描失败则输出一条带 `error` 的告警 |
 | `risky_flags` | `metrics_public` | `-metrics-public=true` |
 
 扫描的三列是 `credentials.secrets_json`、`webhooks.secret` 与 `settings.smtp_password`。生产中的
 明文行只告警、不阻断启动：执行 `-migrate-encrypt` 或重新保存相关配置即可加密。`legacy_v1` 行在
 封存它的密钥（当前或旧密钥）仍配置时可读，双密钥轮换会将其改写为当前密钥 `enc:v2:`。`unknown_key`
-行无法解密，需要找回对应密钥。扫描失败只记一条告警，不阻断启动。
+统计所有非当前密钥封存的 `enc:v2:` 行：轮换窗口内的旧密钥行包含在内，会由后台轮换改写；
+只有真正未知 key-id 或损坏的密文无法解密，需要找回封存它的密钥或重新录入该配置。自检在
+后台轮换启动之前执行，因此这些行会在该次启动告警。扫描失败只记一条告警，不阻断启动。
 
 ### 日志
 
@@ -500,9 +503,13 @@ Docker；宿主机没有 `mysql` 客户端时会自动 `docker exec` 进容器�
 
 ## 升级到 0.4.0 与主密钥轮换
 
-0.4.0 对 0.3.0 部署没有 schema 变更，但默认值与密文格式有变化。**0.3.0 与 0.4.0 副本不得
-混跑**：0.3.0 只识别 `enc:v1:`，会把 `enc:v2:` 当作明文，从而把密文本身当凭据发给上游。
-必须一次性替换全部副本。
+本节只覆盖 0.4.0 的默认值、密文格式与主密钥切换，不替代 schema 升级工作：0.4.0 的 MySQL
+schema 迁移仍以 `CHANGELOG.md` 的 0.4.0 Breaking 段与下方「仅 MySQL」各升级节为准（含
+`protocol_type` 的 JSON 数组化变更——它不兼容旧的裸字符串行，升级时需按更新后的
+`sql/init.sql` 重建）。SQLite 在启动时由 AutoMigrate 补齐 schema。
+
+**0.3.0 与 0.4.0 副本不得混跑**：0.3.0 只识别 `enc:v1:`，会把 `enc:v2:` 当作明文，从而把
+密文本身当凭据发给上游。必须一次性替换全部副本。
 
 现有部署升级到 0.4.0 时，必须满足其一：
 
@@ -516,9 +523,14 @@ Docker；宿主机没有 `mysql` 客户端时会自动 `docker exec` 进容器�
 ### 从 0.3.0 升级到 0.4.0（沿用主密钥）
 
 1. 停掉所有 0.3.0 副本。
-2. 所有副本用 0.3.0 当时的同一把主密钥启动 0.4.0，若它当时未配主密钥则现在配置一把（这一步
+2. 在 MySQL 上执行 0.4.0 所需的 schema 迁移——特别是
+   `sql/20261223-remove-routing-scope.sql`、`sql/20261225-user-access-token.sql` 与
+   `sql/20261225-quota-unit.sql`，以及 `CHANGELOG.md` 0.4.0 说明与下方「仅 MySQL」各节要求的
+   其它脚本——并按更新后的 `sql/init.sql` 重建以处理 `protocol_type` 的 JSON 数组化变更。
+   SQLite 在启动时由 AutoMigrate 补齐。
+3. 所有副本用 0.3.0 当时的同一把主密钥启动 0.4.0，若它当时未配主密钥则现在配置一把（这一步
    不需要旧密钥）。
-3. 确认启动自检报告显示加密已启用、`key_id` 符合预期，且告警符合你的意图；随后验证请求正常。
+4. 确认启动自检报告显示加密已启用、`key_id` 符合预期，且告警符合你的意图；随后验证请求正常。
 
 存量 `enc:v1:` 行仍可读（该行被更新时会重新加密为 `enc:v2:`，其余由双密钥轮换改写）。明文行
 只告警；需要加密请执行 `-migrate-encrypt`。
