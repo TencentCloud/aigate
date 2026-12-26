@@ -39,7 +39,7 @@ const (
 const emptyEventTypes = "[]"
 
 // Webhook 是事件订阅：事件触发时按 url 投递，secret 用于 HMAC 签名。
-// EventTypes 为 JSON 字符串数组（"[]" 表示订阅全部）；secret 落库为 enc:v1: 密文
+// EventTypes 为 JSON 字符串数组（"[]" 表示订阅全部）；secret 落库为 enc:v2: 密文
 // （未配置主密钥时明文），读侧一律掩码，明文不落响应。
 type Webhook struct {
 	ID         uint           `gorm:"primaryKey"`

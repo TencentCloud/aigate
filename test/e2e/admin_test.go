@@ -602,8 +602,8 @@ func TestE2E_Admin_CredentialAndImport(t *testing.T) {
 			if err := db.QueryRow(`SELECT secrets_json FROM credentials WHERE id = ?`, credID).Scan(&secrets); err != nil {
 				t.Fatalf("failed to read credentials.secrets_json directly: %v", err)
 			}
-			if !strings.HasPrefix(secrets, "enc:v1:") {
-				t.Errorf("credentials.secrets_json expected ciphertext with the enc:v1: prefix, got %q", secrets)
+			if !strings.HasPrefix(secrets, "enc:v2:") {
+				t.Errorf("credentials.secrets_json expected ciphertext with the enc:v2: prefix, got %q", secrets)
 			}
 			if strings.Contains(secrets, credSecretE2E) {
 				t.Errorf("credentials.secrets_json contains plaintext: %q", secrets)

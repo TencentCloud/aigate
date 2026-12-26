@@ -29,7 +29,7 @@ var ErrMasterKeyNotConfigured = errors.New("master key is not configured")
 // ReencryptSecrets 把 credentials.secrets_json、webhooks.secret 与 settings.smtp_password
 // 中的明文行就地加密。
 //
-// 幂等：空串与已带 enc:v1: 前缀的行跳过（skipped）；单行失败只计入 failed 并输出告警，
+// 幂等：空串与已封存（enc:v1:/enc:v2:）的行跳过（skipped）；单行失败只计入 failed 并输出告警，
 // 不中断整体迁移。仅当顶层读取失败时返回 err。
 func ReencryptSecrets(ctx context.Context, store *Store) (migrated, skipped, failed int, err error) {
 	if !crypto.Enabled() {

@@ -302,7 +302,7 @@ func TestSMTPSettingsAndReencrypt(t *testing.T) {
 	if err := db.First(&raw, 1).Error; err != nil {
 		t.Fatalf("re-read raw settings row: %v", err)
 	}
-	if !strings.HasPrefix(raw.SMTPPassword, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(raw.SMTPPassword, crypto.CiphertextPrefixV2) {
 		t.Fatalf("smtp_password not encrypted after migration: %q", raw.SMTPPassword)
 	}
 	smtp, err = store.GetSMTPSettings(ctx)
@@ -323,7 +323,7 @@ func TestSMTPSettingsAndReencrypt(t *testing.T) {
 	}
 
 	// 解密失败时包装错误（主密钥不可用时无法读取密文密码）。
-	if err := crypto.Configure(""); err != nil {
+	if err := crypto.Configure("", ""); err != nil {
 		t.Fatalf("disable master key: %v", err)
 	}
 	if _, err := store.GetSMTPSettings(ctx); err == nil || !strings.Contains(err.Error(), "open smtp password") {

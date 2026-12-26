@@ -36,7 +36,7 @@ type SecretItem struct {
 }
 
 // Credential 是上游凭据：一组密钥项，被模型引用后在转发时实时解析（禁止快照）。
-// SecretsJSON 为落库列：配置主密钥时为 `enc:v1:` 密文，未配置时为明文 JSON；不参与 JSON 序列化。
+// SecretsJSON 为落库列：配置主密钥时为 `enc:v2:` 密文，未配置时为明文 JSON；不参与 JSON 序列化。
 type Credential struct {
 	ID          uint           `gorm:"primaryKey"`
 	Name        string         `gorm:"size:128;not null;default:''"`

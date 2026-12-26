@@ -122,7 +122,7 @@ func run() error {
 	model.SetLocation(loc)
 
 	// 主密钥：非法配置直接拒绝启动；未配置时密钥类字段明文存储并输出安全告警。
-	if err := crypto.Configure(cfg.MasterKey); err != nil {
+	if err := crypto.Configure(cfg.MasterKey, cfg.PreviousMasterKey); err != nil {
 		return err
 	}
 	if !crypto.Enabled() {

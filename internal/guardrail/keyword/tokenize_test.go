@@ -40,10 +40,10 @@ func openKind(t *testing.T, store tokenvault.Store) guardrail.Kind {
 
 func newVault(t *testing.T) tokenvault.Store {
 	t.Helper()
-	if err := crypto.Configure(testMasterKey); err != nil {
+	if err := crypto.Configure(testMasterKey, ""); err != nil {
 		t.Fatalf("crypto.Configure: %v", err)
 	}
-	t.Cleanup(func() { _ = crypto.Configure("") })
+	t.Cleanup(func() { _ = crypto.Configure("", "") })
 	s := tokenvault.NewWithClient(nil)
 	if s == nil {
 		t.Fatal("tokenvault 为 nil")
