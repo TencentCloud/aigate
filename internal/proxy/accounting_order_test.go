@@ -19,6 +19,7 @@ package proxy_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ import (
 type fakeUsageRecorder struct {
 	mu          sync.Mutex
 	err         error
+	failFirst   bool
 	calls       int
 	entries     []model.LLMUsageLog
 	reservation []int
@@ -51,6 +53,9 @@ func (f *fakeUsageRecorder) Record(
 		f.entries = append(f.entries, *entry)
 	}
 	f.reservation = append(f.reservation, len(reservations))
+	if f.failFirst && f.calls == 1 {
+		return errors.New("ledger unavailable")
+	}
 	return f.err
 }
 
@@ -308,6 +313,97 @@ func TestResponsesNonStreamingAccountingBeforeResponse(t *testing.T) {
 			t.Fatalf("Record calls = %d, want 1", calls)
 		}
 	})
+}
+
+// TestFallbackChainRoutingAccountingFailurePropagates 覆盖 fallback 链解析中的 down 候选递归路由：
+// down 候选走 decision 策略时真实调用判定模型并同步记账；该次 Record 失败必须让整个请求 503
+// 且在转发主候选之前中止（即使后续主请求记账本会成功，也不能继续返回 200）。
+func TestFallbackChainRoutingAccountingFailurePropagates(t *testing.T) {
+	rec := &fakeUsageRecorder{failFirst: true}
+	e := newEnvWithUsageRecorder(t, respondConstantJSON(http.StatusOK, okChatBody), rec)
+	decSrv, decRec := startUpstream(t, respondConstantJSON(http.StatusOK,
+		`{"model":"decider","answers":[{"type":"choice","name":"auto","choice":"complex"}]}`))
+	a := &autoEnv{env: e, decision: decSrv, decRec: decRec}
+
+	decider := a.mustCreateDecisionModel(t, "decider")
+	cheap := a.mustCreateChatModel(t, "cheap-model")
+	strong := a.mustCreateChatModel(t, "chosen-model")
+	// down 候选：走 decision 策略，判定调用会同步记账。
+	down := a.mustCreateService(t, "down-svc", decider.ID)
+	a.addTieredTarget(t, down, cheap.ID, 0, "simple")
+	a.addTieredTarget(t, down, strong.ID, 1, "complex")
+
+	// 主候选开启 fallback；keyword 规则确定性选中主候选，使 down 候选只在 fallback 链解析时被路由。
+	primaryModel := mustCreateProviderModel(t, e.store, withCompat(
+		newProviderModel("primary-model", e.upstream.URL+"/v1"),
+		compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn})))
+	mainSvc := &model.AIModel{
+		Name:                "main-svc",
+		Enabled:             true,
+		RoutingStrategy:     "keyword",
+		RoutingStrategyArgs: fmt.Sprintf(`{"rules":[{"keywords":["deploy"],"provider_model_id":%d}]}`, primaryModel.ID),
+	}
+	if err := e.store.CreateServiceModel(ctx(), mainSvc); err != nil {
+		t.Fatalf("create main service model: %v", err)
+	}
+	mustAddTarget(t, e.store, mainSvc.ID, primaryModel.ID, 0)
+	mustAddTarget(t, e.store, mainSvc.ID, down.ID, 1)
+	_, token := a.bindKey(t, mainSvc.ID)
+
+	resp := e.postChat(t, token,
+		`{"model":"main-svc","messages":[{"role":"user","content":"deploy this service"}]}`, nil)
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 (body=%s)", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "Quota check temporarily unavailable") {
+		t.Fatalf("body = %q, want quota unavailable message", body)
+	}
+	if got := e.rec.Calls(); got != 0 {
+		t.Fatalf("primary upstream calls = %d, want 0 (must abort before forwarding)", got)
+	}
+	if got := decRec.Calls(); got != 1 {
+		t.Fatalf("decision model calls = %d, want 1", got)
+	}
+	calls, entries := rec.snapshot()
+	if calls != 1 {
+		t.Fatalf("Record calls = %d, want 1 (only the routing decision; main request must not be billed)", calls)
+	}
+	if len(entries) != 1 || entries[0].CountsTowardQuota() {
+		t.Fatalf("recorded entries = %+v, want one non-quota routing entry", entries)
+	}
+}
+
+// TestRouterPreviewAccountingFailureReturnsError 覆盖路由预览：判定模型调用记账失败时
+// Preview 必须返回错误，不能吞掉错误后返回兜底候选的成功预览结果。
+func TestRouterPreviewAccountingFailureReturnsError(t *testing.T) {
+	rec := &fakeUsageRecorder{err: errors.New("ledger unavailable")}
+	e := newEnvWithUsageRecorder(t, respondConstantJSON(http.StatusOK, okChatBody), rec)
+	decSrv, decRec := startUpstream(t, respondConstantJSON(http.StatusOK,
+		`{"model":"decider","answers":[{"type":"choice","name":"auto","choice":"complex"}]}`))
+	a := &autoEnv{env: e, decision: decSrv, decRec: decRec}
+
+	decider := a.mustCreateDecisionModel(t, "decider")
+	cheap := a.mustCreateChatModel(t, "cheap-model")
+	strong := a.mustCreateChatModel(t, "chosen-model")
+	svc := a.mustCreateService(t, "preview-svc", decider.ID)
+	a.addTieredTarget(t, svc, cheap.ID, 0, "simple")
+	a.addTieredTarget(t, svc, strong.ID, 1, "complex")
+	key, _ := a.bindKey(t, svc.ID)
+
+	result, err := e.handler.Preview(ctx(), svc.ID, key.ID, map[string]any{
+		"model":    "preview-svc",
+		"messages": []any{map[string]any{"role": "user", "content": "analyze this"}},
+	})
+	if err == nil {
+		t.Fatalf("Preview = %+v, want error when accounting the decision call fails", result)
+	}
+	if got := decRec.Calls(); got != 1 {
+		t.Fatalf("decision model calls = %d, want 1", got)
+	}
+	if result.ProviderModelID != 0 || result.ModelID != "" || result.Cause != "" {
+		t.Fatalf("Preview result = %+v, want zero result on error", result)
+	}
 }
 
 // TestAccountingOrderEntryCreatedAtFromStart 检查非流式请求的 CreatedAt 接近请求开始时刻

@@ -79,7 +79,8 @@ func (h *Handler) DeriveTargets(_ context.Context, strategy, raw string) ([]uint
 // Preview 实现 admin.RouterPreviewer：对指定下游模型跑一次策略判断，不发出转发请求。
 //
 // decision / llm 策略预览时会真实调用对应的判定模型（否则预览结果与线上不一致）；
-// 调用成本照常记账，与线上路径同口径。策略报错时按线上同样的不变量兜底到首个候选。
+// 调用成本照常记账，与线上路径同口径。策略报错时按线上同样的不变量兜底到首个候选；
+// 唯一例外是记账基础设施失败：与线上一样把 error 原样返回，不返回兜底成功结果。
 //
 // 选中的是 down 候选时与数据面同样递归解析到最终 up 行（同一切换顺序、循环与深度上限），
 // 预览结果报告最终 up 的 provider_model_id / model_id / model_name；Cause 始终是外层策略的
@@ -119,7 +120,7 @@ func (h *Handler) Preview(
 	// 与线上候选过滤同一预留公式。
 	shape.TPMReserveTokens = int(reserveTokensFor(kind, reqBody,
 		reserveTokenLimits(0, 0, rateLimitHierarchy{}, nil, candidates)...))
-	chosen, result := selectCandidate(ctx, strategy, jsonRaw(svc.RoutingStrategyArgs), RouteInput{
+	chosen, result, selErr := selectCandidateWithError(ctx, strategy, jsonRaw(svc.RoutingStrategyArgs), RouteInput{
 		ServiceModel: svc,
 		Candidates:   candidates,
 		Request:      shape,
@@ -127,6 +128,10 @@ func (h *Handler) Preview(
 		Now:          autoNow(),
 		RandIntn:     previewRandIntn,
 	}, h.strategyDeps())
+	if selErr != nil {
+		// 判定调用的记账基础设施失败：交给 admin 错误处理，不返回兜底候选的成功预览。
+		return dto.RouterPreviewResult{}, selErr
+	}
 
 	// 目标装配与数据面共用同一条顺延链：down 候选递归解析到最终 up 行，
 	// 循环/深度守卫与凭据顺延口径完全一致。

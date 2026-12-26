@@ -404,7 +404,12 @@ func (h *Handler) forwardChatWithFallback(
 	desiredProtocol string,
 ) {
 	ctx := r.Context()
-	chain := h.fallbackChainFor(ctx, key, primary, reqBody, kind, desiredProtocol)
+	chain, ferr := h.fallbackChainFor(ctx, key, primary, reqBody, kind, desiredProtocol)
+	if ferr != nil {
+		// fallback 链解析中的路由判定记账失败：转发前按入口协议返回 503。
+		h.writeUsageRecordError(w, r, ferr)
+		return
+	}
 	tried := map[uint]bool{}
 	sel := &fallbackSelection{}
 	st := rateLimitStateFromContext(ctx)
@@ -632,6 +637,7 @@ func (h *Handler) chatAttempt(
 }
 
 // fallbackChainFor 组装本次请求的 fallback 候选链；未开启 fallback 时只含 primary。
+// 链解析途中发生记账基础设施失败（errQuotaUnavailable）时返回 error，调用方必须中止请求。
 func (h *Handler) fallbackChainFor(
 	ctx context.Context,
 	key *model.APIKey,
@@ -639,16 +645,20 @@ func (h *Handler) fallbackChainFor(
 	reqBody map[string]any,
 	kind IngressKind,
 	desiredProtocol string,
-) fallbackChain {
+) (fallbackChain, error) {
 	if !fallbackEnabled(primary) {
-		return fallbackChain{targets: []*model.Resolved{primary}}
+		return fallbackChain{targets: []*model.Resolved{primary}}, nil
 	}
-	chain := buildFallbackChain(primary, h.resolveFallbacks(ctx, key, primary, reqBody, kind, desiredProtocol), estimateInputTokens(reqBody))
+	targets, err := h.resolveFallbacks(ctx, key, primary, reqBody, kind, desiredProtocol)
+	if err != nil {
+		return fallbackChain{}, err
+	}
+	chain := buildFallbackChain(primary, targets, estimateInputTokens(reqBody))
 	for _, skipped := range chain.skipped {
 		slog.Info("fallback candidate skipped",
 			"model", skipped.resolved.ModelID, "reason", skipped.reason)
 	}
-	return chain
+	return chain, nil
 }
 
 // rewriteBodyForTarget 按目标模型重新收敛输出预算并改写 model 字段。

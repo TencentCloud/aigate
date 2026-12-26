@@ -308,6 +308,9 @@ func breakerEnabled(resolved *model.Resolved) bool {
 //   - up 候选经 ResolveUpstreamByID 实时解析凭据，失败（如凭据被禁用）跳过并 Warn；
 //   - down 候选按递归路由解析成最终 up 目标（同 resolveRouter 的环/深度守卫），解析失败（凭据不可用、无可解析候选、成环、超深）跳过并 Warn；
 //   - 同一层内顺序沿用候选集的 (priority, provider_model_id)，结果按最终叶子去重。
+//
+// 唯一向上返回的错误是记账基础设施失败（errQuotaUnavailable）：down 候选的路由判定调用会
+// 同步记账，Record 失败属于基础设施错误，不能按普通路由失败跳过而让请求继续成功。
 func (h *Handler) resolveFallbacks(
 	ctx context.Context,
 	key *model.APIKey,
@@ -315,9 +318,9 @@ func (h *Handler) resolveFallbacks(
 	reqBody map[string]any,
 	kind IngressKind,
 	desiredProtocol string,
-) []*model.Resolved {
+) ([]*model.Resolved, error) {
 	if primary == nil {
-		return nil
+		return nil, nil
 	}
 	path := primary.RoutePath
 	if len(path) == 0 {
@@ -368,6 +371,12 @@ func (h *Handler) resolveFallbacks(
 				nextPath[down.ID] = true
 				sub, _, rerr := h.resolveRouter(ctx, nil, key, reqBody, kind, desiredProtocol, down, level+1, nextPath)
 				if rerr != nil {
+					if errors.Is(rerr, errQuotaUnavailable) {
+						slog.Warn("resolve fallback downstream candidate failed on usage accounting",
+							"error", rerr, "downstream_id", c.DownstreamID,
+							"service_model_id", primary.ServiceModelID)
+						return nil, rerr
+					}
 					slog.Warn("resolve fallback downstream candidate failed, skipping",
 						"error", rerr, "downstream_id", c.DownstreamID,
 						"service_model_id", primary.ServiceModelID)
@@ -393,7 +402,7 @@ func (h *Handler) resolveFallbacks(
 			out = append(out, res)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // --- 转发尝试结果 ---

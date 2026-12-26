@@ -61,11 +61,17 @@ func TestResolveFallbacksThreadsEmbeddingKind(t *testing.T) {
 	}
 	body := map[string]any{"input": "hello"}
 
-	chat := h.resolveFallbacks(ctx, key, primary, body, KindChat, "")
+	chat, err := h.resolveFallbacks(ctx, key, primary, body, KindChat, "")
+	if err != nil {
+		t.Fatalf("resolveFallbacks(KindChat): %v", err)
+	}
 	if len(chat) != 0 {
 		t.Fatalf("KindChat fallbacks = %+v, want none (embedding candidate filtered out)", chat)
 	}
-	emb := h.resolveFallbacks(ctx, key, primary, body, KindEmbedding, "")
+	emb, err := h.resolveFallbacks(ctx, key, primary, body, KindEmbedding, "")
+	if err != nil {
+		t.Fatalf("resolveFallbacks(KindEmbedding): %v", err)
+	}
 	if len(emb) != 1 || emb[0].ModelID != "embed-up" {
 		t.Fatalf("KindEmbedding fallbacks = %+v, want the embedding model resolved through the down candidate", emb)
 	}

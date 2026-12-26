@@ -488,7 +488,11 @@ func (h *Handler) logRoutingCall(
 	}
 	// 网关内部开销：记账但不占用户配额。
 	entry.SetCountTowardQuota(false)
-	if err := h.usage.Record(ctx, &entry, nil); err != nil {
+	// 记账上下文不复用判定调用的 cctx：判定超时/取消时这次上游消耗仍然必须入账，
+	// 不能用已过期的 ctx 导致落账失败（失败才按 503 传播）。
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+	if err := h.usage.Record(actx, &entry, nil); err != nil {
 		return wrapQuotaUnavailable(err)
 	}
 	return nil
