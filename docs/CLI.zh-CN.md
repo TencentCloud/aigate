@@ -3,7 +3,7 @@
 [English](CLI.md) | [简体中文](CLI.zh-CN.md)
 
 `aigatectl` 是 AIGate 的管控命令行工具。它把管理面 `/admin/*`、用户面 `/api/user/*`
-与 `GET /healthz`、`GET /version`、`GET /metrics` 共 **156 个端点** 变成 **156 条**稳定命令：每条命令对应一个
+与 `GET /healthz`、`GET /version`、`GET /metrics` 共 **157 个端点** 变成 **157 条**稳定命令：每条命令对应一个
 已暴露的端点，不做工作流编排，也不封装数据面 `/v1/*` 推理入口。响应体原样写到 stdout，
 诊断信息只写 stderr，退出码固定，便于 shell 脚本、`make` 与 CI 直接调用。
 
@@ -83,7 +83,7 @@ aigatectl self notifications --help    # 子组：list/read/read-all
 需要再取一级动作，因此命令名是三个 token（如 `self usage summary`、`self keys list`、`self token get`、
 `self quota-requests list`、`self notifications list`）。
 
-## 3. 命令总表（156 条）
+## 3. 命令总表（157 条）
 
 每行给出两种等价写法：反引号包裹的 `METHOD /path` 端点标记，以及箭头后「方法 +
 反引号路径」的请求行写法；命令表与 `docs/openapi.yaml` 的控制面端点一一对应。
@@ -247,11 +247,12 @@ aigatectl self notifications --help    # 子组：list/read/read-all
 | 154 | `settings test-email` | `POST /admin/settings/test-email` → POST `/admin/settings/test-email` | `aigatectl settings test-email --data '{"to":"ops@example.com"}'` |
 | 155 | `settings agent-ua-samples` | `GET /admin/settings/agent-ua-samples` → GET `/admin/settings/agent-ua-samples` | `aigatectl settings agent-ua-samples` |
 | 156 | `audit-logs export` | `GET /admin/audit-logs/export` → GET `/admin/audit-logs/export` | `aigatectl audit-logs export` |
+| 157 | `finops showback` | `GET /admin/finops/showback` → GET `/admin/finops/showback` | `aigatectl finops showback --scope group --period 2026-12 --format csv` |
 
 `health` 与 `metrics` 是单 token 命令（`aigatectl health`、`aigatectl metrics`）：
 `health` 不需要任何凭据，`metrics` 使用 admin token；其余命令为
 `<resource> <command>` 两级（`self` 子组为三级）。本地命令 `version` 与 `--help`
-不计入这 156 条 HTTP 命令。
+不计入这 157 条 HTTP 命令。
 带多段路径参数的命令用全局 flag 传参：`--id` 是前一段路径参数（正整数；`guardrails
 instantiate --id <template>` 与 `request-logs get --id <id>` 是字符串路径段，`calendar
 delete --id` 是日期），`--sub-id` 是末段整数路径参数（如 `targets-update` 的
@@ -260,7 +261,7 @@ delete --id` 是日期），`--sub-id` 是末段整数路径参数（如 `target
 
 ## 4. 查询参数（query flag）
 
-只有下列 36 条命令接受查询 flag；契约未声明的参数一律不暴露。flag 名用连字符，
+只有下列 37 条命令接受查询 flag；契约未声明的参数一律不暴露。flag 名用连字符，
 发送时转换为下划线形式（如 `--group-by` → `group_by`）；值不做业务校验，交给服务端。
 
 | CLI 命令 | 方法 · 路径 | 允许的 query flag |
@@ -293,6 +294,7 @@ delete --id` 是日期），`--sub-id` 是末段整数路径参数（如 `target
 | `request-logs list` | `GET /admin/request-logs` | `--start`, `--end`, `--api-key-id`, `--api-key-hash`, `--model`, `--provider-model-id`, `--path`, `--status-code`, `--stream`, `--min-latency-ms`, `--max-latency-ms`, `--q`, `--page`, `--page-size` |
 | `audit-logs list` | `GET /admin/audit-logs` | `--actor-id`, `--action`, `--resource-type`, `--resource-id`, `--start`, `--end`, `--page`, `--page-size` |
 | `audit-logs export` | `GET /admin/audit-logs/export` | `--actor-id`, `--action`, `--resource-type`, `--resource-id`, `--start`, `--end` |
+| `finops showback` | `GET /admin/finops/showback` | `--scope`, `--period`, `--format` |
 | `mcp list` | `GET /admin/mcp/servers` | `--enabled`, `--keyword` |
 | `mcp summary` | `GET /admin/mcp/servers/{id}/summary` | `--start`, `--end` |
 | `agent list` | `GET /admin/agents` | `--enabled` |
@@ -315,7 +317,10 @@ delete --id` 是日期），`--sub-id` 是末段整数路径参数（如 `target
 - `--status` 出现在 `self notifications list` 上（仅接受 `all`（缺省）或 `unread`）以及
   `quota-requests list` 上（合法值为 `pending` / `approved` / `rejected` / `withdrawn` /
   `expired`）；其他值由网关返回 400。
-- `--format` 只出现在 `usage export` 上。
+- `--format` 出现在 `usage export`（缺省 `csv`）与 `finops showback`（缺省 `json`；`csv` 返回
+  `text/csv` 附件，CLI 原样打印）上。
+- `--scope`（`project` 或 `group`，服务端必填）与 `--period`（`YYYY-MM`，缺省当前业务月）只出现在
+  `finops showback` 上；该命令只接受这三个 flag，非法值由网关返回 400。
 - `--start` / `--end` 出现在全部管理面用量命令（`usage summary`、`usage logs`、`usage turns`、`usage export`、
   `usage dashboard`、`usage group-tree`）与 `mcp summary`、`agent summary` 上；`usage group-tree` 只接受这两个 flag。
   `mcp summary` 与 `agent summary` 的两个 flag 都可选（`YYYY-MM-DD` 按业务时区解释，或 RFC 3339）；同时缺省则区间不设时间边界
@@ -388,6 +393,8 @@ cat credential.json | aigatectl credentials create --data -     # 或从 stdin �
   `service_model_id` / `provider_model_id`，且不含 `router_id` 与 `fallback` 字段。
 - `import run` 单条失败仍返回 200（`details[].action=error`）；同样按 HTTP 判定、退出 0。
 - `usage export --format csv` 返回 `text/csv` 文本流，CLI 原样打印，不做 JSON 解码。
+- `finops showback --format csv` 返回 `text/csv` 附件（含账期、账期起止、生成时间、币种与成本列），
+  CLI 原样打印，不做 JSON 解码；JSON 响应中的金额为固定 9 位小数的字符串而非数字。
 - `metrics` 对应 `GET /metrics`，使用 admin token，原样打印 `text/plain` 的
   Prometheus 文本指标，不做 JSON 解码。
 - `DELETE` 类命令返回 `{"ok":true}`，原样输出。
