@@ -282,6 +282,12 @@ var newTableUniqueKeys = map[string]map[string]map[string]bool{
 	"quota_requests": {
 		"uk_quota_requests_pending": {"target_user_id": true, "pending_key": true},
 	},
+	"finops_alert_overrides": {
+		"uk_finops_alert_overrides": {"scope_type": true, "scope_id": true},
+	},
+	"finops_alert_states": {
+		"uk_finops_alert_states_alert_key": {"alert_key": true},
+	},
 	"user_group_admins": {
 		"uk_user_group_admins": {"user_id": true, "group_id": true},
 	},

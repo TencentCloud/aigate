@@ -2166,6 +2166,8 @@ curl -X POST http://127.0.0.1:8080/admin/users \
 | `tpm_limit` | integer | 项目整体每分钟 token 数上限（`0` = 不限）。 |
 | `max_parallel_requests` | integer | 项目最大并发请求数（`0` = 不限）。 |
 | `allowed_model_ids` | integer[] | 项目名下密钥可使用的下游模型白名单；`[]` = 不额外限制。 |
+| `cost_spike_multiplier` | number \| null | 项目级成本突增倍率覆盖；`null` = 继承 `settings.cost_spike_multiplier`。响应中始终返回。 |
+| `cost_spike_min_amount` | integer \| null | 项目级成本突增最小金额覆盖（结算币种整单位）；`null` = 继承 `settings.cost_spike_min_amount`。响应中始终返回。 |
 | `created_at` / `updated_at` | string | RFC 3339 时间戳。 |
 
 ##### GET /admin/projects
@@ -2202,6 +2204,14 @@ curl -X POST http://127.0.0.1:8080/admin/users \
 
 响应 `200 OK` —— 更新后的项目对象。id 非数字或为 0 返回 `400 invalid project id`；id 不存在
 **或是普通用户**时返回 `404 project not found`（两个接口互不越界）。
+
+`PUT` 还接受两个成本告警覆盖字段 `cost_spike_multiplier`（number，1..1000）与
+`cost_spike_min_amount`（integer，`>= 0`）：省略保持原覆盖；显式 `null` 清除覆盖（两字段均为
+`null` 时删除该覆盖行）；数值则写入覆盖。仅系统管理员可提交任一字段——`group_admin` 携带任一
+字段（即使为 `null`）返回 `403 only admin can update cost alert overrides`；非法值返回 `400`
+（`cost_spike_multiplier must be a number`、`cost_spike_multiplier must be between 1 and 1000`、
+`cost_spike_min_amount must be an integer`、`cost_spike_min_amount must not be negative`）。
+`POST /admin/projects` 忽略覆盖字段；请先创建项目，再用 `PUT` 设置。覆盖字段如何生效见 §3.19。
 
 ##### DELETE /admin/projects/{id}
 
@@ -2275,6 +2285,8 @@ id 非数字或为 0 返回 `400 invalid project id`；id 不存在或不是 `ty
 | `rpm_limit_cap` | integer | 仅 admin 可写的 RPM 上限，`0` = 无上限。 |
 | `tpm_limit_cap` | integer | 仅 admin 可写的 TPM 上限，`0` = 无上限。 |
 | `max_parallel_requests_cap` | integer | 仅 admin 可写的并发上限，`0` = 无上限。 |
+| `cost_spike_multiplier` | number \| null | 分组级成本突增倍率覆盖；`null` = 继承 `settings.cost_spike_multiplier`。响应中始终返回。 |
+| `cost_spike_min_amount` | integer \| null | 分组级成本突增最小金额覆盖（结算币种整单位）；`null` = 继承 `settings.cost_spike_min_amount`。响应中始终返回。 |
 | `created_at` / `updated_at` | string | RFC 3339 时间戳。 |
 
 #### POST /admin/user-groups
@@ -2368,6 +2380,11 @@ curl -X POST http://127.0.0.1:8080/admin/user-groups \
 `rpm_limit`、`tpm_limit`、`max_parallel_requests` 与 `allowed_model_ids`；提交
 `parent_group_id` 或任一上限字段会返回 `403 only admin can update parent_group_id or quota and rate caps`。
 分配值超过上限不会在写入时被拒绝，而是在运行时按上限生效。
+
+`PUT` 还接受 `cost_spike_multiplier`（number，1..1000）与 `cost_spike_min_amount`（integer，
+`>= 0`），省略 / `null` / 数值语义同项目（§3.4）。两字段均仅系统管理员可写：`group_admin`
+携带任一字段（即使为 `null`）返回 `403 only admin can update cost alert overrides`，该判定先于
+其他仅管理员字段。`POST /admin/user-groups` 忽略覆盖字段；请先创建分组，再用 `PUT` 设置。
 
 #### POST /admin/user-groups/{id}/members
 
@@ -2863,13 +2880,18 @@ curl -OJ "http://127.0.0.1:8080/admin/usage/export?format=csv&start=2026-09-01" 
 | `smtp_from` | string | 发件人地址（`a@b` 或 `显示名 <a@b>`）；配置 `smtp_host` 时必填。 |
 | `smtp_security` | string | 连接加密方式：`none`、`starttls`（默认）或 `tls`；始终校验证书，不提供跳过证书校验的开关。 |
 | `public_base_url` | string | 站点访问地址前缀（邮件里拼绝对链接用，如 `https://aigate.example.com/ui`）；可为 `""`。 |
+| `cost_alert_enabled` | bool | 成本告警总开关；默认 `true`。为 `false` 时跳过燃烧率与成本突增评估（覆盖配置与 showback 不受影响，见 §3.19）。 |
+| `cost_burn_threshold_percent` | integer | 燃烧率阈值百分比，1..100，默认 `90`；触发规则见 §3.19。 |
+| `cost_spike_multiplier` | number | 成本突增倍率，1..1000，默认 `2`。 |
+| `cost_spike_min_amount` | integer | 成本突增最小金额（结算币种整单位，`>= 0`），默认 `1`；`0` = 无门槛。 |
 
 #### GET /admin/settings
 
 服务启动时创建默认行；若 `agent_ua_rules` 尚未初始化，此时写入 9 条初始规则（旧内置识别规则）。
 除 `agent_ua_rules` 外默认为 `"[]"`、`"[]"`、`token`、`site`、`0`、`0`、`0`、`5`、`CNY`；SMTP 字段默认
-`smtp_security = "starttls"`，其余为空/`0`（因此 `smtp_password_set` 为 `false`）。因此 `GET` 总是
-返回已存储的 `agent_ua_rules`；仅当管理员显式清空后才是 `[]`。
+`smtp_security = "starttls"`，其余为空/`0`（因此 `smtp_password_set` 为 `false`）；成本告警字段默认
+`cost_alert_enabled = true`、`cost_burn_threshold_percent = 90`、`cost_spike_multiplier = 2`、
+`cost_spike_min_amount = 1`。因此 `GET` 总是返回已存储的 `agent_ua_rules`；仅当管理员显式清空后才是 `[]`。
 
 ```json
 {
@@ -2892,7 +2914,11 @@ curl -OJ "http://127.0.0.1:8080/admin/usage/export?format=csv&start=2026-09-01" 
   "smtp_password_set": false,
   "smtp_from": "",
   "smtp_security": "starttls",
-  "public_base_url": ""
+  "public_base_url": "",
+  "cost_alert_enabled": true,
+  "cost_burn_threshold_percent": 90,
+  "cost_spike_multiplier": 2,
+  "cost_spike_min_amount": 1
 }
 ```
 
@@ -2919,12 +2945,19 @@ curl -OJ "http://127.0.0.1:8080/admin/usage/export?format=csv&start=2026-09-01" 
 | `smtp_from` | string | `smtp_host` 非空时必填，且必须能被 `net/mail.ParseAddress` 解析出非空地址。 |
 | `smtp_security` | string | 必须为 `none`、`starttls` 或 `tls`；`smtp_host` 为空时也校验。 |
 | `public_base_url` | string | `""` 允许；非空必须是带主机名的绝对 `http`/`https` URL，不含查询/片段，尾部 `/` 保存时去掉。 |
+| `cost_alert_enabled` | bool | 可选；省略保持原值。 |
+| `cost_burn_threshold_percent` | integer | 可选；须在 1..100，否则返回 `400 cost_burn_threshold_percent must be between 1 and 100`。 |
+| `cost_spike_multiplier` | number | 可选；须在 1..1000，否则返回 `400 cost_spike_multiplier must be between 1 and 1000`。 |
+| `cost_spike_min_amount` | integer | 可选；须 `>= 0`，负值返回 `400 cost_spike_min_amount must not be negative`。 |
 
 `agent_ua_rules` 校验失败返回 `400`，文案以 `agent_ua_rules` 开头；元素错误带规则下标（如 `agent_ua_rules[0].pattern is not a valid regular expression: …`）。
 
 SMTP 字段按「当前已保存配置 + 本次提交字段」合并后的生效配置整体校验；任一项非法则整个请求
 返回 `400` 且不写库。`smtp_password_set` 只读，请求中出现会被忽略。审计逐字段记录变更，
 `smtp_password` 只记 `***`/`***`。
+
+成本告警字段非法时整个请求在写库前被拒绝；四个成本告警字段的变更与其他设置字段一样记录在
+`settings` 资源的审计中。
 
 依赖 `smtp_host` 的校验（端口、发件人、用户名必须有密码）只在 `smtp_host` 非空时生效；
 `smtp_host` 为空时只校验 `smtp_security`、`smtp_password` 长度上限与 `public_base_url`。
@@ -2941,7 +2974,7 @@ curl -X PUT http://127.0.0.1:8080/admin/settings \
 | 状态码 | 条件 |
 |--------|------|
 | 200 | 已更新。 |
-| 400 | JSON 非法；配额规则不是 JSON 数组；scope 非法；`user_key_limit < 0`；负值限流/并发上限；`platform_currency` 非法；`agent_ua_rules` 非数组、含未知字段、正则非法、捕获组数量不符或固定名不合法；SMTP 配置非法（security 取值、host/port、发件人、密码长度、`smtp_host` 非空时的用户名密码要求、`public_base_url`）；`quota_unit` 非法或被切换守卫阻止。 |
+| 400 | JSON 非法；配额规则不是 JSON 数组；scope 非法；`user_key_limit < 0`；负值限流/并发上限；`platform_currency` 非法；`agent_ua_rules` 非数组、含未知字段、正则非法、捕获组数量不符或固定名不合法；SMTP 配置非法（security 取值、host/port、发件人、密码长度、`smtp_host` 非空时的用户名密码要求、`public_base_url`）；成本告警字段非法（`cost_burn_threshold_percent`、`cost_spike_multiplier`、`cost_spike_min_amount`）；`quota_unit` 非法或被切换守卫阻止。 |
 | 500 | 数据库错误；或设置已保存但当前实例重载 User-Agent 规则失败（`settings saved, but this instance failed to reload user-agent rules: …`）。 |
 
 ##### 全局预算计量单位
@@ -4780,6 +4813,200 @@ approve 与 reject 接受可选 JSON 请求体 `{"note": "string"}`：空请求�
 | 409 | `monthly quota rule changed` | 仅 approve：目标用户不存在，或月度规则被删除、改为不限或单位变化。 |
 | 409 | `amount exceeds maximum allowed limit` | 仅 approve：申请额度已超出当前限额。 |
 
+### 3.19 FinOps 成本告警与月度 Showback
+
+本节所有自然日/自然月按业务时区计算（`-timezone`，默认 `Asia/Shanghai`；与配额窗口及计费一致）；
+`_nanos` 字段为结算币种（`platform_currency`）的整数纳元（1 单位 = 1,000,000,000 纳元）。
+
+#### 告警评估
+
+网关启动时启动成本告警评估器：启动后立即评估一次，此后每 **5 分钟**评估一次（固定，不可配置）。
+评估不在请求路径上发生：绝不阻塞数据面；任何读写失败只记 warning 并跳过该次评估，不发事件。
+两类告警 `cost_burn_rate` 与 `cost_spike` 共用 §3.7 的全局设置，复用同样的
+`alert.triggered` / `alert.resolved` 事件名（§8、§9「webhook 事件交付」）及与阈值告警相同的
+站内通知/邮件通道。
+
+**成本燃烧率告警（`cost_burn_rate`）**仅评估两个作用域的 cost 预算规则：
+
+- 分组规则：`user_groups.global_token_quota_rules`，用量按整棵子树（本组及全部子孙）统计；
+- 项目规则：`users.token_quota_rules`，按项目自身用量统计。
+
+站点全局/默认规则（`settings.global_token_quota_rules`、`settings.default_token_quota_rules`）、
+普通用户规则、分组 `token_quota_rules` 成员默认规则与密钥规则不参与评估。
+
+只有单位为 `cost` 且 `limit > 0` 的规则参与，且仅在其窗口当前生效并带有结束时间时参与。项目
+月度规则若存在已批准且符合条件的月度提额，使用提额后的 limit。已花金额为规则当前窗口
+`[window_start, window_end)` 内 `count_toward_quota = true` 的用量行 `cost_platform_nanos` 之和。
+
+窗口已过至少 **10%** 时才评估。命中条件为
+`spent / budget >= (elapsed / total) × threshold_percent / 100`（整数比较），等价于
+*预计期末花费 ≥ `budget × threshold_percent / 100`*，其中预计期末花费为 `spent × total / elapsed`
+按整纳元截断。默认 90% 时，已花金额达到预算的「已过时间比例 × 90%」即触发。
+
+状态按 `alert_key = cost_burn:<scope_type>:<scope_id>:<rule_index>`（下标为该作用域规则数组的
+0-based 下标）按窗口保存：
+
+- 首次命中写入 `active` 并发出 `alert.triggered`；同一窗口内条件持续满足不会重复通知。
+- 后续评估不再命中时转为 `resolved` 并发出 `alert.resolved`；该窗口内保持 resolved，不再触发。
+- 窗口切换时，旧窗口的 `active` 先按旧快照补发 `alert.resolved` 并删除旧状态行；新窗口重新开始。
+- 规则或其作用域消失时，`active` 告警先补发 resolved 再删除状态行。
+
+`alert.triggered` 与 `alert.resolved` 的载荷字段：
+
+| 字段 | 类型 | 含义 |
+|------|------|------|
+| `kind` | string | `cost_burn_rate`。 |
+| `rule` | string | `cost_burn:<scope_type>:<scope_id>:<rule_index>`。 |
+| `scope_type` | string | `group` 或 `project`。 |
+| `scope_id` | integer | 分组或项目 id。 |
+| `scope_name` | string | 触发时的分组名或项目名。 |
+| `currency` | string | 结算币种。 |
+| `window` | string | 规则窗口模式（`day`、`month`、`year`、`custom`）。 |
+| `window_start` / `window_end` | string | RFC3339 UTC 窗口边界。 |
+| `triggered_at` | string | 首次触发的 RFC3339 UTC 时间。 |
+| `value` | number | 预计期末花费（结算币种单位）。 |
+| `threshold` | number | `budget × threshold_percent / 100`（结算币种单位）。 |
+| `spent` | number | 当前已花金额（结算币种单位）。 |
+| `threshold_percent` | integer | 触发时的阈值百分比。 |
+| `spent_nanos` | string | 已花金额的整数纳元字符串。 |
+| `projected_nanos` | string | 预计期末花费的整数纳元字符串。 |
+| `budget_nanos` | string | 规则 limit × 1,000,000,000。 |
+
+`alert.resolved` 保留触发快照的身份字段（同样的 `rule`、`scope_type`、`scope_id`、`scope_name`、
+`window`、`window_start`、`window_end` 与原 `triggered_at`），增加 `resolved_at`（RFC3339 UTC）；
+在因条件不再命中而 resolved 的路径下同时覆写当前数值字段（`value`、`threshold`、`spent`、
+`threshold_percent`、`spent_nanos`、`projected_nanos`、`budget_nanos`）。因窗口切换或
+规则/作用域消失产生的 resolved 没有当前数值，保留触发快照的数值字段，仅增加 `resolved_at`。
+
+**单日成本突增告警（`cost_spike`）**覆盖所有活跃分组与项目（不论是否有预算）。目标日为业务时区
+最近一个**已结束**的自然日；基线为目标日前连续 7 个完整自然日花费之和除以 **7**（分母固定）。
+分组花费为子树汇总（本组及全部子孙），项目花费为自身用量；两者都只统计
+`count_toward_quota = true` 的行。阈值优先取项目/分组的覆盖值（`cost_spike_multiplier`、
+`cost_spike_min_amount`，见 §3.4/§3.5），未覆盖时继承全局设置。命中需同时满足：基线 `> 0`、
+目标日花费**严格大于** `基线 × 倍率`、且目标日花费至少 `min_amount` 整货币单位
+（`min_amount = 0` 表示无门槛）。基线为 0 永不触发。
+
+状态按 `alert_key = cost_spike:<scope_type>:<scope_id>` 保存：
+
+- 无状态行且命中：写入 `active` 并发出 `alert.triggered`。
+- 连续命中：保持 `active` 不重复通知（只前移记录的指标日期）。
+- 后续目标日不再命中：转为 `resolved` 并发出 `alert.resolved`。
+- 已 resolved：同一或更早目标日不处理；仅在更晚目标日再次命中时重新触发。
+- 实体消失：`active` 告警补发 resolved，然后删除状态行。
+
+两类事件的载荷字段：
+
+| 字段 | 类型 | 含义 |
+|------|------|------|
+| `kind` | string | `cost_spike`。 |
+| `rule` | string | `cost_spike:<scope_type>:<scope_id>`。 |
+| `scope_type` / `scope_id` / `scope_name` | string / integer / string | 同上。 |
+| `currency` | string | 结算币种。 |
+| `window` | string | 恒为 `day`。 |
+| `window_start` / `window_end` | string | 目标日的 RFC3339 UTC 边界。 |
+| `metric_date` | string | 目标日（业务时区 `YYYY-MM-DD`）。 |
+| `triggered_at` | string | 首次触发的 RFC3339 UTC 时间。 |
+| `value` | number | 目标日花费（结算币种单位）。 |
+| `threshold` | number | `基线 × 倍率`（结算币种单位）。 |
+| `baseline` | number | 7 天日均（结算币种单位）。 |
+| `cost_nanos` | string | 目标日花费的整数纳元字符串。 |
+| `baseline_nanos` | string | 7 天日均的整数纳元字符串（截断）。 |
+| `multiplier` | number | 生效倍率。 |
+| `min_amount` | integer | 生效最小金额（结算币种整单位）。 |
+
+`alert.resolved` 保留触发快照的身份字段、`metric_date`、窗口与原 `triggered_at`，增加
+`resolved_at`，并覆写当前数值字段（`value`、`threshold`、`baseline`、`cost_nanos`、
+`baseline_nanos`、`multiplier`、`min_amount`）。因实体删除产生的 resolved 没有当前数值，只在
+快照上增加 `resolved_at`。
+
+**投递与通知。** 每次成功完成状态迁移后，评估器用上述载荷在带签名的 webhook 通道发出
+`alert.triggered` / `alert.resolved`，并把同一载荷转成管理员的站内通知（配置 SMTP 时同时镜像
+邮件）。成本告警通知使用独立标题：燃烧率为 `成本燃烧率告警：<项目|分组> <名称>` 与
+`成本燃烧率告警恢复：<项目|分组> <名称>`，突增为 `成本突增告警：<项目|分组> <名称>` 与
+`成本突增告警恢复：<项目|分组> <名称>`。燃烧率触发正文展示规则、预计期末花费、阈值（含阈值
+百分比）、当前已花金额、窗口模式与窗口边界（结算币种）；突增触发正文展示规则、指标日期、目标日
+花费、7 天基线、倍率与最小金额（不含计算得到的阈值）。恢复通知不含金额：只重复作用域、规则与
+原 `triggered_at`，以及窗口（燃烧率为窗口模式与边界，突增为指标日期）。通知失败只记日志，
+不影响状态迁移。
+
+**关闭与停机。** `settings.cost_alert_enabled = false` 时两类评估都被整体跳过：不做状态迁移、
+不发事件、不通知。已有状态行（含 `active`）保持不变，因此关闭不会补发 `alert.resolved`；重新
+开启后从已存状态继续评估。showback 与覆盖配置不受影响。优雅停机时评估器先于 webhook 与通知
+出口被停止；停止会在停机预算内等待评估循环退出，超时只记警告。
+
+#### GET /admin/finops/showback
+
+仅系统管理员可用的月度成本分摊（showback）报告。`group_admin` 及更低角色返回
+`403 insufficient role`；缺少或无效凭据返回 401。
+
+查询参数（按下列顺序校验；所有校验都在写出任何响应头之前完成）：
+
+| 参数 | 类型 | 必填 | 默认值 | 说明 |
+|------|------|------|--------|------|
+| `scope` | string | 是 | — | `project` 或 `group`；其他值 → `400 scope must be project or group`。 |
+| `period` | string | 否 | 当前业务月 | 业务时区 `YYYY-MM`；格式非法 → `400 period must be YYYY-MM`。默认账期与 `generated_at` 使用同一 `now`，因此二者总是一致。 |
+| `format` | string | 否 | `json` | `json` 或 `csv`；其他值 → `400 format must be json or csv`。 |
+
+数据库错误（500）在任何下载响应头写出前以 JSON 返回。
+
+**JSON**（`application/json`，`format=json` 或省略）：`200 OK`
+
+```json
+{
+  "scope": "project",
+  "period": "2026-12",
+  "period_start": "2026-11-30T16:00:00Z",
+  "period_end": "2026-12-31T16:00:00Z",
+  "generated_at": "2026-12-27T03:00:00Z",
+  "currency": "CNY",
+  "rows": [
+    {"project_id": 7, "project_name": "team-a", "cost": "12.345678000"}
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `scope` | string | `project` 或 `group`。 |
+| `period` | string | 解析后的 `YYYY-MM` 账期。 |
+| `period_start` / `period_end` | string | 业务时区自然月转 UTC 的 RFC3339 时刻；区间为半开 `[period_start, period_end)`。默认 `Asia/Shanghai` 下月初对应前一天 16:00 UTC（如示例）。 |
+| `generated_at` | string | 报告生成时间（UTC，RFC3339）。 |
+| `currency` | string | `settings.platform_currency`。 |
+| `rows` | array | 按 `scope` 为项目行或分组行；无数据时为 `[]`，不为 `null`。 |
+
+行结构：
+
+- `scope=project`：`{"project_id": uint, "project_name": string, "cost": string}` —— 成本非零的
+  当前 `type=project` 项目，按 `project_id` 升序；`project_name` 为项目名。普通用户不出现。
+- `scope=group`：`{"group_id": uint, "group_name": string, "parent_group_id": uint, "direct_cost":
+  string, "subtree_cost": string}` —— 活跃分组按先序输出（根与同级按 `group_id` 升序；悬空父
+  视为根，成环时按 `group_id` 顺序兜底）。仅当直属成本或子树成本非零时输出行；`direct_cost` 为
+  本组直属用量，`subtree_cost` 含全部活跃子孙。`group_id = 0`、已删除分组及不在活跃树中的
+  分组成本汇总为最后一行 `group_id = 0`、`group_name = "未归属"`、`parent_group_id = 0`、
+  `direct_cost = subtree_cost =` 该汇总值，仅当汇总非零时追加。
+
+金额为**固定 9 位小数的字符串**（结算币种，如 `"3.456789000"`），不是 JSON 数字。汇总覆盖窗口内
+全部用量行（含 `count_toward_quota = false` 的行，即完整账本）。
+
+**CSV**（`text/csv; charset=utf-8`，`format=csv`）：`Content-Disposition: attachment;
+filename="showback-projects-<period>.csv"`（或 `showback-groups-<period>.csv`）。每行数据重复账期、
+账期起止、生成时间与币种。
+
+- 项目表头：`period,period_start,period_end,generated_at,project_id,project_name,currency,cost`
+- 分组表头：`period,period_start,period_end,generated_at,group_id,group_name,parent_group_id,currency,direct_cost,subtree_cost`
+
+| 状态码 | 条件 |
+|--------|------|
+| 200 | 报告（JSON）或 CSV 附件。 |
+| 400 | `scope`、`period` 或 `format` 非法（文案见上；JSON 错误体，不写 CSV 响应头）。 |
+| 401 | 未认证。 |
+| 403 | 角色不足（`insufficient role`）：仅系统管理员可调用本端点。 |
+| 500 | 数据库错误。 |
+
+同一报告也可通过 `aigatectl finops showback`（`--scope`、`--period`、`--format`，见
+[docs/CLI.zh-CN.md](CLI.zh-CN.md)）及 WebUI 的 `/ui/finops` 访问
+（见 [docs/WEBUI.zh-CN.md](WEBUI.zh-CN.md)）。
+
 ## 4. 用户面
 
 前缀 `/api/user/*`。任意启用用户 token（`user`、`group_admin`、`project_admin` 或 `admin`）均可访问；这些路由也接受
@@ -5432,6 +5659,9 @@ aigate_alert_state{rule="error_rate"} 0
 「至少一次」投递语义同 §9「webhook 事件交付」。触发时 `aigate_alert_state{rule}`
 翻转为 1，`aigate_alerts_triggered_total{rule}` 递增。
 
+成本告警（§3.19）复用这两种事件类型，`kind` 为 `cost_burn_rate` 或 `cost_spike`，载荷字段
+（作用域、金额、窗口）不同，逐字段见该节；上述指标只针对内置阈值规则生效。
+
 ## 9. 附录
 
 ### 状态码汇总
@@ -5527,8 +5757,8 @@ Agent 未登记或已停用返回 `404 agent not found`，密钥未被授予该 
 | `guardrail.blocked` | `pre_call` 或 `post_call` 护栏拒绝内容。 | `request_id`、`guardrail`、`kind`、`stage`、`model`、`categories` |
 | `guardrail.flagged` | 护栏命中但只记录（`log` / `flag`）。 | `request_id`、`guardrail`、`kind`、`stage`、`model`、`categories` |
 | `guardrail.error` | 护栏自身失败（含 `fail_closed` 不可用）。 | `request_id`、`guardrail`、`kind`、`stage`、`model`、`categories`、`error_type` |
-| `alert.triggered` | 内置阈值规则条件命中（§8）。 | `rule`、`kind`、`value`、`threshold`、`window`、`model`、`instance`、`triggered_at` |
-| `alert.resolved` | 已触发的内置阈值规则条件恢复（§8）。 | `rule`、`kind`、`value`、`threshold`、`window`、`model`、`instance`、`triggered_at` |
+| `alert.triggered` | 内置阈值规则条件命中（§8），或成本燃烧率/突增告警触发（§3.19）。 | 阈值规则：`rule`、`kind`、`value`、`threshold`、`window`、`model`、`instance`、`triggered_at`；成本告警：§3.19 的载荷。 |
+| `alert.resolved` | 已触发的内置阈值规则条件恢复（§8），或成本燃烧率/突增告警恢复（§3.19）。 | 阈值规则：`rule`、`kind`、`value`、`threshold`、`window`、`model`、`instance`、`triggered_at`；成本告警：§3.19 的载荷。 |
 
 只有 `enabled=true` 且 `event_types` 为空或包含该类型的订阅才会收到。
 

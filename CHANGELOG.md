@@ -88,6 +88,57 @@ must switch to the service-model fields.
   (`--start`/`--end`) and `aigatectl usage outbox-retry` (`--data`), documented in the API/CLI
   references and `docs/openapi.yaml`.
 
+
+- **FinOps cost alerts (burn rate and daily spike).** `GET/PUT /admin/settings` gain four fields:
+  `cost_alert_enabled` (bool, default `true`), `cost_burn_threshold_percent` (1..100, default
+  `90`), `cost_spike_multiplier` (1..1000, default `2`) and `cost_spike_min_amount` (whole
+  settlement-currency units, `>= 0`, default `1`); invalid values reject the whole settings update
+  (`400 cost_burn_threshold_percent must be between 1 and 100`,
+  `cost_spike_multiplier must be between 1 and 1000`,
+  `cost_spike_min_amount must not be negative`). A new evaluator starts with the gateway (one
+  immediate pass, then every 5 minutes, fixed and off the request path) and emits the existing
+  `alert.triggered` / `alert.resolved` events with `kind = cost_burn_rate` or `kind = cost_spike`
+  on the signed webhook channel, turning the same payload into admin in-site notifications (and
+  the email mirror when SMTP is configured) with dedicated cost titles. Burn-rate alerts cover
+  only two scopes' `cost` budget rules (`user_groups.global_token_quota_rules` over the subtree,
+  project `users.token_quota_rules` over the project; site global/default, ordinary-user, group
+  member default and key rules are not evaluated), wait for 10% of the window, trigger when
+  projected end-of-window spend reaches `budget × threshold_percent / 100`, notify once per
+  window, and resolve when a later evaluation no longer hits or the window/rule disappears. Spike
+  alerts compare the previous complete business day with the 7-day average baseline for every
+  active group and project (`baseline > 0`, target strictly above `baseline × multiplier`, target
+  at least `min_amount`), stay active across consecutive hit days without re-notifying, and
+  reopen only on a later hitting day. Groups and projects gain nullable `cost_spike_multiplier` /
+  `cost_spike_min_amount` override fields (omitted keeps, explicit `null` clears, a number
+  replaces; admin-only with `403 only admin can update cost alert overrides`; stored in the new
+  `finops_alert_overrides` table), and alert dedup state lives in the new `finops_alert_states`
+  table. With `cost_alert_enabled=false` both evaluations are skipped without touching existing
+  state rows or emitting resolve events; on graceful shutdown the evaluator stops before the
+  webhook/notification machinery is torn down. MySQL upgrades must stop the old binary, run
+  `sql/20261227-finops.sql` (adds the four `settings` columns and the two tables; the
+  `ALTER TABLE` is not idempotent, the two `CREATE TABLE IF NOT EXISTS` statements are), then
+  start the new binary; fresh installs use the updated `sql/init.sql`, and SQLite picks the
+  changes up at startup through AutoMigrate. No new CLI command or configuration flag is added
+  for alerting.
+- **Monthly project and group showback report.** New admin-only `GET /admin/finops/showback`
+  (`scope=project|group`, optional `period=YYYY-MM` defaulting to the current business month,
+  optional `format=json|csv` defaulting to `json`) returns the settlement-currency cost of the
+  business-time-zone natural month `[period_start, period_end)` as UTC RFC3339 bounds with
+  `generated_at` and `currency`: project rows (`project_id`, `project_name`, `cost`) for current
+  projects with nonzero cost ordered by id, and group rows in group-tree preorder with
+  `direct_cost` and `subtree_cost` plus a final `group_id=0` `"未归属"` row for unallocated cost.
+  Amounts are fixed 9-decimal strings covering the full usage ledger (including rows with
+  `count_toward_quota=false`); `format=csv` returns the same rows as a
+  `showback-projects-<period>.csv` / `showback-groups-<period>.csv` attachment with the period
+  bounds, generation time and currency repeated per row. Parameters validate in `scope` →
+  `period` → `format` order with `400 scope must be project or group` / `400 period must be
+  YYYY-MM` / `400 format must be json or csv` before any download header is written.
+  `aigatectl finops showback` wraps the endpoint (159 commands in total). The WebUI adds a FinOps
+  cost report page under Billing (`/ui/finops`) with a month picker, project and group tables and
+  two CSV export buttons; the Settings page gains a cost-alert card (switch, threshold,
+  multiplier, minimum) and the project/group edit dialogs gain the spike override inputs for
+  admins. API details are in docs/API.md §3.19 and docs/API.zh-CN.md §3.19; schema is in
+  docs/er-diagram.md.
 - **Agent summary page.** Clicking an Agent name in `/ui/agents` opens a read-only summary at
   `/ui/agents/:agentId`: basic info, card skills, the latest card-probe health, the current key
   authorizations (whole-Agent granularity, no tool scope), and interval call totals (default last

@@ -24,6 +24,7 @@ const TITLE_KEYS: Record<string, MessageKey> = {
   "billing-calendar": "nav.billingCalendar",
   "currency-rates": "nav.currencyRates",
   "budget-usage": "nav.budgetUsage",
+  finops: "nav.finops",
   settings: "nav.settings",
   webhooks: "nav.webhooks",
   import: "nav.import",

@@ -40,6 +40,10 @@ const baseSettings: Settings = {
   smtp_from: "",
   smtp_security: "starttls",
   public_base_url: "",
+  cost_alert_enabled: true,
+  cost_burn_threshold_percent: 90,
+  cost_spike_multiplier: 2,
+  cost_spike_min_amount: 1,
 };
 
 let storedSettings: Settings;
@@ -147,6 +151,39 @@ describe("SettingsPage", () => {
       expect(vi.mocked(api)).toHaveBeenCalledWith("/admin/settings", {
         method: "PUT",
         body: JSON.stringify(expectedBody({ quota_unit: "cost" })),
+      });
+    });
+  });
+
+  it("loads and saves cost alert settings through the whole-form PUT", async () => {
+    renderPage();
+    const enabled = (await screen.findByTestId("settings-cost-alert-enabled")) as HTMLInputElement;
+    expect(enabled.checked).toBe(true);
+    const threshold = screen.getByTestId("settings-cost-burn-threshold-percent") as HTMLInputElement;
+    const multiplier = screen.getByTestId("settings-cost-spike-multiplier") as HTMLInputElement;
+    const minAmount = screen.getByTestId("settings-cost-spike-min-amount") as HTMLInputElement;
+    expect(threshold.value).toBe("90");
+    expect(multiplier.value).toBe("2");
+    expect(minAmount.value).toBe("1");
+    expect(screen.getByText("Cost alerts")).toBeTruthy();
+
+    fireEvent.click(enabled);
+    fireEvent.change(threshold, { target: { value: "80" } });
+    fireEvent.change(multiplier, { target: { value: "3.5" } });
+    fireEvent.change(minAmount, { target: { value: "500" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(vi.mocked(api)).toHaveBeenCalledWith("/admin/settings", {
+        method: "PUT",
+        body: JSON.stringify(
+          expectedBody({
+            cost_alert_enabled: false,
+            cost_burn_threshold_percent: 80,
+            cost_spike_multiplier: 3.5,
+            cost_spike_min_amount: 500,
+          }),
+        ),
       });
     });
   });

@@ -98,6 +98,8 @@ func TestE2E_MySQLFreshInit(t *testing.T) {
 			"user_group_admins":         true,
 			"user_project_admins":       true,
 			"notifications":             true,
+			"finops_alert_overrides":    true,
+			"finops_alert_states":       true,
 			"agent_ua_samples":          true,
 			"quota_buckets":             true,
 			"quota_reservations":        true,

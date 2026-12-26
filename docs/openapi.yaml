@@ -4637,6 +4637,69 @@ paths:
         - $ref: '#/components/parameters/StartDateTime'
         - $ref: '#/components/parameters/EndDateTime'
 
+  /admin/finops/showback:
+    get:
+      tags: [admin]
+      summary: 按月导出项目/分组成本分摊（showback）
+      description: |
+        按业务时区自然月汇总结算成本（来自请求用量行的成本列，按平台结算币种统计），导出
+        项目或分组维度的 showback 分摊报告。`scope=project` 输出成本非零的当前项目（按
+        `project_id` 升序）；`scope=group` 先序输出组树中直属成本或子树成本非零的活跃分组，
+        并在存在未归属成本时末尾追加 `group_id=0` 的「未归属」汇总行。
+        `period` 缺省取当前业务月；账期窗口为业务时区自然月 `[start, end)` 转 UTC。
+        金额为固定 9 位小数的十进制字符串（非浮点数）。`format=csv` 返回同口径 CSV 附件。
+        参数按 `scope` → `period` → `format` 顺序校验，非法即在写出响应头前返回 JSON 400。
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - name: scope
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [project, group]
+          description: 统计口径；必填，非法值返回 400 `scope must be project or group`
+        - name: period
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+          description: 账期（业务时区自然月，`YYYY-MM`）；缺省当前业务月，非法值返回 400 `period must be YYYY-MM`
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [json, csv]
+            default: json
+          description: 响应格式；缺省 `json`，`csv` 返回 `text/csv` 附件；非法值返回 400 `format must be json or csv`
+      responses:
+        '200':
+          description: |
+            `format=json` 返回 showback 报告（`rows` 依 `scope` 为项目行或分组行）；
+            `format=csv` 返回附件 `showback-<projects|groups>-<period>.csv`：项目表头
+            `period, period_start, period_end, generated_at, project_id, project_name,
+            currency, cost`；分组表头 `period, period_start, period_end, generated_at,
+            group_id, group_name, parent_group_id, currency, direct_cost, subtree_cost`。
+            CSV 每行重复账期、账期起止、生成时间与币种。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShowbackReport'
+            text/csv:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /admin/settings:
     get:
       tags: [admin]
@@ -10020,13 +10083,29 @@ components:
             type: integer
             format: uint
           description: 成员允许使用的下游服务模型 ID 列表；空数组表示不额外限制。
+        cost_spike_multiplier:
+          type: number
+          nullable: true
+          minimum: 1
+          maximum: 1000
+          description: |
+            项目级单日成本突增阈值倍率覆盖；`null` = 继承全局设置
+            `settings.cost_spike_multiplier`。
+        cost_spike_min_amount:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          description: |
+            项目级突增告警最小金额门槛覆盖（结算币种整单位）；`null` = 继承全局设置
+            `settings.cost_spike_min_amount`。
         created_at:
           type: string
           format: date-time
         updated_at:
           type: string
           format: date-time
-      required: [id, name, group_id, enabled, token_quota_rules, rpm_limit, tpm_limit, max_parallel_requests, allowed_model_ids, created_at, updated_at]
+      required: [id, name, group_id, enabled, token_quota_rules, rpm_limit, tpm_limit, max_parallel_requests, allowed_model_ids, cost_spike_multiplier, cost_spike_min_amount, created_at, updated_at]
 
     ProjectList:
       type: object
@@ -10143,6 +10222,24 @@ components:
             type: integer
             format: uint
           description: 成员允许模型 ID 列表；显式 `[]` 清除限制。
+        cost_spike_multiplier:
+          type: number
+          nullable: true
+          minimum: 1
+          maximum: 1000
+          description: |
+            项目级突增阈值倍率覆盖。省略 = 保持原值；`null` = 清除覆盖（继承全局设置）；
+            数值须在 1..1000，非法返回 400 `cost_spike_multiplier must be between 1 and 1000`。
+            仅系统管理员可写，非管理员携带返回 403 `only admin can update cost alert overrides`。
+        cost_spike_min_amount:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          description: |
+            项目级突增最小金额门槛覆盖（结算币种整单位）。省略 = 保持原值；`null` = 清除覆盖；
+            必须为整数且 `>= 0`（非整数返回 400 `cost_spike_min_amount must be an integer`，
+            负数返回 400 `cost_spike_min_amount must not be negative`）。仅系统管理员可写。
 
     Group:
       type: object
@@ -10241,13 +10338,29 @@ components:
           minimum: 0
           default: 0
           description: 分组并发上限的系统上限；仅 admin 可写，`0` = 无上限。
+        cost_spike_multiplier:
+          type: number
+          nullable: true
+          minimum: 1
+          maximum: 1000
+          description: |
+            分组级单日成本突增阈值倍率覆盖；`null` = 继承全局设置
+            `settings.cost_spike_multiplier`。
+        cost_spike_min_amount:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          description: |
+            分组级突增告警最小金额门槛覆盖（结算币种整单位）；`null` = 继承全局设置
+            `settings.cost_spike_min_amount`。
         created_at:
           type: string
           format: date-time
         updated_at:
           type: string
           format: date-time
-      required: [id, name, parent_group_id, token_quota_rules, global_token_quota_rules, rpm_limit, tpm_limit, max_parallel_requests, allowed_model_ids, allowed_model_ids_cap, member_token_quota_cap, shared_token_quota_cap, rpm_limit_cap, tpm_limit_cap, max_parallel_requests_cap, created_at, updated_at]
+      required: [id, name, parent_group_id, token_quota_rules, global_token_quota_rules, rpm_limit, tpm_limit, max_parallel_requests, allowed_model_ids, allowed_model_ids_cap, member_token_quota_cap, shared_token_quota_cap, rpm_limit_cap, tpm_limit_cap, max_parallel_requests_cap, cost_spike_multiplier, cost_spike_min_amount, created_at, updated_at]
 
     GroupList:
       type: object
@@ -10380,6 +10493,25 @@ components:
           type: integer
           minimum: 0
           description: 并发系统上限（仅 admin 可写）。
+        cost_spike_multiplier:
+          type: number
+          nullable: true
+          minimum: 1
+          maximum: 1000
+          description: |
+            分组级突增阈值倍率覆盖。省略 = 保持原值；`null` = 清除覆盖（继承全局设置）；
+            数值须在 1..1000，非法返回 400 `cost_spike_multiplier must be between 1 and 1000`。
+            仅系统管理员可写，写入权限判定优先于既有上限字段，非管理员携带返回 403
+            `only admin can update cost alert overrides`。
+        cost_spike_min_amount:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          description: |
+            分组级突增最小金额门槛覆盖（结算币种整单位）。省略 = 保持原值；`null` = 清除覆盖；
+            必须为整数且 `>= 0`（非整数返回 400 `cost_spike_min_amount must be an integer`，
+            负数返回 400 `cost_spike_min_amount must not be negative`）。仅系统管理员可写。
 
     GroupMemberRequest:
       type: object
@@ -10587,7 +10719,35 @@ components:
           description: |
             站点访问地址前缀（邮件里拼绝对链接用），如 `https://aigate.example.com/ui`。
             空串允许；非空须为绝对 http(s) URL 且不带查询/片段，尾部 `/` 保存时去掉
-      required: [default_token_quota_rules, global_token_quota_rules, quota_unit, global_quota_scope, global_rpm_limit, global_tpm_limit, global_max_parallel_requests, user_key_limit, platform_currency, agent_ua_rules, smtp_host, smtp_port, smtp_username, smtp_password_set, smtp_from, smtp_security, public_base_url]
+        cost_alert_enabled:
+          type: boolean
+          default: true
+          description: 成本告警总开关；关闭后不触发燃烧率与成本突增告警（showback 查询与覆盖配置不受影响）
+        cost_burn_threshold_percent:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 90
+          description: |
+            预算消耗告警阈值百分比（1..100）：预算窗口内已用金额占比达到
+            `已过时间比例 × 阈值百分比` 时触发燃烧率告警。默认 90
+        cost_spike_multiplier:
+          type: number
+          minimum: 1
+          maximum: 1000
+          default: 2
+          description: |
+            单日成本突增阈值倍率（1..1000）：目标日（最近一个已结束业务日）成本大于前 7 个完整
+            业务日日均成本 × 该倍率时触发突增告警。默认 2
+        cost_spike_min_amount:
+          type: integer
+          format: int64
+          minimum: 0
+          default: 1
+          description: |
+            突增告警最小金额门槛（结算币种整单位，`0` = 无门槛）：目标日成本低于该金额时不触发
+            突增告警。默认 1
+      required: [default_token_quota_rules, global_token_quota_rules, quota_unit, global_quota_scope, global_rpm_limit, global_tpm_limit, global_max_parallel_requests, user_key_limit, platform_currency, agent_ua_rules, smtp_host, smtp_port, smtp_username, smtp_password_set, smtp_from, smtp_security, public_base_url, cost_alert_enabled, cost_burn_threshold_percent, cost_spike_multiplier, cost_spike_min_amount]
 
     SettingsUpdateRequest:
       type: object
@@ -10667,6 +10827,30 @@ components:
         public_base_url:
           type: string
           description: 空串允许；非空须为绝对 http(s) URL 且带主机名、不含查询/片段
+        cost_alert_enabled:
+          type: boolean
+          description: 成本告警总开关；省略保持原值
+        cost_burn_threshold_percent:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: |
+            预算消耗告警阈值百分比；须在 1..100，非法返回 400
+            `cost_burn_threshold_percent must be between 1 and 100`
+        cost_spike_multiplier:
+          type: number
+          minimum: 1
+          maximum: 1000
+          description: |
+            单日成本突增阈值倍率；须在 1..1000，非法返回 400
+            `cost_spike_multiplier must be between 1 and 1000`
+        cost_spike_min_amount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            突增告警最小金额门槛（结算币种整单位）；不得为负，非法返回 400
+            `cost_spike_min_amount must not be negative`
 
     TestEmailRequest:
       type: object
@@ -11520,6 +11704,77 @@ components:
           items:
             $ref: '#/components/schemas/GroupTreeGroup'
       required: [platform_currency, coverage_start, groups]
+
+    # ------------------------------------------------------------------
+    # 管理面：成本分摊（showback）
+    # ------------------------------------------------------------------
+    ShowbackProjectRow:
+      type: object
+      description: 项目维度 showback 行。
+      properties:
+        project_id:
+          type: integer
+          format: uint
+        project_name:
+          type: string
+        cost:
+          type: string
+          description: 该账期项目结算成本，固定 9 位小数的十进制字符串
+      required: [project_id, project_name, cost]
+
+    ShowbackGroupRow:
+      type: object
+      description: 分组维度 showback 行；未归属汇总行的 `group_id` 与 `parent_group_id` 为 0。
+      properties:
+        group_id:
+          type: integer
+          format: uint
+        group_name:
+          type: string
+        parent_group_id:
+          type: integer
+          format: uint
+        direct_cost:
+          type: string
+          description: 该分组直属成员的结算成本，固定 9 位小数的十进制字符串
+        subtree_cost:
+          type: string
+          description: 该分组含全部后代的子树汇总成本，固定 9 位小数的十进制字符串
+      required: [group_id, group_name, parent_group_id, direct_cost, subtree_cost]
+
+    ShowbackReport:
+      type: object
+      properties:
+        scope:
+          type: string
+          enum: [project, group]
+        period:
+          type: string
+          pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+          description: 账期（业务时区自然月，`YYYY-MM`）
+        period_start:
+          type: string
+          format: date-time
+          description: 账期起点（业务时区自然月月初转 UTC，RFC3339）
+        period_end:
+          type: string
+          format: date-time
+          description: 账期终点（次月月初转 UTC，RFC3339，区间为半开 `[period_start, period_end)`）
+        generated_at:
+          type: string
+          format: date-time
+          description: 报告生成时间（UTC，RFC3339）
+        currency:
+          type: string
+          description: 结算币种（取自 `settings.platform_currency`）
+        rows:
+          type: array
+          description: 依 `scope` 输出项目行或分组行；无数据时为 `[]`，不为 `null`
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/ShowbackProjectRow'
+              - $ref: '#/components/schemas/ShowbackGroupRow'
+      required: [scope, period, period_start, period_end, generated_at, currency, rows]
 
     # ------------------------------------------------------------------
     # 管理面：请求日志

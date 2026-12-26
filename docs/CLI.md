@@ -2,9 +2,9 @@
 
 [English](CLI.md) | [简体中文](CLI.zh-CN.md)
 
-`aigatectl` is the AIGate management CLI. It turns **158** gateway endpoints — the admin
+`aigatectl` is the AIGate management CLI. It turns **159** gateway endpoints — the admin
 plane (`/admin/*`), the user plane (`/api/user/*`), `GET /healthz`, `GET /version` and
-`GET /metrics` — into **158** stable commands: one command per exposed endpoint, no
+`GET /metrics` — into **159** stable commands: one command per exposed endpoint, no
 workflow orchestration, and no wrapping of the data-plane `/v1/*` inference endpoints.
 Response bodies are written to stdout verbatim, diagnostics go only to stderr, and exit codes
 are fixed so shell scripts, `make`, and CI can consume the tool directly.
@@ -90,7 +90,7 @@ aigatectl self notifications --help    # subgroup: list/read/read-all
 three tokens (e.g. `self usage summary`, `self keys list`, `self token get`,
 `self quota-requests list`, `self notifications list`).
 
-## 3. Command reference (158 commands)
+## 3. Command reference (159 commands)
 
 Each row gives two equivalent notations: a backticked `METHOD /path` endpoint token, and —
 after the arrow — the equivalent request-line form with the method plus a backticked path.
@@ -256,13 +256,14 @@ likewise there is no `GET /admin/projects/{id}`, so no `projects get` command ex
 | 154 | `settings test-email` | `POST /admin/settings/test-email` → POST `/admin/settings/test-email` | `aigatectl settings test-email --data '{"to":"ops@example.com"}'` |
 | 155 | `settings agent-ua-samples` | `GET /admin/settings/agent-ua-samples` → GET `/admin/settings/agent-ua-samples` | `aigatectl settings agent-ua-samples` |
 | 156 | `audit-logs export` | `GET /admin/audit-logs/export` → GET `/admin/audit-logs/export` | `aigatectl audit-logs export` |
-| 157 | `usage reconciliation` | `GET /admin/usage/reconciliation` → GET `/admin/usage/reconciliation` | `aigatectl usage reconciliation --start 2026-01-01 --end 2026-01-31` |
-| 158 | `usage outbox-retry` | `POST /admin/usage/outbox/retry` → POST `/admin/usage/outbox/retry` | `aigatectl usage outbox-retry --data '{"usage_ids":[]}'` |
+| 157 | `finops showback` | `GET /admin/finops/showback` → GET `/admin/finops/showback` | `aigatectl finops showback --scope group --period 2026-12 --format csv` |
+| 158 | `usage reconciliation` | `GET /admin/usage/reconciliation` → GET `/admin/usage/reconciliation` | `aigatectl usage reconciliation --start 2026-01-01 --end 2026-01-31` |
+| 159 | `usage outbox-retry` | `POST /admin/usage/outbox/retry` → POST `/admin/usage/outbox/retry` | `aigatectl usage outbox-retry --data '{"usage_ids":[]}'` |
 
 `health` and `metrics` are single-token commands (`aigatectl health`, `aigatectl metrics`);
 `health` needs no credentials while `metrics` uses the admin token. Every
 other command uses two tokens `<resource> <command>` (three for `self` subgroups). The
-local commands `version` and `--help` are not counted among these 158 HTTP commands.
+local commands `version` and `--help` are not counted among these 159 HTTP commands.
 Commands with more than one path parameter use global flags: `--id` is the first path
 parameter (positive integer, except `guardrails instantiate --id <template>`,
 `request-logs get --id <id>` and `calendar delete --id <date>`, which are string path
@@ -307,6 +308,7 @@ are never exposed. Flag names use hyphens and are converted to underscores when 
 | `request-logs list` | `GET /admin/request-logs` | `--start`, `--end`, `--api-key-id`, `--api-key-hash`, `--model`, `--provider-model-id`, `--path`, `--status-code`, `--stream`, `--min-latency-ms`, `--max-latency-ms`, `--q`, `--page`, `--page-size` |
 | `audit-logs list` | `GET /admin/audit-logs` | `--actor-id`, `--action`, `--resource-type`, `--resource-id`, `--start`, `--end`, `--page`, `--page-size` |
 | `audit-logs export` | `GET /admin/audit-logs/export` | `--actor-id`, `--action`, `--resource-type`, `--resource-id`, `--start`, `--end` |
+| `finops showback` | `GET /admin/finops/showback` | `--scope`, `--period`, `--format` |
 | `mcp list` | `GET /admin/mcp/servers` | `--enabled`, `--keyword` |
 | `mcp summary` | `GET /admin/mcp/servers/{id}/summary` | `--start`, `--end` |
 | `agent list` | `GET /admin/agents` | `--enabled` |
@@ -329,7 +331,11 @@ Key points:
 - `--status` appears on `self notifications list` (accepts `all` (default) or `unread`) and
   `quota-requests list` (accepts `pending` / `approved` / `rejected` / `withdrawn` / `expired`);
   any other value is rejected by the gateway with 400.
-- `--format` appears only on `usage export`.
+- `--format` appears on `usage export` (default `csv`) and `finops showback` (default `json`;
+  `csv` returns a `text/csv` attachment that the CLI prints verbatim).
+- `--scope` (`project` or `group`, required by the server) and `--period` (`YYYY-MM`, defaulting to
+  the current business month when omitted) appear only on `finops showback`; it accepts only those
+  three flags, and invalid values are rejected by the gateway with 400.
 - `--start` / `--end` appear on all admin usage commands (`usage summary`, `usage logs`,
   `usage turns`, `usage export`, `usage dashboard`, `usage group-tree`, `usage reconciliation`)
   and on `mcp summary` and `agent summary`; `usage group-tree` accepts only those two flags.
@@ -421,6 +427,9 @@ cat credential.json | aigatectl credentials create --data -     # or read from s
   (`details[].action=error`); likewise judged by HTTP status with exit 0.
 - `usage export --format csv` returns a `text/csv` stream that the CLI prints verbatim
   without JSON decoding.
+- `finops showback --format csv` returns a `text/csv` attachment (period, period bounds,
+  generation time, currency and cost columns) that the CLI prints verbatim without JSON decoding;
+  JSON responses carry cost amounts as fixed 9-decimal strings, not numbers.
 - `metrics` maps to `GET /metrics`, uses the admin token, and prints the `text/plain`
   Prometheus exposition verbatim without JSON decoding.
 - `DELETE` commands return `{"ok":true}`, printed verbatim.
