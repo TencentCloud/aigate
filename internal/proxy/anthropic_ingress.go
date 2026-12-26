@@ -232,6 +232,10 @@ func (h *Handler) writeIngressQuotaExceeded(
 func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(withEndpoint(r.Context(), "/v1/messages"))
 	start := time.Now()
+	// 尾帧门：SSE 成功终态挂起等待记账提交；非 SSE 直通无影响。
+	w, r = withTerminalGate(w, r)
+	gate := terminalGateFromContext(r.Context())
+	defer gate.Release()
 
 	// 1. 密钥鉴权（x-api-key 优先，其次 Bearer）。
 	key := h.authKeyAnthropic(w, r)
@@ -342,7 +346,13 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	sink.SetDetokenizer(h.guardrails.DetokenizerFor(r.Context(), pre.meta, pre.producedTokens))
 	h.forwardAnthropicWithFallback(sink, r, key, resolved, pre.rawBody, pre.rewrittenBody,
 		pre.openAIBody, isStream, start, anthropicInboundHeaders(r), KindChat, model.ModelTypeAnthropic)
-	_ = sink.Commit(newAnthropicResponseSurface)
+	if err := sink.Commit(newAnthropicResponseSurface); err != nil && errors.Is(err, errQuotaUnavailable) {
+		if isStream {
+			slog.Warn("deferred usage accounting failed on stream", "error", err)
+		} else {
+			h.writeUsageRecordError(w, r, err)
+		}
+	}
 }
 
 // --- 护栏接入（设计 §5.2） ---

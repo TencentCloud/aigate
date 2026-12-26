@@ -132,13 +132,15 @@ func (h *Handler) forwardViaMessages(
 			// 首字节之前的连接失败：交给调用方决定是否换模型（不记账——没有任何计费依据）。
 			return attemptOutcome{failure: &failure, err: run.connectErr}
 		}
-		if lerr := h.logUsage(ctx, key, resolved, nil, http.StatusBadGateway, start); lerr != nil {
-			if !isStream {
-				h.writeUsageRecordError(w, r, lerr)
+		if !isStream {
+			if !h.respondAfterUsage(ctx, w, r, key, resolved, nil, http.StatusBadGateway, start, func() {
+				writeResponsesError(w, http.StatusBadGateway, msgUpstreamConnect)
+			}) {
 				return attemptOutcome{committed: true}
 			}
-			slog.Warn("record usage failed on messages stream connect path", "error", lerr)
+			return attemptOutcome{committed: true}
 		}
+		_ = h.logUsageDeferred(ctx, w, key, resolved, nil, http.StatusBadGateway, start)
 		writeResponsesError(w, http.StatusBadGateway, msgUpstreamConnect)
 		return attemptOutcome{committed: true}
 	case run.upstreamErr != nil:
@@ -149,13 +151,15 @@ func (h *Handler) forwardViaMessages(
 		if failure.retryable && !committed && canFallback {
 			return attemptOutcome{failure: &failure}
 		}
-		if lerr := h.logUsage(ctx, key, resolved, nil, run.upstreamErr.status, start); lerr != nil {
-			if !isStream {
-				h.writeUsageRecordError(w, r, lerr)
+		if !isStream {
+			if !h.respondAfterUsage(ctx, w, r, key, resolved, nil, run.upstreamErr.status, start, func() {
+				h.writeMessagesUpstreamError(w, run, false, sink)
+			}) {
 				return attemptOutcome{committed: true, failure: &failure}
 			}
-			slog.Warn("record usage failed on messages stream upstream error path", "error", lerr)
+			return attemptOutcome{committed: true, failure: &failure}
 		}
+		_ = h.logUsageDeferred(ctx, w, key, resolved, nil, run.upstreamErr.status, start)
 		h.writeMessagesUpstreamError(w, run, isStream, sink)
 		return attemptOutcome{committed: true, failure: &failure}
 	}
@@ -165,18 +169,12 @@ func (h *Handler) forwardViaMessages(
 	if conv.outcome == messagesOutcomeFailed {
 		statusCode = http.StatusBadGateway
 	}
-	// 非流式：先同步记账成功再写响应状态与响应体（流式成功终态由尾帧门在后续任务收口）。
-	if lerr := h.logUsage(ctx, key, resolved, conv.providerUsage(), statusCode, start); lerr != nil {
-		if !isStream {
-			h.writeUsageRecordError(w, r, lerr)
-			return attemptOutcome{committed: true}
-		}
-		slog.Warn("record usage failed on messages stream path", "error", lerr)
-	}
-	if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
-		h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
-	}
 	if isStream {
+		// 流式成功终态由尾帧门挂起；guardrail sink 路径推迟到 Commit 按最终状态码记账。
+		_ = h.logUsageDeferred(ctx, w, key, resolved, conv.providerUsage(), statusCode, start)
+		if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
+			h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
+		}
 		return attemptOutcome{committed: true}
 	}
 	body, err := json.Marshal(conv.terminal)
@@ -184,9 +182,18 @@ func (h *Handler) forwardViaMessages(
 		writeResponsesError(w, http.StatusInternalServerError, msgInternalError)
 		return attemptOutcome{committed: true}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	_, _ = w.Write(body)
+	// 非流式：sink 路径先写入缓冲、Commit 在 post_call 最终状态码后记账再写客户端；
+	// 无 sink 时先同步记账成功再写响应体，记账失败 503 且不泄漏响应体。
+	if !h.respondAfterUsage(ctx, w, r, key, resolved, conv.providerUsage(), statusCode, start, func() {
+		if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
+			h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = w.Write(body)
+	}) {
+		return attemptOutcome{committed: true}
+	}
 	return attemptOutcome{committed: true}
 }
 
@@ -259,8 +266,9 @@ func (h *Handler) runResponseBackgroundMessages(
 	}
 	conv := run.conv
 	if lerr := h.logUsage(ctx, bg.key, bg.resolved, conv.providerUsage(), http.StatusOK, start); lerr != nil {
-		// 后台任务的记账失败收口（成功终态不得早于记账）由后台路径任务处理，这里先只告警。
-		slog.Warn("record background usage failed", "error", lerr)
+		// 成功终态不得早于记账：记账失败按既有 failed 路径收口，不写 completed。
+		fail(msgQuotaUnavailable)
+		return
 	}
 	body, err := json.Marshal(conv.terminal)
 	if err != nil || conv.terminal == nil {

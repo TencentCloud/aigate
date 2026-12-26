@@ -104,6 +104,10 @@ const (
 func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(withEndpoint(r.Context(), "/v1/responses"))
 	start := time.Now()
+	// 尾帧门：SSE 成功终态等待记账提交；非 SSE（含后台 queued 回包）直通无影响。
+	w, r = withTerminalGate(w, r)
+	gate := terminalGateFromContext(r.Context())
+	defer gate.Release()
 
 	// 1. 密钥鉴权（Bearer）。
 	key := h.authKey(w, r)
@@ -248,7 +252,13 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	sink.writeError = writeResponsesGuardrailError
 	sink.SetDetokenizer(h.guardrails.DetokenizerFor(r.Context(), pre, preProducedTokens))
 	h.forwardResponsesWithFallback(sink, r, key, resolved, reqBody, requestedModel, isStream, start, state, KindChat, model.ModelTypeResponses)
-	_ = sink.Commit(newResponsesResponseSurface)
+	if err := sink.Commit(newResponsesResponseSurface); err != nil && errors.Is(err, errQuotaUnavailable) {
+		if isStream {
+			slog.Warn("deferred usage accounting failed on stream", "error", err)
+		} else {
+			h.writeUsageRecordError(w, r, err)
+		}
+	}
 }
 
 // runResponsesPreCall 在 Responses 原生 body 上执行 pre_call 护栏。
@@ -674,15 +684,18 @@ func (h *Handler) forwardViaChatConversion(
 			writeResponsesError(w, http.StatusInternalServerError, msgStreamNotSupported)
 			return attemptOutcome{committed: true}
 		}
+		streamCtx, cancelStream := context.WithCancel(ctx)
+		defer cancelStream()
 		tw := &responsesTranslationWriter{
 			responsesStreamTranslator: newResponsesStreamTranslatorWithTools(w, flusher, meta, tools),
 			w:                         w,
+			cancel:                    cancelStream,
 		}
 		am := h.beginAttemptMetrics(ctx, resolved, true)
 		outcome := routemetrics.OutcomeFailure
 		defer func() { am.finish(outcome) }()
 		result, statusCode, err := p.ChatCompletionStream(
-			ctx,
+			streamCtx,
 			resolved.APIKey,
 			resolved.URL,
 			resolved.ModelID,
@@ -917,6 +930,9 @@ func responsesConversionMessage(err error) string {
 type responsesTranslationWriter struct {
 	*responsesStreamTranslator
 	w http.ResponseWriter
+	// cancel 取消传给 provider 的子 ctx：终态事件（response.completed 等）已写入后主动
+	// 停止读取上游，避免上游在终态后不关连接时把客户端终态释放卡在记账之前。
+	cancel context.CancelFunc
 	// status 记录透传下来的上游状态码（0 表示尚未 WriteHeader）。
 	status int
 	// baseWrote 表示已经原样写出过上游错误体。
@@ -934,7 +950,12 @@ func (tw *responsesTranslationWriter) Write(p []byte) (int, error) {
 		tw.baseWrote = true
 		return tw.w.Write(p)
 	}
-	return tw.responsesStreamTranslator.Write(p)
+	n, err := tw.responsesStreamTranslator.Write(p)
+	if tw.cancel != nil && tw.responsesStreamTranslator.UpstreamCompleted() {
+		tw.cancel()
+		tw.cancel = nil
+	}
+	return n, err
 }
 
 // BaseWrote 报告上游错误体是否已经原样写出（用于判断还需不需要网关兜底错误体）。

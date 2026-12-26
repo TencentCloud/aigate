@@ -342,8 +342,10 @@ func (h *Handler) runResponseBackgroundConversion(
 	}
 	if statusCode == http.StatusOK {
 		if lerr := h.logUsage(ctx, bg.key, bg.resolved, completionResultUsage(result), statusCode, start); lerr != nil {
-			// 后台任务的记账失败收口由后台路径任务处理，这里先只告警。
-			slog.Warn("record background usage failed", "error", lerr)
+			// 成功终态不得早于记账：记账失败按既有 failed 终态收口，不写 completed。
+			h.finishResponseBackground(persist, bg.respID, model.ResponseStateStatusFailed,
+				msgQuotaUnavailable, nil, failedResponseBody(bg.meta, msgQuotaUnavailable))
+			return
 		}
 	}
 	if statusCode != http.StatusOK {
@@ -412,7 +414,10 @@ func (h *Handler) runResponseBackgroundStream(
 	}
 	if statusCode < http.StatusBadRequest {
 		if lerr := h.logUsage(ctx, bg.key, bg.resolved, streamResultUsage(result), statusCode, start); lerr != nil {
-			slog.Warn("record background usage failed", "error", lerr)
+			// 成功终态不得早于记账：记账失败按既有 failed 终态收口，不写 completed。
+			h.finishResponseBackground(persist, bg.respID, model.ResponseStateStatusFailed,
+				msgQuotaUnavailable, nil, failedResponseBody(bg.meta, msgQuotaUnavailable))
+			return
 		}
 	}
 	if statusCode >= http.StatusBadRequest {
@@ -524,7 +529,10 @@ func (h *Handler) runResponseBackgroundPassthrough(
 	}
 	if resp.StatusCode < http.StatusBadRequest {
 		if lerr := h.logUsage(ctx, bg.key, bg.resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start); lerr != nil {
-			slog.Warn("record background usage failed", "error", lerr)
+			// 成功终态不得早于记账：记账失败按既有 failed 终态处理，不写 completed。
+			h.finishResponseBackground(persist, bg.respID, model.ResponseStateStatusFailed,
+				msgQuotaUnavailable, nil, failedResponseBody(bg.meta, msgQuotaUnavailable))
+			return
 		}
 	}
 	if resp.StatusCode >= http.StatusBadRequest {

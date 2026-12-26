@@ -331,6 +331,10 @@ func (h *Handler) withGroupTreeCache(next http.HandlerFunc) http.HandlerFunc {
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(withEndpoint(r.Context(), "/v1/chat/completions"))
 	start := time.Now()
+	// 尾帧门：SSE 成功终态挂起等待记账提交；非 SSE 直通无影响。
+	w, r = withTerminalGate(w, r)
+	gate := terminalGateFromContext(r.Context())
+	defer gate.Release()
 
 	// 1. 密钥鉴权（哈希查询）。
 	key := h.authKey(w, r)
@@ -411,7 +415,14 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	sink.ctx = r.Context()
 	sink.SetDetokenizer(h.guardrails.DetokenizerFor(r.Context(), pre.meta, pre.producedTokens))
 	h.forwardChatWithFallback(sink, r, key, resolved, reqBody, modifiedBody, isStreaming, start, KindChat, model.ModelTypeOpenAI)
-	_ = sink.Commit(newChatResponseSurface)
+	if err := sink.Commit(newChatResponseSurface); err != nil && errors.Is(err, errQuotaUnavailable) {
+		if isStreaming {
+			// 流式已无法改写状态码：尾帧门已 abort 成功终态，这里只记录。
+			slog.Warn("deferred usage accounting failed on stream", "error", err)
+		} else {
+			h.writeUsageRecordError(w, r, err)
+		}
+	}
 }
 
 // forwardChatWithFallback 把 chat 请求交给 provider 管线，并在**首字节写出之前**按
@@ -1353,6 +1364,37 @@ func (h *Handler) logUsage(
 	statusCode int,
 	start time.Time,
 ) error {
+	return h.logUsageWithGate(ctx, key, resolved, usage, statusCode, start, true)
+}
+
+// logUsageWithGate 是 logUsage 的实现；manageGate 为 false 时由调用方（护栏延迟记账的
+// flushPendingUsage）在全部回调成功后统一操作尾帧门，避免多回调提前释放。
+// 记账成功才释放成功终态；成功终态记账失败丢弃尾部；非 2xx 错误结算失败保留错误终态。
+func (h *Handler) logUsageWithGate(
+	ctx context.Context,
+	key *model.APIKey,
+	resolved *model.Resolved,
+	usage *provider.Usage,
+	statusCode int,
+	start time.Time,
+	manageGate bool,
+) error {
+	finishGate := func(ok bool) {
+		if !manageGate {
+			return
+		}
+		g := terminalGateFromContext(ctx)
+		if g == nil {
+			return
+		}
+		if ok || !isSuccessStatus(statusCode) {
+			// 记账成功释放终态；非 2xx 记账失败仍释放，避免吞掉错误响应/错误终态。
+			g.Release()
+			return
+		}
+		g.Abort()
+	}
+
 	// 限流结算（设计 §5.4d）：入口把租约挂在 ctx 上，正常记账点按真实 usage 结算一次；
 	// 未到这里的提前返回由入口 defer 全额退回。logUsageDeferred 也汇入本函数。
 	if st := rateLimitStateFromContext(ctx); st != nil {
@@ -1408,6 +1450,7 @@ func (h *Handler) logUsage(
 			reservations = qs.allReservations()
 		}
 		if err := h.usage.Record(ctx, &entry, reservations); err != nil {
+			finishGate(false)
 			return wrapQuotaUnavailable(err)
 		}
 		if qs != nil {
@@ -1453,6 +1496,7 @@ func (h *Handler) logUsage(
 			"prompt_cache_write_tokens": entry.PromptCacheWriteTokens,
 		},
 	})
+	finishGate(true)
 	return nil
 }
 
