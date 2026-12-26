@@ -12,7 +12,7 @@
   <a href="https://github.com/TencentCloud/aigate/actions/workflows/ci.yml"><img src="https://github.com/TencentCloud/aigate/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8.svg" alt="Go 1.27+"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.3.0-informational.svg" alt="v0.3.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.4.0-informational.svg" alt="v0.4.0"></a>
 </p>
 
 **腾讯云 AIGate 是自托管、单二进制的 LLM 网关。** 它把 OpenAI 与 Anthropic
@@ -28,14 +28,17 @@
 
 ## 快速开始
 
-Docker 最快：
+Docker 最快。`AIGATE_MASTER_KEY` 为必填项（可用 `openssl rand -hex 32` 生成）：
 
 ```bash
 docker run --rm -p 8080:8080 \
-  -e AIGATE_INIT_ADMIN_TOKEN=dev-admin-token \
+  -e AIGATE_MASTER_KEY='<64 位 hex 或 base64 主密钥>' \
   -v aigate-data:/data \
-  ghcr.io/tencentcloud/aigate:0.3.0
+  ghcr.io/tencentcloud/aigate:0.4.0
 ```
+
+首次启动会自动生成管理员 token 并打印一次（`initial admin token (shown once): ...`）；
+也可用 `AIGATE_INIT_ADMIN_TOKEN` 指定自己的 token。
 
 想看完整闭环——建模型、建用户、发 Key，并通过本地 mock 上游完成一次对话，
 不需要任何外部 API Key：
@@ -50,8 +53,11 @@ docker run --rm -p 8080:8080 \
 make run
 ```
 
-启动后浏览器打开 <http://localhost:8080/ui/>，用 `-init-admin-token` 的值登录即可管理模型、
-凭据、密钥与用量。
+`make run` 与演示脚本以开发模式（`-dev`）启动网关，为本地体验放宽默认值。
+
+启动后浏览器打开 <http://localhost:8080/ui/>，用管理员 token 登录即可管理模型、凭据、
+密钥与用量（`make run` 使用开发 token `dev-admin-token`；Docker 镜像首次启动会打印一次
+自动生成的 token）。
 
 完整配置、MySQL、凭据加密和容器说明见
 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md)。
@@ -176,27 +182,34 @@ AIGate 由 [ClawPro](https://cloud.tencent.com/document/product/213/129156)
 make run
 ```
 
-`make run` 会构建 `bin/aigate`，并基于本地 SQLite 文件启动。等价的显式命令为：
+`make run` 会构建 `bin/aigate`，并以开发模式（`-dev`）基于本地 SQLite 文件启动。等价的
+显式命令为：
 
 ```bash
-go run ./cmd/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token
+go run ./cmd/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token -dev
 ```
+
+`-dev` 只放宽两项默认值：允许缺主密钥（明文存储 + 启动告警），且
+`-allow-private-upstreams` 默认 `true`。`dev-admin-token` 是 `make run` 与该示例设置的
+本地开发 token，不是生产默认凭据。
 
 指定 `-init-admin-token` 时，首次启动会用该 token 创建管理员；之后再启动是幂等的
 （管理员已存在时该 flag 被忽略并记一条日志）。不指定该 flag 时，网关会自动生成
 管理员 token 并在 stdout 打印一次（仅此一次）。
 
-`-master-key` / `AIGATE_MASTER_KEY` 是**可选**的。未配置时，凭据密钥（`credentials.secrets_json`）
-与 webhook 密钥以明文存储，网关会在启动时输出安全告警；配置后即加密落库（见
-[docs/deploy.zh-CN.md](docs/deploy.zh-CN.md)）。
+`-master-key` / `AIGATE_MASTER_KEY` 在没有 `-dev` 时是**必填**的：两者皆无时网关拒绝启动。
+`-dev` 下可以省略，此时凭据密钥（`credentials.secrets_json`）、webhook 密钥与 SMTP 密码以
+明文存储，网关会在启动时输出安全告警。配置后以 `enc:v2` 密文加密落库，并可通过
+`-previous-master-key` 在线轮换（见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.md)）。
 
 ### 最小闭环示例
 
 下面用到的 `1`（凭据）、`2`（上游模型）、`3`（服务模型）、`4`（关联边）、`5`（用户）是该流程在
-全新数据库上创建的 ID，请按你自己调用返回的 ID 替换。
+全新数据库上创建的 ID，请按你自己调用返回的 ID 替换。请对上面启动的本地 `-dev` 网关执行；
+下面的 `dev-admin-token` 是该本地管理员 token，不是生产默认凭据。
 
 ```bash
-ADMIN=dev-admin-token
+ADMIN=dev-admin-token   # make run 本地 -dev 快捷启动的 token
 BASE=http://127.0.0.1:8080
 
 # 1) 上游密钥存放在凭据里；上游模型行本身不保存密钥。
@@ -279,6 +292,7 @@ Docker 说明与上游 SSRF 策略见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.m
 | `-addr` | `AIGATE_ADDR` | `:8080` | 监听地址 |
 | `-db-type` | `AIGATE_DB_TYPE` | `sqlite` | `sqlite` 或 `mysql` |
 | `-db-dsn` | `AIGATE_DB_DSN` | `aigate.db` | SQLite 文件路径或 MySQL DSN |
+| `-dev` | `AIGATE_DEV` | `false` | 开发模式：允许缺主密钥（明文 + 告警），`-allow-private-upstreams` 默认 `true`；不要用于生产 |
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | 配额窗口与日聚合使用的 IANA 时区 |
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | 已废弃（no-op，仍须 >= 1）；用量改为同步记账 |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | webhook 事件投递队列容量（须 >= 1） |
@@ -290,8 +304,9 @@ Docker 说明与上游 SSRF 策略见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.m
 | `-quota-exceeded-status` | `AIGATE_QUOTA_EXCEEDED_STATUS` | `429` | 配额超限状态码（`429` 或 `403`） |
 | `-quota-fail-open` | `AIGATE_QUOTA_FAIL_OPEN` | `false` | 配额预占基础设施失败时是否放行（`false` = fail-closed 返回 `503`） |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | （空） | 初始管理员 token；为空时自动生成并打印一次 |
-| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `true` | 放行私网/回环上游（默认；置 `false` 收紧为 SSRF 严格模式） |
-| `-master-key` | `AIGATE_MASTER_KEY` | （空） | AES-256-GCM 主密钥（64 hex 或 base64 的 32 字节）；空 = 明文 + 告警 |
+| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false`（`-dev` 下 `true`） | 放行私网/回环上游；显式写 `true` 才放行 |
+| `-master-key` | `AIGATE_MASTER_KEY` | （空） | AES-256-GCM 主密钥（64 hex 或 base64 的 32 字节）；未传 `-dev` 时必填（`-dev` 下为空 = 明文 + 告警） |
+| `-previous-master-key` | `AIGATE_PREVIOUS_MASTER_KEY` | （空） | 轮换窗口期的旧密钥；需同时配置 `-master-key` 且必须与之不同 |
 | `-migrate-encrypt` | — | `false` | 一次性开关：加密存量明文密钥行后退出（需主密钥） |
 | `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite` 或 `es` |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | （空） | 内联 JSON 配置，原样交给请求日志插件 |

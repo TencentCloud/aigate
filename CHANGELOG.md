@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-27
 
 ### ⚠️ Breaking
 
@@ -66,6 +66,25 @@ model table, empty when not found). The `provider_model_id` query filter, `page`
 pagination, newest-first ordering, and row-level isolation are unchanged. `/admin/usage/logs`,
 `summary`, and `by-model` keep their existing contracts; clients that read the removed fields
 must switch to the service-model fields.
+
+**Secure-by-default startup.** Without `-dev`, a missing master key refuses startup
+(`master key is required unless -dev is set: ...`), and `-allow-private-upstreams` defaults to
+`false` unless the flag or `AIGATE_ALLOW_PRIVATE_UPSTREAMS` is explicitly set. Previously a
+missing master key fell back to plaintext storage and private/loopback upstreams were allowed by
+default; deployments relying on those defaults must pass `-dev` (or set `AIGATE_DEV=true`) or
+configure `-master-key` and `-allow-private-upstreams=true` explicitly.
+
+**Key-versioned ciphertexts (`enc:v2:`).** New and re-sealed secret values are written as
+`enc:v2:<key-id>:...` and only open with the matching current or previous master key. Existing
+`enc:v1:` values remain readable with the configured master key. Mixed 0.3.0/0.4.0 deployments are
+not supported because 0.3.0 cannot read `enc:v2:` values: upgrade every instance to 0.4.0 first,
+then rotate the master key.
+
+**Compose has no default tokens and requires a master key.** `docker-compose.yml` now uses
+`ghcr.io/tencentcloud/aigate:0.4.0`, requires `AIGATE_MASTER_KEY`
+(`${AIGATE_MASTER_KEY:?set AIGATE_MASTER_KEY (openssl rand -hex 32)}`), and drops the
+`dev-admin-token` default of `AIGATE_INIT_ADMIN_TOKEN` (`${AIGATE_INIT_ADMIN_TOKEN:-}`), so a
+first start with an empty init token generates and prints one instead of accepting a known token.
 
 ### Added
 
@@ -583,6 +602,31 @@ must switch to the service-model fields.
   `GET /api/user/usage/logs` returns only quota-counted rows in the 17-field user-safe view with
   `service_model_name` and `agent` (see Breaking). `aigatectl self usage dashboard` wraps the new
   endpoint.
+- **Development mode.** `-dev` / `AIGATE_DEV` restores the permissive startup defaults: a missing
+  master key is allowed (with the existing plaintext-storage warning) and
+  `-allow-private-upstreams` defaults to `true`. An explicit flag or
+  `AIGATE_ALLOW_PRIVATE_UPSTREAMS` still takes precedence over the mode default, and the startup
+  security report records whether the effective value came from a flag, the environment, or the
+  mode default.
+- **Master key rotation.** `-previous-master-key` / `AIGATE_PREVIOUS_MASTER_KEY` keeps an old key
+  alongside the current master key (requires `-master-key`): reads open ciphertexts sealed with
+  either key, writes always use the current key, and a background job started when a previous key
+  is configured re-seals legacy `enc:v1:` and older-key `enc:v2:` rows in
+  `credentials.secrets_json`, `webhooks.secret`, and `settings.smtp_password`, retrying every
+  minute while a run fails or any row fails to update. A completed run logs `migrated`, `skipped`,
+  and `unrecoverable` (damaged or unknown-key values are left unchanged with a warning) counts, and
+  the completion message reminds operators to clean up old tokenvault entries before removing
+  `-previous-master-key`. Every replica must switch its key ring together: take all old-ring
+  replicas out of service before any new-ring replica serves requests.
+- **Startup security self-check.** Startup logs `security self-check` findings for `mode`
+  (`dev`), `encryption` (`enabled`, `key_id`, `previous_key_id`), `ssrf`
+  (`allow_private_upstreams`, `source`), `admin_bootstrap` (`outcome`: `existing` / `configured`
+  / `generated`), per-column stored secret counts (`plaintext`, `current_key`, `legacy_v1`,
+  `unknown_key` for `credentials.secrets_json`, `webhooks.secret`, `settings.smtp_password`), and
+  `risky_flags` (`metrics_public`), followed by a warning total; rows with plaintext, legacy
+  `enc:v1:`, or unknown-key values are reported as warnings.
+- **Legacy `enc:v1:` ciphertexts remain readable.** Values sealed by 0.3.0 open with the current
+  master key and are re-sealed to `enc:v2:` by the rotation above; `Version` is now `0.4.0`.
 
 ### Changed
 

@@ -49,6 +49,7 @@ node webui/e2e/mock-mcp.mjs >"$WORK/mock-mcp.log" 2>&1 &
 MOCK_MCP_PID=$!
 
 "$WORK/aigate" -db-type sqlite -db-dsn "$WORK/e2e.db" -init-admin-token e2e-admin \
+  -dev \
   -allow-private-upstreams -addr "$APP_ADDR" \
   -request-log=sqlite \
   -request-log-config "{\"path\":\"$WORK/request-logs.db\",\"retention_days\":0}" \

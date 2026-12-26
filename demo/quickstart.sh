@@ -4,10 +4,10 @@
 # Requirements: Docker, curl, python3.
 # Usage:
 #   ./demo/quickstart.sh
-#   AIGATE_IMAGE=aigate:0.1.0 ./demo/quickstart.sh   # use a locally built image
+#   AIGATE_IMAGE=aigate:0.4.0 ./demo/quickstart.sh   # use a locally built image
 set -euo pipefail
 
-IMAGE="${AIGATE_IMAGE:-ghcr.io/tencentcloud/aigate:0.1.0}"
+IMAGE="${AIGATE_IMAGE:-ghcr.io/tencentcloud/aigate:0.4.0}"
 CONTAINER="aigate-demo"
 ADMIN_TOKEN="demo-admin-token"
 BASE="http://127.0.0.1:18080"
@@ -46,6 +46,7 @@ docker run -d --name "$CONTAINER" \
   "$IMAGE" \
   -db-type sqlite -db-dsn /data/aigate.db \
   -init-admin-token "$ADMIN_TOKEN" \
+  -dev \
   -allow-private-upstreams >/dev/null
 
 for _ in $(seq 1 30); do

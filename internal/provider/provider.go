@@ -369,8 +369,8 @@ var errSSRFBlocked = errors.New("target address not allowed")
 // 包级零值仍是严格模式（拒绝一切私网 / 回环目标）；产品默认由 cmd/aigate 依配置打开。
 var allowPrivateUpstreamsFlag atomic.Bool
 
-// SetAllowPrivateUpstreams 设置是否放行私网 / 回环上游地址（配置默认 true；
-// 仅当显式 -allow-private-upstreams=false 时保持严格模式）。
+// SetAllowPrivateUpstreams 设置是否放行私网 / 回环上游地址（生产默认 false；
+// -dev 下默认 true，显式 -allow-private-upstreams=true 时放行）。
 //
 // 置为 true 后，loopback（127.0.0.0/8、::1）、RFC1918（10/8、172.16/12、192.168/16）、
 // CGNAT（100.64.0.0/10）、198.18.0.0/15、ULA（fc00::/7）、2001:db8::/32 会被放行，

@@ -19,7 +19,7 @@
 
 ```bash
 make build          # go build -o bin/aigate ./cmd/aigate
-make run            # 本地 SQLite 启动（dev-admin-token）
+make run            # 本地 SQLite 启动（-dev 开发模式，dev-admin-token）
 make test           # go test ./...
 make vet            # go vet ./...
 make fmt            # gofmt -l -w .
@@ -109,8 +109,8 @@ make test-e2e-webui # 浏览器 e2e（Playwright chromium + 临时 SQLite + mock
 
 - 不提交真实 API key、token、客户数据或内部端点（见 `CONTRIBUTING.md`、`SECURITY.md`）。
 - 密钥类字段只在写入时加密（`internal/crypto`）、读接口只返回掩码或 `prefix`，明文 token 仅在创建/rotate 的响应中返回一次。
-- 出站请求必须经 SSRF 防护（URL 校验、拨号时重解析、重定向校验）；私网/回环默认放行，可用 `-allow-private-upstreams=false` 收紧为严格模式；永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET 等）在任何配置下都拦截。
-- 未配置 `AIGATE_MASTER_KEY` 时密钥明文落库，启动会告警——不要在生产接受该状态。
+- 出站请求必须经 SSRF 防护（URL 校验、拨号时重解析、重定向校验）；私网/回环默认拒绝，显式 `-allow-private-upstreams=true` 才放行（`-dev` 下默认放行）；永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET 等）在任何配置下都拦截。
+- 非开发模式（未传 `-dev`）必须配置 `AIGATE_MASTER_KEY`/`-master-key`，否则拒绝启动（`-dev` 仅放宽开发默认：缺主密钥时明文落库并告警）；密文为 `enc:v2:<key-id>:<base64(nonce‖ciphertext)>`（旧 `enc:v1:` 继续可读），换钥用 `-previous-master-key` 双密钥窗口，移除旧密钥前须清理 tokenvault 旧条目。
 
 ## 版本发布
 

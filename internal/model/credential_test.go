@@ -29,10 +29,10 @@ const otherMasterKey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba98
 // withMasterKey 启用主密钥，并在测试结束时恢复为禁用态（crypto 是包级状态，避免串扰其它用例）。
 func withMasterKey(t *testing.T, key string) {
 	t.Helper()
-	if err := crypto.Configure(key); err != nil {
+	if err := crypto.Configure(key, ""); err != nil {
 		t.Fatalf("configure master key: %v", err)
 	}
-	t.Cleanup(func() { _ = crypto.Configure("") })
+	t.Cleanup(func() { _ = crypto.Configure("", "") })
 }
 
 // mustCreateCredential 入库一条带 header 密钥的凭据。
@@ -175,7 +175,7 @@ func TestCredential_SecretsEncryptedAtRest(t *testing.T) {
 	if err := db.First(&raw, c.ID).Error; err != nil {
 		t.Fatalf("read raw credential row: %v", err)
 	}
-	if !strings.HasPrefix(raw.SecretsJSON, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(raw.SecretsJSON, crypto.CiphertextPrefixV2) {
 		t.Fatalf("persisted column missing ciphertext prefix: %q", raw.SecretsJSON)
 	}
 
@@ -431,7 +431,7 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 		m := mustModelWithCredential(t, store, "m-badkey", cred.ID)
 
 		// 更换主密钥：凭据密文不可解，必须显式失败而不是回退。
-		if err := crypto.Configure(otherMasterKey); err != nil {
+		if err := crypto.Configure(otherMasterKey, ""); err != nil {
 			t.Fatalf("configure other key: %v", err)
 		}
 		got, err := store.ResolveUpstreamByID(ctx, m.ID, "")
@@ -449,7 +449,7 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 		withMasterKey(t, testMasterKey)
 		m := mustModelWithCredential(t, store, "m-badkey2", 0)
 
-		if err := crypto.Configure(otherMasterKey); err != nil {
+		if err := crypto.Configure(otherMasterKey, ""); err != nil {
 			t.Fatalf("configure other key: %v", err)
 		}
 		got, err := store.ResolveUpstreamByID(ctx, m.ID, "")
@@ -562,7 +562,7 @@ func TestResolveAPIKeyForModelNoFallback(t *testing.T) {
 		withMasterKey(t, testMasterKey)
 		cred := mustCreateCredential(t, store, "cred-enc", "sk-encrypted")
 		m := mustModelWithCredential(t, store, "m-enc", cred.ID)
-		if err := crypto.Configure(otherMasterKey); err != nil {
+		if err := crypto.Configure(otherMasterKey, ""); err != nil {
 			t.Fatalf("configure other master key: %v", err)
 		}
 
@@ -629,14 +629,14 @@ func TestReencryptKeepsCredentialAndWebhookSecrets(t *testing.T) {
 	if err := db.First(&rawCred, plainCred.ID).Error; err != nil {
 		t.Fatalf("read raw credential row: %v", err)
 	}
-	if !strings.HasPrefix(rawCred.SecretsJSON, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(rawCred.SecretsJSON, crypto.CiphertextPrefixV2) {
 		t.Fatalf("secrets_json not encrypted after migration: %q", rawCred.SecretsJSON)
 	}
 	var rawHook model.Webhook
 	if err := db.First(&rawHook, hook.ID).Error; err != nil {
 		t.Fatalf("read raw webhook row: %v", err)
 	}
-	if !strings.HasPrefix(rawHook.Secret, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(rawHook.Secret, crypto.CiphertextPrefixV2) {
 		t.Fatalf("webhooks.secret not encrypted after migration: %q", rawHook.Secret)
 	}
 

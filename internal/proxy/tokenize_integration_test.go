@@ -37,10 +37,10 @@ func tokenizeFixture(
 	middleware ...func(http.Handler) http.Handler,
 ) (*env, *guardrail.Engine) {
 	t.Helper()
-	if err := crypto.Configure(tokenizeTestKey); err != nil {
+	if err := crypto.Configure(tokenizeTestKey, ""); err != nil {
 		t.Fatalf("crypto.Configure: %v", err)
 	}
-	t.Cleanup(func() { _ = crypto.Configure("") })
+	t.Cleanup(func() { _ = crypto.Configure("", "") })
 
 	e, eng := newGuardrailEnv(t, respond, middleware...)
 	vault := tokenvault.NewWithClient(nil)

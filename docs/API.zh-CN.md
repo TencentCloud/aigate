@@ -1363,8 +1363,8 @@ curl -X PUT http://127.0.0.1:8080/admin/provider-models/1 \
 `no upstream API key is configured for this model ...`，提示这是本地未配置密钥而非密钥填错。
 空密钥本身不判失败（本地 Ollama / vLLM 等常无需鉴权）。
 
-出站请求复用数据面一致的 SSRF 防护：私网/回环上游默认放行，启动加
-`-allow-private-upstreams=false` 收紧为严格模式，收紧后才会被拦截并归类为
+出站请求复用数据面一致的 SSRF 防护：私网/回环上游默认被拒绝，显式
+`-allow-private-upstreams=true`（或 `-dev`）才放行；被拦截时归类为
 `network_unreachable`。上游密钥从凭据首条 header 密钥实时解析；解析失败属服务端配置问题，
 按 `500` 返回而非探测结果。
 
@@ -1413,7 +1413,7 @@ OpenAI / Anthropic / Gemini 的老形状，把各路别名归一到这一套字�
 选择模型协议：`embedding` → `openai-embeddings`，`decisions` → `openai-decisions`，其余沿用
 表单选择的协议。
 
-出站请求复用数据面 SSRF 防护：私网/回环地址默认放行，启动加 `-allow-private-upstreams=false` 收紧后才会被拦截，归类为 `network_unreachable`。
+出站请求复用数据面 SSRF 防护：私网/回环地址默认被拒绝，显式 `-allow-private-upstreams=true`（或 `-dev`）才放行；被拦截时归类为 `network_unreachable`。
 
 | 状态码 | 条件 |
 |--------|------|
@@ -1459,7 +1459,7 @@ OpenAI / Anthropic / Gemini 的老形状，把各路别名归一到这一套字�
 `protocols` 只含确认支持的协议，按 Responses > Messages > Completions 排序，全部不支持时为空数组 `[]`；
 `results` 固定包含三个端点且顺序相同。部分端点失败不影响其余端点结果。
 
-出站请求复用数据面 SSRF 防护：私网/回环上游默认放行，启动加 `-allow-private-upstreams=false` 收紧后才会被拦截。
+出站请求复用数据面 SSRF 防护：私网/回环上游默认被拒绝，显式 `-allow-private-upstreams=true`（或 `-dev`）才放行。
 
 | 状态码 | 条件 |
 |--------|------|
@@ -5768,15 +5768,18 @@ Agent 未登记或已停用返回 `404 agent not found`，密钥未被授予该 
 
 | 事项 | 说明 |
 |------|------|
-| 覆盖列 | `credentials.secrets_json`、`webhooks.secret`。模型行不再自带密钥，上游密钥只存在于凭据库。 |
-| 密文格式 | `enc:v1:` + base64(nonce ‖ ciphertext)；带前缀的值按密文处理，其余按明文。 |
-| 主密钥 | 64 位 hex 或 base64（解码后 32 字节），经 `-master-key` / `AIGATE_MASTER_KEY` 注入。 |
-| 未配置 | 明文存储并在启动时输出告警；读取照常可用。 |
-| 已配置 | 新增/更新值加密；存量明文行在迁移前保持原样。 |
+| 覆盖列 | `credentials.secrets_json`、`webhooks.secret`、`settings.smtp_password`。模型行不再自带密钥，上游密钥只存在于凭据库。 |
+| 密文格式 | `enc:v2:<key-id>:<base64(nonce ‖ ciphertext)>`，`key-id` 为主密钥原始 32 字节 SHA-256 前 8 字节的 16 位小写 hex；历史 `enc:v1:` + base64(nonce ‖ ciphertext) 继续可读（不带 key id，依次按当前密钥、旧密钥尝试）；两种前缀都不带的值按明文。 |
+| 主密钥 | 64 位 hex 或 base64（解码后 32 字节），经 `-master-key` / `AIGATE_MASTER_KEY` 注入。**未传 `-dev` 时必填**；缺失时拒绝启动（`master key is required unless -dev is set...`）。 |
+| 未配置 | 仅 `-dev` 下允许：明文存储并在启动时输出告警；读取照常可用。 |
+| 已配置 | 新增/更新值用当前密钥加密；存量明文行在迁移前保持原样。 |
+| 轮换 | 配置 `-previous-master-key` / `AIGATE_PREVIOUS_MASTER_KEY`（需同时有当前主密钥且必须不同）。后台轮换把三列从 `enc:v1:` / 旧密钥 `enc:v2:` 改写为当前密钥 `enc:v2:`，输出 `migrated` / `skipped` / `unrecoverable` / `failed`（`unrecoverable` 为终态；`failed` 每分钟重试）。移除旧密钥前先清理旧 tokenvault 条目（Redis `aigate:pii:` 前缀）。 |
 | 迁移 | `-migrate-encrypt` 就地加密存量明文行后退出，输出 `migrated`/`skipped`/`failed`；幂等且需主密钥。 |
+| 启动自检 | 启动时输出 `security self-check` 报告（运行模式、加密与 key id、SSRF 生效值与来源、管理员引导结果、逐列 `plaintext`/`current_key`/`legacy_v1`/`unknown_key` 计数、`metrics_public`），以 `security self-check complete` 结束；明文行只告警、不阻断启动。 |
 
-完整操作手册（含「务必备份主密钥」的告诫——主密钥丢失将使所有密文不可读）见
-[docs/deploy.zh-CN.md](deploy.zh-CN.md)。
+完整操作手册（含「务必备份主密钥」的告诫——主密钥丢失将使所有密文不可读，以及升级/换钥
+步骤）见 [docs/deploy.zh-CN.md](deploy.zh-CN.md)。0.3.0 与 0.4.0 副本不得混跑（0.3.0 会把
+`enc:v2:` 当明文）。
 
 ### 运行须知
 
@@ -5784,7 +5787,7 @@ Agent 未登记或已停用返回 `404 agent not found`，密钥未被授予该 
 |------|------|
 | 请求日志 / 回调采集 | 请求/响应采集（请求日志与 callback 中间件）只覆盖 `/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/decisions`、`/v1/systemone`；本次 `/v1/embeddings`、`/v1/images/generations` 与 `/v1/rerank` **不采集**。 |
 | 上游 URL 拼接 | 见下方「上游 URL 拼接规则」。`url` 末尾的斜杠会被去除。 |
-| SSRF 策略 | 出站请求（上游与 webhook 接收端）始终经 URL、拨号与重定向校验。私网/回环地址**默认放行**；以 `-allow-private-upstreams=false`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=false`）启动收紧为严格模式。永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET）在任何配置下都拦截。 |
+| SSRF 策略 | 出站请求（上游与 webhook 接收端）始终经 URL、拨号与重定向校验。私网/回环地址**默认拒绝**；以 `-allow-private-upstreams=true`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`）显式放行，或 `-dev` 下默认放行。永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET）在任何配置下都拦截。 |
 | 请求体大小 | 数据面默认每请求 200 MiB（可用 `-max-request-body-mb` 调整）、管理面与用户面 1 MiB；超限直接拒绝（数据面 413、管理面/用户面 400），不截断。 |
 | 业务时区 | 仅影响配额窗口与用量/日期记账口径，不改变 API 响应。 |
 | 用量写入 | 用量账本行在成功终态响应之前同步提交；记账失败时请求失败而不是返回成功。派生日聚合经 usage outbox 异步投影。算不出的金额仍会按零值或部分结果入账：无生效价目或计价失败时两个金额都为 0 且 `price_id = 0`（计入 `GET /admin/usage/reconciliation` 的 `ledger.unpriced_rows`）；只缺汇率时保留模型币种金额、仅平台金额为 0（该类行仍可能保留非零 `price_id`）。网关仍不承担上游账单真源职责。 |

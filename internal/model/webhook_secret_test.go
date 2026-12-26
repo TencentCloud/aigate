@@ -24,7 +24,7 @@ import (
 )
 
 // TestWebhook_SecretEncryptedAtRest 覆盖 webhook secret 的落库加密：
-// 配置主密钥后列内为 enc:v1: 密文；读侧（Get / List / ListEnabled）返回明文；
+// 配置主密钥后列内为 enc:v2: 密文；读侧（Get / List / ListEnabled）返回明文；
 // 更新 secret 同样加密。未配置主密钥时保持明文（防误伤本地体验）。
 func TestWebhook_SecretEncryptedAtRest(t *testing.T) {
 	withMasterKey(t, testMasterKey)
@@ -53,7 +53,7 @@ func TestWebhook_SecretEncryptedAtRest(t *testing.T) {
 	if err := read.First(&raw, hook.ID).Error; err != nil {
 		t.Fatalf("read raw webhook row: %v", err)
 	}
-	if !strings.HasPrefix(raw.Secret, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(raw.Secret, crypto.CiphertextPrefixV2) {
 		t.Fatalf("persisted secret missing ciphertext prefix: %q", raw.Secret)
 	}
 
@@ -80,7 +80,7 @@ func TestWebhook_SecretEncryptedAtRest(t *testing.T) {
 	if err := read.First(&raw, hook.ID).Error; err != nil {
 		t.Fatalf("re-read raw webhook row: %v", err)
 	}
-	if !strings.HasPrefix(raw.Secret, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(raw.Secret, crypto.CiphertextPrefixV2) {
 		t.Fatalf("updated secret not encrypted: %q", raw.Secret)
 	}
 	after, err := store.GetWebhook(ctx, hook.ID)
@@ -129,7 +129,7 @@ func TestReencryptSecrets_CoversWebhookSecret(t *testing.T) {
 	if err := read.First(&raw, hook.ID).Error; err != nil {
 		t.Fatalf("re-read raw webhook row: %v", err)
 	}
-	if !strings.HasPrefix(raw.Secret, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(raw.Secret, crypto.CiphertextPrefixV2) {
 		t.Fatalf("secret not encrypted after migration: %q", raw.Secret)
 	}
 

@@ -262,7 +262,7 @@ func TestModelCredential_DecryptFailureFailsRequest(t *testing.T) {
 	}
 
 	// 更换主密钥：凭据与模型 api_key 均不可解 → 必须报错而不是回退。
-	if err := crypto.Configure("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"); err != nil {
+	if err := crypto.Configure("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", ""); err != nil {
 		t.Fatalf("configure another master key: %v", err)
 	}
 	entity, err := store.GetAPIKeyByID(context.Background(), key.ID)

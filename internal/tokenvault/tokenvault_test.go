@@ -37,10 +37,10 @@ var tokenRe = regexp.MustCompile(`^\[\[AIGATE_PII:[A-Z0-9_]{1,32}:[0-9a-f]{16}\]
 
 func configure(t *testing.T) {
 	t.Helper()
-	if err := crypto.Configure(testKey); err != nil {
+	if err := crypto.Configure(testKey, ""); err != nil {
 		t.Fatalf("crypto.Configure: %v", err)
 	}
-	t.Cleanup(func() { _ = crypto.Configure("") })
+	t.Cleanup(func() { _ = crypto.Configure("", "") })
 }
 
 func sessionScope(owner, id string) tokenvault.Scope {
@@ -48,7 +48,7 @@ func sessionScope(owner, id string) tokenvault.Scope {
 }
 
 func TestNewWithClientRequiresMasterKey(t *testing.T) {
-	if err := crypto.Configure(""); err != nil {
+	if err := crypto.Configure("", ""); err != nil {
 		t.Fatalf("Configure(\"\"): %v", err)
 	}
 	if got := tokenvault.NewWithClient(nil); got != nil {

@@ -199,8 +199,8 @@ func TestSettingsSMTPDefaultsAndUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSettings: %v", err)
 	}
-	if !strings.HasPrefix(st.SMTPPassword, "enc:v1:") {
-		t.Errorf("stored smtp_password want enc:v1: ciphertext, got %q", st.SMTPPassword)
+	if !strings.HasPrefix(st.SMTPPassword, "enc:v2:") {
+		t.Errorf("stored smtp_password want enc:v2: ciphertext, got %q", st.SMTPPassword)
 	}
 	cfg, err := store.GetSMTPSettings(ctx)
 	if err != nil {
@@ -337,7 +337,7 @@ func TestSettingsSMTPAuditMasksPassword(t *testing.T) {
 	if strings.Contains(string(body), plainPassword) {
 		t.Errorf("audit response must not contain plaintext password, body: %s", body)
 	}
-	if strings.Contains(string(body), "enc:v1:") {
+	if strings.Contains(string(body), "enc:v1:") || strings.Contains(string(body), "enc:v2:") {
 		t.Errorf("audit response must not contain ciphertext password, body: %s", body)
 	}
 }
@@ -546,8 +546,8 @@ func TestSettingsUpdateDecoupledFromSMTPState(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetSettings: %v", err)
 		}
-		if !strings.HasPrefix(st.SMTPPassword, "enc:v1:") {
-			t.Errorf("stored smtp_password want enc:v1: ciphertext, got %q", st.SMTPPassword)
+		if !strings.HasPrefix(st.SMTPPassword, "enc:v2:") {
+			t.Errorf("stored smtp_password want enc:v2: ciphertext, got %q", st.SMTPPassword)
 		}
 	})
 

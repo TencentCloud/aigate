@@ -20,11 +20,18 @@ and cannot be deployed as multiple replicas.
 make run
 ```
 
-`make run` builds `bin/aigate` and starts it with a SQLite file:
+`make run` builds `bin/aigate` and starts it in development mode (`-dev`) with a
+SQLite file:
 
 ```bash
-bin/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token
+bin/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token -dev
 ```
+
+`-dev` is for local evaluation only: it relaxes exactly two defaults — a missing
+master key is allowed (plaintext storage plus a startup warning) and
+`-allow-private-upstreams` defaults to `true`. `dev-admin-token` is the local
+development token passed by `make run`, not a production default; omit
+`-init-admin-token` to have the gateway generate and print an admin token once.
 
 On SQLite the gateway creates its tables automatically at startup, so there is
 no schema step. `make build` produces the binary on its own, and `make test`
@@ -126,7 +133,9 @@ above 36500, a non-positive `response-background-timeout`, a
 `quota-exceeded-status` other than 429 or 403, a non-boolean `quota-fail-open`, an
 invalid `redis-url`, a negative
 `mcp-call-retention-days` or `agent-call-retention-days` or `notification-retention-days` or one above 36500, empty `addr`/`db-dsn`, a
-malformed master key, a non-JSON-object `-alert-config` or an invalid alert rule)
+malformed master key, a missing master key when `-dev` is not set, a
+`-previous-master-key` without `-master-key`, a non-JSON-object `-alert-config`
+or an invalid alert rule)
 makes the process exit rather than fall back silently.
 
 | Flag | Environment variable | Default | Validation / notes |
@@ -134,6 +143,7 @@ makes the process exit rather than fall back silently.
 | `-addr` | `AIGATE_ADDR` | `:8080` | Listen address. Must not be empty. |
 | `-db-type` | `AIGATE_DB_TYPE` | `sqlite` | `sqlite` or `mysql`. |
 | `-db-dsn` | `AIGATE_DB_DSN` | `aigate.db` | SQLite file path or MySQL DSN. Must not be empty. |
+| `-dev` | `AIGATE_DEV` | `false` | Development mode. Relaxes exactly two defaults: a missing master key is allowed (plaintext storage plus a startup warning), and `-allow-private-upstreams` defaults to `true`. Everything else stays strict, and an explicit flag or env value still overrides. Do not use in production. |
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | IANA name; used for quota windows and daily aggregation labels. Must load. |
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | Deprecated no-op, retained for backward compatibility. The value is still parsed and must be >= 1; usage accounting is synchronous and no longer uses this queue. |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | Capacity of the webhook event queue. Must be >= 1; an invalid value is rejected at startup rather than silently clamped. |
@@ -146,8 +156,9 @@ makes the process exit rather than fall back silently.
 | `-quota-fail-open` | `AIGATE_QUOTA_FAIL_OPEN` | `false` | When quota reservation infrastructure fails (e.g. a database error), fail closed with `503` by default; set `true` to warn and admit the request without a reservation. Quota-limit rejections stay enforced either way. Must be a boolean. |
 | `-redis-url` | `AIGATE_REDIS_URL` | (empty) | Redis URL shared by rate limiting **and** routing runtime state (inflight, latency, health cooldown): `redis://` or `rediss://` (e.g. `redis://user:pass@host:6379/0`). Empty = in-process limiter and per-instance routing metrics, **per instance only** (correct for a single replica); a production multi-replica deployment **must** set Redis or each replica counts and routes on its own state. An invalid URL rejects startup (`invalid redis-url: ...`); a failed startup Ping only warns. See "Rate limiting" and "Routing runtime metrics". |
 | `-init-admin-token` | `AIGATE_INIT_ADMIN_TOKEN` | (empty) | Bootstrap admin token. Empty means "generate and print once". |
-| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `true` | Allow private/loopback upstreams; set `false` to enable SSRF strict mode. |
-| `-master-key` | `AIGATE_MASTER_KEY` | (empty) | AES-256-GCM master key: 64 hex characters or base64 decoding to 32 bytes. Empty disables encryption (plaintext storage plus a startup warning). See "Secret encryption". |
+| `-allow-private-upstreams` | `AIGATE_ALLOW_PRIVATE_UPSTREAMS` | `false` (`true` with `-dev`) | Allow private/loopback upstreams. Without `-dev` the default `false` denies them; opt in explicitly with `true` (or run with `-dev`). An explicit flag or env value always wins over the mode default. See "Upstream SSRF policy". |
+| `-master-key` | `AIGATE_MASTER_KEY` | (empty) | AES-256-GCM master key: 64 hex characters or base64 decoding to 32 bytes. **Required unless `-dev` is set**: without either the process refuses to start. With `-dev`, empty disables encryption (plaintext storage plus a startup warning). See "Secret encryption". |
+| `-previous-master-key` | `AIGATE_PREVIOUS_MASTER_KEY` | (empty) | Old master key for an online rotation window. Requires `-master-key` and must differ from it. When set, startup launches background rotation of the three secret columns to the current key. Remove it only after clearing old tokenvault entries. See "Secret encryption". |
 | `-migrate-encrypt` | — | `false` | One-off start-up switch: encrypt existing plaintext secret rows and exit without serving. Requires `-master-key`. See "Secret encryption". |
 | `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite` or `es`. An unknown name is rejected at startup. Enabling it registers `GET /admin/request-logs` and `GET /admin/request-logs/{id}`. |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON object handed verbatim to the request-log plugin; a non-empty value must be a valid JSON object. |
@@ -489,11 +500,11 @@ saved configuration.
   invalid values return `400` and nothing is stored. An empty `smtp_host` disables the email
   channel.
 - **The SSRF policy applies to SMTP too.** SMTP connections are dialed through the same outbound
-  SSRF protection as upstream requests. With the default `-allow-private-upstreams=true`, private
-  and loopback SMTP relays are allowed. In strict mode (`-allow-private-upstreams=false`),
-  private/loopback SMTP hosts are rejected at dial time: delivery is recorded as failed while
-  in-site notifications are unaffected. Use a reachable public SMTP relay, or keep strict mode off
-  for an internal relay.
+  SSRF protection as upstream requests. Private and loopback SMTP relays are denied by default;
+  opt in with `-allow-private-upstreams=true` (or run with `-dev`, whose default for the switch is
+  `true`). Without the opt-in, a private/loopback SMTP host is rejected at dial time: delivery is
+  recorded as failed while in-site notifications are unaffected. Use a reachable public SMTP
+  relay, or explicitly opt in for an internal relay.
 
 ## Secret encryption
 
@@ -504,9 +515,17 @@ Model rows carry no key of their own. The three columns are covered by the same 
 
 | State | Behaviour |
 |-------|-----------|
-| No master key configured | Values are stored as plaintext. The gateway logs a warning at startup: `AIGATE_MASTER_KEY is not configured: credential secrets and upstream api keys will be stored in plaintext...`. |
-| Master key configured | New writes are encrypted with AES-256-GCM; the stored value is `enc:v1:<base64(nonce‖ciphertext)>`. Reads and forwards transparently decrypt to the plaintext for the upstream. |
+| No master key, `-dev` not set | The process refuses to start: `master key is required unless -dev is set: pass -master-key or AIGATE_MASTER_KEY, or use -dev`. |
+| No master key with `-dev` | Values are stored as plaintext. The gateway logs a warning at startup: `AIGATE_MASTER_KEY is not configured: credential secrets and upstream api keys will be stored in plaintext...`. |
+| Master key configured | New writes are encrypted with AES-256-GCM; the stored value is `enc:v2:<key-id>:<base64(nonce‖ciphertext)>`. Reads and forwards transparently decrypt to the plaintext for the upstream. |
 | Malformed master key | The process refuses to start and reports why. |
+
+**Ciphertext format.** `key-id` is the first 8 bytes of the SHA-256 of the raw 32-byte key,
+written as 16 lowercase hex characters. A `v2` ciphertext is decrypted with the key whose
+`key-id` matches — the current key, or the previous key during a rotation window. Legacy
+`enc:v1:<base64(nonce‖ciphertext)>` ciphertexts stay readable: they carry no key id, so the
+gateway tries the current key and then the previous key. A value with neither prefix is treated
+as plaintext.
 
 **Master key format.** It must decode to exactly 32 bytes, given as either 64
 hex characters or a base64 value (standard or URL-safe, padded or unpadded).
@@ -519,9 +538,9 @@ openssl rand -hex 32
 **"Configured means new writes are encrypted."** Enabling `-master-key` changes
 how *new and updated* values are written; it does **not** rewrite rows already
 stored in plaintext. Forwarding keeps working during the transition because the
-reader treats any value without the `enc:v1:` prefix as plaintext (and decrypts
-values that have it). To encrypt the existing rows in place, run the one-off
-migration:
+reader treats any value without the `enc:v1:`/`enc:v2:` prefix as plaintext (and
+decrypts values that have one). To encrypt the existing rows in place, run the
+one-off migration:
 
 ```bash
 # Encrypt existing plaintext secret rows, then exit (no server is started).
@@ -538,7 +557,9 @@ encryption migration finished: migrated=<n> skipped=<n> failed=<n>
 ```
 
 - `migrated` — plaintext rows that were encrypted in this run.
-- `skipped` — rows that were already `enc:v1:` ciphertext (or empty).
+- `skipped` — rows that were already ciphertext (`enc:v1:` or `enc:v2:`, under
+  any key) or empty. The migration does not rotate keys; use the rotation
+  procedure below for that.
 - `failed` — rows that could not be encrypted; the run does not abort on the
   first failure, so review the log for these.
 
@@ -546,12 +567,52 @@ The migration is **idempotent**: re-running it skips already-encrypted rows and
 does not double-encrypt. It requires a master key; run without one it exits with
 `-migrate-encrypt requires a master key`.
 
+**Online key rotation.** Set the new key as `-master-key` and the old key as
+`-previous-master-key` (or `AIGATE_MASTER_KEY` / `AIGATE_PREVIOUS_MASTER_KEY`).
+The previous key requires a current key and must differ from it (same format);
+an invalid or identical pair refuses startup. When both are configured, startup
+launches a background rotation over `credentials.secrets_json`, `webhooks.secret`
+and `settings.smtp_password` on every replica. Rows are rewritten from `enc:v1:`
+or old-key `enc:v2:` to a current-key `enc:v2:` with conditional updates, so
+concurrent writes are never overwritten; every replica can run it safely.
+The rotation result counts:
+
+- `migrated` — rows rewritten to a current-key `enc:v2:`.
+- `skipped` — rows already sealed with the current key, plaintext, or
+  concurrently rewritten (the conditional update did not match). Empty rows are
+  not scanned by the rotation.
+- `unrecoverable` — rows that are sealed but cannot be decrypted with the
+  current or previous key (unknown `key-id` or corrupt ciphertext). They are
+  logged with the table and row ID (never the value) and skipped permanently;
+  they are not retried. Fix by restoring the key that can decrypt those rows or
+  by re-entering that credential, webhook secret or SMTP password. Resolve these
+  rows before removing `-previous-master-key`.
+- `failed` — rows whose update failed, and scan failures. These are retried every
+  minute until they succeed or the process shuts down.
+
+Completion is logged as
+`master key rotation finished: remove -previous-master-key only after clearing old tokenvault entries (see docs/deploy)`
+with `migrated`, `skipped` and `unrecoverable` counts; `unrecoverable > 0` adds a
+`WARN` line. Without a previous key no background rotation runs (`enc:v1:` rows
+stay readable).
+
+**Clear tokenvault entries before removing the old key.** Guardrail `tokenize`
+mappings are sealed with the master key and are **not** part of the DB rotation.
+With Redis they live under the `aigate:pii:` key prefix; without Redis they are
+in-process and cleared by a restart. During the current+previous window these
+entries remain readable. Removing `-previous-master-key` while old entries still
+exist makes them undecryptable: a scope's `Snapshot` fails if any entry in it
+cannot be decrypted, so restoration degrades to masking for that entire scope
+(including current-key tokens newly written in that scope) until the old entries
+are cleaned up; new writes still succeed. Clear the `aigate:pii:*` keys in a
+maintenance window (or confirm they have expired) before removing the previous
+key.
+
 > **Back up the master key and keep it safe.** There is no key-escrow or
 > recovery path: if the master key is lost, every encrypted value becomes
 > unreadable and upstream calls fail. Store it in your secret manager, not in
-> the repository or the database. Rotating the key is not supported by the
-> current build — re-encrypting to a new key would require a dedicated
-> migration.
+> the repository or the database. Rotation requires both keys to be configured
+> as described above; see "Upgrading to 0.4.0 and rotating the master key".
 
 ## Docker
 
@@ -563,6 +624,8 @@ The repository ships a multi-stage `Dockerfile`: it builds a static binary
 docker build -t aigate .
 ```
 
+Release images are tagged `0.4.0` (`ghcr.io/tencentcloud/aigate:0.4.0`).
+
 Run it with SQLite (the default). The default DSN is `/data/aigate.db`, and the
 image pre-creates `/data` as a writable volume for the non-root user, so mount a
 host directory there to persist data:
@@ -571,10 +634,15 @@ host directory there to persist data:
 docker run -d --name aigate \
   -p 8080:8080 \
   -v "$PWD/gateway-data:/data" \
-  -e AIGATE_INIT_ADMIN_TOKEN='<bootstrap-admin-token>' \
   -e AIGATE_MASTER_KEY='<64-hex-or-base64-key>' \
   aigate
 ```
+
+`AIGATE_MASTER_KEY` is required: without it the container exits at startup with
+`master key is required unless -dev is set...` (do not add `-dev` to a production
+container). On the first start with no admin, the gateway generates an admin token
+and prints it **once** to stdout — read it with `docker logs aigate`; set
+`AIGATE_INIT_ADMIN_TOKEN` to choose your own token instead.
 
 Notes:
 
@@ -582,14 +650,22 @@ Notes:
 - **Data directory** — SQLite defaults to the container working directory path
   `/data/aigate.db`. Mount a volume at `/data` to keep the database across
   restarts; without a mount, a container restart loses all data.
-- **Master key** — pass `-e AIGATE_MASTER_KEY=…` to enable encryption. Omit it
-  to run in plaintext (with a startup warning); see "Secret encryption".
+- **Master key** — `-e AIGATE_MASTER_KEY=…` is required; see "Secret encryption".
+- **Admin token** — `AIGATE_INIT_ADMIN_TOKEN` is optional. When empty, the first
+  start generates a token and prints it once (see above); only its hash is stored.
 - **Health check** — the image declares a `HEALTHCHECK` that calls
   `GET /healthz` (via `wget`) every 30s, with a 3s timeout and a 5s start
   period. `docker ps` shows `healthy`/`unhealthy`; a healthy response is
   `{"status":"ok"}`.
 - **MySQL** — override the command to point at an external database:
   `docker run ... aigate -db-type mysql -db-dsn '<DSN>' -master-key '<key>'`.
+
+**Docker Compose.** The repository's `docker-compose.yml` runs
+`ghcr.io/tencentcloud/aigate:0.4.0` and reads `AIGATE_MASTER_KEY` from the
+environment; `docker compose up` fails with an error when it is unset. It does
+not pass `-dev`, and `AIGATE_INIT_ADMIN_TOKEN` has no default: when empty, the
+first start generates an admin token and prints it once to the container logs
+(`docker compose logs aigate`).
 
 ## Upstream SSRF policy
 
@@ -610,27 +686,32 @@ Two tiers of addresses are denied:
    (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0`, `::`),
    multicast/broadcast, `0.0.0.0/8`, `192.0.0.0/24`, `240.0.0.0/4`, and the
    TEST-NET ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`).
-2. **Denied in strict mode only** — allowed by default, rejected when
-   `-allow-private-upstreams=false`. This covers loopback (`127.0.0.0/8`,
-   `::1`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT
+2. **Private/loopback tier** — denied by default. Allowed only when
+   `-allow-private-upstreams=true` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`) is
+   set explicitly, or when the process runs with `-dev`, which supplies `true` as
+   the default for this switch. This covers loopback (`127.0.0.0/8`, `::1`),
+   RFC1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT
    (`100.64.0.0/10`), `198.18.0.0/15`, ULA (`fc00::/7`), and `2001:db8::/32`.
 
-Private and loopback upstreams are therefore usable out of the box — a local
-Ollama/vLLM instance, a self-hosted model service on a private network, or a
-local API proxy. When every upstream or webhook target must be public, tighten it:
+In production (no `-dev`) private and loopback upstreams are blocked unless you
+opt in explicitly. The startup security self-check reports the effective value and
+whether it came from the flag, the environment variable, or the mode default. To
+allow a local Ollama/vLLM instance, a self-hosted model service on a private
+network, or a local API proxy:
 
 ```bash
-bin/aigate ... -allow-private-upstreams=false
+bin/aigate ... -allow-private-upstreams=true
 # or
-AIGATE_ALLOW_PRIVATE_UPSTREAMS=false bin/aigate ...
+AIGATE_ALLOW_PRIVATE_UPSTREAMS=true bin/aigate ...
 ```
 
-In strict mode an upstream that resolves to a private or loopback address is
-rejected with a `target address not allowed` error. The switch only controls
-this tier; the permanently denied set (including cloud metadata addresses)
-stays blocked in every configuration. The same policy applies to webhook
-delivery, so a webhook receiver on a private network is governed by the same
-switch.
+For local development you can relax both this default and the master-key
+requirement at once with `-dev`. Without the opt-in, an upstream that resolves to
+a private or loopback address is rejected with a `target address not allowed`
+error. The switch only controls this tier; the permanently denied set (including
+cloud metadata addresses) stays blocked in every configuration. The same policy
+applies to webhook delivery (and SMTP), so a webhook receiver on a private network
+is governed by the same switch.
 
 Environment proxies (`HTTP_PROXY` / `HTTPS_PROXY`) are **not** honored for
 upstream requests: with a proxy, the dial-time check would validate the proxy
@@ -653,13 +734,44 @@ either commits before a success terminal or fails the request (see "Durable usag
 and quota reservation"). Derived daily aggregates are projected asynchronously through the
 outbox, and webhook delivery is best-effort with retries.
 
+### Startup security self-check
+
+After the bootstrap admin is ready and before the HTTP listener starts, the
+gateway logs a structured startup self-check report. It never blocks startup and
+never prints key material or tokens. Each finding is one structured slog line
+`security self-check` with `check`, `warn` and the fields below; a final
+`security self-check complete` line reports the `warnings` count.
+
+| `check` | Fields | Warns when |
+|---------|--------|------------|
+| `mode` | `dev` | — (reports whether `-dev` is active) |
+| `encryption` | `enabled`, `key_id`, `previous_key_id` | encryption is disabled (`key_id` / `previous_key_id` are empty when not configured) |
+| `ssrf` | `allow_private_upstreams`, `source` (`flag` / `env` / `default`) | private/loopback upstreams are allowed |
+| `admin_bootstrap` | `outcome` (`existing` / `configured` / `generated`) | — (`generated` means the token was printed once at startup) |
+| `secret_rows` | `table`, `column`, `plaintext`, `current_key`, `legacy_v1`, `unknown_key` (one line per column) | any plaintext, legacy `enc:v1:`, or `unknown_key` row (any `enc:v2:` row not sealed by the current key, including old-key rows during a rotation window); or ciphertext rows while encryption is disabled; a failed scan is one line with `error` |
+| `risky_flags` | `metrics_public` | `-metrics-public=true` |
+
+The three scanned columns are `credentials.secrets_json`, `webhooks.secret` and
+`settings.smtp_password`. Plaintext rows in production are only warned about and
+do not block startup: run `-migrate-encrypt` or re-save the configuration to
+encrypt them. `legacy_v1` rows remain readable while the key that sealed them is
+configured (current or previous); the dual-key rotation rewrites them to
+current-key `enc:v2:`. `unknown_key` counts every `enc:v2:` row not sealed by the
+current key: old-key `enc:v2:` rows in a rotation window are included and will be
+rewritten by the background rotation. Only a truly unknown key-id or corrupt
+ciphertext cannot be decrypted and needs the sealing key restored or that
+configuration re-entered. The self-check runs before the background rotation
+starts, so those rows warn on that startup. A failed scan is reported as one
+warning and does not block startup.
+
 ### Logging
 
 Logs are structured and go to stderr via `log/slog`. Startup logs the listen
-address, DB type, timezone, and the SSRF setting (and a warning when no master
-key is set); the `stopped` line logs all four dropped counters. Request-path
-failures (model resolution, upstream errors, accounting write failures) and webhook
-delivery failures are logged with the relevant identifiers.
+address, DB type, timezone, and the startup security self-check report (which
+includes the SSRF setting and an encryption-disabled warning); the `stopped` line
+logs all four dropped counters. Request-path failures (model resolution, upstream
+errors, accounting write failures) and webhook delivery failures are logged with the
+relevant identifiers.
 
 ### First-boot admin token
 
@@ -727,6 +839,81 @@ throwaway SQLite database (created by the gateway via `AutoMigrate`, deleted aft
 dedicated `aigate_e2e` database, imports `sql/init.sql`, and runs the same suite; set
 `AIGATE_E2E_MYSQL_USE_EXISTING=1` to reuse an already running MySQL service instead. See
 `test/e2e/README.md` for prerequisites and environment overrides.
+
+## Upgrading to 0.4.0 and rotating the master key
+
+This section covers only the 0.4.0 defaults, ciphertext format and master-key
+switching. It does not replace the schema work: 0.4.0 MySQL schema migrations still
+follow the 0.4.0 Breaking section of `CHANGELOG.md` and the MySQL sections below
+(including the `protocol_type` JSON-array change, which has no compatibility with
+legacy bare-string rows — rebuild from the updated `sql/init.sql` when upgrading).
+SQLite picks up schema changes through AutoMigrate at startup.
+
+**0.3.0 and 0.4.0 replicas must not run at the same time**: 0.3.0
+only recognises `enc:v1:` and treats an `enc:v2:` value as plaintext, so it would
+forward the ciphertext itself as a credential. Replace every replica in one step.
+
+Existing deployments upgrading to 0.4.0 must either:
+
+- configure a master key (`-master-key` or `AIGATE_MASTER_KEY`; reuse the key the
+  0.3.0 deployment used if it had one, otherwise set one now), or
+- pass `-dev` (development only; never for a production deployment).
+
+A deployment that relies on private/loopback upstreams must also set
+`-allow-private-upstreams=true` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`), because
+the production default is now `false`.
+
+### Upgrade from 0.3.0 to 0.4.0 (keeping the master key)
+
+1. Stop all 0.3.0 replicas.
+2. On MySQL, run the schema migrations required by 0.4.0 — in particular
+   `sql/20261223-remove-routing-scope.sql`, `sql/20261225-user-access-token.sql`
+   and `sql/20261225-quota-unit.sql`, plus any other script required by the
+   `CHANGELOG.md` 0.4.0 notes and the MySQL sections below — and rebuild from the
+   updated `sql/init.sql` for the `protocol_type` JSON-array change. SQLite uses
+   AutoMigrate at startup.
+3. Start 0.4.0 on all replicas with the same master key the 0.3.0 deployment used,
+   or set a master key now if it had none (no previous key is needed in this step).
+4. Confirm the startup self-check reports encryption enabled with the expected
+   `key_id`, and that its warnings match your intent; then verify requests work.
+
+Existing `enc:v1:` rows stay readable (any row that is updated is re-encrypted as
+`enc:v2:`, and the dual-key rotation rewrites the rest). Plaintext rows are only
+warned about; encrypt them with `-migrate-encrypt`.
+
+### Rotate the master key (online)
+
+Every replica must run 0.4.0, and the key ring must switch on all replicas together.
+
+1. On every replica, set the new key as `-master-key` and the old key as
+   `-previous-master-key` (or `AIGATE_MASTER_KEY` / `AIGATE_PREVIOUS_MASTER_KEY`),
+   then restart all replicas together. **The key ring must switch on all replicas
+   together**: a replica still on the old ring alone (`current=A`, no previous
+   key) cannot decrypt rows already re-sealed under the new key B. Take all
+   old-ring replicas out of service before any new-ring replica starts serving
+   requests; never roll the key-ring change replica by replica. Do not configure
+   the previous key on only some replicas.
+2. The gateway starts background rotation of `credentials.secrets_json`,
+   `webhooks.secret` and `settings.smtp_password`; concurrent replicas are safe
+   because updates are conditional. On every replica wait for
+   `master key rotation finished: remove -previous-master-key only after clearing old tokenvault entries (see docs/deploy)`.
+   `migrated` and `skipped` are normal. If `unrecoverable > 0`, those rows are
+   logged and skipped permanently: restore the key that can decrypt them or
+   re-enter that credential, webhook secret or SMTP password, then restart the
+   replica so rotation runs again (it is idempotent). `failed` rows and scan
+   errors retry every minute automatically.
+3. Clear tokenvault entries sealed with the old key (Redis keys under the
+   `aigate:pii:` prefix) in a maintenance window, or confirm they have expired.
+   In-process (no Redis) entries are cleared by restarting the gateway.
+4. Only after that, remove `-previous-master-key` from every replica and restart.
+
+Removing the previous key while old tokenvault entries still exist makes those
+entries undecryptable: a scope's `Snapshot` fails if any entry in it cannot be
+decrypted, so restoration degrades to masking for that entire scope — including
+current-key tokens newly written in that scope — until the old entries are
+cleaned up. New writes still succeed. `-previous-master-key` requires `-master-key`,
+uses the same format, and must differ from it; an invalid or identical key refuses
+startup. Rotating again uses the same procedure.
 
 ## Historical: upgrading from 0.1.0 to 0.2.0 (0.2.x only; 0.3.0 is fresh-install only)
 
