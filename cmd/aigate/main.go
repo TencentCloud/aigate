@@ -38,6 +38,7 @@ import (
 	"aigate/internal/config"
 	"aigate/internal/crypto"
 	"aigate/internal/event"
+	"aigate/internal/finops"
 	"aigate/internal/guardrail"
 	_ "aigate/internal/guardrail/decision"  // 空导入：init() 注册 decision_model kind
 	_ "aigate/internal/guardrail/httpguard" // 空导入：init() 注册 http kind
@@ -324,6 +325,11 @@ func run() error {
 	usage.SetObserver(metricsCollector)
 	proxyHandler.SetMetricsObserver(metricsCollector)
 	eval.Start()
+	// 成本告警评估器：同样在 Start 前装配通知订阅方，评估循环按固定周期评估并驱动状态机。
+	finopsEval := finops.NewEvaluator(store)
+	finopsEval.SetNotifier(notifySvc)
+	finopsEval.Start()
+	slog.Info("finops cost alert evaluator started")
 	// 可逆令牌化的映射存储：未配主密钥时 NewWithClient 返回 nil（tokenize 全量降级为
 	// 不可逆 mask）；单实例且未配 Redis 时回退内存实现并告警。注入后 Reload 一次，
 	// 让本次加载的快照条目拿到 vault（引擎首次 Start 早于此处）。
@@ -473,7 +479,7 @@ func run() error {
 	}
 
 	// 优雅停机：停新请求 → 关闭 MCP 下游会话并排空审计队列 → 排空请求日志与回调事件 →
-	// 停告警评估循环 → 卸载事件投递器 → 卸载通知服务并等待邮件 worker 退出 →
+	// 停告警与成本告警评估循环 → 卸载事件投递器 → 卸载通知服务并等待邮件 worker 退出 →
 	// 排空护栏运行记录、用量与事件队列（共用同一 10s 停机预算）→ 退出。
 	slog.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -497,6 +503,8 @@ func run() error {
 	callbackDispatcher.Stop(shutdownCtx)
 	// 评估循环停止后才能卸载事件投递器，否则最后一轮 alert 事件会落到 no-op 出口。
 	eval.Stop(shutdownCtx)
+	// 先停成本告警评估循环，再卸载事件投递器，保证最后一轮告警事件与通知出口仍可用。
+	finopsEval.Stop(shutdownCtx)
 	event.SetDefault(nil)
 	// 卸载通知默认实例并等待邮件 worker 退出（共用同一 10s 停机预算，先于 store 关闭）。
 	notify.SetDefault(nil)
