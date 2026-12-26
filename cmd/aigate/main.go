@@ -180,9 +180,13 @@ func run() error {
 		slog.Info("auto service model backfill created service models", "count", created)
 	}
 
-	if err := bootstrapAdmin(context.Background(), store, cfg.InitAdminToken); err != nil {
+	boot, err := bootstrapAdmin(context.Background(), store, cfg.InitAdminToken)
+	if err != nil {
 		return err
 	}
+	// 启动安全自检：在初始管理员就绪后、开始监听前输出；计数失败仅告警，不阻断启动。
+	counts, countsErr := model.CountSecretRows(context.Background(), store)
+	logSecurityFindings(buildSecurityFindings(cfg, boot, counts, countsErr))
 
 	// 护栏引擎：全进程唯一实例。Start 首次加载快照失败必须拒绝启动——
 	// 否则引擎会带着空快照静默运行（既没有 TTL 刷新，也没有运行记录写入器）。
@@ -632,16 +636,18 @@ func registerMCPGateway(
 // bootstrapAdmin 确保存在初始管理员：
 //   - 已存在任一 admin：跳过（指定了 -init-admin-token 时仅提示忽略）；
 //   - 不存在：使用指定 token 创建，或自动生成并打印一次（明文不落库）。
-func bootstrapAdmin(ctx context.Context, store *model.Store, initToken string) error {
+//
+// 返回实际采取的处置（existing / configured / generated），供启动安全自检报告使用。
+func bootstrapAdmin(ctx context.Context, store *model.Store, initToken string) (bootstrapOutcome, error) {
 	n, err := store.CountUsersByRole(ctx, model.RoleAdmin)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if n > 0 {
 		if initToken != "" {
 			slog.Info("admin already exists, -init-admin-token ignored")
 		}
-		return nil
+		return bootstrapExisting, nil
 	}
 
 	token := initToken
@@ -649,7 +655,7 @@ func bootstrapAdmin(ctx context.Context, store *model.Store, initToken string) e
 	if token == "" {
 		t, _, _, err := model.GenerateToken(model.TokenPrefixAccess)
 		if err != nil {
-			return err
+			return "", err
 		}
 		token = t
 		generated = true
@@ -661,13 +667,13 @@ func bootstrapAdmin(ctx context.Context, store *model.Store, initToken string) e
 		APITokenHash: model.HashToken(token),
 	}
 	if err := store.CreateUser(ctx, admin); err != nil {
-		return fmt.Errorf("create bootstrap admin: %w", err)
+		return "", fmt.Errorf("create bootstrap admin: %w", err)
 	}
 	if generated {
 		fmt.Printf("initial admin token (shown once): %s\n", token)
 		slog.Info("bootstrap admin created", "token", "generated")
-	} else {
-		slog.Info("bootstrap admin created", "token", "from -init-admin-token")
+		return bootstrapGenerated, nil
 	}
-	return nil
+	slog.Info("bootstrap admin created", "token", "from -init-admin-token")
+	return bootstrapConfigured, nil
 }
