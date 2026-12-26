@@ -1356,6 +1356,11 @@ func (s *streamWriter) Flush() {
 	s.flusher.Flush()
 }
 
+// usageRecordTimeout 是一次记账事务的独立超时：记账必须脱离请求/后台的取消继续完成
+// （客户端断开、后台 cancel、超时都可能发生在上游已产生 token 之后），但仍需有界，
+// 避免存储异常时无限期挂住请求或后台 goroutine。
+const usageRecordTimeout = 5 * time.Second
+
 // logUsage 同步记录一条用量（计价、账本、outbox 与预占结算都在 h.usage.Record 内完成），
 // Record 成功后才发出 callback 与 request.completed 事件；失败返回错误且不发事件。
 // 非流式调用方必须在写响应前调用，失败按入口协议返回 503。
@@ -1460,9 +1465,18 @@ func (h *Handler) logUsageWithGate(
 		if qs != nil {
 			reservations = qs.allReservations()
 		}
-		if err := h.usage.Record(ctx, &entry, reservations); err != nil {
+		// 记账必须脱离请求/后台 ctx 的取消：账本、outbox 与预占结算同属一个事务，
+		// 若沿用已取消的 ctx，客户端断开、后台 cancel 或超时会让已消耗的 token
+		// 丢失且预占被入口 defer 误按 released 退回（配额欠计）。
+		// 只对 Record 使用脱离取消且有独立超时的 ctx，保留 ctx values（quotaState 等）；
+		// 限流结算、尾帧门、markSettled、callback/event 仍用原 ctx，不改变其余语义；
+		// 真实 DB 失败仍返回错误并按 503/fail-closed 处理。
+		recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), usageRecordTimeout)
+		recordErr := h.usage.Record(recordCtx, &entry, reservations)
+		cancelRecord()
+		if recordErr != nil {
 			finishGate(false)
-			return wrapQuotaUnavailable(err)
+			return wrapQuotaUnavailable(recordErr)
 		}
 		if qs != nil {
 			qs.markSettled()
