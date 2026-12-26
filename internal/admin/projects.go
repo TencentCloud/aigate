@@ -14,6 +14,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -24,15 +25,18 @@ import (
 
 // projectResponse 是项目的对外表示：项目复用 users 表，但不暴露 token/前缀/角色/类型。
 type projectResponse struct {
-	ID                  uint      `json:"id"`
-	Name                string    `json:"name"`
-	GroupID             uint      `json:"group_id"`
-	Enabled             bool      `json:"enabled"`
-	TokenQuotaRules     string    `json:"token_quota_rules"`
-	RPMLimit            int       `json:"rpm_limit"`
-	TPMLimit            int       `json:"tpm_limit"`
-	MaxParallelRequests int       `json:"max_parallel_requests"`
-	AllowedModelIDs     []uint    `json:"allowed_model_ids"`
+	ID                  uint   `json:"id"`
+	Name                string `json:"name"`
+	GroupID             uint   `json:"group_id"`
+	Enabled             bool   `json:"enabled"`
+	TokenQuotaRules     string `json:"token_quota_rules"`
+	RPMLimit            int    `json:"rpm_limit"`
+	TPMLimit            int    `json:"tpm_limit"`
+	MaxParallelRequests int    `json:"max_parallel_requests"`
+	AllowedModelIDs     []uint `json:"allowed_model_ids"`
+	// CostSpikeMultiplier / CostSpikeMinAmount 成本突增阈值覆盖；null = 继承全局设置。
+	CostSpikeMultiplier *float64  `json:"cost_spike_multiplier"`
+	CostSpikeMinAmount  *int64    `json:"cost_spike_min_amount"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
 }
@@ -50,14 +54,16 @@ type projectCreateRequest struct {
 
 // projectUpdateRequest 是项目的局部更新请求：指针字段用于区分「未传」与「零值」。
 type projectUpdateRequest struct {
-	Name                *string `json:"name"`
-	GroupID             *uint   `json:"group_id"`
-	Enabled             *bool   `json:"enabled"`
-	TokenQuotaRules     *string `json:"token_quota_rules"`
-	RPMLimit            *int    `json:"rpm_limit"`
-	TPMLimit            *int    `json:"tpm_limit"`
-	MaxParallelRequests *int    `json:"max_parallel_requests"`
-	AllowedModelIDs     *[]uint `json:"allowed_model_ids"`
+	Name                *string         `json:"name"`
+	GroupID             *uint           `json:"group_id"`
+	Enabled             *bool           `json:"enabled"`
+	TokenQuotaRules     *string         `json:"token_quota_rules"`
+	RPMLimit            *int            `json:"rpm_limit"`
+	TPMLimit            *int            `json:"tpm_limit"`
+	MaxParallelRequests *int            `json:"max_parallel_requests"`
+	AllowedModelIDs     *[]uint         `json:"allowed_model_ids"`
+	CostSpikeMultiplier json.RawMessage `json:"cost_spike_multiplier"`
+	CostSpikeMinAmount  json.RawMessage `json:"cost_spike_min_amount"`
 }
 
 func handleCreateProject(store *model.Store) http.HandlerFunc {
@@ -148,7 +154,7 @@ func handleCreateProject(store *model.Store) http.HandlerFunc {
 			u = updated
 		}
 		setAudit(r, auditActionCreate, auditResourceProject, u.ID, u.Username, userCreateAuditChanges(u)...)
-		httpx.WriteJSON(w, http.StatusCreated, toProjectResponse(u))
+		httpx.WriteJSON(w, http.StatusCreated, toProjectResponse(u, nil))
 	}
 }
 
@@ -163,12 +169,17 @@ func handleListProjects(store *model.Store) http.HandlerFunc {
 			writeInternalError(w, err)
 			return
 		}
+		overrides, err := store.ListFinOpsAlertOverrides(r.Context(), model.FinOpsScopeProject)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
 		out := make([]projectResponse, 0, len(projects))
 		for i := range projects {
 			if !scopeAllowsProject(scope, &projects[i]) {
 				continue
 			}
-			out = append(out, toProjectResponse(&projects[i]))
+			out = append(out, toProjectResponse(&projects[i], overrideFor(overrides, projects[i].ID)))
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"projects": out})
 	}
@@ -190,6 +201,12 @@ func handleUpdateProject(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		patch, err := parseFinOpsOverridePatch(req.CostSpikeMultiplier, req.CostSpikeMinAmount)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		overrideUpdate := hasFinOpsOverrideFields(req.CostSpikeMultiplier, req.CostSpikeMinAmount)
 		fields := make(map[string]any)
 		if req.Name != nil {
 			name := strings.TrimSpace(*req.Name)
@@ -261,8 +278,17 @@ func handleUpdateProject(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusNotFound, "project not found")
 			return
 		}
+		if !scope.all && overrideUpdate {
+			httpx.WriteError(w, http.StatusForbidden, "only admin can update cost alert overrides")
+			return
+		}
 		if !scope.all && req.GroupID != nil && (*req.GroupID == 0 || !scope.allowsGroup(*req.GroupID)) {
 			httpx.WriteError(w, http.StatusForbidden, "group must be within your scope")
+			return
+		}
+		beforeOV, err := store.GetFinOpsAlertOverride(r.Context(), model.FinOpsScopeProject, id)
+		if err != nil {
+			writeInternalError(w, err)
 			return
 		}
 		u, err := store.UpdateUser(r.Context(), id, fields)
@@ -270,8 +296,20 @@ func handleUpdateProject(store *model.Store) http.HandlerFunc {
 			writeLookupError(w, err, "project")
 			return
 		}
-		setAudit(r, auditActionUpdate, auditResourceProject, u.ID, u.Username, userUpdateAuditChanges(before, u)...)
-		httpx.WriteJSON(w, http.StatusOK, toProjectResponse(u))
+		afterOV := beforeOV
+		changes := userUpdateAuditChanges(before, u)
+		if overrideUpdate {
+			multAfter, minAfter := applyFinOpsOverridePatch(beforeOV, patch)
+			if err := store.SetFinOpsAlertOverride(r.Context(), model.FinOpsScopeProject, id, multAfter, minAfter); err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			afterOV = newFinOpsOverrideView(model.FinOpsScopeProject, id, multAfter, minAfter)
+			changes = append(changes, finopsOverrideAuditChanges(
+				overrideMultiplier(beforeOV), overrideMinAmount(beforeOV), multAfter, minAfter)...)
+		}
+		setAudit(r, auditActionUpdate, auditResourceProject, u.ID, u.Username, changes...)
+		httpx.WriteJSON(w, http.StatusOK, toProjectResponse(u, afterOV))
 	}
 }
 
@@ -309,7 +347,7 @@ func handleDeleteProject(store *model.Store) http.HandlerFunc {
 }
 
 // toProjectResponse 将用户行转为项目对外表示（Name 映射 users.username）。
-func toProjectResponse(u *model.User) projectResponse {
+func toProjectResponse(u *model.User, override *model.FinOpsAlertOverride) projectResponse {
 	return projectResponse{
 		ID:                  u.ID,
 		Name:                u.Username,
@@ -320,6 +358,8 @@ func toProjectResponse(u *model.User) projectResponse {
 		TPMLimit:            u.TPMLimit,
 		MaxParallelRequests: u.MaxParallelRequests,
 		AllowedModelIDs:     allowedModelIDsResponse(u.AllowedModelIDs),
+		CostSpikeMultiplier: overrideMultiplier(override),
+		CostSpikeMinAmount:  overrideMinAmount(override),
 		CreatedAt:           u.CreatedAt,
 		UpdatedAt:           u.UpdatedAt,
 	}

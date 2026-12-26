@@ -15,6 +15,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -36,18 +37,21 @@ type groupResponse struct {
 	// GlobalTokenQuotaRules 组共享预算规则（按该组及其后代子树用量计量）：空串/非法 JSON = 未配置；"[]" = 显式不限。
 	GlobalTokenQuotaRules string `json:"global_token_quota_rules"`
 	// RPMLimit / TPMLimit / MaxParallelRequests 成员默认限流与并发上限，沿活跃祖先链取非零最小值继承；0 = 不限。
-	RPMLimit               int       `json:"rpm_limit"`
-	TPMLimit               int       `json:"tpm_limit"`
-	MaxParallelRequests    int       `json:"max_parallel_requests"`
-	AllowedModelIDs        []uint    `json:"allowed_model_ids"`
-	AllowedModelIDsCap     []uint    `json:"allowed_model_ids_cap"`
-	MemberTokenQuotaCap    string    `json:"member_token_quota_cap"`
-	SharedTokenQuotaCap    string    `json:"shared_token_quota_cap"`
-	RPMLimitCap            int       `json:"rpm_limit_cap"`
-	TPMLimitCap            int       `json:"tpm_limit_cap"`
-	MaxParallelRequestsCap int       `json:"max_parallel_requests_cap"`
-	CreatedAt              time.Time `json:"created_at"`
-	UpdatedAt              time.Time `json:"updated_at"`
+	RPMLimit               int    `json:"rpm_limit"`
+	TPMLimit               int    `json:"tpm_limit"`
+	MaxParallelRequests    int    `json:"max_parallel_requests"`
+	AllowedModelIDs        []uint `json:"allowed_model_ids"`
+	AllowedModelIDsCap     []uint `json:"allowed_model_ids_cap"`
+	MemberTokenQuotaCap    string `json:"member_token_quota_cap"`
+	SharedTokenQuotaCap    string `json:"shared_token_quota_cap"`
+	RPMLimitCap            int    `json:"rpm_limit_cap"`
+	TPMLimitCap            int    `json:"tpm_limit_cap"`
+	MaxParallelRequestsCap int    `json:"max_parallel_requests_cap"`
+	// CostSpikeMultiplier / CostSpikeMinAmount 成本突增阈值覆盖；null = 继承全局设置。
+	CostSpikeMultiplier *float64  `json:"cost_spike_multiplier"`
+	CostSpikeMinAmount  *int64    `json:"cost_spike_min_amount"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // groupCreateRequest 是创建请求；token_quota_rules 省略或空串表示未配置。
@@ -70,20 +74,22 @@ type groupCreateRequest struct {
 
 // groupUpdateRequest 是局部更新请求：指针字段用于区分「未传」与「零值」。
 type groupUpdateRequest struct {
-	Name                   *string `json:"name"`
-	ParentGroupID          *uint   `json:"parent_group_id"`
-	TokenQuotaRules        *string `json:"token_quota_rules"`
-	GlobalTokenQuotaRules  *string `json:"global_token_quota_rules"`
-	RPMLimit               *int    `json:"rpm_limit"`
-	TPMLimit               *int    `json:"tpm_limit"`
-	MaxParallelRequests    *int    `json:"max_parallel_requests"`
-	AllowedModelIDs        *[]uint `json:"allowed_model_ids"`
-	AllowedModelIDsCap     *[]uint `json:"allowed_model_ids_cap"`
-	MemberTokenQuotaCap    *string `json:"member_token_quota_cap"`
-	SharedTokenQuotaCap    *string `json:"shared_token_quota_cap"`
-	RPMLimitCap            *int    `json:"rpm_limit_cap"`
-	TPMLimitCap            *int    `json:"tpm_limit_cap"`
-	MaxParallelRequestsCap *int    `json:"max_parallel_requests_cap"`
+	Name                   *string         `json:"name"`
+	ParentGroupID          *uint           `json:"parent_group_id"`
+	TokenQuotaRules        *string         `json:"token_quota_rules"`
+	GlobalTokenQuotaRules  *string         `json:"global_token_quota_rules"`
+	RPMLimit               *int            `json:"rpm_limit"`
+	TPMLimit               *int            `json:"tpm_limit"`
+	MaxParallelRequests    *int            `json:"max_parallel_requests"`
+	AllowedModelIDs        *[]uint         `json:"allowed_model_ids"`
+	AllowedModelIDsCap     *[]uint         `json:"allowed_model_ids_cap"`
+	MemberTokenQuotaCap    *string         `json:"member_token_quota_cap"`
+	SharedTokenQuotaCap    *string         `json:"shared_token_quota_cap"`
+	RPMLimitCap            *int            `json:"rpm_limit_cap"`
+	TPMLimitCap            *int            `json:"tpm_limit_cap"`
+	MaxParallelRequestsCap *int            `json:"max_parallel_requests_cap"`
+	CostSpikeMultiplier    json.RawMessage `json:"cost_spike_multiplier"`
+	CostSpikeMinAmount     json.RawMessage `json:"cost_spike_min_amount"`
 }
 
 func handleCreateGroup(store *model.Store) http.HandlerFunc {
@@ -219,7 +225,7 @@ func handleCreateGroup(store *model.Store) http.HandlerFunc {
 			auditChange{Field: "tpm_limit_cap", Before: nil, After: g.TPMLimitCap},
 			auditChange{Field: "max_parallel_requests_cap", Before: nil, After: g.MaxParallelRequestsCap},
 		)
-		httpx.WriteJSON(w, http.StatusCreated, toGroupResponse(g))
+		httpx.WriteJSON(w, http.StatusCreated, toGroupResponse(g, nil))
 	}
 }
 
@@ -234,12 +240,17 @@ func handleListGroups(store *model.Store) http.HandlerFunc {
 			writeInternalError(w, err)
 			return
 		}
+		overrides, err := store.ListFinOpsAlertOverrides(r.Context(), model.FinOpsScopeGroup)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
 		out := make([]groupResponse, 0, len(groups))
 		for i := range groups {
 			if !scope.allowsGroup(groups[i].ID) {
 				continue
 			}
-			out = append(out, toGroupResponse(&groups[i]))
+			out = append(out, toGroupResponse(&groups[i], overrideFor(overrides, groups[i].ID)))
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"user_groups": out})
 	}
@@ -265,7 +276,12 @@ func handleGetGroup(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusNotFound, "group not found")
 			return
 		}
-		httpx.WriteJSON(w, http.StatusOK, toGroupResponse(g))
+		ov, err := store.GetFinOpsAlertOverride(r.Context(), model.FinOpsScopeGroup, g.ID)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, toGroupResponse(g, ov))
 	}
 }
 
@@ -294,8 +310,23 @@ func handleUpdateGroup(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		patch, err := parseFinOpsOverridePatch(req.CostSpikeMultiplier, req.CostSpikeMinAmount)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		overrideUpdate := hasFinOpsOverrideFields(req.CostSpikeMultiplier, req.CostSpikeMinAmount)
+		if !scope.all && overrideUpdate {
+			httpx.WriteError(w, http.StatusForbidden, "only admin can update cost alert overrides")
+			return
+		}
 		if !scope.all && hasGroupCapsUpdate(&req) {
 			httpx.WriteError(w, http.StatusForbidden, "only admin can update parent_group_id or quota and rate caps")
+			return
+		}
+		beforeOV, err := store.GetFinOpsAlertOverride(r.Context(), model.FinOpsScopeGroup, id)
+		if err != nil {
+			writeInternalError(w, err)
 			return
 		}
 		fields := make(map[string]any)
@@ -424,9 +455,20 @@ func handleUpdateGroup(store *model.Store) http.HandlerFunc {
 			}
 			return
 		}
-		setAudit(r, auditActionUpdate, auditResourceUserGroup, g.ID, g.Name,
-			groupAuditChanges(before, g, fields)...)
-		httpx.WriteJSON(w, http.StatusOK, toGroupResponse(g))
+		afterOV := beforeOV
+		changes := groupAuditChanges(before, g, fields)
+		if overrideUpdate {
+			multAfter, minAfter := applyFinOpsOverridePatch(beforeOV, patch)
+			if err := store.SetFinOpsAlertOverride(r.Context(), model.FinOpsScopeGroup, id, multAfter, minAfter); err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			afterOV = newFinOpsOverrideView(model.FinOpsScopeGroup, id, multAfter, minAfter)
+			changes = append(changes, finopsOverrideAuditChanges(
+				overrideMultiplier(beforeOV), overrideMinAmount(beforeOV), multAfter, minAfter)...)
+		}
+		setAudit(r, auditActionUpdate, auditResourceUserGroup, g.ID, g.Name, changes...)
+		httpx.WriteJSON(w, http.StatusOK, toGroupResponse(g, afterOV))
 	}
 }
 
@@ -519,7 +561,7 @@ func allowedModelIDsResponse(ids model.ModelIDList) []uint {
 }
 
 // toGroupResponse 将分组实体转为对外表示。
-func toGroupResponse(g *model.Group) groupResponse {
+func toGroupResponse(g *model.Group, override *model.FinOpsAlertOverride) groupResponse {
 	return groupResponse{
 		ID:                     g.ID,
 		Name:                   g.Name,
@@ -536,6 +578,8 @@ func toGroupResponse(g *model.Group) groupResponse {
 		RPMLimitCap:            g.RPMLimitCap,
 		TPMLimitCap:            g.TPMLimitCap,
 		MaxParallelRequestsCap: g.MaxParallelRequestsCap,
+		CostSpikeMultiplier:    overrideMultiplier(override),
+		CostSpikeMinAmount:     overrideMinAmount(override),
 		CreatedAt:              g.CreatedAt,
 		UpdatedAt:              g.UpdatedAt,
 	}
