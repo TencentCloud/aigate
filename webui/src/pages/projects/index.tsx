@@ -21,11 +21,23 @@ import { Badge, Button, EmptyState, Field, Input, PageHeader, Select, Spinner } 
 import { useApiMutation } from "@/hooks/useApiMutation";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { useOptionalAuth } from "@/lib/auth";
+
+/** parseNullableNumber 把覆盖输入转成请求值：空串表示继承（null），否则取数值。 */
+function parseNullableNumber(value: string): number | null {
+  if (value.trim() === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
 
 export function ProjectsPage() {
   const { t } = useI18n();
   const me = useMe();
+  const auth = useOptionalAuth();
   const isAdmin = me?.role === "admin";
+  // 成本告警覆盖仅管理员可改；角色未知（如脱离 Provider 的组件测试）时仍渲染。
+  const authRole = auth?.role ?? me?.role;
+  const canEditCostOverride = authRole === undefined || authRole === "admin";
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Project | null>(null);
   const [adminsFor, setAdminsFor] = useState<Project | null>(null);
@@ -122,6 +134,7 @@ export function ProjectsPage() {
           project={editing}
           groups={groups.data?.user_groups ?? []}
           models={models}
+          canEditCostOverride={canEditCostOverride}
           onClose={() => {
             setCreating(false);
             setEditing(null);
@@ -235,11 +248,13 @@ function ProjectDrawer({
   project,
   groups,
   models,
+  canEditCostOverride,
   onClose,
 }: {
   project: Project | null;
   groups: UserGroup[];
   models: ServiceModel[];
+  canEditCostOverride: boolean;
   onClose: () => void;
 }) {
   const { t } = useI18n();
@@ -253,9 +268,15 @@ function ProjectDrawer({
     max_parallel_requests: project?.max_parallel_requests ?? 0,
     allowed_model_ids: project?.allowed_model_ids ?? [],
   });
+  const [costMultiplier, setCostMultiplier] = useState(
+    project?.cost_spike_multiplier == null ? "" : String(project.cost_spike_multiplier),
+  );
+  const [costMinAmount, setCostMinAmount] = useState(
+    project?.cost_spike_min_amount == null ? "" : String(project.cost_spike_min_amount),
+  );
 
   const save = useApiMutation([["projects"]], () => {
-    // 请求体严格限定为这 7 个字段，不带 id / 时间戳。
+    // 请求体不带 id / 时间戳；覆盖字段仅编辑且可改时附带，空输入映射为 null（继承）。
     const payload: ProjectInput = {
       name: form.name,
       group_id: form.group_id,
@@ -266,6 +287,10 @@ function ProjectDrawer({
       max_parallel_requests: form.max_parallel_requests,
       allowed_model_ids: form.allowed_model_ids,
     };
+    if (project && canEditCostOverride) {
+      payload.cost_spike_multiplier = parseNullableNumber(costMultiplier);
+      payload.cost_spike_min_amount = parseNullableNumber(costMinAmount);
+    }
     return api<Project>(project ? "/admin/projects/" + project.id : "/admin/projects", {
       method: project ? "PUT" : "POST",
       body: JSON.stringify(payload),
@@ -336,6 +361,35 @@ function ProjectDrawer({
           </div>
         </div>
         <ModelScopeField value={form.allowed_model_ids} onChange={(next) => set("allowed_model_ids", next)} models={models} />
+        {project && canEditCostOverride ? (
+          <div>
+            <div className="mb-1 text-sm font-medium text-slate-700">{t("settings.costAlert")}</div>
+            <p className="mb-2 text-xs text-slate-500">{t("finops.overrideHint")}</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={t("finops.overrideMultiplier")}>
+                <Input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  step="any"
+                  value={costMultiplier}
+                  onChange={(e) => setCostMultiplier(e.target.value)}
+                  data-testid="project-cost-spike-multiplier"
+                />
+              </Field>
+              <Field label={t("finops.overrideMinAmount")}>
+                <Input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={costMinAmount}
+                  onChange={(e) => setCostMinAmount(e.target.value)}
+                  data-testid="project-cost-spike-min-amount"
+                />
+              </Field>
+            </div>
+          </div>
+        ) : null}
       </div>
     </Drawer>
   );

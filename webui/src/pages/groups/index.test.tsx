@@ -319,6 +319,8 @@ describe("GroupsPage", () => {
     expect(Object.keys(body).sort()).toEqual([
       "allowed_model_ids",
       "allowed_model_ids_cap",
+      "cost_spike_min_amount",
+      "cost_spike_multiplier",
       "global_token_quota_rules",
       "max_parallel_requests",
       "max_parallel_requests_cap",
@@ -338,7 +340,55 @@ describe("GroupsPage", () => {
       rpm_limit: 9,
       tpm_limit: 20,
       max_parallel_requests: 3,
+      cost_spike_multiplier: null,
+      cost_spike_min_amount: null,
     });
+  });
+
+  it("shows and saves numeric cost spike overrides on a group", async () => {
+    state.groups = groups.map((g) =>
+      g.id === 2 ? { ...g, cost_spike_multiplier: 4, cost_spike_min_amount: 25 } : g,
+    );
+    renderPage();
+    await screen.findByText("platform");
+    fireEvent.click(within(rowOf("platform")).getByRole("button", { name: "Expand" }));
+    await screen.findByText("team-a");
+    fireEvent.click(within(rowOf("team-a")).getByRole("button", { name: "Edit" }));
+    const drawer = await screen.findByRole("dialog", { name: "Edit group" });
+    const multiplier = within(drawer).getByTestId("group-cost-spike-multiplier") as HTMLInputElement;
+    const minAmount = within(drawer).getByTestId("group-cost-spike-min-amount") as HTMLInputElement;
+    expect(multiplier.value).toBe("4");
+    expect(minAmount.value).toBe("25");
+
+    fireEvent.change(multiplier, { target: { value: "6.5" } });
+    fireEvent.change(minAmount, { target: { value: "100" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(groupCall("PUT")).toBeTruthy());
+    const body = JSON.parse(String(groupCall("PUT")?.[1]?.body));
+    expect(body).toMatchObject({ cost_spike_multiplier: 6.5, cost_spike_min_amount: 100 });
+  });
+
+  it("clears group cost spike overrides to null when both inputs are emptied", async () => {
+    state.groups = groups.map((g) =>
+      g.id === 2 ? { ...g, cost_spike_multiplier: 4, cost_spike_min_amount: 25 } : g,
+    );
+    renderPage();
+    await screen.findByText("platform");
+    fireEvent.click(within(rowOf("platform")).getByRole("button", { name: "Expand" }));
+    await screen.findByText("team-a");
+    fireEvent.click(within(rowOf("team-a")).getByRole("button", { name: "Edit" }));
+    const drawer = await screen.findByRole("dialog", { name: "Edit group" });
+    const multiplier = within(drawer).getByTestId("group-cost-spike-multiplier") as HTMLInputElement;
+    const minAmount = within(drawer).getByTestId("group-cost-spike-min-amount") as HTMLInputElement;
+
+    fireEvent.change(multiplier, { target: { value: "" } });
+    fireEvent.change(minAmount, { target: { value: "" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(groupCall("PUT")).toBeTruthy());
+    const body = JSON.parse(String(groupCall("PUT")?.[1]?.body));
+    expect(body).toMatchObject({ cost_spike_multiplier: null, cost_spike_min_amount: null });
   });
 
   it("creates a group with the new fields", async () => {
@@ -420,6 +470,8 @@ describe("GroupsPage", () => {
     const drawer = await screen.findByRole("dialog", { name: "Edit group" });
 
     expect(within(drawer).queryByLabelText("Parent group")).toBeNull();
+    expect(within(drawer).queryByTestId("group-cost-spike-multiplier")).toBeNull();
+    expect(within(drawer).queryByTestId("group-cost-spike-min-amount")).toBeNull();
     fireEvent.click(await within(drawer).findByTestId("model-scope-2"));
     fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
 

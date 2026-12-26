@@ -426,6 +426,10 @@ export interface UserGroup {
   rpm_limit_cap?: number;
   tpm_limit_cap?: number;
   max_parallel_requests_cap?: number;
+  /** 成本突增倍数覆盖；null 表示继承全局设置。 */
+  cost_spike_multiplier: number | null;
+  /** 成本突增最小金额覆盖；null 表示继承全局设置。 */
+  cost_spike_min_amount: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -445,6 +449,9 @@ export interface GroupInput {
   rpm_limit_cap?: number;
   tpm_limit_cap?: number;
   max_parallel_requests_cap?: number;
+  /** 仅管理面 PUT 接受：null 表示清空覆盖、继承全局设置。 */
+  cost_spike_multiplier?: number | null;
+  cost_spike_min_amount?: number | null;
 }
 
 /** GroupAdmin 是分组管理员绑定视图。 */
@@ -495,6 +502,10 @@ export interface Project {
   tpm_limit: number;
   max_parallel_requests: number;
   allowed_model_ids?: ID[];
+  /** 成本突增倍数覆盖；null 表示继承全局设置。 */
+  cost_spike_multiplier: number | null;
+  /** 成本突增最小金额覆盖；null 表示继承全局设置。 */
+  cost_spike_min_amount: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -508,6 +519,9 @@ export interface ProjectInput {
   tpm_limit: number;
   max_parallel_requests: number;
   allowed_model_ids: ID[];
+  /** 仅管理面 PUT 接受：null 表示清空覆盖、继承全局设置。 */
+  cost_spike_multiplier?: number | null;
+  cost_spike_min_amount?: number | null;
 }
 
 /** ManagedProject 是 GET /api/user/projects 返回的项目管理员可见项目（只读）。 */
@@ -585,6 +599,14 @@ export interface Settings {
   smtp_from: string;
   smtp_security: string;
   public_base_url: string;
+  /** 是否启用成本告警。 */
+  cost_alert_enabled: boolean;
+  /** 预算消耗速率告警阈值（百分比，1..100）。 */
+  cost_burn_threshold_percent: number;
+  /** 成本突增倍数阈值（1..1000）。 */
+  cost_spike_multiplier: number;
+  /** 成本突增最小金额（>= 0）。 */
+  cost_spike_min_amount: number;
 }
 
 export interface Webhook {
