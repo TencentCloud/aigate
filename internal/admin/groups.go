@@ -324,11 +324,6 @@ func handleUpdateGroup(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusForbidden, "only admin can update parent_group_id or quota and rate caps")
 			return
 		}
-		beforeOV, err := store.GetFinOpsAlertOverride(r.Context(), model.FinOpsScopeGroup, id)
-		if err != nil {
-			writeInternalError(w, err)
-			return
-		}
 		fields := make(map[string]any)
 		if req.Name != nil {
 			fields["name"] = *req.Name
@@ -446,7 +441,28 @@ func handleUpdateGroup(store *model.Store) http.HandlerFunc {
 			}
 			fields["max_parallel_requests_cap"] = *req.MaxParallelRequestsCap
 		}
-		g, err := store.UpdateGroup(r.Context(), id, fields)
+		// 基础字段与覆盖补丁在同一事务内提交：任一步失败整体回滚，审计与响应只在提交成功后产生。
+		var g *model.Group
+		var beforeOV *model.FinOpsAlertOverride
+		err = store.WithTx(r.Context(), func(tx *model.Store) error {
+			if overrideUpdate {
+				ov, err := tx.GetFinOpsAlertOverride(r.Context(), model.FinOpsScopeGroup, id)
+				if err != nil {
+					return err
+				}
+				beforeOV = ov
+			}
+			updated, err := tx.UpdateGroup(r.Context(), id, fields)
+			if err != nil {
+				return err
+			}
+			g = updated
+			if overrideUpdate {
+				return tx.PatchFinOpsAlertOverride(r.Context(), model.FinOpsScopeGroup, id,
+					patch.SetMultiplier, patch.Multiplier, patch.SetMinAmount, patch.MinAmount)
+			}
+			return nil
+		})
 		if err != nil {
 			if isGroupWriteError(err) {
 				httpx.WriteError(w, http.StatusBadRequest, err.Error())
@@ -455,17 +471,16 @@ func handleUpdateGroup(store *model.Store) http.HandlerFunc {
 			}
 			return
 		}
-		afterOV := beforeOV
+		afterOV, err := store.GetFinOpsAlertOverride(r.Context(), model.FinOpsScopeGroup, id)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
 		changes := groupAuditChanges(before, g, fields)
 		if overrideUpdate {
-			multAfter, minAfter := applyFinOpsOverridePatch(beforeOV, patch)
-			if err := store.SetFinOpsAlertOverride(r.Context(), model.FinOpsScopeGroup, id, multAfter, minAfter); err != nil {
-				writeInternalError(w, err)
-				return
-			}
-			afterOV = newFinOpsOverrideView(model.FinOpsScopeGroup, id, multAfter, minAfter)
 			changes = append(changes, finopsOverrideAuditChanges(
-				overrideMultiplier(beforeOV), overrideMinAmount(beforeOV), multAfter, minAfter)...)
+				overrideMultiplier(beforeOV), overrideMinAmount(beforeOV),
+				overrideMultiplier(afterOV), overrideMinAmount(afterOV))...)
 		}
 		setAudit(r, auditActionUpdate, auditResourceUserGroup, g.ID, g.Name, changes...)
 		httpx.WriteJSON(w, http.StatusOK, toGroupResponse(g, afterOV))

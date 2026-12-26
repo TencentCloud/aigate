@@ -186,19 +186,26 @@ func TestGroupAndProjectCostSpikeOverrides(t *testing.T) {
 		t.Fatal("group audit missing cost_spike_min_amount change null -> 10")
 	}
 
+	// 仅改最小金额：倍率保持不动（字段级补丁不覆盖另一字段）。
+	status, body = doRequest(t, srv, http.MethodPut, groupPath, adminToken, map[string]any{
+		"cost_spike_min_amount": 20,
+	})
+	assertStatus(t, status, http.StatusOK, body)
+	assertOverride(t, "group patch min only", body, float64Ptr(3), int64Ptr(20))
+
 	// 显式 null 仅清除倍率，最小金额保留。
 	status, body = doRequest(t, srv, http.MethodPut, groupPath, adminToken, map[string]any{
 		"cost_spike_multiplier": nil,
 	})
 	assertStatus(t, status, http.StatusOK, body)
-	assertOverride(t, "group clear multiplier", body, nil, int64Ptr(10))
+	assertOverride(t, "group clear multiplier", body, nil, int64Ptr(20))
 
 	// 仅改名：覆盖值保持不变。
 	status, body = doRequest(t, srv, http.MethodPut, groupPath, adminToken, map[string]any{
 		"name": "cost-group-renamed",
 	})
 	assertStatus(t, status, http.StatusOK, body)
-	assertOverride(t, "group rename keeps override", body, nil, int64Ptr(10))
+	assertOverride(t, "group rename keeps override", body, nil, int64Ptr(20))
 
 	// 显式 null 清除最小金额：两者均回到 null。
 	status, body = doRequest(t, srv, http.MethodPut, groupPath, adminToken, map[string]any{
@@ -270,12 +277,19 @@ func TestGroupAndProjectCostSpikeOverrides(t *testing.T) {
 		t.Fatal("project audit missing cost_spike_multiplier change null -> 4.5")
 	}
 
+	// 仅改最小金额：倍率保持不动。
+	status, body = doRequest(t, srv, http.MethodPut, projectPath, adminToken, map[string]any{
+		"cost_spike_min_amount": 25,
+	})
+	assertStatus(t, status, http.StatusOK, body)
+	assertOverride(t, "project patch min only", body, float64Ptr(4.5), int64Ptr(25))
+
 	// 项目显式 null 仅清除倍率。
 	status, body = doRequest(t, srv, http.MethodPut, projectPath, adminToken, map[string]any{
 		"cost_spike_multiplier": nil,
 	})
 	assertStatus(t, status, http.StatusOK, body)
-	assertOverride(t, "project clear multiplier", body, nil, int64Ptr(20))
+	assertOverride(t, "project clear multiplier", body, nil, int64Ptr(25))
 }
 
 // TestGroupAdminCannotUpdateCostSpikeOverrides 覆盖非系统管理员写覆盖字段被拒且不改动数据。
@@ -306,12 +320,64 @@ func TestGroupAdminCannotUpdateCostSpikeOverrides(t *testing.T) {
 		t.Fatalf("project override message = %q", msg)
 	}
 
-	// 被拒请求不写入覆盖值：详情与列表仍为 null。
+	// 显式 null 也属于覆盖字段写入：非管理员同样 403。
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "group explicit null", path: groupPath},
+		{name: "project explicit null", path: projectPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := doRequest(t, srv, http.MethodPut, tc.path, gaToken,
+				map[string]any{"cost_spike_multiplier": nil})
+			assertStatus(t, status, http.StatusForbidden, body)
+			if msg := decodeError(t, body).Error.Message; msg != "only admin can update cost alert overrides" {
+				t.Fatalf("override message = %q", msg)
+			}
+		})
+	}
+
+	// 混合载荷（普通字段 + 覆盖字段）：整请求被拒，普通字段也不得写入。
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "group mixed payload", path: groupPath},
+		{name: "project mixed payload", path: projectPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := doRequest(t, srv, http.MethodPut, tc.path, gaToken,
+				map[string]any{"name": "x", "cost_spike_min_amount": 10})
+			assertStatus(t, status, http.StatusForbidden, body)
+			if msg := decodeError(t, body).Error.Message; msg != "only admin can update cost alert overrides" {
+				t.Fatalf("override message = %q", msg)
+			}
+		})
+	}
+
+	// 被拒请求不写入覆盖值也不改 name：详情与列表仍为原值。
 	status, body = doRequest(t, srv, http.MethodGet, groupPath, adminToken, nil)
 	assertStatus(t, status, http.StatusOK, body)
+	if got := mustDecode[groupResp](t, body); got.Name != "root" {
+		t.Fatalf("group name after forbidden mixed update = %q, want root", got.Name)
+	}
 	assertOverride(t, "group after forbidden update", body, nil, nil)
 	status, body = doRequest(t, srv, http.MethodGet, "/admin/projects", adminToken, nil)
 	assertStatus(t, status, http.StatusOK, body)
+	found := false
+	for _, p := range mustDecode[projectListResp](t, body).Projects {
+		if p.ID != project.ID {
+			continue
+		}
+		found = true
+		if p.Name != "scoped-project" {
+			t.Fatalf("project name after forbidden mixed update = %q, want scoped-project", p.Name)
+		}
+	}
+	if !found {
+		t.Fatalf("project %d missing from admin project list", project.ID)
+	}
 	assertOverride(t, "project after forbidden update", projectRawFromList(t, body, project.ID), nil, nil)
 
 	// 同一管理员仅改 name 仍然允许。

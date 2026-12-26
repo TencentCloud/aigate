@@ -74,6 +74,7 @@ func parseFinOpsOverridePatch(multRaw, minRaw json.RawMessage) (finopsOverridePa
 
 // applyFinOpsOverridePatch 合并本次补丁与既有覆盖：未设置的字段保留 existing 对应值，
 // 显式清除（Set=true 且指针为 nil）则置为 nil。
+// 管理面事务路径改用 store.PatchFinOpsAlertOverride 做字段级原子更新，此纯函数保留为合并语义定义。
 func applyFinOpsOverridePatch(existing *model.FinOpsAlertOverride, p finopsOverridePatch) (mult *float64, min *int64) {
 	if existing != nil {
 		mult = existing.SpikeMultiplier
@@ -131,16 +132,6 @@ func overrideFor(overrides map[uint]model.FinOpsAlertOverride, id uint) *model.F
 		return nil
 	}
 	return &ov
-}
-
-// newFinOpsOverrideView 组装更新后的覆盖视图（仅用于响应与审计，不写库）。
-func newFinOpsOverrideView(scopeType string, scopeID uint, mult *float64, min *int64) *model.FinOpsAlertOverride {
-	return &model.FinOpsAlertOverride{
-		ScopeType:       scopeType,
-		ScopeID:         scopeID,
-		SpikeMultiplier: mult,
-		SpikeMinAmount:  min,
-	}
 }
 
 // sameFloatValue 按值比较两个可空 float64。

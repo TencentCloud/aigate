@@ -286,27 +286,42 @@ func handleUpdateProject(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusForbidden, "group must be within your scope")
 			return
 		}
-		beforeOV, err := store.GetFinOpsAlertOverride(r.Context(), model.FinOpsScopeProject, id)
-		if err != nil {
-			writeInternalError(w, err)
-			return
-		}
-		u, err := store.UpdateUser(r.Context(), id, fields)
+		// 基础字段与覆盖补丁在同一事务内提交：任一步失败整体回滚，审计与响应只在提交成功后产生。
+		var u *model.User
+		var beforeOV *model.FinOpsAlertOverride
+		err = store.WithTx(r.Context(), func(tx *model.Store) error {
+			if overrideUpdate {
+				ov, err := tx.GetFinOpsAlertOverride(r.Context(), model.FinOpsScopeProject, id)
+				if err != nil {
+					return err
+				}
+				beforeOV = ov
+			}
+			updated, err := tx.UpdateUser(r.Context(), id, fields)
+			if err != nil {
+				return err
+			}
+			u = updated
+			if overrideUpdate {
+				return tx.PatchFinOpsAlertOverride(r.Context(), model.FinOpsScopeProject, id,
+					patch.SetMultiplier, patch.Multiplier, patch.SetMinAmount, patch.MinAmount)
+			}
+			return nil
+		})
 		if err != nil {
 			writeLookupError(w, err, "project")
 			return
 		}
-		afterOV := beforeOV
+		afterOV, err := store.GetFinOpsAlertOverride(r.Context(), model.FinOpsScopeProject, id)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
 		changes := userUpdateAuditChanges(before, u)
 		if overrideUpdate {
-			multAfter, minAfter := applyFinOpsOverridePatch(beforeOV, patch)
-			if err := store.SetFinOpsAlertOverride(r.Context(), model.FinOpsScopeProject, id, multAfter, minAfter); err != nil {
-				writeInternalError(w, err)
-				return
-			}
-			afterOV = newFinOpsOverrideView(model.FinOpsScopeProject, id, multAfter, minAfter)
 			changes = append(changes, finopsOverrideAuditChanges(
-				overrideMultiplier(beforeOV), overrideMinAmount(beforeOV), multAfter, minAfter)...)
+				overrideMultiplier(beforeOV), overrideMinAmount(beforeOV),
+				overrideMultiplier(afterOV), overrideMinAmount(afterOV))...)
 		}
 		setAudit(r, auditActionUpdate, auditResourceProject, u.ID, u.Username, changes...)
 		httpx.WriteJSON(w, http.StatusOK, toProjectResponse(u, afterOV))

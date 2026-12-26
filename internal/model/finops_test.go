@@ -122,6 +122,115 @@ func TestFinOpsAlertOverrideCRUD(t *testing.T) {
 	}
 }
 
+// 阈值覆盖字段级补丁：只更新 set 标记为真的分量，插入时未指定列为 NULL，
+// 连续覆盖/清除某一分量不丢失另一分量，双 NULL 后删除行。
+func TestFinOpsAlertOverridePatch(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+
+	// 行不存在时只设置倍率：插入行且最小金额为 NULL。
+	mult := 2.0
+	if err := store.PatchFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7, true, &mult, false, nil); err != nil {
+		t.Fatalf("PatchFinOpsAlertOverride(insert multiplier): %v", err)
+	}
+	ov, err := store.GetFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7)
+	if err != nil {
+		t.Fatalf("GetFinOpsAlertOverride: %v", err)
+	}
+	if ov == nil || ov.SpikeMultiplier == nil || *ov.SpikeMultiplier != 2 || ov.SpikeMinAmount != nil {
+		t.Fatalf("override after insert multiplier = %+v, want multiplier=2 min=nil", ov)
+	}
+
+	// 只设置最小金额：既有倍率保持不变。
+	min := int64(10)
+	if err := store.PatchFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7, false, nil, true, &min); err != nil {
+		t.Fatalf("PatchFinOpsAlertOverride(set min only): %v", err)
+	}
+	ov, err = store.GetFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7)
+	if err != nil {
+		t.Fatalf("GetFinOpsAlertOverride: %v", err)
+	}
+	if ov == nil || ov.SpikeMultiplier == nil || *ov.SpikeMultiplier != 2 || ov.SpikeMinAmount == nil || *ov.SpikeMinAmount != 10 {
+		t.Fatalf("override after set min only = %+v, want multiplier=2 min=10", ov)
+	}
+
+	// 只覆盖倍率：不丢失最小金额。
+	newMult := 4.5
+	if err := store.PatchFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7, true, &newMult, false, nil); err != nil {
+		t.Fatalf("PatchFinOpsAlertOverride(overwrite multiplier): %v", err)
+	}
+	ov, err = store.GetFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7)
+	if err != nil {
+		t.Fatalf("GetFinOpsAlertOverride: %v", err)
+	}
+	if ov == nil || ov.SpikeMultiplier == nil || *ov.SpikeMultiplier != 4.5 || ov.SpikeMinAmount == nil || *ov.SpikeMinAmount != 10 {
+		t.Fatalf("override after overwrite multiplier = %+v, want multiplier=4.5 min=10", ov)
+	}
+
+	// 只清除倍率（multiplier=nil）：最小金额保留。
+	if err := store.PatchFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7, true, nil, false, nil); err != nil {
+		t.Fatalf("PatchFinOpsAlertOverride(clear multiplier): %v", err)
+	}
+	ov, err = store.GetFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7)
+	if err != nil {
+		t.Fatalf("GetFinOpsAlertOverride: %v", err)
+	}
+	if ov == nil || ov.SpikeMultiplier != nil || ov.SpikeMinAmount == nil || *ov.SpikeMinAmount != 10 {
+		t.Fatalf("override after clear multiplier = %+v, want multiplier=nil min=10", ov)
+	}
+
+	// 只清除最小金额：两列均为 NULL 后条件删除行。
+	if err := store.PatchFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7, false, nil, true, nil); err != nil {
+		t.Fatalf("PatchFinOpsAlertOverride(clear min): %v", err)
+	}
+	if ov, err := store.GetFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 7); err != nil || ov != nil {
+		t.Fatalf("override after clear min = %+v, %v; want nil, nil", ov, err)
+	}
+
+	// 不存在行同时清除两列：插入后条件删除，不残留行。
+	if err := store.PatchFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 8, true, nil, true, nil); err != nil {
+		t.Fatalf("PatchFinOpsAlertOverride(clear both missing): %v", err)
+	}
+	if ov, err := store.GetFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 8); err != nil || ov != nil {
+		t.Fatalf("override for row 8 = %+v, %v; want nil, nil", ov, err)
+	}
+
+	// 既有行同时清除两列：直接删除。
+	min2 := int64(20)
+	if err := store.SetFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 9, &newMult, &min2); err != nil {
+		t.Fatalf("SetFinOpsAlertOverride(seed): %v", err)
+	}
+	if err := store.PatchFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 9, true, nil, true, nil); err != nil {
+		t.Fatalf("PatchFinOpsAlertOverride(clear both): %v", err)
+	}
+	if ov, err := store.GetFinOpsAlertOverride(ctx, model.FinOpsScopeGroup, 9); err != nil || ov != nil {
+		t.Fatalf("override for row 9 = %+v, %v; want nil, nil", ov, err)
+	}
+
+	// project 作用域隔离；两个 set 标记均为 false 时不改动任何列。
+	projMin := int64(30)
+	if err := store.PatchFinOpsAlertOverride(ctx, model.FinOpsScopeProject, 9, false, nil, true, &projMin); err != nil {
+		t.Fatalf("PatchFinOpsAlertOverride(project min): %v", err)
+	}
+	pov, err := store.GetFinOpsAlertOverride(ctx, model.FinOpsScopeProject, 9)
+	if err != nil {
+		t.Fatalf("GetFinOpsAlertOverride(project): %v", err)
+	}
+	if pov == nil || pov.SpikeMultiplier != nil || pov.SpikeMinAmount == nil || *pov.SpikeMinAmount != 30 {
+		t.Fatalf("project override = %+v, want multiplier=nil min=30", pov)
+	}
+	if err := store.PatchFinOpsAlertOverride(ctx, model.FinOpsScopeProject, 9, false, nil, false, nil); err != nil {
+		t.Fatalf("PatchFinOpsAlertOverride(no-op): %v", err)
+	}
+	pov, err = store.GetFinOpsAlertOverride(ctx, model.FinOpsScopeProject, 9)
+	if err != nil {
+		t.Fatalf("GetFinOpsAlertOverride(project after no-op): %v", err)
+	}
+	if pov == nil || pov.SpikeMinAmount == nil || *pov.SpikeMinAmount != 30 {
+		t.Fatalf("project override after no-op = %+v, want min=30", pov)
+	}
+}
+
 // 告警状态行：插入去重、条件迁移只成功一次、窗口删除、按类型列表。
 func TestFinOpsAlertStateTransitions(t *testing.T) {
 	store := newTestStore(t)

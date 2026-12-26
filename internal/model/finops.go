@@ -128,6 +128,42 @@ func (s *Store) SetFinOpsAlertOverride(ctx context.Context, scopeType string, sc
 	return nil
 }
 
+// PatchFinOpsAlertOverride 按字段级补丁更新指定作用域对象的阈值覆盖：
+// 只更新 set* 为真的列（其余列保持原值，从未指定列的新行插入为 NULL）；
+// upsert 只回写本次涉及的列与 updated_at，避免并发更新互相覆盖另一分量；
+// 更新后两列均为 NULL 时按条件 DELETE 删行（条件包含两列 IS NULL，不会误删并发写入的另一列）。
+func (s *Store) PatchFinOpsAlertOverride(ctx context.Context, scopeType string, scopeID uint, setMultiplier bool, multiplier *float64, setMinAmount bool, minAmount *int64) error {
+	if !setMultiplier && !setMinAmount {
+		return nil
+	}
+	row := FinOpsAlertOverride{
+		ScopeType: scopeType,
+		ScopeID:   scopeID,
+		UpdatedAt: time.Now().UTC(),
+	}
+	columns := []string{"updated_at"}
+	if setMultiplier {
+		row.SpikeMultiplier = multiplier
+		columns = append(columns, "spike_multiplier")
+	}
+	if setMinAmount {
+		row.SpikeMinAmount = minAmount
+		columns = append(columns, "spike_min_amount")
+	}
+	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "scope_type"}, {Name: "scope_id"}},
+		DoUpdates: clause.AssignmentColumns(columns),
+	}).Create(&row).Error; err != nil {
+		return fmt.Errorf("patch finops alert override: %w", err)
+	}
+	if err := s.db.WithContext(ctx).
+		Where("scope_type = ? AND scope_id = ? AND spike_multiplier IS NULL AND spike_min_amount IS NULL", scopeType, scopeID).
+		Delete(&FinOpsAlertOverride{}).Error; err != nil {
+		return fmt.Errorf("prune finops alert override: %w", err)
+	}
+	return nil
+}
+
 // GetFinOpsAlertState 按告警键读取状态行；无行返回 nil, nil。
 func (s *Store) GetFinOpsAlertState(ctx context.Context, alertKey string) (*FinOpsAlertState, error) {
 	var row FinOpsAlertState
