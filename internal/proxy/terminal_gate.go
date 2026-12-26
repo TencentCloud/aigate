@@ -48,6 +48,17 @@ func terminalGateFromContext(ctx context.Context) *terminalGate {
 	return g
 }
 
+// registerAccountingSuccess 登记一个仅在记账成功且结果为 2xx 时、成功终态/响应放行前执行的回调。
+// 典型用途是同步 response_states 落库：记账失败或结果失败时回调不执行。
+func registerAccountingSuccess(ctx context.Context, fn func()) {
+	if fn == nil {
+		return
+	}
+	if g := terminalGateFromContext(ctx); g != nil {
+		g.successCallbacks = append(g.successCallbacks, fn)
+	}
+}
+
 // terminalGate 扣住 SSE 流最后一个完整事件，等记账成功后再释放。
 type terminalGate struct {
 	w http.ResponseWriter
@@ -60,6 +71,8 @@ type terminalGate struct {
 	// finished 标记已 Release（写出尾部）或 Abort（丢弃尾部）。
 	// 此后所有写入直通底层，避免已进入错误收尾阶段的错误响应/错误终态被误扣。
 	finished bool
+	// successCallbacks 是记账成功后、成功终态/响应放行前执行的回调（仅执行一次）。
+	successCallbacks []func()
 }
 
 // 编译期断言：门必须满足 http.ResponseWriter、Flusher 与 ResponseController 契约。
@@ -152,8 +165,31 @@ func (g *terminalGate) Flush() {
 	}
 }
 
-// Release 写出扣住的尾部并清理；幂等，Abort 之后调用无操作。
+// AccountingSuccess 标记记账成功：先执行登记的成功回调，再放行扣住的尾部。
+// 仅用于 2xx 成功结果；记账失败/非 2xx 结果不得调用，以免写出 completed 持久化。
+func (g *terminalGate) AccountingSuccess() {
+	if g.finished {
+		g.successCallbacks = nil
+		return
+	}
+	callbacks := g.successCallbacks
+	g.successCallbacks = nil
+	for _, fn := range callbacks {
+		if fn != nil {
+			fn()
+		}
+	}
+	g.releaseTail()
+}
+
+// Release 写出扣住的尾部并清理（不执行成功回调）；幂等，Abort 之后调用无操作。
 func (g *terminalGate) Release() {
+	g.successCallbacks = nil
+	g.releaseTail()
+}
+
+// releaseTail 是 Release 与 AccountingSuccess 共用的尾部放出逻辑。
+func (g *terminalGate) releaseTail() {
 	if g.finished {
 		return
 	}
@@ -173,6 +209,7 @@ func (g *terminalGate) Release() {
 
 // Abort 丢弃扣住的尾部（不写成功终态）；幂等，之后的写入直接透传。
 func (g *terminalGate) Abort() {
+	g.successCallbacks = nil
 	if g.finished {
 		return
 	}

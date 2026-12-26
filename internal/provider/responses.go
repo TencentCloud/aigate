@@ -564,15 +564,19 @@ func responsesStreamToChat(w http.ResponseWriter, flusher http.Flusher, r io.Rea
 			continue
 		}
 		state.handleData(data)
+		if state.terminalSeen {
+			// 终态事件（completed/incomplete/failed）即本流结束：处理完立刻停止读取，
+			// 不等上游关闭连接；后续 [DONE] 与 usage 直接由 state 累计值交出。
+			break
+		}
 	}
-	// 读取中断（连接重置、单行超限等）必须显式报错：否则调用方会把截断当作正常结束。
-	if err := scanner.Err(); err != nil {
-		return nil, richErrorf(err, "failed to read upstream stream")
-	}
-
-	// 上游流没有终止事件时必须告警：否则调用方会把「截断/失败」当作成功，
-	// 用量静默记 0（这正是 extractResponsesUsage 要防的情形）。
 	if !state.terminalSeen {
+		// 读取中断（连接重置、单行超限等）必须显式报错：否则调用方会把截断当作正常结束。
+		if err := scanner.Err(); err != nil {
+			return nil, richErrorf(err, "failed to read upstream stream")
+		}
+		// 上游流没有终止事件时必须告警：否则调用方会把「截断/失败」当作成功，
+		// 用量静默记 0（这正是 extractResponsesUsage 要防的情形）。
 		slog.Warn("responses upstream stream ended without terminal event",
 			slog.String("message_id", state.messageID),
 			slog.Bool("usage_seen", state.usageSeen),

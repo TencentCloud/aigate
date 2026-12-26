@@ -846,6 +846,11 @@ func (p *AnthropicProvider) ChatCompletionStream(
 		}
 		eventType, _ := event["type"].(string)
 		translator.handleEvent(eventType, event)
+		if eventType == "message_stop" {
+			// message_stop 即 Anthropic 流的终态：此时立即成功返回，不再等上游关闭连接，
+			// 避免「终端已写出但记账/客户端终态仍绑在上游 EOF」被延迟或丢弃。
+			return &StreamResult{Usage: translator.usage}, http.StatusOK, nil
+		}
 	}
 	// 读取中断（连接重置、单行超限等）必须显式报错：否则调用方会把截断当作正常结束。
 	if err := scanner.Err(); err != nil {

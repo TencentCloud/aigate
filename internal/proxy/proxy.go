@@ -331,10 +331,8 @@ func (h *Handler) withGroupTreeCache(next http.HandlerFunc) http.HandlerFunc {
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(withEndpoint(r.Context(), "/v1/chat/completions"))
 	start := time.Now()
-	// 尾帧门：SSE 成功终态挂起等待记账提交；非 SSE 直通无影响。
+	// 尾帧门：SSE 成功终态只由记账结果释放；非 SSE 直通无影响。
 	w, r = withTerminalGate(w, r)
-	gate := terminalGateFromContext(r.Context())
-	defer gate.Release()
 
 	// 1. 密钥鉴权（哈希查询）。
 	key := h.authKey(w, r)
@@ -638,8 +636,14 @@ func (h *Handler) chatStreamAttempt(
 	if err != nil {
 		failure := classifyUpstreamError(ctx, statusCode, err)
 		if sw.wrote {
-			// 已经写出过内容：只能收尾，不能换模型。
+			// 已经写出过内容：只能收尾，不能换模型；本轮上游已产生消耗，必须按失败记账，
+			// 失败终态不得在无记账时释放（尾帧门只在记账成功时放行成功终态）。
 			slog.Error("upstream stream error after output", "error", err, "model", target.ModelID)
+			var usage *provider.Usage
+			if result != nil {
+				usage = result.Usage
+			}
+			h.logUsageDeferred(ctx, w, key, target, usage, http.StatusBadGateway, start)
 			return attemptOutcome{committed: true, failure: &failure, err: err}, true
 		}
 		slog.Error("upstream stream error", "error", err, "model", target.ModelID)
@@ -1355,7 +1359,7 @@ func (s *streamWriter) Flush() {
 // logUsage 同步记录一条用量（计价、账本、outbox 与预占结算都在 h.usage.Record 内完成），
 // Record 成功后才发出 callback 与 request.completed 事件；失败返回错误且不发事件。
 // 非流式调用方必须在写响应前调用，失败按入口协议返回 503。
-// 流式路径同样在流结束后调用本函数（尾帧门由后续任务收口）。
+// 流式路径同样在流结束后调用本函数：成功终态由尾帧门在记账成功后释放。
 func (h *Handler) logUsage(
 	ctx context.Context,
 	key *model.APIKey,
@@ -1387,12 +1391,19 @@ func (h *Handler) logUsageWithGate(
 		if g == nil {
 			return
 		}
-		if ok || !isSuccessStatus(statusCode) {
-			// 记账成功释放终态；非 2xx 记账失败仍释放，避免吞掉错误响应/错误终态。
-			g.Release()
+		success := isSuccessStatus(statusCode)
+		if ok && success {
+			// 2xx 记账成功：成功回调（如 response_states 落库）先执行，再放行成功终态。
+			g.AccountingSuccess()
 			return
 		}
-		g.Abort()
+		if !ok && success {
+			// 成功终态记账失败：丢弃扣住的成功终态。
+			g.Abort()
+			return
+		}
+		// 非 2xx 结果：记账成功或失败都放出错误响应/错误终态，但不执行成功回调。
+		g.Release()
 	}
 
 	// 限流结算（设计 §5.4d）：入口把租约挂在 ctx 上，正常记账点按真实 usage 结算一次；
@@ -1510,8 +1521,8 @@ func (h *Handler) writeUsageRecordError(w http.ResponseWriter, r *http.Request, 
 
 // respondAfterUsage 在非流式响应写出前完成记账，再由 write 写出响应：
 //   - 未启用护栏：先同步 Record，失败写出 503 且不写响应，返回 false；
-//   - 护栏 sink：保持既有顺序（先写 sink 缓冲，再经 logUsageDeferred 交付响应侧日志副本
-//     并把核算推迟到 Commit 按最终状态码记账），返回 true（响应顺序收口由后续任务负责）。
+//   - 护栏 sink：先写 sink 缓冲，再经 logUsageDeferred 交付响应侧日志副本并把核算推迟到
+//     Commit 按最终状态码记账；Commit 在写客户端前完成记账与 503 判定。
 //
 // write 负责设置响应头、状态码与响应体。
 func (h *Handler) respondAfterUsage(

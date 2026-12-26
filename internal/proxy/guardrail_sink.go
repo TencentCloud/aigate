@@ -105,9 +105,9 @@ type guardrailSink struct {
 	// pendingUsage 是推迟到 Commit 才提交的用量记账：post_call 可能把结论改成
 	// block 并把最终状态码改成 400，而 token 已经在上游消耗，仍须落库（设计 §5.7）。
 	pendingUsage []func(status int) error
-	// deferredErrorOutcome 标记推迟的记账来自非 2xx 结果（错误响应/错误终态）：
-	// 记账失败时尾帧门应释放而非丢弃尾部，保证错误终态不受阻。
-	deferredErrorOutcome bool
+	// pendingErrorOutcome 标记本批推迟的记账来自非 2xx 结果（错误响应/错误终态）：
+	// 记账失败时尾帧门应释放而非丢弃尾部，保证错误终态不受阻；flush 后复位。
+	pendingErrorOutcome bool
 	// detok 是响应侧令牌还原器；nil 表示本次请求没产生令牌（零开销，不做转换）。
 	detok *guardrail.Detokenizer
 	// rewriter 是流式 SSE 重写器（仅流式且持有 detok 时非 nil）。
@@ -743,11 +743,16 @@ func (s *guardrailSink) deferUsage(submit func(status int) error) {
 }
 
 // flushPendingUsage 按最终状态码提交全部推迟的用量记录（每个只提交一次）。
-// 全部回调成功后才释放尾帧门；任一失败即丢弃尾部并返回首个错误，
-// 确保先成功回调不会提前释放成功终态而掩盖后一条失败。
+// 无待处理记账时不得改变尾帧门；全部回调成功且结果为 2xx 才执行成功回调并释放终态，
+// 任一失败按结果类型丢弃/保留尾部并返回首个错误。
 func (s *guardrailSink) flushPendingUsage(status int) error {
 	pending := s.pendingUsage
 	s.pendingUsage = nil
+	pendingError := s.pendingErrorOutcome
+	s.pendingErrorOutcome = false
+	if len(pending) == 0 {
+		return nil
+	}
 	var firstErr error
 	for _, submit := range pending {
 		if err := submit(status); err != nil && firstErr == nil {
@@ -755,14 +760,17 @@ func (s *guardrailSink) flushPendingUsage(status int) error {
 		}
 	}
 	if gate := terminalGateFromContext(s.context()); gate != nil {
+		successOutcome := isSuccessStatus(status) && !pendingError
 		if firstErr != nil {
 			// 非 2xx 结果已持有错误响应/错误终态：记账失败时仍释放，避免吞掉错误响应；
-			// 成功结果则 abort，丢弃尾帧门扣住的成功终态。
-			if s.deferredErrorOutcome {
-				gate.Release()
-			} else {
+			// 成功结果失败则 abort，丢弃尾帧门扣住的成功终态。
+			if successOutcome {
 				gate.Abort()
+			} else {
+				gate.Release()
 			}
+		} else if successOutcome {
+			gate.AccountingSuccess()
 		} else {
 			gate.Release()
 		}

@@ -232,10 +232,8 @@ func (h *Handler) writeIngressQuotaExceeded(
 func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(withEndpoint(r.Context(), "/v1/messages"))
 	start := time.Now()
-	// 尾帧门：SSE 成功终态挂起等待记账提交；非 SSE 直通无影响。
+	// 尾帧门：SSE 成功终态只由记账结果释放；非 SSE 直通无影响。
 	w, r = withTerminalGate(w, r)
-	gate := terminalGateFromContext(r.Context())
-	defer gate.Release()
 
 	// 1. 密钥鉴权（x-api-key 优先，其次 Bearer）。
 	key := h.authKeyAnthropic(w, r)
@@ -899,6 +897,10 @@ func (h *Handler) anthropicPassthroughAttempt(
 				flusher.Flush()
 			}
 			usage.observe(chunk)
+			if usage.finished() {
+				// 已收到 message_stop：直接成功收尾，不再等上游关闭连接。
+				break
+			}
 		}
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
@@ -1130,6 +1132,10 @@ type anthropicStreamUsage struct {
 	buf    []byte
 	fields anthropicUsageFields
 	seen   bool
+	// sawStop 标记已解析到 message_stop 的 data 行；stopped 在随后的事件分隔空行到达后置位，
+	// 确保事件完整（含空行）后才提前结束上游流。
+	sawStop bool
+	stopped bool
 }
 
 // observe 接收一段任意切分的 SSE 字节，按行解析出完整事件。
@@ -1142,6 +1148,12 @@ func (u *anthropicStreamUsage) observe(p []byte) {
 		}
 		line := strings.TrimSuffix(string(u.buf[:idx]), "\r")
 		u.buf = u.buf[idx+1:]
+		if line == "" {
+			if u.sawStop {
+				u.stopped = true
+			}
+			continue
+		}
 		u.observeLine(line)
 	}
 }
@@ -1173,8 +1185,13 @@ func (u *anthropicStreamUsage) observeLine(line string) {
 		}
 	case "message_delta":
 		u.apply(event.Usage)
+	case "message_stop":
+		u.sawStop = true
 	}
 }
+
+// finished 报告是否已观察到 message_stop 终态事件。
+func (u *anthropicStreamUsage) finished() bool { return u.stopped }
 
 // apply 就出现的字段覆盖累积值（字段缺失时保留旧值）。
 func (u *anthropicStreamUsage) apply(usage map[string]any) {

@@ -148,4 +148,14 @@ func TestGuardrailSinkFlushPendingUsageRequiresAllSuccess(t *testing.T) {
 			t.Fatalf("全部回调成功后必须释放终态: %q", got)
 		}
 	})
+
+	t.Run("empty pending does not release gate", func(t *testing.T) {
+		sink, rec, _ := newSinkWithGate(t)
+		if err := sink.flushPendingUsage(http.StatusOK); err != nil {
+			t.Fatalf("flushPendingUsage: %v", err)
+		}
+		if got := rec.body.String(); strings.Contains(got, terminal) {
+			t.Fatalf("无待处理记账时不得释放尾帧门: %q", got)
+		}
+	})
 }

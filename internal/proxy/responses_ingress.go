@@ -104,10 +104,8 @@ const (
 func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(withEndpoint(r.Context(), "/v1/responses"))
 	start := time.Now()
-	// 尾帧门：SSE 成功终态等待记账提交；非 SSE（含后台 queued 回包）直通无影响。
+	// 尾帧门：SSE 成功终态只由记账结果释放；非 SSE（含后台 queued 回包）直通无影响。
 	w, r = withTerminalGate(w, r)
-	gate := terminalGateFromContext(r.Context())
-	defer gate.Release()
 
 	// 1. 密钥鉴权（Bearer）。
 	key := h.authKey(w, r)
@@ -684,18 +682,15 @@ func (h *Handler) forwardViaChatConversion(
 			writeResponsesError(w, http.StatusInternalServerError, msgStreamNotSupported)
 			return attemptOutcome{committed: true}
 		}
-		streamCtx, cancelStream := context.WithCancel(ctx)
-		defer cancelStream()
 		tw := &responsesTranslationWriter{
 			responsesStreamTranslator: newResponsesStreamTranslatorWithTools(w, flusher, meta, tools),
 			w:                         w,
-			cancel:                    cancelStream,
 		}
 		am := h.beginAttemptMetrics(ctx, resolved, true)
 		outcome := routemetrics.OutcomeFailure
 		defer func() { am.finish(outcome) }()
 		result, statusCode, err := p.ChatCompletionStream(
-			streamCtx,
+			ctx,
 			resolved.APIKey,
 			resolved.URL,
 			resolved.ModelID,
@@ -713,8 +708,11 @@ func (h *Handler) forwardViaChatConversion(
 			// （否则正常模型会被打进失败冷却）；首次写出已发生，Success 会记录 TTFT。
 			outcome = routemetrics.OutcomeSuccess
 			slog.Debug("upstream stream ended after terminal event", "error", err, "model", resolved.ModelID)
-			h.persistResponsesStream(r, key, state, respID, requestedModel, reqBody,
-				tw.responsesStreamTranslator)
+			// 状态行落库延后到记账成功、放行终态之前：记账失败不得留下 completed 行。
+			registerAccountingSuccess(ctx, func() {
+				h.persistResponsesStream(r, key, state, respID, requestedModel, reqBody,
+					tw.responsesStreamTranslator)
+			})
 			h.logUsageDeferred(ctx, w, key, resolved, streamResultUsage(result), http.StatusOK, start)
 			return attemptOutcome{committed: true}
 		}
@@ -762,8 +760,10 @@ func (h *Handler) forwardViaChatConversion(
 			return attemptOutcome{committed: true, failure: &failure}
 		}
 		tw.Finish()
-		h.persistResponsesStream(r, key, state, respID, requestedModel, reqBody,
-			tw.responsesStreamTranslator)
+		registerAccountingSuccess(ctx, func() {
+			h.persistResponsesStream(r, key, state, respID, requestedModel, reqBody,
+				tw.responsesStreamTranslator)
+		})
 		h.logUsageDeferred(ctx, w, key, resolved, streamResultUsage(result), statusCode, start)
 		return attemptOutcome{committed: true}
 	}
@@ -823,15 +823,18 @@ func (h *Handler) forwardViaChatConversion(
 		return attemptOutcome{committed: true}
 	}
 	// 非流式：先同步记账成功再写响应状态与响应体（护栏 sink 保持先写缓冲再延迟记账）。
-	if !h.respondAfterUsage(ctx, w, r, key, resolved, completionResultUsage(result), http.StatusOK, start, func() {
-		// 响应已完整构造（含 store 回显），落库失败不影响本次回包。
-		if state.store {
-			var resp map[string]any
-			if json.Unmarshal(out, &resp) == nil {
-				items := buildResponsesItemsSnapshot(reqBody, responsesOutputItems(resp))
-				h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items, out)
-			}
+	// 状态行落库放在记账成功回调中：记账失败不落库，成功时先落库再放行响应。
+	if state.store {
+		var resp map[string]any
+		if json.Unmarshal(out, &resp) == nil {
+			items := buildResponsesItemsSnapshot(reqBody, responsesOutputItems(resp))
+			body := out
+			registerAccountingSuccess(ctx, func() {
+				h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items, body)
+			})
 		}
+	}
+	if !h.respondAfterUsage(ctx, w, r, key, resolved, completionResultUsage(result), http.StatusOK, start, func() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
@@ -930,9 +933,6 @@ func responsesConversionMessage(err error) string {
 type responsesTranslationWriter struct {
 	*responsesStreamTranslator
 	w http.ResponseWriter
-	// cancel 取消传给 provider 的子 ctx：终态事件（response.completed 等）已写入后主动
-	// 停止读取上游，避免上游在终态后不关连接时把客户端终态释放卡在记账之前。
-	cancel context.CancelFunc
 	// status 记录透传下来的上游状态码（0 表示尚未 WriteHeader）。
 	status int
 	// baseWrote 表示已经原样写出过上游错误体。
@@ -950,12 +950,7 @@ func (tw *responsesTranslationWriter) Write(p []byte) (int, error) {
 		tw.baseWrote = true
 		return tw.w.Write(p)
 	}
-	n, err := tw.responsesStreamTranslator.Write(p)
-	if tw.cancel != nil && tw.responsesStreamTranslator.UpstreamCompleted() {
-		tw.cancel()
-		tw.cancel = nil
-	}
-	return n, err
+	return tw.responsesStreamTranslator.Write(p)
 }
 
 // BaseWrote 报告上游错误体是否已经原样写出（用于判断还需不需要网关兜底错误体）。
@@ -1039,11 +1034,14 @@ func (h *Handler) forwardResponsesPassthrough(
 			respBody = rewritten
 		}
 		// 非流式：先同步记账成功再写响应状态与响应体（护栏 sink 保持先写缓冲再延迟记账）。
+		if state.store && parsed != nil {
+			items := buildResponsesItemsSnapshot(reqBody, responsesOutputItems(parsed))
+			body := respBody
+			registerAccountingSuccess(ctx, func() {
+				h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items, body)
+			})
+		}
 		if !h.respondAfterUsage(ctx, w, r, key, resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start, func() {
-			if state.store && parsed != nil {
-				items := buildResponsesItemsSnapshot(reqBody, responsesOutputItems(parsed))
-				h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items, respBody)
-			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(respBody)
@@ -1071,14 +1069,40 @@ func (h *Handler) forwardResponsesPassthrough(
 		flusher: flusher,
 		meta:    meta,
 	}
-	_, copyErr := io.Copy(sink, resp.Body)
+	// 手动读取而不是 io.Copy：终态事件写出后 sink.finished() 立即结束读取，
+	// 不再等上游关闭连接（否则客户端终态与记账会被上游 EOF 拖住）。
+	buf := make([]byte, 32<<10)
+	var copyErr error
+	for !sink.finished() {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, writeErr := sink.Write(buf[:n]); writeErr != nil {
+				copyErr = writeErr
+			}
+		}
+		if copyErr != nil {
+			break
+		}
+		if sink.finished() {
+			break
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				copyErr = readErr
+			}
+			break
+		}
+	}
 	outcome = attemptHealthOutcome(resp.StatusCode, copyErr, copyErr == nil, ctx)
 	sink.close()
 	// takeTerminal 是「消费即清」：取走终态快照后 stream 不再持有引用。
 	if terminal := sink.takeTerminal(); terminal != nil {
 		items := buildResponsesItemsSnapshot(reqBody, responsesOutputItems(terminal))
-		h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items,
-			marshalJSONOrEmpty(terminal))
+		body := marshalJSONOrEmpty(terminal)
+		// 状态行落库延后到记账成功、放行终态之前：记账失败不得留下 completed 行。
+		registerAccountingSuccess(ctx, func() {
+			h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items, body)
+		})
 	}
 	h.logUsageDeferred(ctx, w, key, resolved, sink.usage, resp.StatusCode, start)
 	return attemptOutcome{committed: true}
@@ -1263,7 +1287,12 @@ type responsesPassthroughStream struct {
 	// terminal 是**首个**终态事件里归一化后的 response 对象快照，供有状态路径落库；
 	// 落库后由 takeTerminal 消费即清。不落库的请求不占内存。
 	terminal map[string]any
+	// done 标记已写出终态事件：调用方据此停止读取上游，不再等其关闭连接。
+	done bool
 }
+
+// finished 报告是否已写出终态事件。
+func (s *responsesPassthroughStream) finished() bool { return s.done }
 
 // takeTerminal 取走并清空终态快照（消费即清：返回后 stream 不再持有该引用）。
 func (s *responsesPassthroughStream) takeTerminal() map[string]any {
@@ -1284,6 +1313,13 @@ func (s *responsesPassthroughStream) Write(p []byte) (int, error) {
 			return 0, err
 		}
 		s.pending = append(s.pending[:0], rest...)
+	}
+	if s.done {
+		// 终态已写出：同一批已读入的后续完整帧照常透传（上游可能紧接着发 [DONE]
+		// 或第二个终态），但不再读取上游后续数据；残余未成帧字节丢弃。
+		s.pending = nil
+		s.flusher.Flush()
+		return len(p), nil
 	}
 	if len(s.pending) > responsesSSEMaxFrameBytes {
 		// 异常巨大的未闭合帧：原样写出并丢弃缓冲，避免无界内存占用。
@@ -1350,8 +1386,14 @@ func (s *responsesPassthroughStream) writeFrame(raw string) error {
 		_, werr := s.rawWrite(raw)
 		return werr
 	}
-	_, err = s.rawWrite("event: " + eventType + "\ndata: " + string(out) + "\n\n")
-	return err
+	if _, err = s.rawWrite("event: " + eventType + "\ndata: " + string(out) + "\n\n"); err != nil {
+		return err
+	}
+	switch eventType {
+	case "response.completed", "response.incomplete", "response.failed":
+		s.done = true
+	}
+	return nil
 }
 
 // providerUsageFromResponsesBody 从 Responses 响应体解析用量；无 usage 时返回 nil。

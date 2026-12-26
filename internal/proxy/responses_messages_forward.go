@@ -170,11 +170,13 @@ func (h *Handler) forwardViaMessages(
 		statusCode = http.StatusBadGateway
 	}
 	if isStream {
-		// 流式成功终态由尾帧门挂起；guardrail sink 路径推迟到 Commit 按最终状态码记账。
-		_ = h.logUsageDeferred(ctx, w, key, resolved, conv.providerUsage(), statusCode, start)
 		if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
-			h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
+			// 状态行落库延后到记账成功、放行终态之前：记账失败不得留下 completed 行。
+			registerAccountingSuccess(ctx, func() {
+				h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
+			})
 		}
+		_ = h.logUsageDeferred(ctx, w, key, resolved, conv.providerUsage(), statusCode, start)
 		return attemptOutcome{committed: true}
 	}
 	body, err := json.Marshal(conv.terminal)
@@ -184,10 +186,12 @@ func (h *Handler) forwardViaMessages(
 	}
 	// 非流式：sink 路径先写入缓冲、Commit 在 post_call 最终状态码后记账再写客户端；
 	// 无 sink 时先同步记账成功再写响应体，记账失败 503 且不泄漏响应体。
-	if !h.respondAfterUsage(ctx, w, r, key, resolved, conv.providerUsage(), statusCode, start, func() {
-		if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
+	if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
+		registerAccountingSuccess(ctx, func() {
 			h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
-		}
+		})
+	}
+	if !h.respondAfterUsage(ctx, w, r, key, resolved, conv.providerUsage(), statusCode, start, func() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(body)

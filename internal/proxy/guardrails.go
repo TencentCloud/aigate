@@ -870,7 +870,7 @@ func (h *Handler) logUsageDeferred(
 	}
 	if sink, ok := w.(*guardrailSink); ok && sink.eng != nil {
 		if !isSuccessStatus(statusCode) {
-			sink.deferredErrorOutcome = true
+			sink.pendingErrorOutcome = true
 		}
 		// 复制入参，避免闭包捕获调用方后续可能改写的变量。
 		keyCopy, resolvedCopy, usageCopy, ctxCopy := key, resolved, usage, ctx
