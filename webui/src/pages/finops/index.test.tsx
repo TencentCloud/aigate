@@ -73,6 +73,7 @@ describe("FinopsPage", () => {
 
   beforeEach(() => {
     setLang("en");
+    mockApi.fn.mockClear();
     vi.mocked(downloadFile).mockClear();
   });
 
