@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/agentgw"
 	"aigate/internal/billing"
 	"aigate/internal/config"
@@ -52,7 +53,7 @@ func newDeploymentMux(t *testing.T) *http.ServeMux {
 
 	src := billing.NewStoreSource(store)
 	mux := http.NewServeMux()
-	usage := proxy.NewUsageWriter(store, 16, billing.NewEngine(src, time.UTC))
+	usage := accounting.NewRecorder(store, billing.NewEngine(src, time.UTC))
 	proxy.NewHandler(store, usage, 429).Register(mux)
 	mux.Handle("GET /metrics", metricsHandler(store, true, metrics.NewCollector()))
 

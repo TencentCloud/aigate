@@ -161,22 +161,29 @@ func (h *Handler) forwardImages(
 			}
 			slog.Error("upstream request error", "error", outcome.err, "model", target.ModelID)
 			if isUpstreamBodyReadError(outcome.err) {
-				h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start)
+				if lerr := h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start); lerr != nil {
+					h.writeUsageRecordError(w, r, lerr)
+					return
+				}
 			}
 			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
 			return
 		}
-		// 响应体原样写回：图片响应通常是 data[].b64_json / data[].url，回显改写会碰内容。
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(statusCode)
-		_, _ = w.Write(result.Body)
 		usage := result.Usage
 		if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices && usage != nil {
 			// 生图没有输出 token：completion 恒 0、total 等于 prompt（UpsertDailyUsage 要求 total>0）。
 			usage.CompletionTokens = 0
 			usage.TotalTokens = usage.PromptTokens
 		}
-		h.logUsage(ctx, key, target, usage, statusCode, start)
+		// 非流式：先同步记账成功再写响应状态与响应体。
+		if lerr := h.logUsage(ctx, key, target, usage, statusCode, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
+			return
+		}
+		// 响应体原样写回：图片响应通常是 data[].b64_json / data[].url，回显改写会碰内容。
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = w.Write(result.Body)
 		return
 	}
 }

@@ -14,13 +14,13 @@
 package proxy_test
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/callback"
 	"aigate/internal/model"
 	"aigate/internal/proxy"
@@ -67,9 +67,7 @@ func newFallbackEnv(t *testing.T, middleware ...func(http.Handler) http.Handler)
 		`{"error":{"message":"primary down"}}`))
 	backupUp, _ := startUpstream(t, respondConstantJSON(http.StatusOK, okChatBody))
 
-	usage := proxy.NewUsageWriter(store, 0, nil)
-	usage.Start()
-	t.Cleanup(func() { usage.Stop(context.Background()) })
+	usage := accounting.NewRecorder(store, nil)
 
 	sink := newFallbackEventSink()
 	mux := http.NewServeMux()

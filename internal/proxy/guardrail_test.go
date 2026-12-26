@@ -36,6 +36,7 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/billing"
 	"aigate/internal/event"
 	"aigate/internal/guardrail"
@@ -65,8 +66,7 @@ func newGuardrailEnv(
 	store, dsn := newTestStore(t)
 	upstream, rec := startUpstream(t, respond)
 
-	usage := proxy.NewUsageWriter(store, 0, nil)
-	usage.Start()
+	usage := accounting.NewRecorder(store, nil)
 
 	eng := proxy.StartGuardrailEngineForTest(t, store)
 

@@ -761,31 +761,41 @@ func (h *Handler) forwardViaChatConversion(
 		} else if encoded, encodeErr := json.Marshal(responsesUpstreamErrorBody(statusCode)); encodeErr == nil {
 			upstreamBody = encoded
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(statusCode)
-		_, _ = w.Write(upstreamBody)
-		h.logUsageDeferred(ctx, w, key, resolved, completionResultUsage(result), statusCode, start)
+		if !h.respondAfterUsage(ctx, w, r, key, resolved, completionResultUsage(result), statusCode, start, func() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(statusCode)
+			_, _ = w.Write(upstreamBody)
+		}) {
+			return attemptOutcome{committed: true, failure: &failure}
+		}
 		return attemptOutcome{committed: true, failure: &failure}
 	}
 	out, err := chatResponseToResponsesWithTools(result.Body, meta, tools)
 	if err != nil {
-		h.logUsageDeferred(ctx, w, key, resolved, completionResultUsage(result), http.StatusBadGateway, start)
-		slog.Error("chat to responses conversion failed", "error", err, "model", resolved.ModelID)
-		writeResponsesError(w, http.StatusBadGateway, msgResponsesInvalidUpstream)
+		if !h.respondAfterUsage(ctx, w, r, key, resolved, completionResultUsage(result), http.StatusBadGateway, start, func() {
+			slog.Error("chat to responses conversion failed", "error", err, "model", resolved.ModelID)
+			writeResponsesError(w, http.StatusBadGateway, msgResponsesInvalidUpstream)
+		}) {
+			return attemptOutcome{committed: true}
+		}
 		return attemptOutcome{committed: true}
 	}
-	// 响应已完整构造（含 store 回显），落库失败不影响本次回包。
-	if state.store {
-		var resp map[string]any
-		if json.Unmarshal(out, &resp) == nil {
-			items := buildResponsesItemsSnapshot(reqBody, responsesOutputItems(resp))
-			h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items, out)
+	// 非流式：先同步记账成功再写响应状态与响应体（护栏 sink 保持先写缓冲再延迟记账）。
+	if !h.respondAfterUsage(ctx, w, r, key, resolved, completionResultUsage(result), http.StatusOK, start, func() {
+		// 响应已完整构造（含 store 回显），落库失败不影响本次回包。
+		if state.store {
+			var resp map[string]any
+			if json.Unmarshal(out, &resp) == nil {
+				items := buildResponsesItemsSnapshot(reqBody, responsesOutputItems(resp))
+				h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items, out)
+			}
 		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(out)
+	}) {
+		return attemptOutcome{committed: true}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(out)
-	h.logUsageDeferred(ctx, w, key, resolved, completionResultUsage(result), http.StatusOK, start)
 	return attemptOutcome{committed: true}
 }
 
@@ -971,19 +981,25 @@ func (h *Handler) forwardResponsesPassthrough(
 			writeResponsesError(w, http.StatusBadGateway, msgResponsesInvalidUpstream)
 			return attemptOutcome{committed: true, failure: failure}
 		}
+		var parsed map[string]any
 		if resp.StatusCode < http.StatusBadRequest {
 			// 归一化之后，响应体的身份、回显与 required 字段都是网关口径；落库与回包使用同一份字节。
-			rewritten, parsed := buildResponsesPassthroughResponse(respBody, meta)
+			var rewritten []byte
+			rewritten, parsed = buildResponsesPassthroughResponse(respBody, meta)
 			respBody = rewritten
+		}
+		// 非流式：先同步记账成功再写响应状态与响应体（护栏 sink 保持先写缓冲再延迟记账）。
+		if !h.respondAfterUsage(ctx, w, r, key, resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start, func() {
 			if state.store && parsed != nil {
 				items := buildResponsesItemsSnapshot(reqBody, responsesOutputItems(parsed))
 				h.persistResponsesState(r.Context(), key, respID, state, requestedModel, items, respBody)
 			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(respBody)
+		}) {
+			return attemptOutcome{committed: true, failure: failure}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(respBody)
-		h.logUsageDeferred(ctx, w, key, resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start)
 		return attemptOutcome{committed: true, failure: failure}
 	}
 

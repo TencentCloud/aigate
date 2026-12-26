@@ -139,32 +139,45 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 	outcome = attemptHealthOutcome(status, err, err == nil, r.Context())
 	if err != nil {
 		slog.Error("decision upstream error", "error", err, "model", resolved.ModelID)
+		// 非流式：先同步记账成功再写响应。
+		if lerr := h.logDecisionUsage(r.Context(), key, resolved, nil, http.StatusBadGateway, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
+			return
+		}
 		h.writeDecisionBadRequest(w, kind, err)
-		h.logDecisionUsage(r.Context(), key, resolved, nil, http.StatusBadGateway, start)
 		return
 	}
 
 	// 6. 上游错误原样透传；成功则按入口格式编回。
 	if result.StatusCode != http.StatusOK {
+		if lerr := h.logDecisionUsage(r.Context(), key, resolved, result.Resp, result.StatusCode, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(result.StatusCode)
 		_, _ = w.Write(result.Body)
-		h.logDecisionUsage(r.Context(), key, resolved, result.Resp, result.StatusCode, start)
 		return
 	}
 	out, err := encodeDecisionResponse(kind, result.Resp)
 	if err != nil {
 		slog.Error("encode decision response failed", "error", err, "model", resolved.ModelID)
+		if lerr := h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusBadGateway, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
+			return
+		}
 		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
-		h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusBadGateway, start)
 		return
 	}
 
-	// 7. 回包 + 用量。
+	// 7. 记账成功后再回包（非流式成功响应不得早于记账）。
+	if lerr := h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusOK, start); lerr != nil {
+		h.writeUsageRecordError(w, r, lerr)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
-	h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusOK, start)
 }
 
 // encodeDecisionResponse 按入口格式把 IR 编成响应体。
@@ -204,7 +217,7 @@ func decisionBadRequestFormat(kind ingressKind) string {
 	return msgInvalidSystemOneInput
 }
 
-// logDecisionUsage 记账一次决策请求的用量。
+// logDecisionUsage 记账一次决策请求的用量，返回记账错误供调用方拒绝成功响应。
 //
 // input_only 模型（决策模型默认）没有可计费输出：completion 记 0，total 必须等于
 // prompt——UpsertDailyUsage 在 total_tokens<=0 时直接跳过，只置 0 而不改 total
@@ -213,17 +226,17 @@ func (h *Handler) logDecisionUsage(
 	ctx context.Context,
 	key *model.APIKey,
 	resolved *model.Resolved,
-	resp *provider.DecisionResponse,
+	result *provider.DecisionResponse,
 	statusCode int,
 	start time.Time,
-) {
+) error {
 	var usage *provider.Usage
-	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices && resp != nil {
-		usage = resp.Usage
+	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices && result != nil {
+		usage = result.Usage
 		if usage != nil && resolved.BillingMode == model.BillingModeInputOnly {
 			usage.CompletionTokens = 0
 			usage.TotalTokens = usage.PromptTokens
 		}
 	}
-	h.logUsage(ctx, key, resolved, usage, statusCode, start)
+	return h.logUsage(ctx, key, resolved, usage, statusCode, start)
 }

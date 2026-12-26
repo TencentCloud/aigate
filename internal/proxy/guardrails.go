@@ -872,9 +872,15 @@ func (h *Handler) logUsageDeferred(
 		// 复制入参，避免闭包捕获调用方后续可能改写的变量。
 		keyCopy, resolvedCopy, usageCopy := key, resolved, usage
 		sink.deferUsage(func(status int) {
-			h.logUsage(ctx, keyCopy, resolvedCopy, usageCopy, status, start)
+			if err := h.logUsage(ctx, keyCopy, resolvedCopy, usageCopy, status, start); err != nil {
+				// 延迟路径的错误传导与最终响应收口由流式/护栏顺序任务处理，这里先只告警。
+				slog.Warn("record deferred usage failed", "error", err)
+			}
 		})
 		return
 	}
-	h.logUsage(ctx, key, resolved, usage, statusCode, start)
+	if err := h.logUsage(ctx, key, resolved, usage, statusCode, start); err != nil {
+		// 复用现有非护栏/流式调用点：本任务只要求编译与不改变既有响应行为，错误先告警。
+		slog.Warn("record deferred usage failed", "error", err)
+	}
 }

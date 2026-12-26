@@ -36,11 +36,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"aigate/internal/accounting"
 	"aigate/internal/agentua"
 	"aigate/internal/billing"
 	"aigate/internal/model"
@@ -414,7 +416,7 @@ func respondConstantJSON(status int, body string) func(http.ResponseWriter, *htt
 type env struct {
 	store *model.Store
 	dsn   string
-	usage *proxy.UsageWriter
+	usage *accounting.Recorder
 	user  *model.User
 	// agentUA 是本次夹具装配的 User-Agent 规则引擎，供用例修改规则后 Reload。
 	agentUA *agentua.Engine
@@ -426,8 +428,6 @@ type env struct {
 
 	server *httptest.Server
 	client *http.Client
-
-	stopOnce sync.Once
 }
 
 // newEnv 组装一套完整夹具（含用量写入器并在用例结束排空）。
@@ -454,12 +454,43 @@ func newEnvWithLimiter(
 	}, middleware...)
 }
 
-// newEnvWithOptions 是夹具的唯一构造点：configure 在注册路由前追加装配 handler，
+// newEnvWithOptions 是夹具的公共入口：configure 在注册路由前追加装配 handler，
 // 保证两个入口装配出的网关除该回调外完全一致。
 func newEnvWithOptions(
 	t *testing.T,
 	respond func(w http.ResponseWriter, r *http.Request),
 	configure func(*proxy.Handler),
+	middleware ...func(http.Handler) http.Handler,
+) *env {
+	t.Helper()
+	return newEnvWithBuilder(t, respond, envBuilder{configure: configure}, middleware...)
+}
+
+// envBuilder 是夹具构造的可选装配项：configure 在注册路由前追加装配 handler；
+// usage 非 nil 时用它构造记账入口（默认 accounting.NewRecorder(store, nil)）。
+type envBuilder struct {
+	configure func(*proxy.Handler)
+	usage     func(*model.Store) proxy.UsageRecorder
+}
+
+// newEnvWithUsageRecorder 用注入的记账入口（如 fake UsageRecorder）构造夹具。
+func newEnvWithUsageRecorder(
+	t *testing.T,
+	respond func(w http.ResponseWriter, r *http.Request),
+	rec proxy.UsageRecorder,
+	middleware ...func(http.Handler) http.Handler,
+) *env {
+	t.Helper()
+	return newEnvWithBuilder(t, respond, envBuilder{
+		usage: func(*model.Store) proxy.UsageRecorder { return rec },
+	}, middleware...)
+}
+
+// newEnvWithBuilder 是夹具的公共构造实现。
+func newEnvWithBuilder(
+	t *testing.T,
+	respond func(w http.ResponseWriter, r *http.Request),
+	opts envBuilder,
 	middleware ...func(http.Handler) http.Handler,
 ) *env {
 	t.Helper()
@@ -473,15 +504,22 @@ func newEnvWithOptions(
 	t.Cleanup(agentUA.Stop)
 	upstream, rec := startUpstream(t, respond)
 
-	usage := proxy.NewUsageWriter(store, 0, nil)
-	usage.Start()
+	// 生产装配是同步记账入口；测试夹具默认不装配计价引擎。
+	var usage proxy.UsageRecorder = accounting.NewRecorder(store, nil)
+	var recorder *accounting.Recorder
+	if opts.usage != nil {
+		usage = opts.usage(store)
+		recorder, _ = usage.(*accounting.Recorder)
+	} else {
+		recorder = usage.(*accounting.Recorder)
+	}
 
 	mux := http.NewServeMux()
 	// 与生产装配一致：auto 路由与记账共用同一个价目来源。
 	handler := proxy.NewHandler(store, usage, 429)
 	handler.SetAgentUAEngine(agentUA)
-	if configure != nil {
-		configure(handler)
+	if opts.configure != nil {
+		opts.configure(handler)
 	}
 	handler.SetAutoPriceSource(billing.NewStoreSource(store))
 	handler.Register(mux)
@@ -495,7 +533,7 @@ func newEnvWithOptions(
 	e := &env{
 		store:    store,
 		dsn:      dsn,
-		usage:    usage,
+		usage:    recorder,
 		user:     mustCreateUser(t, store, "tester"),
 		agentUA:  agentUA,
 		handler:  handler,
@@ -504,13 +542,26 @@ func newEnvWithOptions(
 		server:   server,
 		client:   server.Client(),
 	}
-	t.Cleanup(e.stopUsage)
 	return e
 }
 
-// stopUsage 停止用量写入器并把队列排空（幂等）。断言落库前必须先调用。
-func (e *env) stopUsage() {
-	e.stopOnce.Do(func() { e.usage.Stop(context.Background()) })
+// stopUsage 保留为既有调用点的兼容方法：同步记账无需排空队列，已无实际操作。
+func (e *env) stopUsage() {}
+
+// drainUsageOutbox 同步消费当前到期的 outbox 行，让派生日表 / UA 观察样本投影可见。
+// 生产由 accounting.Worker 异步投影；数据面夹具未启动 Worker，断言投影前需显式排空。
+func (e *env) drainUsageOutbox(t *testing.T) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		processed, dead, err := accounting.ProcessOutboxOnce(ctx(), e.store, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("process usage outbox: %v", err)
+		}
+		if processed == 0 && dead == 0 {
+			return
+		}
+	}
+	t.Fatal("usage outbox did not drain within 100 rounds")
 }
 
 // postChat 向被测网关发出一次 chat/completions 请求。

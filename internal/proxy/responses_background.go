@@ -335,7 +335,10 @@ func (h *Handler) runResponseBackgroundConversion(
 		return
 	}
 	if statusCode == http.StatusOK {
-		h.logUsage(ctx, bg.key, bg.resolved, completionResultUsage(result), statusCode, start)
+		if lerr := h.logUsage(ctx, bg.key, bg.resolved, completionResultUsage(result), statusCode, start); lerr != nil {
+			// 后台任务的记账失败收口由后台路径任务处理，这里先只告警。
+			slog.Warn("record background usage failed", "error", lerr)
+		}
 	}
 	if statusCode != http.StatusOK {
 		reason := upstreamStatusMessage(statusCode)
@@ -394,13 +397,17 @@ func (h *Handler) runResponseBackgroundStream(
 	if err != nil {
 		slog.Error("background upstream stream error", "error", err,
 			"model", bg.resolved.ModelID, "response_id", bg.respID)
-		h.logUsage(ctx, bg.key, bg.resolved, streamResultUsage(result), statusCode, start)
+		if lerr := h.logUsage(ctx, bg.key, bg.resolved, streamResultUsage(result), statusCode, start); lerr != nil {
+			slog.Warn("record background usage failed", "error", lerr)
+		}
 		h.finishResponseBackground(persist, bg.respID, model.ResponseStateStatusFailed, msgUpstreamConnect,
 			nil, failedResponseBody(bg.meta, msgUpstreamConnect))
 		return
 	}
 	if statusCode < http.StatusBadRequest {
-		h.logUsage(ctx, bg.key, bg.resolved, streamResultUsage(result), statusCode, start)
+		if lerr := h.logUsage(ctx, bg.key, bg.resolved, streamResultUsage(result), statusCode, start); lerr != nil {
+			slog.Warn("record background usage failed", "error", lerr)
+		}
 	}
 	if statusCode >= http.StatusBadRequest {
 		reason := upstreamStatusMessage(statusCode)
@@ -510,7 +517,9 @@ func (h *Handler) runResponseBackgroundPassthrough(
 		return
 	}
 	if resp.StatusCode < http.StatusBadRequest {
-		h.logUsage(ctx, bg.key, bg.resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start)
+		if lerr := h.logUsage(ctx, bg.key, bg.resolved, providerUsageFromResponsesBody(respBody), resp.StatusCode, start); lerr != nil {
+			slog.Warn("record background usage failed", "error", lerr)
+		}
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
 		reason := upstreamStatusMessage(resp.StatusCode)

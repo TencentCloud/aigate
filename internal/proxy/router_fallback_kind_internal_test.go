@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"aigate/internal/accounting"
 	"aigate/internal/model"
 )
 
@@ -65,7 +66,7 @@ func TestResolveFallbacksThreadsIngressKind(t *testing.T) {
 		t.Fatalf("create api key: %v", err)
 	}
 
-	h := &Handler{store: store, usage: NewUsageWriter(store, 1, nil)}
+	h := &Handler{store: store, usage: accounting.NewRecorder(store, nil)}
 	primary := &model.Resolved{
 		ProviderModelID: 999, ModelID: "primary", ModelType: model.ModelTypeOpenAI,
 		ServiceModelID: down.ID + 100, ServiceModelName: "outer-svc",
@@ -114,7 +115,7 @@ func TestResolveFallbacksThreadsImageKind(t *testing.T) {
 		t.Fatalf("create api key: %v", err)
 	}
 
-	h := &Handler{store: store, usage: NewUsageWriter(store, 1, nil)}
+	h := &Handler{store: store, usage: accounting.NewRecorder(store, nil)}
 	primary := &model.Resolved{
 		ProviderModelID: 999, ModelID: "primary", ModelType: model.ModelTypeImages,
 		ServiceModelID: down.ID + 100, ServiceModelName: "outer-image",

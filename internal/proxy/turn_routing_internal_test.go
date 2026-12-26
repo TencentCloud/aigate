@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/model"
 	"aigate/internal/requestlog"
 )
@@ -34,17 +35,17 @@ func TestLogRoutingCallInheritsTurnWithoutRequestID(t *testing.T) {
 	if err := store.AutoMigrate(); err != nil {
 		t.Fatalf("auto migrate: %v", err)
 	}
-	w := NewUsageWriter(store, 0, nil)
-	w.Start()
-	h := NewHandler(store, w, 429)
+	usageRecorder := accounting.NewRecorder(store, nil)
+	h := NewHandler(store, usageRecorder, 429)
 
 	ctx := withTurnInfo(requestlog.WithRequestID(context.Background(), "req-1"), turnInfo{
 		Key:    "turn-key",
 		Source: turnSourceHeader,
 		TurnID: "turn-1",
 	})
-	h.logRoutingCall(ctx, &model.Resolved{ProviderModelID: 9, ModelID: "judge", Provider: "mock"}, nil, 200, time.Now(), 0)
-	w.Stop(context.Background())
+	if err := h.logRoutingCall(ctx, &model.Resolved{ProviderModelID: 9, ModelID: "judge", Provider: "mock"}, nil, 200, time.Now(), 0); err != nil {
+		t.Fatalf("logRoutingCall: %v", err)
+	}
 
 	rows, _, err := store.ListUsageLogs(context.Background(), model.UsageFilter{}, 1, 10)
 	if err != nil {

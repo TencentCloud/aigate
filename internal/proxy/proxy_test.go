@@ -1064,6 +1064,7 @@ func TestChatCompletions_UsageLogged(t *testing.T) {
 
 	// 排空异步队列后再做表侧断言。
 	e.stopUsage()
+	e.drainUsageOutbox(t)
 	read := openReadDB(t, e.dsn)
 
 	var row model.LLMUsageLog

@@ -35,6 +35,7 @@ func TestUsageLogRecordsAgentFromUserAgent(t *testing.T) {
 	assertStatus(t, resp, http.StatusOK)
 	_ = readBody(t, resp)
 	e.stopUsage()
+	e.drainUsageOutbox(t)
 
 	read := openReadDB(t, e.dsn)
 	var logs []model.LLMUsageLog
@@ -137,6 +138,7 @@ func TestUsageLogRecordsRawUserAgent(t *testing.T) {
 	assertStatus(t, resp, http.StatusOK)
 	_ = readBody(t, resp)
 	e.stopUsage()
+	e.drainUsageOutbox(t)
 
 	rows, err := e.store.ListAgentUASamples(context.Background())
 	if err != nil {

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"aigate/internal/accounting"
 	"aigate/internal/model"
 	"aigate/internal/provider"
 )
@@ -125,8 +126,7 @@ func TestProxy_UpstreamErrorWithUsageIsBilled(t *testing.T) {
 		t.Fatalf("bind service model: %v", err)
 	}
 
-	usage := NewUsageWriter(store, 4, nil)
-	usage.Start()
+	usage := accounting.NewRecorder(store, nil)
 	h := &Handler{store: store, usage: usage, quotaExceededStatus: http.StatusTooManyRequests}
 
 	rec := httptest.NewRecorder()
@@ -135,7 +135,6 @@ func TestProxy_UpstreamErrorWithUsageIsBilled(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+plain)
 	req.Header.Set("Content-Type", "application/json")
 	h.handleChatCompletions(rec, req)
-	usage.Stop(context.Background())
 
 	// 调用方仍按既有语义拿到 502（上游错误细节不外泄）。
 	if rec.Code != http.StatusBadGateway {

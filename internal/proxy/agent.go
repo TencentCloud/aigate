@@ -50,7 +50,7 @@ func rawUserAgentFromContext(ctx context.Context) string {
 
 // withRequestAgent 包装会记账的数据面入口，按引擎中已配置的规则把 User-Agent 归一化后的
 // Agent 注入 context，同时挂上去空白后的原始 User-Agent；未装配引擎时 Agent 恒为空串。
-// 请求路径不落库：原始 UA 只经用量日志带到 UsageWriter 的异步消费侧。
+// 请求路径不落库：原始 UA 随用量行进入 outbox，由派生投影侧写入观察列表。
 func (h *Handler) withRequestAgent(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		agent := h.agentUA.Parse(r.Header.Get("User-Agent"))

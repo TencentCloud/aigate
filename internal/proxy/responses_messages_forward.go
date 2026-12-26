@@ -132,7 +132,13 @@ func (h *Handler) forwardViaMessages(
 			// 首字节之前的连接失败：交给调用方决定是否换模型（不记账——没有任何计费依据）。
 			return attemptOutcome{failure: &failure, err: run.connectErr}
 		}
-		h.logUsage(ctx, key, resolved, nil, http.StatusBadGateway, start)
+		if lerr := h.logUsage(ctx, key, resolved, nil, http.StatusBadGateway, start); lerr != nil {
+			if !isStream {
+				h.writeUsageRecordError(w, r, lerr)
+				return attemptOutcome{committed: true}
+			}
+			slog.Warn("record usage failed on messages stream connect path", "error", lerr)
+		}
 		writeResponsesError(w, http.StatusBadGateway, msgUpstreamConnect)
 		return attemptOutcome{committed: true}
 	case run.upstreamErr != nil:
@@ -143,7 +149,13 @@ func (h *Handler) forwardViaMessages(
 		if failure.retryable && !committed && canFallback {
 			return attemptOutcome{failure: &failure}
 		}
-		h.logUsage(ctx, key, resolved, nil, run.upstreamErr.status, start)
+		if lerr := h.logUsage(ctx, key, resolved, nil, run.upstreamErr.status, start); lerr != nil {
+			if !isStream {
+				h.writeUsageRecordError(w, r, lerr)
+				return attemptOutcome{committed: true, failure: &failure}
+			}
+			slog.Warn("record usage failed on messages stream upstream error path", "error", lerr)
+		}
 		h.writeMessagesUpstreamError(w, run, isStream, sink)
 		return attemptOutcome{committed: true, failure: &failure}
 	}
@@ -153,10 +165,17 @@ func (h *Handler) forwardViaMessages(
 	if conv.outcome == messagesOutcomeFailed {
 		statusCode = http.StatusBadGateway
 	}
+	// 非流式：先同步记账成功再写响应状态与响应体（流式成功终态由尾帧门在后续任务收口）。
+	if lerr := h.logUsage(ctx, key, resolved, conv.providerUsage(), statusCode, start); lerr != nil {
+		if !isStream {
+			h.writeUsageRecordError(w, r, lerr)
+			return attemptOutcome{committed: true}
+		}
+		slog.Warn("record usage failed on messages stream path", "error", lerr)
+	}
 	if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
 		h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
 	}
-	h.logUsage(ctx, key, resolved, conv.providerUsage(), statusCode, start)
 	if isStream {
 		return attemptOutcome{committed: true}
 	}
@@ -239,7 +258,10 @@ func (h *Handler) runResponseBackgroundMessages(
 		return
 	}
 	conv := run.conv
-	h.logUsage(ctx, bg.key, bg.resolved, conv.providerUsage(), http.StatusOK, start)
+	if lerr := h.logUsage(ctx, bg.key, bg.resolved, conv.providerUsage(), http.StatusOK, start); lerr != nil {
+		// 后台任务的记账失败收口（成功终态不得早于记账）由后台路径任务处理，这里先只告警。
+		slog.Warn("record background usage failed", "error", lerr)
+	}
 	body, err := json.Marshal(conv.terminal)
 	if err != nil || conv.terminal == nil {
 		fail(msgResponsesInvalidUpstream)

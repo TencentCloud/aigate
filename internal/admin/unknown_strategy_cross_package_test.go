@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"aigate/internal/accounting"
 	"aigate/internal/admin"
 	"aigate/internal/billing"
 	"aigate/internal/proxy"
@@ -37,7 +38,7 @@ import (
 // 装配（与 cmd/aigate 同路径）验证未知策略返回 400 与固定文案，且分类命中共享哨兵。
 func TestUnknownRoutingStrategyWithRealProxyWiring(t *testing.T) {
 	store := newTestStore(t)
-	usage := proxy.NewUsageWriter(store, 0, nil)
+	usage := accounting.NewRecorder(store, nil)
 	handler := proxy.NewHandler(store, usage, http.StatusTooManyRequests)
 	handler.SetAutoPriceSource(billing.NewStoreSource(store))
 

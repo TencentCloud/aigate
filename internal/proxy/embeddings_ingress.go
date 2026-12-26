@@ -159,25 +159,32 @@ func (h *Handler) forwardEmbeddings(
 			}
 			slog.Error("upstream request error", "error", outcome.err, "model", target.ModelID)
 			if isUpstreamBodyReadError(outcome.err) {
-				h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start)
+				if lerr := h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start); lerr != nil {
+					h.writeUsageRecordError(w, r, lerr)
+					return
+				}
 			}
 			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(statusCode)
 		out := result.Body
 		if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 			out = rewriteJSONModelField(result.Body, primary.ServiceModelName)
 		}
-		_, _ = w.Write(out)
 		usage := result.Usage
 		if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices && usage != nil {
 			// 嵌入没有输出 token：completion 恒 0、total 等于 prompt（UpsertDailyUsage 要求 total>0）。
 			usage.CompletionTokens = 0
 			usage.TotalTokens = usage.PromptTokens
 		}
-		h.logUsage(ctx, key, target, usage, statusCode, start)
+		// 非流式：先同步记账成功再写响应状态与响应体。
+		if lerr := h.logUsage(ctx, key, target, usage, statusCode, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = w.Write(out)
 		return
 	}
 }

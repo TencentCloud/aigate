@@ -280,7 +280,8 @@ func askLLMRouter(
 	reply, err := deps.Chat.RouteChat(ctx, serviceModelID, cfg.LLMModelID, llmInstructions,
 		b.String(), time.Duration(cfg.TimeoutMs)*time.Millisecond)
 	if err != nil {
-		if deps.Breaker != nil {
+		// 记账基础设施失败不归咎判定模型健康度：不打开熔断，错误原样向上传导。
+		if deps.Breaker != nil && !errors.Is(err, errQuotaUnavailable) {
 			deps.Breaker.Fail(serviceModelID, cooldown)
 		}
 		return "", err

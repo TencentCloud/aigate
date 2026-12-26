@@ -91,16 +91,16 @@ type LLMUsageLog struct {
 	CountTowardQuota *bool     `gorm:"not null;default:true;column:count_toward_quota"`
 	CreatedAt        time.Time `gorm:"not null;index"`
 	// ReportedCost 是上游自报的本次请求成本（usage.cost），非持久化：
-	// logUsage 用它把自报值带给 UsageWriter 计价，不落库。
+	// logUsage 用它把自报值带给记账入口计价，不落库。
 	ReportedCost *float64 `gorm:"-"`
 	// Currency 是本次请求计价所用币种，非持久化（明细表不冗余币种）：
 	// 仅用于把模型币种带给日聚合的 Currency 列，日聚合按聚合键币种唯一。
 	Currency string `gorm:"-"`
 	// ServiceModelName 是本次请求命中的下游对外服务模型名，非持久化：
-	// logUsage 用它把指标标签带到 UsageWriter 消费侧，与 request.completed 事件的回显口径一致。
+	// logUsage 用它把指标标签带到记账入口与 request.completed 事件，两侧回显口径一致。
 	ServiceModelName string `gorm:"-"`
 	// RawUserAgent 是请求的原始 User-Agent，非持久化：
-	// 仅由 UsageWriter 消费侧写入观察列表，请求路径不访问数据库。
+	// 随用量 outbox 由派生投影侧写入观察列表，请求路径不访问数据库。
 	RawUserAgent string `gorm:"-"`
 }
 

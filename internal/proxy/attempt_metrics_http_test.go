@@ -38,6 +38,62 @@ const (
 	attemptMetricsPollTimeout  = 5 * time.Second
 )
 
+// metricsTokenCall / metricsCostCall / metricsUpstreamCall 记录一次观测的参数。
+type metricsTokenCall struct {
+	endpoint, model string
+	input, output   int64
+}
+
+type metricsCostCall struct {
+	endpoint, model string
+	nanos           int64
+}
+
+type metricsUpstreamCall struct {
+	providerModel, outcome, latencyKind string
+	duration                            time.Duration
+}
+
+// recordingMetricsObserver 是 metrics.Observer 的桩：只记录调用，不做任何 I/O。
+type recordingMetricsObserver struct {
+	mu        sync.Mutex
+	tokens    []metricsTokenCall
+	costs     []metricsCostCall
+	upstreams []metricsUpstreamCall
+}
+
+var _ metrics.Observer = (*recordingMetricsObserver)(nil)
+
+func (o *recordingMetricsObserver) ObserveRequest(string, int, time.Duration) {}
+
+func (o *recordingMetricsObserver) ObserveTokens(endpoint, model string, input, output int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.tokens = append(o.tokens, metricsTokenCall{endpoint: endpoint, model: model, input: input, output: output})
+}
+
+func (o *recordingMetricsObserver) ObserveCost(endpoint, model string, nanos int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.costs = append(o.costs, metricsCostCall{endpoint: endpoint, model: model, nanos: nanos})
+}
+
+func (o *recordingMetricsObserver) ObserveUpstream(providerModel, outcome, latencyKind string, d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.upstreams = append(o.upstreams, metricsUpstreamCall{
+		providerModel: providerModel, outcome: outcome, latencyKind: latencyKind, duration: d,
+	})
+}
+
+func (o *recordingMetricsObserver) snapshot() ([]metricsTokenCall, []metricsCostCall, []metricsUpstreamCall) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]metricsTokenCall(nil), o.tokens...),
+		append([]metricsCostCall(nil), o.costs...),
+		append([]metricsUpstreamCall(nil), o.upstreams...)
+}
+
 type httpAttemptFinish struct {
 	providerModelID uint
 	outcome         routemetrics.Outcome

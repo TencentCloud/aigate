@@ -28,6 +28,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"aigate/internal/accounting"
 	"aigate/internal/admin"
 	"aigate/internal/agentcontext"
 	"aigate/internal/agentgw"
@@ -214,9 +215,8 @@ func run() error {
 
 	// 计价数据源：数据面与计费写操作共用同一个实例，管理面写入后经它失效进程内缓存。
 	billingSource := billing.NewStoreSource(store)
-	// 计价只在异步消费侧进行（队列满即丢，绝不阻塞数据面）。
-	usage := proxy.NewUsageWriter(store, cfg.UsageBuffer, billing.NewEngine(billingSource, loc))
-	usage.Start()
+	// 同步记账入口：计价、账本、outbox 与预占结算在同一事务内完成；派生投影由后台 worker 负责。
+	usage := accounting.NewRecorder(store, billing.NewEngine(billingSource, loc))
 
 	// 事件出口：装配进程内默认投递器（埋点方只调 event.Emit，未装配时为 no-op）。
 	dispatcher := event.NewDispatcher(store, cfg.WebhookBuffer)
@@ -504,10 +504,8 @@ func run() error {
 	// 共用同一 10s 预算，且排在 srv.Shutdown 排空数据面 handler 之后：
 	// 先排空 logging_only 队列，再停引擎运行记录写入器（顺序见 stopGuardrail）。
 	stopGuardrail(shutdownCtx, eng)
-	usage.Stop(shutdownCtx)
 	dispatcher.Stop(shutdownCtx)
 	slog.Info("stopped",
-		"usage_dropped", usage.Dropped(),
 		"webhook_dropped", dispatcher.Dropped(),
 		"request_log_dropped", writer.Dropped(),
 		"callback_dropped", callbackDispatcher.Dropped(),

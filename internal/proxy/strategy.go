@@ -22,6 +22,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -290,6 +291,9 @@ func healthyCandidates(candidates []model.Candidate, runtime map[uint]CandidateR
 // selectCandidate 跑一次策略并守住「路由不得把一条正常请求变成错误」的不变量：
 // 策略报错或给出候选集外的 ID，一律取候选集按 (priority, provider_model_id) 排序的首个；
 // 候选集为空是调用方先拦下的硬错误，这里返回零值。
+//
+// 记账基础设施失败（errQuotaUnavailable）不在「策略失败」兜底范围内：它由
+// selectCandidateWithError 原样返回，调用方据此让请求以 503 失败。
 func selectCandidate(
 	ctx context.Context,
 	strategy Strategy,
@@ -297,9 +301,22 @@ func selectCandidate(
 	in RouteInput,
 	deps StrategyDeps,
 ) (model.Candidate, RouteResult) {
+	chosen, result, _ := selectCandidateWithError(ctx, strategy, cfg, in, deps)
+	return chosen, result
+}
+
+// selectCandidateWithError 与 selectCandidate 的兜底逻辑一致，额外把记账基础设施失败
+// （errQuotaUnavailable）作为 error 返回；此时仍返回兜底候选，供不关心错误的调用方使用。
+func selectCandidateWithError(
+	ctx context.Context,
+	strategy Strategy,
+	cfg json.RawMessage,
+	in RouteInput,
+	deps StrategyDeps,
+) (model.Candidate, RouteResult, error) {
 	candidates := healthyCandidates(in.Candidates, in.Runtime)
 	if len(candidates) == 0 {
-		return model.Candidate{}, RouteResult{}
+		return model.Candidate{}, RouteResult{}, nil
 	}
 	result, err := strategy.Select(ctx, cfg, RouteInput{
 		ServiceModel: in.ServiceModel,
@@ -313,23 +330,32 @@ func selectCandidate(
 	if in.ServiceModel != nil {
 		serviceModelID = in.ServiceModel.ID
 	}
+	quotaErr := false
 	if err == nil {
 		for _, c := range candidates {
 			if c.ProviderModelID == result.ProviderModelID {
-				return c, RouteResult{ProviderModelID: c.ProviderModelID, Cause: result.Cause, Detail: result.Detail}
+				return c, RouteResult{ProviderModelID: c.ProviderModelID, Cause: result.Cause, Detail: result.Detail}, nil
 			}
 		}
 		slog.Warn("routing strategy returned a candidate outside the set",
 			"service_model_id", serviceModelID, "provider_model_id", result.ProviderModelID, "cause", result.Cause)
+	} else if errors.Is(err, errQuotaUnavailable) {
+		quotaErr = true
+		slog.Warn("routing strategy failed on usage accounting, aborting request",
+			"service_model_id", serviceModelID, "error", err)
 	} else {
 		slog.Warn("routing strategy could not decide, using first candidate",
 			"service_model_id", serviceModelID, "error", err)
 	}
 	first := candidates[0]
-	return first, RouteResult{
+	fallback := RouteResult{
 		ProviderModelID: first.ProviderModelID,
 		Cause:           string(causeFirstCandidate),
 	}
+	if quotaErr {
+		return first, fallback, err
+	}
+	return first, fallback, nil
 }
 
 // BreakerSource 提供按 service model 隔离的进程内熔断器。

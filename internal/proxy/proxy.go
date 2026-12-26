@@ -66,10 +66,16 @@ const maxRoutingDepth = 4
 // errRoutingConfig 表示下游行引用了未知路由策略（映射 400 routing strategy is not available）。
 var errRoutingConfig = errors.New(msgRoutingConfig)
 
+// UsageRecorder 是数据面的同步记账入口：计价、写入用量账本与 outbox、结算预占都在
+// Record 内完成；*accounting.Recorder 满足该接口。
+type UsageRecorder interface {
+	Record(ctx context.Context, entry *model.LLMUsageLog, reservations []*quota.Reservation) error
+}
+
 // Handler 数据面处理器。
 type Handler struct {
 	store               *model.Store
-	usage               *UsageWriter
+	usage               UsageRecorder
 	quotaExceededStatus int // 配额超限状态码（429 或 403，默认 429）
 
 	// allowResponseStorage 是 Responses 站点级存储开关（-allow-response-storage，默认 true）。
@@ -256,7 +262,7 @@ func (h *Handler) readRequestBody(r *http.Request) ([]byte, error) {
 //
 // Responses 存储默认开启（与 -allow-response-storage 的默认值一致）；
 // 站点关闭存储与保留期清理分别由 SetResponseStorage / StartResponseRetention 装配。
-func NewHandler(store *model.Store, usage *UsageWriter, quotaExceededStatus int) *Handler {
+func NewHandler(store *model.Store, usage UsageRecorder, quotaExceededStatus int) *Handler {
 	if quotaExceededStatus != 429 && quotaExceededStatus != 403 {
 		quotaExceededStatus = http.StatusTooManyRequests
 	}
@@ -496,10 +502,34 @@ func (h *Handler) forwardChatWithFallback(
 			// 记账完整性：上游已回包但响应体读取中断（截断）时，这次请求确实被消耗掉了，必须落库。
 			// 完全无响应（连接/DNS 失败）没有任何计费依据，不记。
 			if isUpstreamBodyReadError(outcome.err) {
-				h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start)
+				if lerr := h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start); lerr != nil {
+					abortGuardrailSink(w, outcome.err)
+					h.writeUsageRecordError(w, r, lerr)
+					return
+				}
 			}
 			abortGuardrailSink(w, outcome.err)
 			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+			return
+		}
+		// 护栏启用时把记账推迟到 sink.Commit：post_call 可能把结论改成 block（400），
+		// 而 token 已经在上游消耗，用量行必须记最终状态码（设计 §5.1、§5.7）。
+		if _, ok := w.(*guardrailSink); ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(statusCode)
+			// 回显下游名（设计 §7）：模型名换成客户端请求的那个下游名，
+			// 其余字节保持与上游逐字一致。
+			_, _ = w.Write(rewriteJSONModelField(result.Body, primary.ServiceModelName))
+			// 降级循环写出非 2xx 时以错误收尾：Abort 保留内层错误响应、令 Commit 直接放行。
+			if statusCode >= http.StatusBadRequest {
+				abortGuardrailSink(w, nil)
+			}
+			h.logUsageDeferred(ctx, w, key, target, result.Usage, statusCode, start)
+			return
+		}
+		// 非流式：先同步记账成功再写响应状态与响应体；失败返回 503 且不泄漏上游响应体。
+		if lerr := h.logUsage(ctx, key, target, result.Usage, statusCode, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -507,13 +537,6 @@ func (h *Handler) forwardChatWithFallback(
 		// 回显下游名（设计 §7）：模型名换成客户端请求的那个下游名，
 		// 其余字节保持与上游逐字一致。
 		_, _ = w.Write(rewriteJSONModelField(result.Body, primary.ServiceModelName))
-		// 降级循环写出非 2xx 时以错误收尾：Abort 保留内层错误响应、令 Commit 直接放行。
-		if statusCode >= http.StatusBadRequest {
-			abortGuardrailSink(w, nil)
-		}
-		// 护栏启用时把记账推迟到 sink.Commit：post_call 可能把结论改成 block（400），
-		// 而 token 已经在上游消耗，用量行必须记最终状态码（设计 §5.1、§5.7）。
-		h.logUsageDeferred(ctx, w, key, target, result.Usage, statusCode, start)
 		return
 	}
 }
@@ -743,6 +766,10 @@ func (h *Handler) resolveAndCheckQuota(
 			h.writeIngressError(w, r, http.StatusBadRequest, msgRoutingLoop)
 		case errors.Is(rerr, model.ErrRoutingDepth):
 			h.writeIngressError(w, r, http.StatusBadRequest, msgRoutingDepth)
+		case errors.Is(rerr, errQuotaUnavailable):
+			// 路由判定调用的同步记账失败：基础设施错误按 503 失败，不能继续处理请求。
+			slog.Error("record routing usage failed", "error", rerr, "key_id", key.ID)
+			h.writeIngressError(w, r, http.StatusServiceUnavailable, msgQuotaUnavailable)
 		default:
 			slog.Error("resolve routing candidate failed", "error", rerr, "key_id", key.ID)
 			h.writeIngressError(w, r, http.StatusInternalServerError, msgInternalError)
@@ -809,7 +836,11 @@ func (h *Handler) resolveRouter(
 			shape.TPMReserveTokens = int(h.routingTPMReserve(ctx, key, router.ID, candidates, reqBody, kind))
 		}
 	}
-	chosen, result, _ := h.decideRoute(ctx, r, key, router, candidates, strategy, shape, reqBody, kind)
+	chosen, result, _, derr := h.decideRoute(ctx, r, key, router, candidates, strategy, shape, reqBody, kind)
+	if derr != nil {
+		// 判定调用记账失败等错误：直接向上返回，由调用方区分路由错误与 503 记账错误。
+		return nil, "", derr
+	}
 
 	// 顺延顺序为「选中目标优先 + 候选集其余按 (priority, upstream_id)」。
 	// down 候选与 up 候选在同一条候选集内比较时，用 candidateKey 判等（down 的键是 down:<id>）。
@@ -1275,8 +1306,10 @@ func (s *streamWriter) Flush() {
 	s.flusher.Flush()
 }
 
-// logUsage 投递用量日志（异步、不阻塞）并发出 request.completed 事件。
-// 事件 data 的 usage 与用量记账口径一致（流式路径同样在流结束后调用本函数）。
+// logUsage 同步记录一条用量（计价、账本、outbox 与预占结算都在 h.usage.Record 内完成），
+// Record 成功后才发出 callback 与 request.completed 事件；失败返回错误且不发事件。
+// 非流式调用方必须在写响应前调用，失败按入口协议返回 503。
+// 流式路径同样在流结束后调用本函数（尾帧门由后续任务收口）。
 func (h *Handler) logUsage(
 	ctx context.Context,
 	key *model.APIKey,
@@ -1284,7 +1317,7 @@ func (h *Handler) logUsage(
 	usage *provider.Usage,
 	statusCode int,
 	start time.Time,
-) {
+) error {
 	// 限流结算（设计 §5.4d）：入口把租约挂在 ctx 上，正常记账点按真实 usage 结算一次；
 	// 未到这里的提前返回由入口 defer 全额退回。logUsageDeferred 也汇入本函数。
 	if st := rateLimitStateFromContext(ctx); st != nil {
@@ -1315,7 +1348,8 @@ func (h *Handler) logUsage(
 		RawUserAgent:     rawUserAgentFromContext(ctx),
 		StatusCode:       statusCode,
 		Latency:          int(time.Since(start).Milliseconds()),
-		CreatedAt:        time.Now().UTC(),
+		// 时间戳取请求开始（准入）时刻的 UTC，而不是记账时刻。
+		CreatedAt: start.UTC(),
 	}
 	ti := turnInfoFromContext(ctx)
 	entry.TurnKey, entry.TurnSource, entry.TurnID = ti.Key, ti.Source, ti.TurnID
@@ -1326,11 +1360,25 @@ func (h *Handler) logUsage(
 		entry.TotalTokens = usage.TotalTokens
 		entry.PromptCacheReadTokens = usage.PromptCacheReadTokens
 		entry.PromptCacheWriteTokens = usage.PromptCacheWriteTokens
-		// 上游自报成本只做传输：由 UsageWriter 消费时按 use_upstream_cost 决定是否采信，不落库。
+		// 上游自报成本只做传输：由记账入口按 use_upstream_cost 决定是否采信，不落库。
 		entry.ReportedCost = usage.ReportedCost
 	}
-	// 普通请求一律计入配额；auto 路由的决策调用另走 logAutoUsage 显式置 false。
+	// 普通请求一律计入配额；auto 路由的决策调用另走 logRoutingCall 显式置 false。
 	entry.SetCountTowardQuota(true)
+
+	if h.usage != nil {
+		qs := quotaStateFromContext(ctx)
+		var reservations []*quota.Reservation
+		if qs != nil {
+			reservations = qs.allReservations()
+		}
+		if err := h.usage.Record(ctx, &entry, reservations); err != nil {
+			return wrapQuotaUnavailable(err)
+		}
+		if qs != nil {
+			qs.markSettled()
+		}
+	}
 
 	var cbUsage *callback.Usage
 	if usage != nil {
@@ -1353,8 +1401,6 @@ func (h *Handler) logUsage(
 		LatencyMS:     entry.Latency,
 	})
 
-	h.usage.Submit(entry)
-
 	// webhook 事件按回显口径用下游名，上游 model_id 只留给响应头与回调（裁决 38）。
 	event.Emit(event.TypeRequestCompleted, map[string]any{
 		"api_key_id":  key.ID,
@@ -1372,6 +1418,45 @@ func (h *Handler) logUsage(
 			"prompt_cache_write_tokens": entry.PromptCacheWriteTokens,
 		},
 	})
+	return nil
+}
+
+// writeUsageRecordError 写出记账失败响应：统一 503 与 msgQuotaUnavailable，
+// 按当前入口协议包装（Anthropic / Responses / 统一 OpenAI 错误体）。
+// 调用方必须在写出任何成功响应之前调用；失败响应不泄漏上游响应体。
+func (h *Handler) writeUsageRecordError(w http.ResponseWriter, r *http.Request, err error) {
+	slog.Error("record usage failed", "error", err)
+	h.writeIngressError(w, r, http.StatusServiceUnavailable, msgQuotaUnavailable)
+}
+
+// respondAfterUsage 在非流式响应写出前完成记账，再由 write 写出响应：
+//   - 未启用护栏：先同步 Record，失败写出 503 且不写响应，返回 false；
+//   - 护栏 sink：保持既有顺序（先写 sink 缓冲，再经 logUsageDeferred 交付响应侧日志副本
+//     并把核算推迟到 Commit 按最终状态码记账），返回 true（响应顺序收口由后续任务负责）。
+//
+// write 负责设置响应头、状态码与响应体。
+func (h *Handler) respondAfterUsage(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	key *model.APIKey,
+	resolved *model.Resolved,
+	usage *provider.Usage,
+	statusCode int,
+	start time.Time,
+	write func(),
+) bool {
+	if sink, ok := w.(*guardrailSink); ok && sink.eng != nil {
+		write()
+		h.logUsageDeferred(ctx, w, key, resolved, usage, statusCode, start)
+		return true
+	}
+	if err := h.logUsage(ctx, key, resolved, usage, statusCode, start); err != nil {
+		h.writeUsageRecordError(w, r, err)
+		return false
+	}
+	write()
+	return true
 }
 
 // extractBearerToken 从 Authorization 头提取 Bearer token。

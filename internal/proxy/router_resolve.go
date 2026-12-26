@@ -205,14 +205,18 @@ func (h *Handler) Decide(
 	}
 	outcome = attemptHealthOutcome(status, derr, derr == nil, cctx)
 	if derr != nil || result == nil || result.StatusCode != 200 {
-		h.logRoutingCall(cctx, res, nil, status, start, serviceModelID)
+		if lerr := h.logRoutingCall(cctx, res, nil, status, start, serviceModelID); lerr != nil {
+			return "", lerr
+		}
 		if derr != nil {
 			return "", derr
 		}
 		return "", errDecisionFailed
 	}
 
-	h.logRoutingCall(cctx, res, usageOf(result.Resp), result.StatusCode, start, serviceModelID)
+	if lerr := h.logRoutingCall(cctx, res, usageOf(result.Resp), result.StatusCode, start, serviceModelID); lerr != nil {
+		return "", lerr
+	}
 	choice := firstChoice(result.Resp)
 	if choice == "" {
 		return "", errDecisionFailed
@@ -308,7 +312,9 @@ func (h *Handler) RouteChat(
 	if cerr != nil || result == nil || status != 200 {
 		// 非 200 / 传输错误 / 无结果：记 usage=nil 的一行，再按健康口径归类结果。
 		outcome = attemptHealthOutcome(status, cerr, cerr == nil, cctx)
-		h.logRoutingCall(cctx, res, nil, status, start, serviceModelID)
+		if lerr := h.logRoutingCall(cctx, res, nil, status, start, serviceModelID); lerr != nil {
+			return "", lerr
+		}
 		if cerr != nil {
 			return "", cerr
 		}
@@ -320,7 +326,9 @@ func (h *Handler) RouteChat(
 	}
 
 	// 先记账再解析：200 且带 usage 的响应即使没有可用 choices 也要计费。
-	h.logRoutingCall(cctx, res, result.Usage, status, start, serviceModelID)
+	if lerr := h.logRoutingCall(cctx, res, result.Usage, status, start, serviceModelID); lerr != nil {
+		return "", lerr
+	}
 	content, contentErr := routeChatContent(result.Body)
 	// 200 但无可用内容（无 choices / 空 content / 非 JSON）不算一次健康成功：
 	// 以 contentErr == nil 作为「响应完整且可用」的完成判据，避免把坏响应记成 Success。
@@ -436,7 +444,9 @@ func routeChatContent(body []byte) (string, error) {
 	return content, nil
 }
 
-// logRoutingCall 记一笔路由内部调用（决策模型 / 大模型判定）：记账但不占用户配额。
+// logRoutingCall 记一笔路由内部调用（决策模型 / 大模型判定）：同步记账但不占用户配额，
+// 返回记账错误（已包上 errQuotaUnavailable 哨兵），由路由策略调用链向上传导，
+// 让所属请求以 503 失败而不是继续发送成功响应。
 func (h *Handler) logRoutingCall(
 	ctx context.Context,
 	deciderModel *model.Resolved,
@@ -444,9 +454,9 @@ func (h *Handler) logRoutingCall(
 	statusCode int,
 	start time.Time,
 	serviceModelID uint,
-) {
+) error {
 	if h.usage == nil {
-		return
+		return nil
 	}
 	entry := model.LLMUsageLog{
 		// 上游维度记判定模型自己（价目与成本按它算）；
@@ -457,7 +467,8 @@ func (h *Handler) logRoutingCall(
 		Provider:        deciderModel.Provider,
 		StatusCode:      statusCode,
 		Latency:         int(time.Since(start).Milliseconds()),
-		CreatedAt:       time.Now().UTC(),
+		// 时间戳取判定调用发起（准入）时刻的 UTC，而不是记账时刻。
+		CreatedAt: start.UTC(),
 	}
 	// 继承当前请求的轮次归属；内部调用没有对应请求日志，不写 RequestID。
 	ti := turnInfoFromContext(ctx)
@@ -477,7 +488,10 @@ func (h *Handler) logRoutingCall(
 	}
 	// 网关内部开销：记账但不占用户配额。
 	entry.SetCountTowardQuota(false)
-	h.usage.Submit(entry)
+	if err := h.usage.Record(ctx, &entry, nil); err != nil {
+		return wrapQuotaUnavailable(err)
+	}
+	return nil
 }
 
 // usageOf 取出决策响应里的用量（可能为 nil）。

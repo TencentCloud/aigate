@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/model"
 	"aigate/internal/provider"
 )
@@ -633,9 +634,7 @@ func TestResponsesBackgroundMessagesReusesRequestMeta(t *testing.T) {
 		reqBody:        reqBody,
 		customHeaders:  map[string]string{},
 	}
-	usage := NewUsageWriter(store, 1, nil)
-	usage.Start()
-	t.Cleanup(func() { usage.Stop(context.Background()) })
+	usage := accounting.NewRecorder(store, nil)
 	h := &Handler{store: store, usage: usage}
 	h.runResponseBackgroundMessages(ctx, ctx, bg, time.Now())
 

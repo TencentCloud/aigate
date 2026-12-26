@@ -381,7 +381,11 @@ func defaultModelResult(cfg decisionConfig, candidates []model.Candidate) (Route
 }
 
 // defaultModelOrError 优先选配置的默认模型，否则返回原错误交由 selectCandidate 取首个候选。
+// 记账基础设施失败不属于路由失败：必须原样向上传导，不能兜底到默认模型继续处理请求。
 func defaultModelOrError(cfg decisionConfig, candidates []model.Candidate, err error) (RouteResult, error) {
+	if errors.Is(err, errQuotaUnavailable) {
+		return RouteResult{}, err
+	}
 	if result, ok := defaultModelResult(cfg, candidates); ok {
 		return result, nil
 	}
@@ -427,7 +431,8 @@ func askDecisionModel(
 	choice, err := deps.Decide.Decide(ctx, serviceModelID, cfg.DecisionModelID, state,
 		options, time.Duration(cfg.TimeoutMs)*time.Millisecond)
 	if err != nil {
-		if deps.Breaker != nil {
+		// 记账基础设施失败不归咎判定模型健康度：不打开熔断，错误原样向上传导。
+		if deps.Breaker != nil && !errors.Is(err, errQuotaUnavailable) {
 			deps.Breaker.Fail(serviceModelID, cooldown)
 		}
 		return "", err

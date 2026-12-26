@@ -674,7 +674,7 @@ func (h *Handler) forwardAnthropicWithFallback(
 
 		var outcome attemptOutcome
 		if target.ModelType == model.ModelTypeAnthropic {
-			outcome = h.anthropicPassthroughAttempt(w, attemptCtx, key, target, rawBody,
+			outcome = h.anthropicPassthroughAttempt(w, r, attemptCtx, key, target, rawBody,
 				primary.ServiceModelName, isStream, start, inboundHeaders, canFallback)
 		} else {
 			// 换模型时按目标模型重新收敛输出预算：不同模型的窗口与上限不同。
@@ -693,7 +693,7 @@ func (h *Handler) forwardAnthropicWithFallback(
 			}
 			// 回显口径统一为下游名（设计 §7）：与直通路径和 chat 路径一致，
 			// 不再回显客户端请求里的原始拼写（大小写/别名差异会让同一入口两种口径）。
-			outcome = h.openAIConversionAttempt(w, attemptCtx, key, target, body,
+			outcome = h.openAIConversionAttempt(w, r, attemptCtx, key, target, body,
 				primary.ServiceModelName, isStream, start, canFallback)
 		}
 
@@ -736,6 +736,7 @@ func (h *Handler) forwardAnthropicWithFallback(
 // anthropicPassthroughAttempt 发起一次 Anthropic 直通尝试（失败时已按需写出错误响应）。
 func (h *Handler) anthropicPassthroughAttempt(
 	w http.ResponseWriter,
+	r *http.Request,
 	ctx context.Context,
 	key *model.APIKey,
 	target *model.Resolved,
@@ -795,11 +796,13 @@ func (h *Handler) anthropicPassthroughAttempt(
 		if canFallback {
 			return attemptOutcome{failure: &failure}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(body)
-		// 护栏启用时推迟到 sink.Commit：post_call block 会把最终状态码改成 400。
-		h.logUsageDeferred(ctx, w, key, target, anthropicUsageFromBody(body), resp.StatusCode, start)
+		if !h.respondAfterUsage(ctx, w, r, key, target, anthropicUsageFromBody(body), resp.StatusCode, start, func() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(body)
+		}) {
+			return attemptOutcome{committed: true, failure: &failure}
+		}
 		return attemptOutcome{committed: true, failure: &failure}
 	}
 
@@ -812,11 +815,15 @@ func (h *Handler) anthropicPassthroughAttempt(
 			writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgInvalidUpstreamResponse)
 			return attemptOutcome{committed: true}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		// 回显下游名（设计 §7）：只换 model 字段，其余字节与上游逐字一致。
-		_, _ = w.Write(rewriteJSONModelField(respBody, downstreamName))
-		h.logUsageDeferred(ctx, w, key, target, anthropicUsageFromBody(respBody), resp.StatusCode, start)
+		// 非流式：先同步记账成功再写响应状态与响应体（护栏 sink 保持先写缓冲再延迟记账）。
+		if !h.respondAfterUsage(ctx, w, r, key, target, anthropicUsageFromBody(respBody), resp.StatusCode, start, func() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			// 回显下游名（设计 §7）：只换 model 字段，其余字节与上游逐字一致。
+			_, _ = w.Write(rewriteJSONModelField(respBody, downstreamName))
+		}) {
+			return attemptOutcome{committed: true}
+		}
 		return attemptOutcome{committed: true}
 	}
 
@@ -877,6 +884,7 @@ func (h *Handler) anthropicPassthroughAttempt(
 // openAIConversionAttempt 发起一次「Anthropic 入口 × OpenAI 兼容上游」的尝试。
 func (h *Handler) openAIConversionAttempt(
 	w http.ResponseWriter,
+	r *http.Request,
 	ctx context.Context,
 	key *model.APIKey,
 	target *model.Resolved,
@@ -961,22 +969,31 @@ func (h *Handler) openAIConversionAttempt(
 		if failure.retryable && canFallback {
 			return attemptOutcome{failure: &failure}
 		}
-		h.logUsageDeferred(ctx, w, key, target, completionResultUsage(result), statusCode, start)
-		writeAnthropicError(w, statusCode, anthropicErrorKindForStatus(statusCode),
-			upstreamStatusMessage(statusCode))
+		if !h.respondAfterUsage(ctx, w, r, key, target, completionResultUsage(result), statusCode, start, func() {
+			writeAnthropicError(w, statusCode, anthropicErrorKindForStatus(statusCode),
+				upstreamStatusMessage(statusCode))
+		}) {
+			return attemptOutcome{committed: true, failure: &failure}
+		}
 		return attemptOutcome{committed: true, failure: &failure}
 	}
 	body, convErr := openAIResponseToAnthropic(result.Body, downstreamName)
 	if convErr != nil {
-		h.logUsageDeferred(ctx, w, key, target, completionResultUsage(result), http.StatusBadGateway, start)
-		writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgInvalidUpstreamResponse)
+		if !h.respondAfterUsage(ctx, w, r, key, target, completionResultUsage(result), http.StatusBadGateway, start, func() {
+			writeAnthropicError(w, http.StatusBadGateway, kindAPIError, msgInvalidUpstreamResponse)
+		}) {
+			return attemptOutcome{committed: true}
+		}
 		return attemptOutcome{committed: true}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
-	h.logUsageDeferred(ctx, w, key, target, completionResultUsage(result), http.StatusOK, start)
+	if !h.respondAfterUsage(ctx, w, r, key, target, completionResultUsage(result), http.StatusOK, start, func() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}) {
+		return attemptOutcome{committed: true}
+	}
 	return attemptOutcome{committed: true}
 }
 

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"aigate/internal/accounting"
 	"aigate/internal/admin"
 	"aigate/internal/billing"
 	"aigate/internal/dto"
@@ -42,7 +43,7 @@ func newRealProxyAdminServer(t *testing.T) (*httptest.Server, string) {
 func newRealProxyAdminServerWithStore(t *testing.T) (*httptest.Server, *model.Store, string) {
 	t.Helper()
 	store := newTestStore(t)
-	usage := proxy.NewUsageWriter(store, 0, nil)
+	usage := accounting.NewRecorder(store, nil)
 	handler := proxy.NewHandler(store, usage, http.StatusTooManyRequests)
 	handler.SetAutoPriceSource(billing.NewStoreSource(store))
 	// 与 cmd/aigate 一致：策略目录/校验由数据面实现，经 SetServiceModelStrategies 注入。

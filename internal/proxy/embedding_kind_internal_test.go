@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"aigate/internal/accounting"
 	"aigate/internal/model"
 )
 
@@ -49,7 +50,7 @@ func TestResolveFallbacksThreadsEmbeddingKind(t *testing.T) {
 		t.Fatalf("create api key: %v", err)
 	}
 
-	h := &Handler{store: store, usage: NewUsageWriter(store, 1, nil)}
+	h := &Handler{store: store, usage: accounting.NewRecorder(store, nil)}
 	primary := &model.Resolved{
 		ProviderModelID: 999, ModelID: "primary", ModelType: model.ModelTypeEmbeddings,
 		ServiceModelID: down.ID + 100, ServiceModelName: "outer-embed",
