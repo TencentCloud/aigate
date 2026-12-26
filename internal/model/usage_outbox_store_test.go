@@ -14,6 +14,7 @@
 package model_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -248,5 +249,39 @@ func TestRedriveDeadUsageOutbox(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("empty redrive = %d, want 0", n)
+	}
+}
+
+// TestMarkUsageOutboxDoneConflict 验证 MarkUsageOutboxDone/MarkUsageOutboxFailed 对非 pending 行
+// 命中 0 行时返回 ErrUsageOutboxConflict，且不改写已 done 行的状态、last_error 与更新时间。
+func TestMarkUsageOutboxDoneConflict(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	row := insertTestOutbox(t, store, strings.Repeat("7", 64), model.UsageOutboxPending, 0, now)
+	if err := store.MarkUsageOutboxDone(ctx, row.ID, now); err != nil {
+		t.Fatalf("MarkUsageOutboxDone: %v", err)
+	}
+	// 模拟租约过期后的旧 claim 再次提交：行已 done，必须暴露冲突而不是静默成功。
+	if err := store.MarkUsageOutboxDone(ctx, row.ID, now.Add(time.Minute)); !errors.Is(err, model.ErrUsageOutboxConflict) {
+		t.Fatalf("second MarkUsageOutboxDone err = %v, want ErrUsageOutboxConflict", err)
+	}
+	got := readTestOutbox(t, store, row.ID)
+	if got.Status != model.UsageOutboxDone || !got.UpdatedAt.Equal(now) {
+		t.Fatalf("done row rewritten by conflicting mark: %+v", got)
+	}
+	// 失败标记同样不得把已 done 行改写成 pending/dead，也不得写入 last_error。
+	if err := store.MarkUsageOutboxFailed(ctx, row.ID, "late-failure", now.Add(time.Minute), true, now.Add(time.Minute)); !errors.Is(err, model.ErrUsageOutboxConflict) {
+		t.Fatalf("MarkUsageOutboxFailed on done row err = %v, want ErrUsageOutboxConflict", err)
+	}
+	got = readTestOutbox(t, store, row.ID)
+	if got.Status != model.UsageOutboxDone || got.LastError != "" || !got.UpdatedAt.Equal(now) {
+		t.Fatalf("done row rewritten by failed mark: %+v", got)
+	}
+
+	// 不存在的行同样返回冲突哨兵。
+	if err := store.MarkUsageOutboxDone(ctx, 999999, now); !errors.Is(err, model.ErrUsageOutboxConflict) {
+		t.Fatalf("MarkUsageOutboxDone on missing row err = %v, want ErrUsageOutboxConflict", err)
 	}
 }

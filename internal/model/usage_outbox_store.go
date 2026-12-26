@@ -15,6 +15,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -25,6 +26,10 @@ import (
 // 处理成功置 done、失败按退避重排或置 dead；维护循环清理保留期外的 done 行，
 // 对账入口调用 RedriveDeadUsageOutbox 重驱动死信。全部状态迁移以 pending 为起点，
 // 避免并发下把已完成/已死信的行改写回中间态。
+
+// ErrUsageOutboxConflict 表示 outbox 行已不再处于 pending（例如租约过期后被其它实例抢占并完成），
+// 本次状态迁移实际命中 0 行。worker 在投影事务内遇到它必须回滚本次投影，避免派生统计重复累加。
+var ErrUsageOutboxConflict = errors.New("usage outbox is no longer pending")
 
 // ClaimDueUsageOutbox 抢占至多 limit 条到期（status='pending' 且 next_attempt_at<=now）的
 // outbox 行：先按到期时间与主键升序选出候选 id，再逐条以条件 UPDATE 把 attempts 加一、
@@ -85,7 +90,8 @@ func (s *Store) ClaimDueUsageOutbox(ctx context.Context, now time.Time, lease ti
 	return claimed, nil
 }
 
-// MarkUsageOutboxDone 把 pending 的 outbox 行置为 done。已处于其它状态时为空操作（幂等）。
+// MarkUsageOutboxDone 把 pending 的 outbox 行置为 done；状态迁移命中 0 行（行已被其它实例完成
+// 或已不是 pending）时返回 ErrUsageOutboxConflict，调用方应在投影事务内据此回滚，不得视为成功。
 func (s *Store) MarkUsageOutboxDone(ctx context.Context, id uint, now time.Time) error {
 	res := s.db.WithContext(ctx).Model(&UsageOutbox{}).
 		Where("id = ? AND status = ?", id, UsageOutboxPending).
@@ -96,11 +102,15 @@ func (s *Store) MarkUsageOutboxDone(ctx context.Context, id uint, now time.Time)
 	if res.Error != nil {
 		return fmt.Errorf("mark usage outbox done: %w", res.Error)
 	}
+	if res.RowsAffected == 0 {
+		return ErrUsageOutboxConflict
+	}
 	return nil
 }
 
 // MarkUsageOutboxFailed 记录一次处理失败：写入 last_error，按 nextAttemptAt 重排，
-// dead=true 时置为死信（status=dead）；dead=false 时仍为 pending。仅 pending 行可迁移。
+// dead=true 时置为死信（status=dead）；dead=false 时仍为 pending。仅 pending 行可迁移，
+// 命中 0 行（行已被其它实例完成或已不是 pending）时返回 ErrUsageOutboxConflict 且不改写任何状态。
 func (s *Store) MarkUsageOutboxFailed(ctx context.Context, id uint, message string, nextAttemptAt time.Time, dead bool, now time.Time) error {
 	status := UsageOutboxPending
 	if dead {
@@ -116,6 +126,9 @@ func (s *Store) MarkUsageOutboxFailed(ctx context.Context, id uint, message stri
 		})
 	if res.Error != nil {
 		return fmt.Errorf("mark usage outbox failed: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return ErrUsageOutboxConflict
 	}
 	return nil
 }

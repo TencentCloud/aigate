@@ -31,6 +31,9 @@ const (
 	// OutboxBatchSize 是单次 ProcessOutboxOnce 最多抢占的 outbox 行数。
 	OutboxBatchSize = 50
 	// OutboxClaimLease 是抢占一条 outbox 行后的租约时长：期间该行不会被其它实例再次抢占。
+	// 租约约束：单批（OutboxBatchSize 行）的处理时间应远小于该租约，否则租约过期后其它实例可
+	// 重领同一行；届时由 MarkUsageOutboxDone 的 pending 条件更新暴露 ErrUsageOutboxConflict，
+	// worker 回滚本次投影事务以避免重复累加。若未来单批耗时可能逼近租约，可改小批次或改为逐行 claim。
 	OutboxClaimLease = time.Minute
 	// OutboxMaxAttempts 是单条 outbox 行的最大尝试次数，达到后置为死信。
 	OutboxMaxAttempts = 10
@@ -54,6 +57,7 @@ const (
 // ProcessOutboxOnce 消费一批到期 outbox：抢占任务后逐条在事务内应用派生投影并标记 done。
 // 单条投影失败时回滚该条事务、在事务外标记失败（累加 attempts、按指数退避重排或置死信），
 // 然后继续处理本批其余行；返回本批成功条数、新置死信条数和最后一条行级错误（全部成功为 nil）。
+// 若 MarkUsageOutboxDone 命中 0 行（行已被其它实例完成）则事务回滚且该行不计 processed/dead。
 // 抢占失败等数据库级错误立即返回，不吞错。
 func ProcessOutboxOnce(ctx context.Context, store *model.Store, now time.Time) (processed, dead int, err error) {
 	if store == nil {
@@ -65,7 +69,14 @@ func ProcessOutboxOnce(ctx context.Context, store *model.Store, now time.Time) (
 	if err != nil {
 		return 0, 0, fmt.Errorf("process usage outbox: %w", err)
 	}
+	return processClaimedOutboxRows(ctx, store, rows, now)
+}
 
+// processClaimedOutboxRows 逐条处理已抢占的 outbox 行：投影成功计入 processed；投影失败在事务外
+// 记录失败规则（累加 attempts、退避重排或置死信）并累加到最后一条行级错误；若
+// MarkUsageOutboxDone 命中 0 行（model.ErrUsageOutboxConflict），事务已回滚、行已被其它实例完成，
+// 此时不计 processed/dead、不回写失败、不列入汇总错误，只记告警。数据库级标记失败立即返回。
+func processClaimedOutboxRows(ctx context.Context, store *model.Store, rows []model.UsageOutbox, now time.Time) (processed, dead int, err error) {
 	var lastErr error
 	for _, row := range rows {
 		rowErr := applyOutboxRow(ctx, store, row, now)
@@ -73,10 +84,20 @@ func ProcessOutboxOnce(ctx context.Context, store *model.Store, now time.Time) (
 			processed++
 			continue
 		}
-		lastErr = rowErr
+		if errors.Is(rowErr, model.ErrUsageOutboxConflict) {
+			slog.Warn("usage outbox row already completed by another worker, discarding stale claim",
+				"outbox_id", row.ID, "usage_id", row.UsageID, "attempts", row.Attempts)
+			continue
+		}
 		if markErr := markOutboxFailed(ctx, store, row, now, rowErr); markErr != nil {
+			if errors.Is(markErr, model.ErrUsageOutboxConflict) {
+				slog.Warn("usage outbox row completed by another worker before failure was recorded",
+					"outbox_id", row.ID, "usage_id", row.UsageID, "attempts", row.Attempts, "error", rowErr)
+				continue
+			}
 			return processed, dead, fmt.Errorf("process usage outbox %d: %w", row.ID, markErr)
 		}
+		lastErr = rowErr
 		if row.Attempts >= OutboxMaxAttempts {
 			dead++
 			slog.Error("usage outbox row dead-lettered",
@@ -90,7 +111,8 @@ func ProcessOutboxOnce(ctx context.Context, store *model.Store, now time.Time) (
 }
 
 // applyOutboxRow 反序列化 outbox 的 LLMUsageLog 快照并在同一事务内应用全部派生投影、
-// 标记 outbox 为 done：投影失败则整个事务回滚，状态迁移不生效，之后由失败规则重排。
+// 标记 outbox 为 done：投影失败或 MarkUsageOutboxDone 命中 0 行（ErrUsageOutboxConflict）时
+// 整个事务回滚，投影写入与状态迁移均不生效，之后由调用方在事务外处理。
 func applyOutboxRow(ctx context.Context, store *model.Store, row model.UsageOutbox, now time.Time) error {
 	var entry model.LLMUsageLog
 	if err := json.Unmarshal([]byte(row.Payload), &entry); err != nil {
