@@ -4430,9 +4430,11 @@ paths:
         **时间区间只过滤 `ledger` 组**（按 `llm_usage_logs.created_at`）；`reservations` 与
         `outbox` 反映查询时刻的当前状态，不随时间区间变化。
         `reservations.active_reserved_amount` 汇总整单 `active` 且未过期预占的明细
-        `reserved_amount` 合计（`token` 与 `cost` 两种单位按原值相加）；`overshoot_count` /
-        `overshoot_total` 只统计 `settled` 预占明细中 `actual_amount > reserved_amount` 的
-        项数与超出总量。`outbox.dead_samples` 按 `updated_at` 倒序，最多 20 条。
+        `reserved_amount` 合计；`overshoot_count` / `overshoot_total` 只统计 `settled` 预占
+        明细中 `actual_amount > reserved_amount` 的项数与超出总量。这两个金额字段都是跨桶/
+        作用域（global/分组/用户或项目/密钥/model）与跨单位（`token`、`cost`）的原始明细
+        相加，属诊断值，不能与单条配额上限比较。`outbox.dead_samples` 按 `updated_at` 倒序，
+        最多 20 条。
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -11019,7 +11021,7 @@ components:
         active_reserved_amount:
           type: integer
           format: int64
-          description: 整单 `active` 且未过期预占的明细 `reserved_amount` 合计（`token` 与 `cost` 单位按原值相加）
+          description: 整单 `active` 且未过期预占的明细 `reserved_amount` 合计；跨桶/作用域（global/分组/用户或项目/密钥/model）与跨单位（`token`、`cost`）的原始值直接相加，是诊断值，不能与单条配额上限比较
         overshoot_count:
           type: integer
           format: int64
@@ -11027,7 +11029,7 @@ components:
         overshoot_total:
           type: integer
           format: int64
-          description: 上述项的 `actual_amount - reserved_amount` 合计
+          description: 上述项的 `actual_amount - reserved_amount` 合计（同样为跨作用域、跨单位的原始相加，属估算偏差而非并发超卖）
         settled_missing_usage_id:
           type: integer
           format: int64
@@ -11094,6 +11096,7 @@ components:
       properties:
         usage_ids:
           type: array
+          nullable: true
           description: 要重驱动的 `usage_id` 列表；省略、空数组或 `null` 表示全部 `dead`
           items:
             type: string

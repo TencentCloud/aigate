@@ -84,7 +84,7 @@ func newDBLogger() logger.Interface {
 }
 
 // sqliteDSNWithPragmas 为 SQLite DSN 追加并发相关参数：
-// busy_timeout 让写锁冲突时等待而不是立刻报 SQLITE_BUSY（用量异步写入与请求读并发）；
+// busy_timeout 让写锁冲突时等待而不是立刻报 SQLITE_BUSY（用量记账写入与请求读并发）；
 // journal_mode=WAL 提升读写并发；
 // _txlock=immediate 让事务在 BEGIN 时即取写锁，避免 deferred 事务先读后写升级写锁时
 // 因快照冲突立刻失败（busy_timeout 对升级失败不生效）。调用方已显式配置 _pragma 时保持不变。

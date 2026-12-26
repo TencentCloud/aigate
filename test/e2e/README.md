@@ -33,6 +33,7 @@ error; see `cliExitOK` … `cliExitTransport` in `helpers_test.go`.
 | `webhook_test.go` | `TestE2E_Webhook_*` — subscriptions, signed delivery, events |
 | `webui_test.go` | `TestE2E_WebUI_*` — static hosting contract for `/ui/` |
 | `cli_test.go` | `TestE2E_CLI_*` — CLI closed loop and exit-code contract |
+| `reconciliation_e2e_test.go` | `TestE2E_UsageLedgerBeforeSuccessTerminal` (ledger row and outbox exist when the non-streaming body / streaming `data: [DONE]` arrives), `TestE2E_QuotaConcurrencyNoOversell` (two concurrent requests under a 20-token key quota admit exactly one), `TestE2E_UsageReconciliationAndRetry` (reconciliation counts match the database, both endpoints require an admin token, outbox retry re-drives all dead rows) |
 | `version_test.go` | `TestE2E_Version` / `TestE2E_CLI_VersionCommands` — public `GET /version` and the gateway-vs-CLI version distinction |
 | `billing_test.go` | `TestE2E_Billing_*` — cost billing: prices, currency rates, settlement currency, cost quotas |
 | `billing_correction_test.go` | `TestE2E_BillingPriceCorrection` — price snapshot correction: recalculates historical computed usage, syncs the daily summary and audit row |
@@ -134,7 +135,7 @@ process against the shared test database; `cli_test.go` additionally drives the 
 | Group | Scope | Key assertions |
 |-------|-------|----------------|
 | `TestE2E_M1_ForwardingSmoke` | Model/key creation, `/v1/models`, non-streaming and streaming forwarding, the Anthropic path, auth failures | 201/200 statuses; `sk-ag-` token shape; plaintext never echoed; the upstream receives the resolved model and (Anthropic) the native body; usage lands in `llm_usage_logs` / `daily_usage_summaries` |
-| `TestE2E_M2_QuotaAndUsage` | Limited (day=5) vs explicitly unlimited groups; admin and user usage queries | The first request is allowed and the next one returns `429` + `Retry-After`; the unlimited group is unaffected; per-user row-level isolation on the user plane |
+| `TestE2E_M2_QuotaAndUsage` | Limited (day=20 with `max_tokens=10`, so the admission estimate ~11 lets the first request through) vs explicitly unlimited groups; admin and user usage queries | The first request is allowed and the next one returns `429` + `Retry-After`; the unlimited group is unaffected; per-user row-level isolation on the user plane |
 | `TestE2E_M3_AnthropicIngress` | `/v1/messages` conversion (Anthropic to/from OpenAI) and native passthrough | Stream and non-stream event sequences; `cache_control` preserved on the passthrough path; persisted usage |
 | `TestE2E_M3b_GatewayOps` | Credentials (ciphertext at rest), import dry-run/idempotency, connectivity probes, self-service keys, key TTL lifecycle, model-deletion fallback promotion | `enc:v1:` ciphertext in the database; idempotent import; an expired key is rejected and records `expired_at`; a referenced upstream cannot be deleted (409) and, once its edge is detached, the remaining edge serves the next request |
 | `TestE2E_M4_Webhooks` | Subscription CRUD, signed delivery, event coverage, delivery records | The HMAC signature verifies; `request.completed` / `quota.exceeded` / `key.disabled` / `key.expired` are delivered; `key.expired` fires once per validity window; `GET .../deliveries` paginates |
@@ -169,9 +170,11 @@ accounting instant.
 - **Admin API 401/403**: make sure `-init-admin-token` matches `e2e-admin-token` used by the test
   cases, and that the first startup really created the administrator (a repeated startup should be
   idempotent and should not recreate it).
-- **Usage assertion failure**: usage is persisted asynchronously (bounded queue + flush on shutdown)
-  and the test case already polls for it; if it stays 0 for a long time, suspect first that the
-  metering path was never triggered or that the DSN points at another database.
+- **Usage assertion failure**: the ledger row is committed synchronously before a success terminal,
+  while derived projections (e.g. `daily_usage_summaries`) are projected asynchronously through the
+  outbox; select cases still poll for those derived rows. If the ledger row is missing right after
+  a success response, suspect first that the metering path was never triggered or that the DSN
+  points at another database.
 
 ## Notes
 

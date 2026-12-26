@@ -128,8 +128,9 @@ AIGate 由 [ClawPro](https://cloud.tencent.com/document/product/213/129156)
   （`decision`）从有优先级的关联边里选出候选上游，并在该候选集内回退。
   上游模型名强制替换、`max_tokens` 上限强制，以及可选的请求头透传保持不变。
 - **配额与用量记账** —— 四级 token 配额（全局 → 模型 → 用户 → 密钥），超限返回
-  `429`/`Retry-After`；全局配额支持组级规则覆盖；请求级明细 + 日聚合（含 cache
-  read/write token），异步写入，不阻塞转发；支持 CSV/JSON 用量导出与单密钥趋势。
+  `429`/`Retry-After`；全局配额支持组级规则覆盖；硬预算在准入时基于持久账本预占；
+  请求级明细（含 cache read/write token）在成功终态前入账，日聚合经 outbox 异步投影；
+  支持 CSV/JSON 用量导出与单密钥趋势。
 - **凭据托管** —— 上游凭据与模型分离管理，由 `credential_id` 引用；读取时掩码，
   配置主密钥后以 AES-256-GCM 加密落库。
 - **存量导入** —— `POST /admin/import` 一次导入存量分组、用户、凭据、上游模型、

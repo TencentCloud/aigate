@@ -102,7 +102,7 @@ func TestE2E_DataPlane_Rerank(t *testing.T) {
 		}
 	})
 
-	t.Run("3. the rerank usage is persisted asynchronously", func(t *testing.T) {
+	t.Run("3. the rerank usage is booked synchronously", func(t *testing.T) {
 		db := openE2EDB(t, dsn)
 		waitFor(t, "database reachable", usagePollTimeout, db.Ping)
 

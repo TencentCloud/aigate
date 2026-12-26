@@ -168,22 +168,22 @@ func sseEventTypes(t *testing.T, stream string) []string {
 	return types
 }
 
-// responsesLatestUsage 排空用量队列后返回最新一条用量记录。
+// responsesLatestUsage 返回最新一条用量记录（账本行已在成功终态前同步落库；e.stopUsage 现为 no-op）。
 func responsesLatestUsage(t *testing.T, e *env) model.LLMUsageLog {
 	t.Helper()
 	e.stopUsage()
 	return latestUsageLog(t, openReadDB(t, e.dsn))
 }
 
-// 异步观测说明：网关在请求处理末尾异步投递用量日志，且 httptest 服务器在响应写完后才提交
-// upstreamRequest 记录——两者都与客户端收到响应存在竞争。凡是「请求根本没有触达上游」
+// 观测说明：用量账本已在成功终态前同步落库，但 httptest 服务器在响应写完后才提交
+// upstreamRequest 记录——这与客户端收到响应存在竞争。凡是「请求根本没有触达上游」
 // 或「上游收到了第 N 次请求」的断言，都必须先等这条链路走完，否则会读到过期值。
-// 等待手段：排空用量写入器（e.stopUsage）后再断言，或轮询 upstreamRequest.Calls()。
+// 等待手段：轮询 upstreamRequest.Calls()（e.stopUsage 现为 no-op，保留兼容）。
 
 // waitUpstreamBody 等待 mock 上游收到第 want 次请求并返回其请求体。
 //
-// 必要性：网关先写响应、后投递用量日志，而 httptest 服务器在响应写完后才提交 upstreamRequest
-// 记录——直接读 e.rec.Body() 会与这次提交竞争，读到最后一次尝试遗留的 nil 或旧值。
+// 必要性：网关先写响应（记账已在响应前提交），而 httptest 服务器在响应写完后才提交
+// upstreamRequest 记录——直接读 e.rec.Body() 会与这次提交竞争，读到最后一次尝试遗留的 nil 或旧值。
 func waitUpstreamBody(t *testing.T, e *env, want int) map[string]any {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

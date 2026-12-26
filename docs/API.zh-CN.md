@@ -2841,7 +2841,7 @@ curl -OJ "http://127.0.0.1:8080/admin/usage/export?format=csv&start=2026-09-01" 
 ```
 
 - `ledger.rows` 是区间内 `llm_usage_logs` 行数；`count_toward_quota_rows` / `non_quota_rows` 按 `count_toward_quota` 拆分；`total_tokens` 是 `total_tokens` 合计；`total_cost_platform_nanos` 是 `cost_platform_nanos` 合计（平台结算币种纳元，十进制字符串）；`unpriced_rows` 统计 `price_id = 0`（未选中价目/计价失败）的行数。
-- `reservations.status_counts` 按状态统计预占条数（`active` / `settled` / `released` / `expired`）。`active_reserved_amount` 汇总整单 `active` 且未过期预占（`expires_at > now`）的明细 `reserved_amount`；`token` 与 `cost` 两种单位按原值相加。`overshoot_count` / `overshoot_total` 统计 `settled` 预占明细中 `actual_amount > reserved_amount` 的项数与 `actual_amount - reserved_amount` 合计（属估算偏差，不是并发超卖）。
+- `reservations.status_counts` 按状态统计预占条数（`active` / `settled` / `released` / `expired`）。`active_reserved_amount` 汇总整单 `active` 且未过期预占（`expires_at > now`）的明细 `reserved_amount`，是跨明细的原始诊断合计：不同桶/作用域（`global` / 分组 / 用户或项目 / 密钥 / `model`）以及 `token` 与 `cost` 两种单位的数值都按原值相加，因此它不是单一单位或单一作用域的总量，不能直接与某条配额上限比较。`overshoot_count` / `overshoot_total` 统计 `settled` 预占明细中 `actual_amount > reserved_amount` 的项数与 `actual_amount - reserved_amount` 合计，同样是跨作用域、跨单位的原始相加（属估算偏差，不是并发超卖）。
 - `reservations` 一致性异常：`settled_missing_usage_id`（`settled` 缺 `usage_id`）、`settled_missing_usage_row`（`settled` 的 `usage_id` 关联不到账本行）、`released_with_usage_row` / `expired_with_usage_row`（`released` / `expired` 仍关联存在账本行）、`active_overdue`（`active` 且 `expires_at` 已过但尚未被清理改写成 `expired`，不计入 `active_reserved_amount`）。
 - `outbox.pending` / `outbox.dead` 分别统计该状态的 outbox 条数。`outbox.dead_samples` 按 `updated_at` 倒序最多列出 20 条死信，每条含 `usage_id`、`attempts`、`last_error`、`updated_at`；无死信时为 `[]`。
 
@@ -5787,7 +5787,7 @@ Agent 未登记或已停用返回 `404 agent not found`，密钥未被授予该 
 | SSRF 策略 | 出站请求（上游与 webhook 接收端）始终经 URL、拨号与重定向校验。私网/回环地址**默认放行**；以 `-allow-private-upstreams=false`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=false`）启动收紧为严格模式。永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET）在任何配置下都拦截。 |
 | 请求体大小 | 数据面默认每请求 200 MiB（可用 `-max-request-body-mb` 调整）、管理面与用户面 1 MiB；超限直接拒绝（数据面 413、管理面/用户面 400），不截断。 |
 | 业务时区 | 仅影响配额窗口与用量/日期记账口径，不改变 API 响应。 |
-| 用量写入 | 用量异步写入；极端负载下可能丢失少量条目，网关不承担计费真源职责。 |
+| 用量写入 | 用量账本行在成功终态响应之前同步提交；记账失败时请求失败而不是返回成功。派生日聚合经 usage outbox 异步投影。算不出的金额按零值或部分结果入账，并在 `GET /admin/usage/reconciliation` 中记为 `price_id = 0`；网关仍不承担上游账单真源职责。 |
 | 投递保留 | `webhook_deliveries` 记录无限保留——没有 TTL、裁剪或表容量上限。 |
 
 #### 上游 URL 拼接规则

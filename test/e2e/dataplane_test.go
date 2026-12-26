@@ -260,7 +260,7 @@ func TestE2E_DataPlane_AnthropicIngress(t *testing.T) {
 		}
 	})
 
-	t.Run("6. /v1/messages usage is persisted asynchronously", func(t *testing.T) {
+	t.Run("6. /v1/messages usage is booked synchronously", func(t *testing.T) {
 		db := openE2EDB(t, dsn)
 		waitFor(t, "database reachable", usagePollTimeout, db.Ping)
 
@@ -356,7 +356,7 @@ func TestE2E_DataPlane_ImageGeneration(t *testing.T) {
 		}
 	})
 
-	t.Run("3. the image usage is persisted asynchronously", func(t *testing.T) {
+	t.Run("3. the image usage is booked synchronously", func(t *testing.T) {
 		db := openE2EDB(t, dsn)
 		waitFor(t, "database reachable", usagePollTimeout, db.Ping)
 

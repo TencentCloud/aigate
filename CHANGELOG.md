@@ -89,6 +89,29 @@ must switch to the service-model fields.
   references and `docs/openapi.yaml`.
 
 
+- **Durable usage ledger and hard-budget reservations.** Successful requests are now booked
+  before their success terminal: the `llm_usage_logs` row (including the pricing result) and
+  the settlement of the request's quota reservation commit in one database transaction before
+  a non-streaming success body is written, before the final SSE success event is released, and
+  before a background Responses job is marked `completed`. Accounting failures make
+  non-streaming requests return `503`, keep streaming requests from emitting a success
+  terminal, and mark background jobs failed. Hard budgets (Org `global`, model daily, group
+  ancestor chain, user/project, key; `token` and `cost` units) are reserved at admission as
+  `booked + in-flight reservations + estimate <= limit`, serialized on shared
+  `quota_buckets` row locks so concurrent replicas on MySQL do not oversell; the estimate is
+  input estimate plus the request's `max_tokens` output reserve (default `1024`) and is not
+  capped by the limit. New tables `quota_buckets`, `quota_reservations`,
+  `quota_reservation_items` and `usage_outbox`; `llm_usage_logs` gains nullable `usage_id`
+  (`VARCHAR(64)`, unique idempotency key; legacy rows keep `NULL`). Derived projections (daily
+  dimension tables, legacy daily summary, User-Agent sample) run asynchronously through the
+  outbox with idempotent claim/`done` transactions, exponential retry
+  (`min(5s * 2^(attempts-1), 5m)`), a 10-attempt dead-letter limit and admin/CLI re-drive.
+  Fixed defaults: reservation lease TTL `2m` with heartbeat renewal every TTL/3 (~40s);
+  admission/release/settlement transaction retries `3`; outbox poll `1s`, batch `50`, claim
+  lease `1m`, maintenance `1m`, bucket/terminal-reservation/`done`-outbox retention `7d`.
+  Amounts that cannot be computed are still booked as zero/partial values (never dropped) and
+  surface as `price_id = 0` in the reconciliation report.
+
 - **FinOps cost alerts (burn rate and daily spike).** `GET/PUT /admin/settings` gain four fields:
   `cost_alert_enabled` (bool, default `true`), `cost_burn_threshold_percent` (1..100, default
   `90`), `cost_spike_multiplier` (1..1000, default `2`) and `cost_spike_min_amount` (whole
@@ -561,6 +584,21 @@ must switch to the service-model fields.
 
 ### Changed
 
+- **Usage accounting is synchronous; hard budgets fail closed by default.**
+  `llm_usage_logs.created_at` is now the admission time (quota-window attribution, peak/off-peak
+  pricing and daily grouping follow admission; requests crossing midnight belong to the
+  admission day), and window keys are fixed at admission and stored on reservation items.
+  Successful responses wait for the accounting transaction, so streaming requests add one
+  database transaction before the terminal frame and non-streaming requests before the body.
+  Quota read/parse/reservation failures now reject the request with `503` instead of admitting
+  it; `-quota-fail-open` (`AIGATE_QUOTA_FAIL_OPEN`, default `false`) restores the old warn-and-
+  admit behavior without a reservation, which no longer guarantees no oversell. Quota
+  admissions reserve every hard rule (including a model daily candidate's own bucket before
+  switching candidates) and settle or release the whole reservation atomically. `-usage-buffer`
+  is deprecated/no-op (still parsed and must be `>= 1`); the `usage_dropped` startup/stopped log
+  field and the asynchronous usage queue are removed. Quota limit rejections keep
+  `-quota-exceeded-status` and the existing messages/Retry-After. Public APIs and the user/display
+  usage views still read from the ledger; soft-budget alerts keep their semantics.
 - **Responses API protocol field alignment.** `/v1/responses` output (sync, SSE, background, and
   the `GET` / `DELETE` / `cancel` lifecycle endpoints) now follows the official OpenAI Responses
   field shape so official SDK clients can parse it. Every SSE event carries a monotonically
@@ -670,6 +708,23 @@ must switch to the service-model fields.
   duplicate `name_key` rows must be resolved first (the preflight query in the script reports
   their ids).
 
+
+### Database migration
+
+- **MySQL: `sql/20261226-quota-accounting.sql`.** Adds the nullable
+  `llm_usage_logs.usage_id` (`VARCHAR(64) NULL DEFAULT NULL`) with unique key
+  `uk_llm_usage_logs_usage_id` (legacy rows stay `NULL`; both MySQL and SQLite unique indexes
+  allow multiple `NULL`s) and creates the four tables `quota_buckets`,
+  `quota_reservations`, `quota_reservation_items` and `usage_outbox` with their indexes. The
+  `ALTER TABLE` part is upgrade-only and non-idempotent (a second run fails with
+  `Duplicate column name` / `Duplicate key name`); the `CREATE TABLE IF NOT EXISTS` statements
+  are repeatable. Run it before starting the new binary on a MySQL instance whose schema
+  predates this change; fresh installs from the updated `sql/init.sql` already include all of
+  them and must not run it. SQLite picks them up through AutoMigrate.
+- **MySQL: `sql/20261227-finops.sql`.** Adds the four FinOps settings columns and the
+  `finops_alert_overrides` / `finops_alert_states` tables (see the FinOps entry above; the
+  `ALTER TABLE` is non-idempotent, the `CREATE TABLE IF NOT EXISTS` statements are repeatable).
+  Fresh installs from `sql/init.sql` already include them.
 
 ## [0.3.0] - 2026-12-21
 

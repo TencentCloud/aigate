@@ -40,15 +40,16 @@ mysql -h 127.0.0.1 -P 3306 -u root \
 mysql -h 127.0.0.1 -P 3306 -u root aigate < sql/init.sql
 ```
 
-`sql/init.sql` 会创建全部表（共 38 张：`users`、`ai_model`、`api_keys`、
-`llm_usage_logs`、`daily_usage_summaries`、`daily_usage_models`、`daily_usage_keys`、
-`daily_usage_users`、`daily_usage_groups`、`daily_usage_agents`、`daily_usage_errors`、`user_groups`、`user_group_admins`、`settings`、`credentials`、
-`webhooks`、`webhook_deliveries`、`response_states`、`ai_model_prices`、
-`ai_model_price_rates`、`ai_model_price_corrections`、`billing_calendar`、`currency_rates`、
-`ai_model_targets`、`api_key_service_models`、
-`api_key_model_rate_limits`、`mcp_servers`、`api_key_mcp_servers`、`mcp_tool_calls`、
-`guardrails`、`guardrail_bindings`、`guardrail_runs`、`agents`、`api_key_agents`、`agent_calls`、
-`admin_audit_logs`、`quota_soft_alerts`、`agent_context_policies`），并写入单例 `settings` 行，作为全局默认值的承载。
+`sql/init.sql` 会创建全部表（共 49 张：`users`、`user_sessions`、`ai_model`、`api_keys`、
+`llm_usage_logs`、`quota_buckets`、`quota_reservations`、`quota_reservation_items`、
+`usage_outbox`、`daily_usage_summaries`、`daily_usage_models`、`daily_usage_keys`、
+`daily_usage_users`、`daily_usage_groups`、`daily_usage_agents`、`daily_usage_errors`、`user_groups`、`user_group_admins`、
+`user_project_admins`、`settings`、`credentials`、`webhooks`、`webhook_deliveries`、`response_states`、`ai_model_prices`、
+`ai_model_price_rates`、`ai_model_price_corrections`、`billing_calendar`、`currency_rates`、`ai_model_targets`、
+`api_key_service_models`、`api_key_model_rate_limits`、`mcp_servers`、`api_key_mcp_servers`、`mcp_tool_calls`、
+`agents`、`api_key_agents`、`agent_calls`、`guardrails`、`guardrail_bindings`、`guardrail_runs`、`agent_context_policies`、
+`admin_audit_logs`、`quota_soft_alerts`、`quota_requests`、`notifications`、`agent_ua_samples`、`finops_alert_overrides`、`finops_alert_states`），
+并写入单例 `settings` 行，作为全局默认值的承载。
 `ai_model` 一张表同时承载上下游模型行，由 `model_type` 区分（`up` 上游部署、`down` 公开下游名），
 协议列为 `protocol_type`（`up` 行存 JSON 字符串数组，`down` 行为空串）；`ai_model_targets` 是路由关联边（`router_id` 必须是
 `down` 行，`upstream_id` 可以是 `up` 或 `down` 行），`api_key_service_models` 是密钥可见性（列
@@ -57,6 +58,12 @@ mysql -h 127.0.0.1 -P 3306 -u root aigate < sql/init.sql
 工具调用审计（见 [docs/mcp.zh-CN.md](mcp.zh-CN.md)）；三张 Agent 网关表（`agents`、`api_key_agents`、
 `agent_calls`）分别是其登记表、密钥级授权与调用审计；三张 `guardrail*` 是护栏引擎的配置、
 绑定与运行审计（见 [docs/guardrail.zh-CN.md](guardrail.zh-CN.md)）。
+`quota_buckets`、`quota_reservations`、`quota_reservation_items` 与 `usage_outbox` 是持久配额
+预占账本与用量派生投影 outbox（见「用量必须入账与配额硬上限」）；`llm_usage_logs.usage_id`
+是记账幂等键。`quota_requests` / `quota_soft_alerts` 承载配额提额申请与软预算去重，
+`notifications` 承载通知/SMTP，`agent_ua_samples` 为观察到的 User-Agent 样本，`user_sessions`
+为 WebUI 登录会话，`user_project_admins` 为项目管理员 RBAC，`finops_alert_overrides` /
+`finops_alert_states` 为 FinOps 告警覆盖与去重状态。
 
 然后用 DSN 启动网关。DSN 采用 `go-sql-driver/mysql` 格式，且必须保留
 `parseTime=True`：
@@ -81,6 +88,10 @@ SQLite 开发库由启动时 AutoMigrate 重建（删除旧数据库文件）。
 0.3.0 的增量脚本（含仅适用于 pre-0.3.0 实例的 `sql/20261216-rate-limit.sql`）不得对 0.3.0
 schema 执行。增量升级脚本见 `CHANGELOG.md` 的 0.3.0 → Database migration 段；用更新后的
 `sql/init.sql` 全新安装的实例已包含所有列与表。
+Unreleased 变更的增量脚本列在 `CHANGELOG.md` → Unreleased → Database migration 段：例如
+`sql/20261226-quota-accounting.sql` 增加 `llm_usage_logs.usage_id` 与四张配额/outbox 表，
+`sql/20261227-finops.sql` 增加 FinOps 设置列与表。用更新后的 `sql/init.sql` 全新安装的实例
+已包含这些结构，不得再执行这些脚本。
 
 ## 配置项
 
@@ -194,6 +205,67 @@ Ping 失败只产生告警。运行期 Redis 命令出错按 fail-open 处理：
 上游桶满时跳到候选链的下一个候选；全部已满且未发起任何尝试 → `429`（仅熔断跳过仍为 `502`，
 一旦发起过尝试则既有失败语义不变）。`background: true` 的 Responses 在创建 queued 行之前
 先预留主上游（满 → `429`，不建行）。
+
+## 用量必须入账与配额硬上限
+
+用量记账与硬预算走同步数据库账本：
+
+- **成功终态之前必先入账。** 请求的 `llm_usage_logs` 行（含计价结果）及其配额预占的结算
+  在同一个数据库事务内提交，之后才向客户端发出成功终态。流式响应由尾帧门缓存最后一个
+  SSE 事件直到记账事务成功；非流式响应在提交后才写成功响应体；后台 Responses 在提交后
+  才置 `completed`。记账失败时非流式返回 `503`、流式绝不发出成功终态、后台任务标记为
+  失败。没有本地落盘兜底：数据库不可用期间在途请求以错误终态结束，预占由租约到期回收。
+- **硬预算在准入时预占。** 每条硬规则（Org `global`、模型日配额、分组祖先链、
+  用户/项目、密钥；token 与 cost 两种计量）按
+  `已入账 + 在途预占 + 本次估算 <= 上限` 判定，判定与写入在锁住对应 `quota_buckets`
+  行的事务内完成。桶行不存计数：已入账用量由 `llm_usage_logs` 求和，在途预占只算
+  `active` 且 `expires_at > now` 的预占（过期租约自动不再计入）。估算为输入估算加上按
+  请求 `max_tokens`（缺省 `1024`）的输出预留，**不按限额封顶**。实际用量超过估算时，
+  结算差额会把已入账用量一次性推过上限——这是估算偏差，不是并发超卖。cost 规则按本地
+  价目估算平台纳元；缺价目/币种/汇率的任何情形都 fail-closed。
+- **默认 fail-closed。** 规则解析失败、桶事务失败、死锁重试耗尽、cost 估算拿不到可用
+  平台金额、记账事务失败都会拒绝请求（基础设施失败 `503`；配额超限仍沿用
+  `-quota-exceeded-status` 与既有文案/Retry-After）。`-quota-fail-open`（默认 `false`）
+  显式打开后，配额基础设施失败退回旧行为：仅告警并放行且不预占；此时不保证不超卖。
+  软预算告警与读取/展示接口不受开关影响。
+- **派生投影异步。** 记账事务同时插入一条 `usage_outbox`；后台 worker 在同一事务内完成
+  派生投影（User-Agent 样本、维度日表、旧日汇总）并把该行置 `done`。失败按指数退避重试，
+  达最大次数后置 `dead` 并保留 `last_error`，可经 `POST /admin/usage/outbox/retry` 重驱动。
+  投影失败绝不回滚账本行。`-usage-buffer` 已废弃为 no-op：仍解析且须 `>= 1`，用量不再走
+  队列。
+- **对账。** `GET /admin/usage/reconciliation` 返回账本计数/合计、未定价（`price_id = 0`）
+  行数、预占状态计数与一致性异常、在途金额与估算超出、outbox 的 pending/dead 计数与死信
+  样本（CLI：`aigatectl usage reconciliation` / `aigatectl usage outbox-retry`）。算不出的
+  金额按零值或部分结果入账、绝不丢行，并在报表中体现为 `price_id = 0`；网关仍不等同于
+  上游账单。
+- **记账时间取准入时刻。** `llm_usage_logs.created_at` 固定为请求准入时刻（不是完成
+  时刻），配额窗口归属、峰谷计费时段与日聚合归属都以它为准；跨零点请求归属准入那一日。
+  窗口键在准入时定下并随预占明细保存，结算不重新计算。
+
+租约、重试与清理常量默认值（代码内常量，不提供 flag）：
+
+- 预占租约 TTL `2m`，在途请求由心跳按 TTL/3（约 `40s`）续租；准入/退回/结算事务对
+  死锁、锁等待、序列化冲突最多重试 `3` 次（含初次），仍失败按 fail-closed 处理；
+- outbox worker：轮询 `1s`、批大小 `50`、抢占租约 `1m`、退避基准 `5s`、指数封顶 `5m`
+  （`min(5s * 2^(attempts-1), 5m)`）、最大尝试 `10` 次、维护周期 `1m`；`quota_buckets`、
+  终态预占（`settled`/`released`/`expired`）与 `done` outbox 行保留 `7d`；`dead` 行保留
+  到被重驱动。
+
+行为边界：
+
+- 规则与限额每次准入都从账本重新解析。窗口内启用规则或调低限额后，已入账的历史用量立即
+  计入，新的准入立即按新限额判定。
+- **规则变更不追溯在途请求。** 启用/调低瞬间仍在途、准入时没有该桶预占的请求，结算时
+  仍会把用量写入账本，可能让该桶在变更瞬间一次性超出上限，随后新准入被拦下；对账报表
+  会体现「已入账超过限额」。若需零偏差，请在无在途请求的窗口边界变更规则。
+- 估算偏差（实际用量高于估算）同样只进入对账报表（`overshoot_count` /
+  `overshoot_total`），不做事后拒绝。
+- 租约到期极端情形：数据库长时间不可用可能让在途请求租约过期且心跳续租失败，而请求仍在
+  继续；恢复后其结算照常入账，同窗口其他准入可能一次性超卖。对账报表可观察到超期的
+  active 预占（`active_overdue`），后台维护会把它改写为 `expired`。
+- **多实例部署必须共享同一 MySQL 并保持主机时钟同步。** 跨实例正确性依赖 MySQL 在
+  `quota_buckets` 上的行锁与共享账本表；Redis 不参与记账与配额准入。时间戳与窗口键来自
+  各实例本地时钟，时钟不同步会破坏跨实例预期。SQLite 仅支持单实例。
 
 ## 路由运行态指标
 
@@ -357,17 +429,19 @@ AIGATE_ALLOW_PRIVATE_UPSTREAMS=false bin/aigate ...
 ### 启动与优雅停机
 
 收到 `SIGINT`/`SIGTERM` 后，网关先停止接受新请求，最多等待 10 秒让在途请求完成，随后
-按 `srv.Shutdown` → 请求日志 writer → 回调 Dispatcher → 用量队列 → webhook 队列的顺序
+按 `srv.Shutdown` → MCP 网关 → Agent 审计写入器 → 请求日志 writer → 回调 Dispatcher
+→ 告警与 FinOps 评估循环 → 通知服务 → 护栏 → 用量派生投影 worker → webhook 队列的顺序
 排空；各阶段共用同一 10 秒预算，预算耗尽时未排空事件会丢失。`stopped` 日志给出四个
-计数：`usage_dropped` / `webhook_dropped` / `request_log_dropped` / `callback_dropped`
-（后者只统计 `Submit` 侧丢弃）。队列都是异步写入，极端负载下可能丢失少量条目；网关
-不承担计费真源职责，webhook 投递也是「尽力而为 + 重试」语义。
+计数：`webhook_dropped` / `request_log_dropped` / `callback_dropped` / `mcp_dropped`
+（回调计数只统计 `Submit` 侧丢弃）。没有用量丢弃计数：用量记账是同步的，要么在成功
+终态前提交、要么让请求失败（见「用量必须入账与配额硬上限」）。派生日聚合经 outbox 异步
+投影；webhook 投递仍是「尽力而为 + 重试」语义。
 
 ### 日志
 
 日志为结构化输出，经 `log/slog` 写到 stderr。启动日志包含监听地址、DB 类型、时区与
 SSRF 设置（未配置主密钥时含安全告警）；`stopped` 日志包含上述四个丢弃计数。请求
-链路中的失败（模型解析、上游错误、用量写入失败）与 webhook 投递失败都会连同相关标识
+链路中的失败（模型解析、上游错误、记账写入失败）与 webhook 投递失败都会连同相关标识
 一起记录。
 
 ### 首次启动的管理员 token

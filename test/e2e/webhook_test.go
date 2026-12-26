@@ -219,7 +219,9 @@ func TestE2E_Webhook_Delivery(t *testing.T) {
 	})
 
 	t.Run("3. quota exceeded -> quota.exceeded (kind=user)", func(t *testing.T) {
-		limitedGroup = m2CreateGroup(t, gw.baseURL, adminAuth, "m4-limited", `[{"mode":"day","limit":5}]`)
+		// 准入按「输入估算 + 输出预留」预占：max_tokens=10 时估算约 11 tokens，日限 20 让首请求
+		// 可准入，而首请求记入 18 tokens 后第二次准入（18+11>20）触发超限。
+		limitedGroup = m2CreateGroup(t, gw.baseURL, adminAuth, "m4-limited", `[{"mode":"day","limit":20}]`)
 
 		u := createUser(t, gw.baseURL, "m4-user", limitedGroup)
 		userID = u.ID
@@ -227,13 +229,14 @@ func TestE2E_Webhook_Delivery(t *testing.T) {
 		limitedKeyID, limitedKey = m2CreateKey(t, gw.baseURL, adminAuth, userID, limitedGroup, serviceModelID)
 
 		status, _, body := m2PostChatWithHeader(t, gw.baseURL, limitedKey, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi"}},
 		})
 		if status != http.StatusOK {
 			t.Fatalf("the first request from the limited group expected 200, got %d, response: %s", status, body)
 		}
-		// 日限 5，本次记入 18 tokens；等异步落库后再发第二次触发超限。
+		// 日限 20，本次记入 18 tokens；等账本落库后再发第二次（18+11>20）触发超限。
 		waitFor(t, "the limited-group usage is persisted", usagePollTimeout, func() error {
 			st, b := doRequest(
 				t,
@@ -258,8 +261,9 @@ func TestE2E_Webhook_Delivery(t *testing.T) {
 		})
 
 		status, _, body = m2PostChatWithHeader(t, gw.baseURL, limitedKey, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi again"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi again"}},
 		})
 		if status != http.StatusTooManyRequests {
 			t.Fatalf("the exceeding request expected 429, got %d, response: %s", status, body)

@@ -162,8 +162,10 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 		unlimG   int64
 	)
 
-	t.Run("1. create the user and the groups (limited day=5 / explicitly unlimited)", func(t *testing.T) {
-		limitedG = m2CreateGroup(t, gw.baseURL, adminAuth, "m2-limited", `[{"mode":"day","limit":5}]`)
+	t.Run("1. create the user and the groups (limited day=20 / explicitly unlimited)", func(t *testing.T) {
+		// 准入按「输入估算 + 输出预留」预占：请求显式给 max_tokens=10 时估算约 11 tokens，
+		// 日限 20 让首请求可准入，同时首请求实际记入 18 tokens 后第二次准入（18+11>20）必被拒。
+		limitedG = m2CreateGroup(t, gw.baseURL, adminAuth, "m2-limited", `[{"mode":"day","limit":20}]`)
 		unlimG = m2CreateGroup(t, gw.baseURL, adminAuth, "m2-unlimited", `[]`)
 
 		u := createUser(t, gw.baseURL, "m2-user", limitedG)
@@ -177,14 +179,15 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 			_, key := m2CreateKey(t, gw.baseURL, adminAuth, userID, limitedG, serviceModelID)
 
 			status, _, body := m2PostChatWithHeader(t, gw.baseURL, key, map[string]any{
-				"model":    downstreamName,
-				"messages": []map[string]string{{"role": "user", "content": "hi"}},
+				"model":      downstreamName,
+				"max_tokens": 10,
+				"messages":   []map[string]string{{"role": "user", "content": "hi"}},
 			})
 			if status != http.StatusOK {
 				t.Fatalf("the first request from the limited group expected 200, got %d, response: %s", status, body)
 			}
 
-			// 日限 5，本次即将记入 18 tokens；等待异步落库后再发第二次。
+			// 日限 20，本次记入 18 tokens；等待账本落库后再发第二次（18+11 超过 20）。
 			waitFor(t, "the limited-group usage is persisted", usagePollTimeout, func() error {
 				var resp struct {
 					Total int64 `json:"total"`
@@ -199,8 +202,9 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 			})
 
 			status, header, body := m2PostChatWithHeader(t, gw.baseURL, key, map[string]any{
-				"model":    downstreamName,
-				"messages": []map[string]string{{"role": "user", "content": "hi again"}},
+				"model":      downstreamName,
+				"max_tokens": 10,
+				"messages":   []map[string]string{{"role": "user", "content": "hi again"}},
 			})
 			if status != http.StatusTooManyRequests {
 				t.Fatalf("the exceeding request expected 429, got %d, response: %s", status, body)
@@ -284,7 +288,7 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 			t.Fatalf("unexpected me response: %+v (err=%v), response: %s", me, err, b)
 		}
 
-		// 配额视图：解析组策略（day/5），用量为该用户全部用量（>0）。
+		// 配额视图：解析组策略（day/20），用量为该用户全部用量（>0）。
 		st, b = doRequest(t, http.MethodGet, gw.baseURL+"/api/user/quota", userTok, nil)
 		if st != http.StatusOK {
 			t.Fatalf("GET /api/user/quota expected 200, got %d, response: %s", st, b)
@@ -304,7 +308,7 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 		if q.UserID != userID || len(q.Usages) != 1 {
 			t.Fatalf("unexpected quota view: %+v, response: %s", q, b)
 		}
-		if u := q.Usages[0]; u.Mode != "day" || u.Limit != 5 || !u.Active {
+		if u := q.Usages[0]; u.Mode != "day" || u.Limit != 20 || !u.Active {
 			t.Errorf("unexpected quota entry: %+v", u)
 		}
 		used, err := strconv.ParseInt(q.Usages[0].Used, 10, 64)
@@ -313,8 +317,8 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 		}
 
 		// 行级隔离：user 角色传他人 user_id 被忽略，仍只返回自己的记录。
-		// 用量为异步写入，且 ListUsageLogs 的 Count 与 Find 是两条独立 SQL：
-		// 必须轮询到 total 与 logs 数组一致且都达到 2 条，避免读到「total 落后于 rows」的中间态。
+		// 账本行在成功终态前已同步入账；但 ListUsageLogs 的 Count 与 Find 是两条独立 SQL，
+		// 这里仍轮询到 total 与 logs 数组一致且都达到 2 条，避免并发写入时读到中间态。
 		var logs struct {
 			Total int64 `json:"total"`
 			Logs  []struct {
@@ -346,7 +350,7 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 			}
 		}
 
-		// 管理员可显式查询指定用户；同样等异步写入稳定后再断言。
+		// 管理员可显式查询指定用户；等查询结果稳定后再断言。
 		var adminLogs struct {
 			Total int64 `json:"total"`
 			Logs  []struct {
@@ -410,12 +414,12 @@ func TestE2E_Admin_KeyLevelQuota(t *testing.T) {
 		"openai-completions", nil)
 
 	t.Run("6. key-level quota: token_quota_rules on the key -> 429 with Retry-After", func(t *testing.T) {
-		// 独立用户（无分组，避免用户级规则干扰），仅密钥级 day=5。
+		// 独立用户（无分组，避免用户级规则干扰），仅密钥级 day=20（max_tokens=10 时估算约 11）。
 		u := createUser(t, gw.baseURL, "m2-keyquota-user", 0)
 
 		created := createKey(t, gw.baseURL, map[string]any{
 			"name": "m2-keyquota", "user_id": u.ID,
-			"token_quota_rules": `[{"mode":"day","limit":5}]`,
+			"token_quota_rules": `[{"mode":"day","limit":20}]`,
 			"bindings":          []map[string]any{{"service_model_id": serviceModelID}},
 		})
 		if created.Token == "" {
@@ -423,13 +427,14 @@ func TestE2E_Admin_KeyLevelQuota(t *testing.T) {
 		}
 
 		st, _, b := m2PostChatWithHeader(t, gw.baseURL, created.Token, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi"}},
 		})
 		if st != http.StatusOK {
 			t.Fatalf("the first key-level request expected 200, got %d, response: %s", st, b)
 		}
-		// 日限 5，本次即将记入 18 tokens；等待该密钥用量异步落库后再发第二次。
+		// 日限 20，本次记入 18 tokens；等待该密钥账本落库后再发第二次（18+11 超过 20）。
 		waitFor(t, "the key usage is persisted", usagePollTimeout, func() error {
 			st, b := doRequest(
 				t,
@@ -454,8 +459,9 @@ func TestE2E_Admin_KeyLevelQuota(t *testing.T) {
 		})
 
 		st, header, b := m2PostChatWithHeader(t, gw.baseURL, created.Token, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi again"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi again"}},
 		})
 		if st != http.StatusTooManyRequests {
 			t.Fatalf("the key-level exceeding request expected 429, got %d, response: %s", st, b)
@@ -483,9 +489,9 @@ func TestE2E_Admin_GroupQuotaOverride(t *testing.T) {
 		"openai-completions", nil)
 
 	t.Run("7. group shared quota: the group's own rules apply and count per group", func(t *testing.T) {
-		// 组 G 显式组预算（day=5）；站点保持默认不限 → 只有组预算生效。
+		// 组 G 显式组预算（day=20，max_tokens=10 时估算约 11）；站点保持默认不限 → 只有组预算生效。
 		g := struct{ ID int64 }{ID: createGroupWith(t, gw.baseURL, "m2-goverride", map[string]any{
-			"global_token_quota_rules": `[{"mode":"day","limit":5}]`,
+			"global_token_quota_rules": `[{"mode":"day","limit":20}]`,
 		})}
 		var body []byte
 		_ = body
@@ -495,8 +501,9 @@ func TestE2E_Admin_GroupQuotaOverride(t *testing.T) {
 		_, key := m2CreateKey(t, gw.baseURL, adminAuth, u.ID, g.ID, serviceModelID)
 
 		st, _, b := m2PostChatWithHeader(t, gw.baseURL, key, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi"}},
 		})
 		if st != http.StatusOK {
 			t.Fatalf("the first request under the group override expected 200, got %d, response: %s", st, b)
@@ -525,8 +532,9 @@ func TestE2E_Admin_GroupQuotaOverride(t *testing.T) {
 		})
 
 		st, _, b = m2PostChatWithHeader(t, gw.baseURL, key, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi again"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi again"}},
 		})
 		if st != http.StatusTooManyRequests {
 			t.Fatalf("the group-override exceeding request expected 429, got %d, response: %s", st, b)
@@ -1171,7 +1179,7 @@ func TestE2E_Admin_ModelsAndForwardingFixture(t *testing.T) {
 		}
 	})
 
-	t.Run("9. usage is persisted asynchronously", func(t *testing.T) {
+	t.Run("9. usage is booked synchronously and daily projections land", func(t *testing.T) {
 		db := openE2EDB(t, dsn)
 		waitFor(t, "database reachable", usagePollTimeout, db.Ping)
 

@@ -167,7 +167,8 @@ func TestE2E_MySQLFreshInit(t *testing.T) {
 			t.Fatalf("chat completion on a fresh install: status = %d, body = %s", status, body)
 		}
 
-		// 用量是异步落库的：等价于 llm_usage_logs 的每个列都参与了一次真实 INSERT。
+		// 账本行在成功终态前同步落库（等价于 llm_usage_logs 的每个列都参与了一次真实 INSERT）；
+		// 这里保留轮询以兼容 outbox 投影等异步副作用。
 		var count int
 		waitFor(t, "usage row persisted on a fresh install", 10*time.Second, func() error {
 			if err := freshDBHandle.QueryRow("SELECT COUNT(*) FROM `llm_usage_logs`").Scan(&count); err != nil {

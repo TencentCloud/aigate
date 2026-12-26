@@ -142,9 +142,10 @@ access are defaults, not add-ons. The full story is in
   `max_tokens` cap enforcement, and opt-in custom-header passthrough remain.
 - **Quota and usage accounting** — four-level token quotas (global → model →
   user → key) with `429`/`Retry-After` rejection; group-level overrides for the
-  global tier; per-request logs plus daily aggregates (including cache
-  read/write tokens), written asynchronously so forwarding is never blocked;
-  CSV/JSON usage export and per-key usage trends.
+  global tier; hard budgets reserved at admission from a durable ledger;
+  per-request ledger rows (including cache read/write tokens) committed before
+  a success terminal, with daily aggregates projected asynchronously through an
+  outbox; CSV/JSON usage export and per-key usage trends.
 - **Credential vault** — upstream credentials are managed separately from
   models and referenced by `credential_id`; secrets are masked on read and
   encrypted at rest with AES-256-GCM when a master key is configured.

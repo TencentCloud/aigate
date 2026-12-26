@@ -44,9 +44,10 @@ actually operate a model gateway? The answers became its design principles:
   validation, dial-time re-resolution, redirect checks); data-plane keys are
   stored as SHA-256 hashes only; upstream secrets are encrypted at rest when a
   master key is configured.
-- **Observable by construction.** Every request is accounted for; usage is
-  written asynchronously so forwarding is never blocked; logs, daily
-  aggregates, exports, and signed webhook events keep consumption auditable.
+- **Observable by construction.** Every request is accounted for; usage ledger
+  rows are committed before a success terminal and derived aggregates are
+  projected asynchronously; logs, daily aggregates, exports, and signed webhook
+  events keep consumption auditable.
 
 ## Production validation
 

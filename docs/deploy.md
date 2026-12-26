@@ -45,17 +45,19 @@ mysql -h 127.0.0.1 -P 3306 -u root \
 mysql -h 127.0.0.1 -P 3306 -u root aigate < sql/init.sql
 ```
 
-`sql/init.sql` creates every table (38 tables: `users`, `ai_model`,
-`api_keys`, `llm_usage_logs`, `daily_usage_summaries`, `daily_usage_models`,
-`daily_usage_keys`, `daily_usage_users`, `daily_usage_groups`,
+`sql/init.sql` creates every table (49 tables: `users`, `user_sessions`, `ai_model`,
+`api_keys`, `llm_usage_logs`, `quota_buckets`, `quota_reservations`,
+`quota_reservation_items`, `usage_outbox`, `daily_usage_summaries`,
+`daily_usage_models`, `daily_usage_keys`, `daily_usage_users`, `daily_usage_groups`,
 `daily_usage_agents`, `daily_usage_errors`, `user_groups`, `user_group_admins`,
-`settings`, `credentials`, `webhooks`, `webhook_deliveries`, `response_states`,
-`ai_model_prices`, `ai_model_price_rates`, `ai_model_price_corrections`,
-`billing_calendar`, `currency_rates`, `ai_model_targets`,
+`user_project_admins`, `settings`, `credentials`, `webhooks`, `webhook_deliveries`,
+`response_states`, `ai_model_prices`, `ai_model_price_rates`,
+`ai_model_price_corrections`, `billing_calendar`, `currency_rates`, `ai_model_targets`,
 `api_key_service_models`, `api_key_model_rate_limits`, `mcp_servers`,
-`api_key_mcp_servers`, `mcp_tool_calls`, `guardrails`, `guardrail_bindings`,
-`guardrail_runs`, `agents`, `api_key_agents`, `agent_calls`, `admin_audit_logs`,
-`quota_soft_alerts`, `agent_context_policies`) and seeds the
+`api_key_mcp_servers`, `mcp_tool_calls`, `agents`, `api_key_agents`, `agent_calls`,
+`guardrails`, `guardrail_bindings`, `guardrail_runs`, `agent_context_policies`,
+`admin_audit_logs`, `quota_soft_alerts`, `quota_requests`, `notifications`,
+`agent_ua_samples`, `finops_alert_overrides`, `finops_alert_states`) and seeds the
 singleton `settings` row used for global defaults.
 `ai_model` holds both kinds of model row, distinguished by `model_type` (`up`
 for upstream deployments, `down` for public downstream names); the protocol
@@ -71,6 +73,13 @@ audit (see [docs/mcp.md](mcp.md)); the three Agent gateway tables (`agents`,
 `api_key_agents`, `agent_calls`) are its registry, per-key grants and call audit; the
 three `guardrail*` tables are the guardrail
 engine's configuration, bindings and run audit (see [docs/guardrail.zh-CN.md](guardrail.zh-CN.md)).
+`quota_buckets`, `quota_reservations`, `quota_reservation_items` and `usage_outbox`
+are the durable quota reservation ledger and the usage projection outbox (see "Durable usage
+accounting and quota reservation"); `llm_usage_logs.usage_id` is the accounting idempotency
+key. `quota_requests` / `quota_soft_alerts` back quota-increase requests and soft-alert dedup,
+`notifications` backs notifications/SMTP, `agent_ua_samples` observed User-Agent samples,
+`user_sessions` WebUI login sessions, `user_project_admins` project admin RBAC, and
+`finops_alert_overrides` / `finops_alert_states` FinOps alert overrides and dedup state.
 
 Then start the gateway against the DSN. The DSN follows the
 `go-sql-driver/mysql` format and must keep `parseTime=True`:
@@ -100,6 +109,11 @@ only) must not be run against a 0.3.0 schema. The upgrade-only scripts for insta
 whose schema predates these columns are documented in `CHANGELOG.md` (0.3.0 → Database
 migration); fresh installs from the updated `sql/init.sql` already include all columns
 and tables.
+Incremental scripts for the Unreleased changes are listed in `CHANGELOG.md` → Unreleased →
+Database migration: for example `sql/20261226-quota-accounting.sql` adds
+`llm_usage_logs.usage_id` and the four quota/outbox tables, and `sql/20261227-finops.sql` adds
+the FinOps settings columns and tables. Fresh installs from `sql/init.sql` already include
+them and must not run those scripts.
 
 ## Configuration reference
 
@@ -245,6 +259,88 @@ full is skipped for the next candidate in the chain; when all candidates are ful
 no attempt was made the response is `429` (breaker-only skips keep `502`, and once an
 attempt occurred the existing failure semantics remain). `background: true` Responses
 reserves the primary upstream before creating the queued row (full → `429`, no row).
+
+## Durable usage accounting and quota reservation
+
+Usage accounting and hard budgets are synchronous and backed by the database ledger:
+
+- **Success requires a booked ledger row first.** `llm_usage_logs` (with its pricing result)
+  and the settlement of the request's quota reservation commit in one database transaction
+  before a success terminal reaches the client. For streaming responses the last SSE event
+  is held behind a tail gate until the accounting transaction succeeds; for non-streaming
+  responses the success body is written after the commit; background Responses mark
+  `completed` only after the commit. If accounting fails, non-streaming requests return `503`,
+  streaming requests never emit a success terminal, and background jobs are marked failed.
+  There is no local write-ahead fallback: while the database is unavailable, in-flight requests
+  end with an error terminal and their reservations are reclaimed by lease expiry.
+- **Hard budgets are reserved at admission.** Every hard rule (Org `global`, model daily,
+  group ancestor chain, user/project, key; token and cost units) is checked as
+  `booked + in-flight reservations + this request's estimate <= limit` inside a transaction
+  that locks the relevant `quota_buckets` rows. Bucket rows hold no counters: booked usage is
+  summed from `llm_usage_logs`, and in-flight reservations are the `active` reservations with
+  `expires_at > now` (expired leases stop counting automatically). The estimate is input
+  estimate plus output reserve from the request's `max_tokens` (default `1024`), never capped by
+  the limit. Actual usage above the estimate pushes the settled usage past the limit once:
+  this is an estimation deviation, not a concurrent oversell. Cost rules estimate platform
+  nanos from the local prices; any missing price/currency/rate fails closed.
+- **Fail-closed by default.** Rule parsing errors, bucket transaction failures, exhausted
+  deadlock retries, cost estimation without a usable platform amount, and accounting
+  transaction failures reject the request (`503` for infrastructure failures; quota rejections
+  keep `-quota-exceeded-status` and its messages/Retry-After). `-quota-fail-open` (default
+  `false`) restores the legacy fail-open behavior for quota infrastructure failures: warn and
+  admit without a reservation; when enabled, oversell is no longer guaranteed to be prevented.
+  Soft-budget alerts and read/display APIs are unaffected.
+- **Derived projections are asynchronous.** The accounting transaction also inserts one
+  `usage_outbox` row. A worker applies the derived projections (User-Agent sample, daily
+  dimension tables, legacy daily summary) and marks the row `done` in the same transaction.
+  Failures retry with exponential backoff; after the maximum attempts the row becomes `dead`
+  with `last_error` and can be re-driven via `POST /admin/usage/outbox/retry`. Ledger rows are
+  never rolled back by projection failures. `-usage-buffer` is a deprecated no-op: the flag is
+  still parsed and must be `>= 1`, but usage no longer uses a queue.
+- **Reconciliation.** `GET /admin/usage/reconciliation` reports ledger counts/totals, unpriced
+  rows (`price_id = 0`), reservation status counts and consistency anomalies, in-flight amount
+  and estimation overshoot, and outbox pending/dead counts with dead-letter samples (CLI:
+  `aigatectl usage reconciliation` / `aigatectl usage outbox-retry`). Amounts that cannot be
+  computed are booked as zero/partial values, never dropped, and show up as `price_id = 0`
+  rows; the gateway is still not the upstream bill's source of truth.
+- **Admission-time timestamps.** `llm_usage_logs.created_at` is fixed at admission, not
+  completion, so quota-window attribution, peak/off-peak pricing and daily grouping follow
+  admission time; a request crossing midnight belongs to the admission day. Window keys are
+  fixed at admission and stored on reservation items; settlement never recomputes them.
+
+Defaults for the lease, retry and cleanup constants (code constants, not flags):
+
+- reservation lease TTL `2m`, renewed by a heartbeat every TTL/3 (`~40s`) while a request is in
+  flight; admission, release and settlement transactions retry transient deadlock/lock-wait
+  conflicts up to `3` attempts in total, then fail closed;
+- outbox worker: poll every `1s`, batch `50`, claim lease `1m`, retry base `5s`, exponential cap
+  `5m` (`min(5s * 2^(attempts-1), 5m)`), max `10` attempts, maintenance every `1m`; `quota_buckets`,
+  terminal reservations (`settled`/`released`/`expired`) and `done` outbox rows are retained
+  `7d`; `dead` outbox rows are kept until re-driven.
+
+Behavioral boundaries:
+
+- Rules and limits are re-resolved on every admission from the ledger. Enabling a rule or
+  lowering a limit immediately counts already-booked usage in the current window, and new
+  admissions follow the new limit.
+- **Rule changes do not apply retroactively to in-flight requests.** Requests already in
+  flight when a rule is enabled or lowered and that had no reservation for that bucket still
+  book their usage at settlement, so they can push the bucket over the limit once at the
+  moment of change; admissions after that are rejected. The reconciliation report reflects
+  this as booked usage exceeding the limit; to get zero deviation, change rules at a window
+  boundary with no in-flight requests.
+- Estimation deviations (actual usage above the estimate) likewise appear in the report
+  (`overshoot_count` / `overshoot_total`) instead of a post-hoc rejection.
+- Lease-expiry extreme case: if the database is unavailable long enough for an in-flight
+  request's lease to expire and heartbeat renewal to fail while the request keeps running,
+  its later settlement still books usage; concurrent admissions in the same window can
+  temporarily oversell once. The report exposes overdue active leases (`active_overdue`) and
+  background maintenance rewrites them to `expired`.
+- **Multi-instance deployments must share MySQL and keep host clocks synchronized.**
+  Correctness across replicas relies on MySQL row locks on `quota_buckets` and shared ledger
+  tables; Redis does not participate in accounting or quota admission. Timestamps and window
+  keys come from each instance's local clock, so unsynchronized clocks break cross-instance
+  expectations. SQLite is single-instance only.
 
 ## Routing runtime metrics
 
@@ -539,21 +635,22 @@ chain. Terminate egress through a transparent proxy or a dedicated NAT instead.
 
 On `SIGINT`/`SIGTERM` the gateway stops accepting new requests, waits up to
 10 seconds for in-flight requests to finish, then drains in this order:
-`srv.Shutdown` → request-log writer → callback Dispatcher → usage-write queue →
-webhook event queue. All stages share the same 10-second budget, so undrained
-events are lost when it runs out. The `stopped` log line reports four counters:
-`usage_dropped`, `webhook_dropped`, `request_log_dropped` and `callback_dropped`
-(the latter counts `Submit`-side drops only). The queues are written
-asynchronously, so a small number of entries can be lost under extreme load; the
-gateway is not the billing source of truth, and webhook delivery is best-effort
-with retries.
+`srv.Shutdown` → MCP gateway → Agent audit writer → request-log writer → callback Dispatcher
+→ alert and FinOps evaluators → notification service → guardrail → usage outbox worker →
+webhook event queue. All stages share the same 10-second budget, so undrained events are
+lost when it runs out. The `stopped` log line reports four counters: `webhook_dropped`,
+`request_log_dropped`, `callback_dropped` and `mcp_dropped` (the callback counter covers
+`Submit`-side drops only). There is no usage counter: usage accounting is synchronous and
+either commits before a success terminal or fails the request (see "Durable usage accounting
+and quota reservation"). Derived daily aggregates are projected asynchronously through the
+outbox, and webhook delivery is best-effort with retries.
 
 ### Logging
 
 Logs are structured and go to stderr via `log/slog`. Startup logs the listen
 address, DB type, timezone, and the SSRF setting (and a warning when no master
 key is set); the `stopped` line logs all four dropped counters. Request-path
-failures (model resolution, upstream errors, usage write failures) and webhook
+failures (model resolution, upstream errors, accounting write failures) and webhook
 delivery failures are logged with the relevant identifiers.
 
 ### First-boot admin token

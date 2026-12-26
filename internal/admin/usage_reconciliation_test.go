@@ -341,6 +341,40 @@ func TestUsageOutboxRetryHTTP(t *testing.T) {
 		}
 	})
 
+	t.Run("literal null body retries all", func(t *testing.T) {
+		srv, store, token := newAdminServer(t)
+		seedReconcileOutbox(t, store, deadA, model.UsageOutboxDead, 4, "boom", time.Now().UTC())
+
+		status, body := doRawJSONRequest(t, srv, http.MethodPost, path, token, `null`)
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[struct {
+			Retried int64 `json:"retried"`
+		}](t, body); got.Retried != 1 {
+			t.Fatalf("retried = %d, want 1", got.Retried)
+		}
+		report := getReconciliation(t, srv, token, "")
+		if report.Outbox.Dead != 0 || report.Outbox.Pending != 1 {
+			t.Fatalf("outbox after retry = dead %d pending %d, want 0/1", report.Outbox.Dead, report.Outbox.Pending)
+		}
+	})
+
+	t.Run("usage_ids null field retries all", func(t *testing.T) {
+		srv, store, token := newAdminServer(t)
+		seedReconcileOutbox(t, store, deadA, model.UsageOutboxDead, 4, "boom", time.Now().UTC())
+
+		status, body := doRawJSONRequest(t, srv, http.MethodPost, path, token, `{"usage_ids":null}`)
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[struct {
+			Retried int64 `json:"retried"`
+		}](t, body); got.Retried != 1 {
+			t.Fatalf("retried = %d, want 1", got.Retried)
+		}
+		report := getReconciliation(t, srv, token, "")
+		if report.Outbox.Dead != 0 || report.Outbox.Pending != 1 {
+			t.Fatalf("outbox after retry = dead %d pending %d, want 0/1", report.Outbox.Dead, report.Outbox.Pending)
+		}
+	})
+
 	t.Run("unknown usage_ids retried zero", func(t *testing.T) {
 		srv, store, token := newAdminServer(t)
 		seedReconcileOutbox(t, store, deadA, model.UsageOutboxDead, 4, "boom", time.Now().UTC())

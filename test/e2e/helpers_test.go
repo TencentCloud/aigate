@@ -66,7 +66,8 @@ const (
 
 	// healthPollTimeout 是等待网关 /healthz 就绪的上限。
 	healthPollTimeout = 20 * time.Second
-	// usagePollTimeout 是等待用量异步落库的上限（设计 D7：用量为异步写入，需要轮询）。
+	// usagePollTimeout 是等待异步派生副作用（如 outbox 投影出的日聚合）的上限；
+	// 账本行本身在成功终态前同步入账，新用例直接查库即可。
 	usagePollTimeout = 5 * time.Second
 	// webhookPollTimeout 是等待 webhook 事件投递到达 mock 接收端的上限。
 	webhookPollTimeout = 10 * time.Second
@@ -151,7 +152,7 @@ func doRequest(t *testing.T, method, url, bearer string, body []byte) (int, []by
 	return resp.StatusCode, respBody
 }
 
-// waitFor 轮询 probe 直到返回 nil 或超时；用于等待异步副作用（健康检查、用量落库）。
+// waitFor 轮询 probe 直到返回 nil 或超时；用于等待异步副作用（健康检查、outbox 派生投影）。
 func waitFor(t *testing.T, desc string, timeout time.Duration, probe func() error) {
 	t.Helper()
 
