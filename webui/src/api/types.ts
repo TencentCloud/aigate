@@ -426,6 +426,10 @@ export interface UserGroup {
   rpm_limit_cap?: number;
   tpm_limit_cap?: number;
   max_parallel_requests_cap?: number;
+  /** 成本突增倍数覆盖；null 表示继承全局设置。 */
+  cost_spike_multiplier: number | null;
+  /** 成本突增最小金额覆盖；null 表示继承全局设置。 */
+  cost_spike_min_amount: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -445,6 +449,9 @@ export interface GroupInput {
   rpm_limit_cap?: number;
   tpm_limit_cap?: number;
   max_parallel_requests_cap?: number;
+  /** 仅管理面 PUT 接受：null 表示清空覆盖、继承全局设置。 */
+  cost_spike_multiplier?: number | null;
+  cost_spike_min_amount?: number | null;
 }
 
 /** GroupAdmin 是分组管理员绑定视图。 */
@@ -495,6 +502,10 @@ export interface Project {
   tpm_limit: number;
   max_parallel_requests: number;
   allowed_model_ids?: ID[];
+  /** 成本突增倍数覆盖；null 表示继承全局设置。 */
+  cost_spike_multiplier: number | null;
+  /** 成本突增最小金额覆盖；null 表示继承全局设置。 */
+  cost_spike_min_amount: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -508,6 +519,9 @@ export interface ProjectInput {
   tpm_limit: number;
   max_parallel_requests: number;
   allowed_model_ids: ID[];
+  /** 仅管理面 PUT 接受：null 表示清空覆盖、继承全局设置。 */
+  cost_spike_multiplier?: number | null;
+  cost_spike_min_amount?: number | null;
 }
 
 /** ManagedProject 是 GET /api/user/projects 返回的项目管理员可见项目（只读）。 */
@@ -585,6 +599,14 @@ export interface Settings {
   smtp_from: string;
   smtp_security: string;
   public_base_url: string;
+  /** 是否启用成本告警。 */
+  cost_alert_enabled: boolean;
+  /** 预算消耗速率告警阈值（百分比，1..100）。 */
+  cost_burn_threshold_percent: number;
+  /** 成本突增倍数阈值（1..1000）。 */
+  cost_spike_multiplier: number;
+  /** 成本突增最小金额（>= 0）。 */
+  cost_spike_min_amount: number;
 }
 
 export interface Webhook {
@@ -1481,4 +1503,42 @@ export interface NotificationList {
   unread_count: number;
   page: number;
   page_size: number;
+}
+
+/** showback 项目维度行：cost 为后端固定小数位金额字符串，前端不重算。 */
+export interface ShowbackProjectRow {
+  project_id: ID;
+  project_name: string;
+  cost: string;
+}
+
+/** showback 分组维度行：direct_cost 为直属成本，subtree_cost 含子树汇总。 */
+export interface ShowbackGroupRow {
+  group_id: ID;
+  group_name: string;
+  parent_group_id: ID;
+  direct_cost: string;
+  subtree_cost: string;
+}
+
+/** GET /admin/finops/showback 报告顶层字段；scope 决定 rows 的行类型。 */
+export interface ShowbackReportBase {
+  scope: string;
+  period: string;
+  period_start: string;
+  period_end: string;
+  generated_at: string;
+  currency: string;
+}
+
+/** 项目维度 showback 报告。 */
+export interface ShowbackProjectReport extends ShowbackReportBase {
+  scope: "project";
+  rows: ShowbackProjectRow[];
+}
+
+/** 分组维度 showback 报告。 */
+export interface ShowbackGroupReport extends ShowbackReportBase {
+  scope: "group";
+  rows: ShowbackGroupRow[];
 }

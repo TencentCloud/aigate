@@ -124,6 +124,7 @@ func Register(
 	m.HandleFunc("GET /admin/usage/export", handleUsageExport(store))
 	m.HandleFunc("GET /admin/usage/logs", handleUsageLogs(store))
 	m.HandleFunc("GET /admin/usage/turns", handleUsageTurns(store))
+	m.HandleFunc("GET /admin/finops/showback", handleFinOpsShowback(store))
 
 	// 请求日志读接口：仅在装配了 logs 插件时注册，未启用时保持 404。
 	// {$} 单独承接尾斜杠路径：Go 1.22 ServeMux 的 {id} 不匹配空尾段，

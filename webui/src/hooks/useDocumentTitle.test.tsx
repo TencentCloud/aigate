@@ -75,6 +75,7 @@ describe("titleKeyForPath", () => {
     ["/billing-calendar", "nav.billingCalendar"],
     ["/currency-rates", "nav.currencyRates"],
     ["/budget-usage", "nav.budgetUsage"],
+    ["/finops", "nav.finops"],
     ["/settings", "nav.settings"],
     ["/webhooks", "nav.webhooks"],
     ["/import", "nav.import"],
@@ -158,6 +159,12 @@ describe("document title", () => {
     act(() => setLang("zh-CN"));
     expect(document.title).toBe(translate("zh-CN", "app.name"));
     unknown.unmount();
+  });
+
+  it("uses the finops title for the showback page", () => {
+    const view = renderAppLayout("/finops");
+    expect(document.title).toBe(expectedTitle("en", "nav.finops"));
+    view.unmount();
   });
 
   it("uses the notifications title for the notifications page", () => {

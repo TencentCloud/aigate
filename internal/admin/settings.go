@@ -59,6 +59,11 @@ type settingsResponse struct {
 	SMTPFrom        string `json:"smtp_from"`
 	SMTPSecurity    string `json:"smtp_security"`
 	PublicBaseURL   string `json:"public_base_url"`
+	// 成本告警配置：开关、预算消耗阈值（百分比）、消耗突增倍数与最小金额门槛。
+	CostAlertEnabled         bool    `json:"cost_alert_enabled"`
+	CostBurnThresholdPercent int     `json:"cost_burn_threshold_percent"`
+	CostSpikeMultiplier      float64 `json:"cost_spike_multiplier"`
+	CostSpikeMinAmount       int64   `json:"cost_spike_min_amount"`
 }
 
 // settingsUpdateRequest 是局部更新请求：指针字段用于区分「未传」与「零值」。
@@ -81,6 +86,11 @@ type settingsUpdateRequest struct {
 	SMTPFrom      *string         `json:"smtp_from"`
 	SMTPSecurity  *string         `json:"smtp_security"`
 	PublicBaseURL *string         `json:"public_base_url"`
+	// 成本告警配置；指针用于区分「未传」与零值。
+	CostAlertEnabled         *bool    `json:"cost_alert_enabled"`
+	CostBurnThresholdPercent *int     `json:"cost_burn_threshold_percent"`
+	CostSpikeMultiplier      *float64 `json:"cost_spike_multiplier"`
+	CostSpikeMinAmount       *int64   `json:"cost_spike_min_amount"`
 }
 
 func handleGetSettings(store *model.Store) http.HandlerFunc {
@@ -120,6 +130,38 @@ func handleUpdateSettings(store *model.Store, src *billing.StoreSource, agentUA 
 		}
 		targetUnit := effectiveUnit
 		fields := make(map[string]any)
+		// 成本告警字段先整体校验范围，再写入待更新字段，避免非法值部分落库。
+		if req.CostBurnThresholdPercent != nil {
+			if *req.CostBurnThresholdPercent < 1 || *req.CostBurnThresholdPercent > 100 {
+				httpx.WriteError(w, http.StatusBadRequest,
+					"cost_burn_threshold_percent must be between 1 and 100")
+				return
+			}
+		}
+		if req.CostSpikeMultiplier != nil {
+			if *req.CostSpikeMultiplier < 1 || *req.CostSpikeMultiplier > 1000 {
+				httpx.WriteError(w, http.StatusBadRequest,
+					"cost_spike_multiplier must be between 1 and 1000")
+				return
+			}
+		}
+		if req.CostSpikeMinAmount != nil && *req.CostSpikeMinAmount < 0 {
+			httpx.WriteError(w, http.StatusBadRequest,
+				"cost_spike_min_amount must not be negative")
+			return
+		}
+		if req.CostAlertEnabled != nil {
+			fields["cost_alert_enabled"] = *req.CostAlertEnabled
+		}
+		if req.CostBurnThresholdPercent != nil {
+			fields["cost_burn_threshold_percent"] = *req.CostBurnThresholdPercent
+		}
+		if req.CostSpikeMultiplier != nil {
+			fields["cost_spike_multiplier"] = *req.CostSpikeMultiplier
+		}
+		if req.CostSpikeMinAmount != nil {
+			fields["cost_spike_min_amount"] = *req.CostSpikeMinAmount
+		}
 		if req.QuotaUnit != nil {
 			unit := *req.QuotaUnit
 			if unit != model.QuotaUnitToken && unit != model.QuotaUnitCost {
@@ -349,6 +391,10 @@ func toSettingsResponse(st *model.Setting) (settingsResponse, error) {
 		SMTPFrom:                  st.SMTPFrom,
 		SMTPSecurity:              st.SMTPSecurity,
 		PublicBaseURL:             st.PublicBaseURL,
+		CostAlertEnabled:          st.CostAlertEnabled,
+		CostBurnThresholdPercent:  st.CostBurnThresholdPercent,
+		CostSpikeMultiplier:       st.CostSpikeMultiplier,
+		CostSpikeMinAmount:        st.CostSpikeMinAmount,
 	}, nil
 }
 
@@ -514,6 +560,34 @@ func settingsAuditChanges(before, after *model.Setting) []auditChange {
 			Field:  "public_base_url",
 			Before: before.PublicBaseURL,
 			After:  after.PublicBaseURL,
+		})
+	}
+	if before.CostAlertEnabled != after.CostAlertEnabled {
+		changes = append(changes, auditChange{
+			Field:  "cost_alert_enabled",
+			Before: before.CostAlertEnabled,
+			After:  after.CostAlertEnabled,
+		})
+	}
+	if before.CostBurnThresholdPercent != after.CostBurnThresholdPercent {
+		changes = append(changes, auditChange{
+			Field:  "cost_burn_threshold_percent",
+			Before: before.CostBurnThresholdPercent,
+			After:  after.CostBurnThresholdPercent,
+		})
+	}
+	if before.CostSpikeMultiplier != after.CostSpikeMultiplier {
+		changes = append(changes, auditChange{
+			Field:  "cost_spike_multiplier",
+			Before: before.CostSpikeMultiplier,
+			After:  after.CostSpikeMultiplier,
+		})
+	}
+	if before.CostSpikeMinAmount != after.CostSpikeMinAmount {
+		changes = append(changes, auditChange{
+			Field:  "cost_spike_min_amount",
+			Before: before.CostSpikeMinAmount,
+			After:  after.CostSpikeMinAmount,
 		})
 	}
 	return changes

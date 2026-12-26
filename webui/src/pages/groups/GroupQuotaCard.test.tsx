@@ -22,6 +22,8 @@ function group(overrides: Partial<UserGroup> = {}): UserGroup {
     rpm_limit: 5,
     tpm_limit: 0,
     max_parallel_requests: 2,
+    cost_spike_multiplier: null,
+    cost_spike_min_amount: null,
     created_at: "",
     updated_at: "",
     ...overrides,

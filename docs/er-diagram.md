@@ -1,6 +1,6 @@
 # AIGate 数据库 ER 图
 
-> 事实源：`sql/init.sql`（43 张表，与 `internal/model` 的 GORM 模型一一对应）。
+> 事实源：`sql/init.sql`（45 张表，与 `internal/model` 的 GORM 模型一一对应）。
 > 说明：表间仅通过逻辑外键（`*_id` 列）关联，**未建立物理 FOREIGN KEY 约束**；下表用中文注释标注字段含义。
 > 软删除：16 张配置实体表带 `deleted_at` 列，零值哨兵 `1970-01-01 00:00:00.000` 表示「未删除」；这些表的唯一键均包含 `deleted_at`，使软删后可同名重建。`ai_model` 的活跃下游 `name_key` 另由生成列 `active_name_key` 的唯一索引约束（非活跃行与 up 行为 `NULL`）。
 
@@ -644,6 +644,41 @@ erDiagram
     }
 ```
 
+## FinOps 成本告警
+
+```mermaid
+erDiagram
+    user_groups ||--o{ finops_alert_overrides : "分组级阈值覆盖"
+    users ||--o{ finops_alert_overrides : "项目级阈值覆盖"
+    user_groups ||--o{ finops_alert_states : "分组级告警状态"
+    users ||--o{ finops_alert_states : "项目级告警状态"
+
+    finops_alert_overrides {
+        bigint id "主键"
+        varchar scope_type "作用域类型(group/project)"
+        bigint scope_id "作用域对象ID(分组/项目)"
+        double spike_multiplier "成本突增倍率覆盖(NULL=继承全局)"
+        bigint spike_min_amount "成本突增最小金额覆盖(整货币单位，NULL=继承全局)"
+        datetime updated_at "更新时间"
+    }
+
+    finops_alert_states {
+        bigint id "主键"
+        varchar alert_key "告警去重键"
+        varchar alert_type "告警类型(cost_burn_rate/cost_spike)"
+        varchar scope_type "作用域类型(group/project)"
+        bigint scope_id "作用域对象ID"
+        varchar state "状态(active/resolved)"
+        datetime window_start "窗口起点"
+        datetime window_end "窗口终点"
+        datetime metric_date "指标日期(突增告警)"
+        datetime triggered_at "触发时间"
+        datetime resolved_at "恢复时间"
+        text trigger_payload "触发载荷(JSON)"
+        datetime updated_at "更新时间"
+    }
+```
+
 ## 护栏与通用
 
 ```mermaid
@@ -741,6 +776,10 @@ erDiagram
         varchar smtp_from "发件人地址"
         varchar smtp_security "SMTP加密方式(none/starttls/tls)"
         varchar public_base_url "站点访问地址(邮件链接前缀)"
+        boolean cost_alert_enabled "成本告警开关"
+        int cost_burn_threshold_percent "成本燃烧率阈值百分比"
+        double cost_spike_multiplier "成本突增倍率"
+        bigint cost_spike_min_amount "成本突增最小触发金额(整货币单位)"
         datetime updated_at "更新时间"
     }
 

@@ -9,6 +9,7 @@ import type {
   GroupUsageMetrics,
   Project,
   ServiceModel,
+  Settings,
   User,
   UserGroup,
 } from "@/api/types";
@@ -21,6 +22,7 @@ import { Button, EmptyState, Field, Input, PageHeader, Select, Spinner } from "@
 import { useApiMutation } from "@/hooks/useApiMutation";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { useOptionalAuth } from "@/lib/auth";
 import { formatNanosCompact, formatNumber, todayISO } from "@/lib/format";
 
 type GroupNode = {
@@ -82,10 +84,21 @@ function excludedGroupIds(groups: UserGroup[], selfId: number): Set<number> {
   return blocked;
 }
 
+/** parseNullableNumber 把覆盖输入转成请求值：空串表示继承（null），否则取数值。 */
+function parseNullableNumber(value: string): number | null {
+  if (value.trim() === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 export function GroupsPage() {
   const { t } = useI18n();
   const me = useMe();
+  const auth = useOptionalAuth();
   const isAdmin = me?.role === "admin";
+  // 成本告警覆盖仅管理员可改；角色未知（如脱离 Provider 的组件测试）时仍渲染。
+  const authRole = auth?.role ?? me?.role;
+  const canEditCostOverride = authRole === undefined || authRole === "admin";
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<UserGroup | null>(null);
   const [adminsFor, setAdminsFor] = useState<UserGroup | null>(null);
@@ -279,6 +292,7 @@ export function GroupsPage() {
           groups={groups}
           models={models}
           isAdmin={isAdmin}
+          canEditCostOverride={canEditCostOverride}
           onClose={() => {
             setCreating(false);
             setEditing(null);
@@ -312,12 +326,14 @@ function GroupDrawer({
   groups,
   models,
   isAdmin,
+  canEditCostOverride,
   onClose,
 }: {
   group: UserGroup | null;
   groups: UserGroup[];
   models: ServiceModel[];
   isAdmin: boolean;
+  canEditCostOverride: boolean;
   onClose: () => void;
 }) {
   const { t } = useI18n();
@@ -335,6 +351,19 @@ function GroupDrawer({
   const [maxParallelCap, setMaxParallelCap] = useState(group?.max_parallel_requests_cap ?? 0);
   const [memberCap, setMemberCap] = useState(group?.member_token_quota_cap ?? "");
   const [sharedCap, setSharedCap] = useState(group?.shared_token_quota_cap ?? "");
+  const [costMultiplier, setCostMultiplier] = useState(
+    group?.cost_spike_multiplier == null ? "" : String(group.cost_spike_multiplier),
+  );
+  const [costMinAmount, setCostMinAmount] = useState(
+    group?.cost_spike_min_amount == null ? "" : String(group.cost_spike_min_amount),
+  );
+  // 覆盖字段只在编辑且可改时展示，故仅此时请求全站设置供空白继承提示使用。
+  const showCostOverride = group !== null && canEditCostOverride;
+  const settings = useQuery({
+    queryKey: ["settings"],
+    queryFn: () => api<Settings>("/admin/settings"),
+    enabled: showCostOverride,
+  });
 
   const parentOptions = useMemo(() => {
     const blocked = group ? excludedGroupIds(groups, group.id) : new Set<number>();
@@ -367,6 +396,11 @@ function GroupDrawer({
       payload.max_parallel_requests_cap = maxParallelCap;
       payload.member_token_quota_cap = memberCap;
       payload.shared_token_quota_cap = sharedCap;
+    }
+    // 覆盖字段仅编辑时提交：空输入映射为 null（继承），创建接口不接收该字段。
+    if (group && canEditCostOverride) {
+      payload.cost_spike_multiplier = parseNullableNumber(costMultiplier);
+      payload.cost_spike_min_amount = parseNullableNumber(costMinAmount);
     }
     return api(group ? "/admin/user-groups/" + group.id : "/admin/user-groups", {
       method: group ? "PUT" : "POST",
@@ -442,6 +476,49 @@ function GroupDrawer({
           <QuotaRuleEditor value={globalQuota} onChange={setGlobalQuota} />
         </div>
         <ModelScopeField value={allowedModels} onChange={setAllowedModels} models={models} />
+        {showCostOverride ? (
+          <div>
+            <div className="mb-1 text-sm font-medium text-slate-700">{t("settings.costAlert")}</div>
+            <p className="mb-2 text-xs text-slate-500">{t("finops.overrideHint")}</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field
+                label={t("finops.overrideMultiplier")}
+                hint={
+                  costMultiplier.trim() === "" && settings.data
+                    ? t("finops.inheritGlobalMultiplier", { value: settings.data.cost_spike_multiplier })
+                    : undefined
+                }
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  step="any"
+                  value={costMultiplier}
+                  onChange={(e) => setCostMultiplier(e.target.value)}
+                  data-testid="group-cost-spike-multiplier"
+                />
+              </Field>
+              <Field
+                label={t("finops.overrideMinAmount")}
+                hint={
+                  costMinAmount.trim() === "" && settings.data
+                    ? t("finops.inheritGlobalMinAmount", { value: settings.data.cost_spike_min_amount })
+                    : undefined
+                }
+              >
+                <Input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={costMinAmount}
+                  onChange={(e) => setCostMinAmount(e.target.value)}
+                  data-testid="group-cost-spike-min-amount"
+                />
+              </Field>
+            </div>
+          </div>
+        ) : null}
         {isAdmin ? (
           <div>
             <div className="mb-1 text-sm font-medium text-slate-700">{t("group.caps")}</div>

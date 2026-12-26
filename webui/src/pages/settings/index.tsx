@@ -7,7 +7,7 @@ import { AgentUARulesEditor } from "@/components/AgentUARulesEditor";
 import { QuotaRuleEditor } from "@/components/QuotaRuleEditor";
 import { QueryError } from "@/components/ui/QueryError";
 import { useToast } from "@/components/ui/Toast";
-import { Button, Field, Input, PageHeader, Select, Spinner } from "@/components/ui/primitives";
+import { Button, Field, Input, PageHeader, Select, Spinner, Switch } from "@/components/ui/primitives";
 import { useApiMutation } from "@/hooks/useApiMutation";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
@@ -136,6 +136,53 @@ export function SettingsPage() {
             onChange={(e) => set("user_key_limit", Number(e.target.value))}
           />
         </Field>
+      </div>
+      <div className="mt-4 space-y-4 rounded-2xl border border-line bg-surface p-5 shadow-card">
+        <div>
+          <div className="mb-1 text-sm font-medium text-slate-700">{t("settings.costAlert")}</div>
+          <p className="text-xs leading-relaxed text-slate-500">{t("settings.costAlertHint")}</p>
+        </div>
+        <Field label={t("settings.costAlertEnabled")}>
+          <Switch
+            checked={form.cost_alert_enabled}
+            onChange={(e) => set("cost_alert_enabled", e.target.checked)}
+            data-testid="settings-cost-alert-enabled"
+          />
+        </Field>
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Field label={t("settings.costBurnThreshold")}>
+            <Input
+              type="number"
+              min={1}
+              max={100}
+              step={1}
+              value={form.cost_burn_threshold_percent}
+              onChange={(e) => set("cost_burn_threshold_percent", Number(e.target.value))}
+              data-testid="settings-cost-burn-threshold-percent"
+            />
+          </Field>
+          <Field label={t("settings.costSpikeMultiplier")}>
+            <Input
+              type="number"
+              min={1}
+              max={1000}
+              step="any"
+              value={form.cost_spike_multiplier}
+              onChange={(e) => set("cost_spike_multiplier", Number(e.target.value))}
+              data-testid="settings-cost-spike-multiplier"
+            />
+          </Field>
+          <Field label={t("settings.costSpikeMinAmount")}>
+            <Input
+              type="number"
+              min={0}
+              step={1}
+              value={form.cost_spike_min_amount}
+              onChange={(e) => set("cost_spike_min_amount", Number(e.target.value))}
+              data-testid="settings-cost-spike-min-amount"
+            />
+          </Field>
+        </div>
       </div>
       <div className="mt-4 rounded-2xl border border-line bg-surface p-5 shadow-card">
         <div className="mb-1 text-sm font-medium text-slate-700">{t("settings.agentUARules")}</div>
