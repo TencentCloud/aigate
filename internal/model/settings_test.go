@@ -105,6 +105,43 @@ func TestUpdateSettings_Persists(t *testing.T) {
 	}
 }
 
+// FinOps 成本告警四字段经 UpdateSettings map key 写入后落库持久。
+func TestUpdateSettingsFinOpsFields(t *testing.T) {
+	store, dsn := newTestStoreAt(t)
+	db := openReadDB(t, dsn)
+	ctx := testCtx()
+
+	if _, err := store.GetSettings(ctx); err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	updated, err := store.UpdateSettings(ctx, map[string]any{
+		"cost_alert_enabled":          false,
+		"cost_burn_threshold_percent": 80,
+		"cost_spike_multiplier":       3.5,
+		"cost_spike_min_amount":       int64(2),
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	if updated.CostAlertEnabled ||
+		updated.CostBurnThresholdPercent != 80 ||
+		updated.CostSpikeMultiplier != 3.5 ||
+		updated.CostSpikeMinAmount != 2 {
+		t.Fatalf("UpdateSettings returned = %+v, want disabled/80/3.5/2", updated)
+	}
+
+	var row model.Setting
+	if err := db.First(&row, 1).Error; err != nil {
+		t.Fatalf("read settings row: %v", err)
+	}
+	if row.CostAlertEnabled ||
+		row.CostBurnThresholdPercent != 80 ||
+		row.CostSpikeMultiplier != 3.5 ||
+		row.CostSpikeMinAmount != 2 {
+		t.Fatalf("persisted settings = %+v, want disabled/80/3.5/2", row)
+	}
+}
+
 // agent_ua_rules 经 UpdateSettings 写入后落库持久（用另一条连接回读验证）。
 func TestSettingsAgentUARulesRoundTrip(t *testing.T) {
 	store, dsn := newTestStoreAt(t)

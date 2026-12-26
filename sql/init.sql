@@ -443,6 +443,11 @@ CREATE TABLE IF NOT EXISTS `settings` (
     `smtp_security`                  VARCHAR(16)     NOT NULL DEFAULT 'starttls',
     -- public_base_url: site base URL used to build links in notification emails
     `public_base_url`                VARCHAR(255)    NOT NULL DEFAULT '',
+    -- FinOps cost alerts: global switch, burn-rate threshold percent, spike multiplier and min trigger amount (whole currency units)
+    `cost_alert_enabled`             TINYINT(1)      NOT NULL DEFAULT 1,
+    `cost_burn_threshold_percent`    INT             NOT NULL DEFAULT 90,
+    `cost_spike_multiplier`          DOUBLE          NOT NULL DEFAULT 2,
+    `cost_spike_min_amount`          BIGINT          NOT NULL DEFAULT 1,
     `updated_at`                     DATETIME(3)     NOT NULL,
     PRIMARY KEY (`id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
@@ -961,4 +966,39 @@ CREATE TABLE IF NOT EXISTS `agent_ua_samples` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_agent_ua_samples_user_agent` (`user_agent`),
     KEY `idx_agent_ua_samples_last_seen_at` (`last_seen_at`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- Per-scope cost spike alert threshold overrides (group / project); NULL component = inherit the global setting.
+-- One row per (scope_type, scope_id); a row with both components NULL is deleted (full inheritance).
+-- Model: internal/model/finops.go.
+CREATE TABLE IF NOT EXISTS `finops_alert_overrides` (
+    `id`               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `scope_type`       VARCHAR(16)     NOT NULL,
+    `scope_id`         BIGINT UNSIGNED NOT NULL,
+    `spike_multiplier` DOUBLE          NULL DEFAULT NULL,
+    `spike_min_amount` BIGINT          NULL DEFAULT NULL,
+    `updated_at`       DATETIME(3)     NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_finops_alert_overrides` (`scope_type`, `scope_id`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- Cost alert state rows: one per alert key, used for trigger dedup and active/resolved CAS transitions.
+-- Rows are physically deleted by the cleanup logic. Model: internal/model/finops.go.
+CREATE TABLE IF NOT EXISTS `finops_alert_states` (
+    `id`              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `alert_key`       VARCHAR(191)    NOT NULL,
+    `alert_type`      VARCHAR(32)     NOT NULL,
+    `scope_type`      VARCHAR(16)     NOT NULL,
+    `scope_id`        BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    `state`           VARCHAR(16)     NOT NULL,
+    `window_start`    DATETIME(3)     NULL DEFAULT NULL,
+    `window_end`      DATETIME(3)     NULL DEFAULT NULL,
+    `metric_date`     DATETIME(3)     NULL DEFAULT NULL,
+    `triggered_at`    DATETIME(3)     NOT NULL,
+    `resolved_at`     DATETIME(3)     NULL DEFAULT NULL,
+    `trigger_payload` TEXT            NOT NULL,
+    `updated_at`      DATETIME(3)     NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_finops_alert_states_alert_key` (`alert_key`),
+    KEY `idx_finops_alert_states_alert_type` (`alert_type`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;

@@ -81,14 +81,19 @@ type Setting struct {
 	// 邮件通知通道（SMTP）：由系统管理员在管理后台配置。
 	// SMTPPassword 落库为 enc:v1: 密文（未配置主密钥时明文），只写不读回；
 	// 读取明文统一走 GetSMTPSettings。
-	SMTPHost      string    `gorm:"column:smtp_host;size:255;not null;default:''"`
-	SMTPPort      int       `gorm:"column:smtp_port;not null;default:0"`
-	SMTPUsername  string    `gorm:"column:smtp_username;size:255;not null;default:''"`
-	SMTPPassword  string    `gorm:"column:smtp_password;size:512;not null;default:''"`
-	SMTPFrom      string    `gorm:"column:smtp_from;size:255;not null;default:''"`
-	SMTPSecurity  string    `gorm:"column:smtp_security;size:16;not null;default:'starttls'"`
-	PublicBaseURL string    `gorm:"column:public_base_url;size:255;not null;default:''"`
-	UpdatedAt     time.Time `gorm:"not null"`
+	SMTPHost      string `gorm:"column:smtp_host;size:255;not null;default:''"`
+	SMTPPort      int    `gorm:"column:smtp_port;not null;default:0"`
+	SMTPUsername  string `gorm:"column:smtp_username;size:255;not null;default:''"`
+	SMTPPassword  string `gorm:"column:smtp_password;size:512;not null;default:''"`
+	SMTPFrom      string `gorm:"column:smtp_from;size:255;not null;default:''"`
+	SMTPSecurity  string `gorm:"column:smtp_security;size:16;not null;default:'starttls'"`
+	PublicBaseURL string `gorm:"column:public_base_url;size:255;not null;default:''"`
+	// 成本告警（FinOps）：全局开关、燃烧率阈值百分比、突增倍率与最小触发金额（整货币单位）。
+	CostAlertEnabled         bool      `gorm:"column:cost_alert_enabled;not null;default:true"`
+	CostBurnThresholdPercent int       `gorm:"column:cost_burn_threshold_percent;not null;default:90"`
+	CostSpikeMultiplier      float64   `gorm:"column:cost_spike_multiplier;not null;default:2"`
+	CostSpikeMinAmount       int64     `gorm:"column:cost_spike_min_amount;not null;default:1"`
+	UpdatedAt                time.Time `gorm:"not null"`
 }
 
 // SMTPSettings 是解密后的 SMTP 发送配置（明文密码仅在此结构内存在，不进日志与响应）。
@@ -128,14 +133,18 @@ func (s *Store) GetSettings(ctx context.Context) (*Setting, error) {
 		return nil, fmt.Errorf("get settings: %w", err)
 	}
 	st = Setting{
-		ID:                     1,
-		DefaultTokenQuotaRules: "[]",
-		GlobalTokenQuotaRules:  "[]",
-		QuotaUnit:              QuotaUnitToken,
-		GlobalQuotaScope:       "site",
-		UserKeyLimit:           DefaultUserKeyLimit,
-		PlatformCurrency:       DefaultPlatformCurrency,
-		SMTPSecurity:           "starttls",
+		ID:                       1,
+		DefaultTokenQuotaRules:   "[]",
+		GlobalTokenQuotaRules:    "[]",
+		QuotaUnit:                QuotaUnitToken,
+		GlobalQuotaScope:         "site",
+		UserKeyLimit:             DefaultUserKeyLimit,
+		PlatformCurrency:         DefaultPlatformCurrency,
+		SMTPSecurity:             "starttls",
+		CostAlertEnabled:         true,
+		CostBurnThresholdPercent: 90,
+		CostSpikeMultiplier:      2,
+		CostSpikeMinAmount:       1,
 	}
 	if err := s.db.WithContext(ctx).Create(&st).Error; err != nil {
 		// 两个请求同时未命中时会并发首建，其中一个撞主键冲突：回读一次即成功。
