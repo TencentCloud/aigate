@@ -369,13 +369,10 @@ func (t spikeTarget) payload(now time.Time, currency string) map[string]any {
 	})
 }
 
-// currentFields 返回恢复事件需要覆盖快照的当前数值与目标日字段。
+// currentFields 返回恢复事件需要覆盖快照的当前数值字段；快照的身份字段与
+// metric_date/window/triggered_at 保持不变。
 func (t spikeTarget) currentFields() map[string]any {
-	fields := spikeNumericFields(t.targetNanos, t.baseSumNanos, t.multiplier, t.minAmount)
-	fields["metric_date"] = t.metricDate
-	fields["window_start"] = t.targetStart.UTC().Format(time.RFC3339)
-	fields["window_end"] = t.targetEnd.UTC().Format(time.RFC3339)
-	return fields
+	return spikeNumericFields(t.targetNanos, t.baseSumNanos, t.multiplier, t.minAmount)
 }
 
 // spikePayload 构造突增告警载荷：身份字段与窗口字段来自目标日，数值字段在

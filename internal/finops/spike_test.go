@@ -209,7 +209,13 @@ func TestSpikeConsecutiveDaysAndRecovery(t *testing.T) {
 	assertPayloadString(t, res.payload, "rule", ruleKey)
 	assertPayloadString(t, res.payload, "triggered_at", "2026-12-27T00:05:00Z")
 	assertPayloadString(t, res.payload, "resolved_at", "2026-12-29T00:05:00Z")
-	assertPayloadString(t, res.payload, "metric_date", "2026-12-28")
+	// 恢复载荷保留触发快照的身份/日期/窗口字段，只覆盖当前数值与 resolved_at。
+	assertPayloadString(t, res.payload, "metric_date", "2026-12-26")
+	assertPayloadString(t, res.payload, "window_start", "2026-12-26T00:00:00Z")
+	assertPayloadString(t, res.payload, "window_end", "2026-12-27T00:00:00Z")
+	assertPayloadNumber(t, res.payload, "value", 0)
+	assertPayloadNumber(t, res.payload, "baseline", 60.0/7.0)
+	assertPayloadNumber(t, res.payload, "threshold", 120.0/7.0)
 }
 
 // TestSpikeBaselineZeroMinAmountAndOverrides 覆盖基准为 0 不报、最小金额门槛覆盖
