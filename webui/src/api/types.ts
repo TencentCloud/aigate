@@ -1504,3 +1504,41 @@ export interface NotificationList {
   page: number;
   page_size: number;
 }
+
+/** showback 项目维度行：cost 为后端固定小数位金额字符串，前端不重算。 */
+export interface ShowbackProjectRow {
+  project_id: ID;
+  project_name: string;
+  cost: string;
+}
+
+/** showback 分组维度行：direct_cost 为直属成本，subtree_cost 含子树汇总。 */
+export interface ShowbackGroupRow {
+  group_id: ID;
+  group_name: string;
+  parent_group_id: ID;
+  direct_cost: string;
+  subtree_cost: string;
+}
+
+/** GET /admin/finops/showback 报告顶层字段；scope 决定 rows 的行类型。 */
+export interface ShowbackReportBase {
+  scope: string;
+  period: string;
+  period_start: string;
+  period_end: string;
+  generated_at: string;
+  currency: string;
+}
+
+/** 项目维度 showback 报告。 */
+export interface ShowbackProjectReport extends ShowbackReportBase {
+  scope: "project";
+  rows: ShowbackProjectRow[];
+}
+
+/** 分组维度 showback 报告。 */
+export interface ShowbackGroupReport extends ShowbackReportBase {
+  scope: "group";
+  rows: ShowbackGroupRow[];
+}

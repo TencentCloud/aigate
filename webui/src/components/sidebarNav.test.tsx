@@ -16,7 +16,7 @@ import { SidebarFeaturesContext, SidebarNavLinks } from "./AppLayout";
 import { NavIcon, type NavIconName } from "./NavIcon";
 import { buildPersonalNavGroups, buildSidebarGroups } from "./sidebarNav";
 
-// 22 个菜单路由的固定集合，顺序与侧栏展示顺序一致。
+// 23 个菜单路由的固定集合，顺序与侧栏展示顺序一致。
 const EXPECTED_ROUTES = [
   "/",
   "/usage",
@@ -37,6 +37,7 @@ const EXPECTED_ROUTES = [
   "/billing-calendar",
   "/currency-rates",
   "/budget-usage",
+  "/finops",
   "/settings",
   "/webhooks",
   "/import",
@@ -75,10 +76,10 @@ describe("sidebarNav", () => {
     process.env.NODE_ENV = ORIGINAL_NODE_ENV;
   });
 
-  it("defines six groups and twenty-two unique routes matching the menu table", () => {
+  it("defines six groups and twenty-three unique routes matching the menu table", () => {
     expect(buildSidebarGroups({ requestLogs: true })).toHaveLength(6);
     const items = allItems();
-    expect(items).toHaveLength(22);
+    expect(items).toHaveLength(23);
 
     const routes = items.map((item) => item.to);
     expect(new Set(routes).size).toBe(routes.length);
@@ -86,6 +87,9 @@ describe("sidebarNav", () => {
     const quotaItem = items.find((item) => item.to === "/quota-requests");
     expect(quotaItem?.key).toBe("nav.quotaRequests");
     expect(quotaItem?.icon).toBe("budgetUsage");
+    const finopsItem = items.find((item) => item.to === "/finops");
+    expect(finopsItem?.key).toBe("nav.finops");
+    expect(finopsItem?.icon).toBe("budgetUsage");
   });
 
   it("hides the request-logs entry when the backend disables the plugin", () => {
@@ -113,10 +117,14 @@ describe("sidebarNav", () => {
       "/quota-requests",
       "/users",
     ]);
+    expect(groups.flatMap((group) => group.items).some((item) => item.to === "/finops")).toBe(false);
   });
 
   it("keeps the full menu for an admin", () => {
-    expect(buildSidebarGroups({ requestLogs: true }, "admin")).toHaveLength(6);
+    const groups = buildSidebarGroups({ requestLogs: true }, "admin");
+    expect(groups).toHaveLength(6);
+    const routes = groups.flatMap((group) => group.items).map((item) => item.to);
+    expect(routes).toContain("/finops");
   });
 
   it("defines the personal navigation routes", () => {
