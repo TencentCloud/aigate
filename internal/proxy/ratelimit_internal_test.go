@@ -354,7 +354,10 @@ func TestNextAttemptTarget_SkipsRateLimitedUpstream(t *testing.T) {
 	ctx := withRateLimitState(context.Background(), st)
 	tried := map[uint]bool{}
 	sel := &fallbackSelection{}
-	got := h.nextAttemptTarget(ctx, chain, tried, sel, 10)
+	got, err := h.nextAttemptTarget(ctx, chain, tried, sel, 10, attemptQuotaTarget{})
+	if err != nil {
+		t.Fatalf("nextAttemptTarget error = %v, want nil", err)
+	}
 	if got != backup {
 		t.Fatalf("nextAttemptTarget = %+v, want backup", got)
 	}
@@ -367,7 +370,7 @@ func TestNextAttemptTarget_SkipsRateLimitedUpstream(t *testing.T) {
 	if st.upstream == nil || st.upstream.providerModelID != 2 {
 		t.Errorf("unlimited backup lease = %+v, want provider 2 (counted, not rate limited)", st.upstream)
 	}
-	if got := h.nextAttemptTarget(ctx, chain, map[uint]bool{1: true, 2: true}, &fallbackSelection{}, 10); got != nil {
+	if got, err := h.nextAttemptTarget(ctx, chain, map[uint]bool{1: true, 2: true}, &fallbackSelection{}, 10, attemptQuotaTarget{}); err != nil || got != nil {
 		t.Errorf("nextAttemptTarget(exhausted) = %+v, want nil", got)
 	}
 
@@ -375,7 +378,7 @@ func TestNextAttemptTarget_SkipsRateLimitedUpstream(t *testing.T) {
 	lim2 := ratelimit.NewMemory()
 	st2 := &rateLimitState{limiter: lim2, reserved: 10}
 	ctx2 := withRateLimitState(context.Background(), st2)
-	if got := h.nextAttemptTarget(ctx2, chain, map[uint]bool{}, &fallbackSelection{}, 10); got != primary {
+	if got, err := h.nextAttemptTarget(ctx2, chain, map[uint]bool{}, &fallbackSelection{}, 10, attemptQuotaTarget{}); err != nil || got != primary {
 		t.Fatalf("nextAttemptTarget(free) = %+v, want primary", got)
 	}
 	if st2.upstream == nil || st2.upstream.providerModelID != 1 || st2.upstream.reserved != 10 {
@@ -387,7 +390,7 @@ func TestNextAttemptTarget_SkipsRateLimitedUpstream(t *testing.T) {
 	}
 
 	// 无限流器时等价于原有 nextFallbackTarget：直接返回链首且不预留。
-	if got := h.nextAttemptTarget(context.Background(), chain, map[uint]bool{}, &fallbackSelection{}, 10); got != primary {
+	if got, err := h.nextAttemptTarget(context.Background(), chain, map[uint]bool{}, &fallbackSelection{}, 10, attemptQuotaTarget{}); err != nil || got != primary {
 		t.Errorf("nextAttemptTarget(no state) = %+v, want primary", got)
 	}
 }

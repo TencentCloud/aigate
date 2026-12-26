@@ -29,8 +29,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"aigate/internal/billing"
 	"aigate/internal/httpx"
 	"aigate/internal/model"
+	"aigate/internal/quota"
 	"aigate/internal/ratelimit"
 )
 
@@ -277,12 +279,14 @@ func (s *rateLimitState) settleLease(l *rateLimitLease, actual int64) {
 	}
 }
 
-// fallbackSelection 汇总一次降级循环里「是否尝试过」与「是否因上游限流跳过」，
-// 供链尽时区分 429（全部被限流跳过）与既有 502 语义。
+// fallbackSelection 汇总一次降级循环里「是否尝试过」、「是否因上游限流跳过」与
+// 「是否因模型日配额跳过」，供链尽时区分配额响应、限流 429 与既有 502 语义。
 type fallbackSelection struct {
-	rateLimited bool
-	attempted   bool
-	retryAfter  time.Duration
+	rateLimited  bool
+	attempted    bool
+	retryAfter   time.Duration
+	quotaSkipped bool
+	quotaStatus  quota.Status
 }
 
 // recordRateLimited 记下一次上游限流跳过，并保留最早可恢复的时间。
@@ -299,6 +303,22 @@ func (s *fallbackSelection) effectiveRetryAfter() time.Duration {
 		return time.Second
 	}
 	return s.retryAfter
+}
+
+// recordQuotaSkip 记下一次模型日配额跳过，并保留首个命中的状态用于链尾响应。
+func (s *fallbackSelection) recordQuotaSkip(st quota.Status) {
+	if s.quotaSkipped {
+		return
+	}
+	s.quotaSkipped = true
+	s.quotaStatus = st
+}
+
+// attemptQuotaTarget 是降级候选切换时模型日配额预占所需的请求级输入：
+// primary 用于判断是否真的切换了目标模型，estimate 是准入时估出的 token 预占结构。
+type attemptQuotaTarget struct {
+	primary  *model.Resolved
+	estimate billing.Tokens
 }
 
 // keyScopes 构造密钥准入的 scope：固定顺序为密钥整体 rpm→tpm、密钥模型 rpm→tpm，
@@ -557,20 +577,10 @@ func reserveTokens(reqBody map[string]any, tpmLimits ...int) int64 {
 	return reserveTokensFor(KindChat, reqBody, tpmLimits...)
 }
 
-// reserveTokensFor 按入口 kind 计算 TPM 预留：嵌入、生图与重排请求没有输出 token，预留只含输入估算
-// （不含默认输出预留）；其余入口沿用「输入估算 + 输出预留」。
+// reserveTokensFor 按入口 kind 计算 TPM 预留：先取与配额共享的 reserveTokenEstimateFor 结构，
+// 再求四档之和；嵌入、生图与重排没有输出 token；其余入口沿用「输入估算 + 输出预留」。
 func reserveTokensFor(kind IngressKind, reqBody map[string]any, tpmLimits ...int) int64 {
-	var reserved int64
-	switch kind {
-	case KindEmbedding:
-		reserved = int64(estimateEmbeddingInputTokens(reqBody))
-	case KindImage:
-		reserved = int64(estimateImageInputTokens(reqBody))
-	case KindRerank:
-		reserved = int64(estimateRerankInputTokens(reqBody))
-	default:
-		reserved = int64(estimateInputTokens(reqBody) + outputReserve(reqBody))
-	}
+	reserved := quota.EstimateTokensTotal(reserveTokenEstimateFor(kind, reqBody))
 	minLimit := 0
 	for _, limit := range tpmLimits {
 		if limit > 0 && (minLimit == 0 || limit < minLimit) {
@@ -764,18 +774,25 @@ func (h *Handler) reserveBackgroundUpstream(
 	return true
 }
 
-// nextAttemptTarget 返回链上下一个可尝试的目标，并在放行前占用其上游桶。
-// 跳过理由（熔断打开 / 限流满）在此处统一告警，熔断跳过的候选会被标记为已试，
-// 避免后续迭代重复检查与重复告警；无限流器时跳过候选后等价于 nextFallbackTarget；
+// nextAttemptTarget 返回链上下一个可尝试的目标，并在放行前完成降级目标的模型日配额预占
+// 与上游桶占用。跳过理由（熔断打开 / 模型日配额不足 / 限流满）在此处统一告警，
+// 被跳过的候选会被标记为已试；无限流器时跳过候选后等价于 nextFallbackTarget；
 // Limit<=0 的上游桶仍会占一次计数；限流命令出错按放行处理（fail-open）。
+//
+// 降级目标（非 primary）切换时调用 reserveTargetModel 替换模型日预占：
+//   - 配额不足（Status.Exceeded）永远跳过该候选，并记录到 sel 供链尾配额响应；
+//   - 基础设施失败由 quotaFailOpen 决定：false 返回包装后的错误由调用方 503 中止，
+//     true 只告警并允许该候选继续（不保留模型日预占）。
 func (h *Handler) nextAttemptTarget(
 	ctx context.Context,
 	chain fallbackChain,
 	tried map[uint]bool,
 	sel *fallbackSelection,
 	reserved int64,
-) *model.Resolved {
+	quotaTarget attemptQuotaTarget,
+) (*model.Resolved, error) {
 	st := rateLimitStateFromContext(ctx)
+	qs := quotaStateFromContext(ctx)
 	for _, target := range chain.targets {
 		if tried[target.ProviderModelID] {
 			continue
@@ -787,18 +804,36 @@ func (h *Handler) nextAttemptTarget(
 			continue
 		}
 		tried[target.ProviderModelID] = true
+		if qs != nil && isFallbackTarget(quotaTarget.primary, target) {
+			status, err := qs.reserveTargetModel(ctx, h.store, target, quotaTarget.estimate, time.Now())
+			switch {
+			case err != nil:
+				if !h.quotaFailOpen {
+					return nil, wrapQuotaUnavailable(err)
+				}
+				slog.Warn("reserve fallback model daily quota failed; allowing candidate without reservation",
+					"error", err, "provider_model_id", target.ProviderModelID, "model", target.ModelID)
+			case status.Exceeded:
+				if sel != nil {
+					sel.recordQuotaSkip(status)
+				}
+				slog.Info("skipping fallback target over model daily quota",
+					"provider_model_id", target.ProviderModelID, "model", target.ModelID)
+				continue
+			}
+		}
 		if st == nil || st.limiter == nil {
-			return target
+			return target, nil
 		}
 		scopes := upstreamScopes(target)
 		if len(scopes) == 0 {
-			return target
+			return target, nil
 		}
 		d, err := st.limiter.Reserve(ctx, scopes, int(reserved), time.Now())
 		if err != nil {
 			slog.Warn("upstream rate limit reserve failed",
 				"error", err, "provider_model_id", target.ProviderModelID)
-			return target
+			return target, nil
 		}
 		if !d.Allowed {
 			if sel != nil {
@@ -812,7 +847,7 @@ func (h *Handler) nextAttemptTarget(
 		st.setUpstream(&rateLimitLease{
 			scopes: scopes, reserved: reserved, providerModelID: target.ProviderModelID,
 		})
-		return target
+		return target, nil
 	}
-	return nil
+	return nil, nil
 }

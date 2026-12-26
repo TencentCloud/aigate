@@ -89,6 +89,8 @@ type responsesBackgroundRequest struct {
 	customHeaders map[string]string
 	// rateLimit 是准入阶段挂到请求 ctx 上的租约状态；后台任务结束后由它结算密钥与上游占用。
 	rateLimit *rateLimitState
+	// quotaState 是准入阶段挂到请求 ctx 上的配额预占句柄；后台任务结束后由它结算或强制退回。
+	quotaState *quotaState
 	// endpoint 是请求命中的数据面端点；后台 ctx 与原请求脱离后仍需携带它记账。
 	endpoint string
 	// agent 是请求 User-Agent 解析出的客户端 Agent；与 endpoint 同理，需跨 ctx 携带记账。
@@ -231,6 +233,10 @@ func (h *Handler) runResponseBackground(bg *responsesBackgroundRequest) {
 	if bg.rateLimit != nil {
 		ctx = withRateLimitState(ctx, bg.rateLimit)
 		defer bg.rateLimit.refundUnsettledForce()
+	}
+	if bg.quotaState != nil {
+		ctx = withQuotaState(ctx, bg.quotaState)
+		defer bg.quotaState.refundUnsettledForce()
 	}
 	h.registerBackgroundRun(bg.respID, cancel)
 	defer h.releaseBackgroundRun(bg.respID, cancel)

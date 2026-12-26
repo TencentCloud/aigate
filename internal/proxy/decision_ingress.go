@@ -19,9 +19,9 @@ package proxy
 // 执行顺序（与 spec §7.6 一致）：
 //  1. 密钥鉴权；
 //  2. 读 body + 入口协议解码（非法形状 400，不触达上游）；
-//  3. 模型解析 + 配额（每条路径恰好一次，走 resolveAndCheckQuota，不做 max_tokens 压制）；
+//  3. 模型解析（每条路径恰好一次，走 resolveAndCheckQuota，不做 max_tokens 压制）；
 //  4. 协议白名单守卫：命中模型的 model_type 必须是决策协议；
-//  5. 按 model_type 选 DecisionProvider，IR → 上游格式 → 发送；
+//  5. 配额准入（预占，admitQuota）；按 model_type 选 DecisionProvider，IR → 上游格式 → 发送；
 //  6. 上游非 200 原样透传；200 则按**入口格式**编回响应；
 //  7. 用量记账（input_only 模型把 completion 归零）。
 //
@@ -101,7 +101,7 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 		return
 	}
 
-	// 3. 模型解析 + 配额（不做 max_tokens 压制：决策协议没有这个概念）。
+	// 3. 模型解析（不做 max_tokens 压制：决策协议没有这个概念）。
 	// 决策入口传空期望协议：决策族（决策 / systemone）是单元素集合，按模型自身协议选择。
 	resolved, ok := h.resolveAndCheckQuota(w, r, key, reqBody, KindDecision, "")
 	if !ok {
@@ -118,6 +118,14 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 		h.writeIngressError(w, r, http.StatusBadRequest, fmt.Sprintf(msgNotDecisionModel, resolved.ModelType))
 		return
 	}
+
+	// 配额准入（预占）：body 定型之后、发送与记账之前；请求 ctx 替换后后续记账可见预占。
+	qst, ok := h.admitQuota(w, r, key, resolved, reqBody, KindDecision)
+	if !ok {
+		return
+	}
+	r = r.WithContext(withQuotaState(r.Context(), qst))
+	defer qst.refundUnsettled()
 
 	// 5. 发送。实际发起上游请求时才记录上游模型（未启用请求日志时为空操作）。
 	requestlog.RecordProviderModel(r.Context(), resolved.ProviderModelID)

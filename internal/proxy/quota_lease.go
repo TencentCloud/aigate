@@ -19,10 +19,14 @@ package proxy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
+	"aigate/internal/billing"
 	"aigate/internal/model"
 	"aigate/internal/quota"
 )
@@ -47,10 +51,13 @@ type quotaState struct {
 	store        *model.Store
 	mu           sync.Mutex
 	reservations []*quota.Reservation
-	settled      bool
-	transferred  bool
-	stop         chan struct{}
-	stopOnce     sync.Once
+	// modelDaily 是当前目标的模型日预占句柄（降级换目标时被替换）；general 预占不受影响。
+	modelDaily  *quota.Reservation
+	settled     bool
+	refunded    bool
+	transferred bool
+	stop        chan struct{}
+	stopOnce    sync.Once
 }
 
 // allReservations 返回当前预占列表的副本（无预占时为 nil）。
@@ -74,6 +81,27 @@ func (s *quotaState) addReservation(r *quota.Reservation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reservations = append(s.reservations, r)
+}
+
+// addModelDaily 登记准入阶段创建的模型日预占（nil 忽略），并记下当前目标句柄。
+func (s *quotaState) addModelDaily(r *quota.Reservation) {
+	if s == nil || r == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.modelDaily = r
+	s.reservations = append(s.reservations, r)
+}
+
+// removeReservationLocked 从预占列表移除指定句柄；调用方必须持有 s.mu。
+func (s *quotaState) removeReservationLocked(r *quota.Reservation) {
+	for i, cur := range s.reservations {
+		if cur == r {
+			s.reservations = append(s.reservations[:i], s.reservations[i+1:]...)
+			return
+		}
+	}
 }
 
 // markSettled 标记预占已随记账事务结算：此后兜底退回不得再释放它们，同时停止续约心跳。
@@ -110,8 +138,10 @@ func (s *quotaState) refundUnsettledLocked(force bool) {
 		s.mu.Unlock()
 		return
 	}
+	s.refunded = true
 	reservations := s.reservations
 	s.reservations = nil
+	s.modelDaily = nil
 	s.mu.Unlock()
 	s.stopHeartbeat()
 	if len(reservations) == 0 || s.store == nil {
@@ -145,7 +175,7 @@ func (s *quotaState) startHeartbeat() {
 		interval = time.Second
 	}
 	s.mu.Lock()
-	if s.stop != nil {
+	if s.stop != nil || s.settled || s.refunded {
 		s.mu.Unlock()
 		return
 	}
@@ -184,4 +214,143 @@ func (s *quotaState) stopHeartbeat() {
 		return
 	}
 	s.stopOnce.Do(func() { close(stop) })
+}
+
+// reserveTokenEstimateFor 按入口 kind 与（已收敛的）请求体估算本次请求的 token 预占估值：
+// 嵌入/生图/重排只估算输入 token；其余入口为输入估算加输出预留。
+// 该结构同时供配额准入预占与限流 TPM 预留使用，避免两处口径分叉。
+func reserveTokenEstimateFor(kind IngressKind, reqBody map[string]any) billing.Tokens {
+	switch kind {
+	case KindEmbedding:
+		return billing.Tokens{Input: int64(estimateEmbeddingInputTokens(reqBody))}
+	case KindImage:
+		return billing.Tokens{Input: int64(estimateImageInputTokens(reqBody))}
+	case KindRerank:
+		return billing.Tokens{Input: int64(estimateRerankInputTokens(reqBody))}
+	default:
+		return billing.Tokens{
+			Input:  int64(estimateInputTokens(reqBody)),
+			Output: int64(outputReserve(reqBody)),
+		}
+	}
+}
+
+// admitQuota 完成请求准入的硬配额预占：
+//   - ReserveRequest 在同一事务为通用预算与主目标模型日配额创建预占；
+//   - 基础设施失败：fail-closed 按入口协议写 503 + msgQuotaUnavailable 并返回 false；
+//     fail-open 只告警并返回空预占 state（不预占、不启动心跳），后续照常；
+//   - 配额超限：无论 fail-open 都复用入口配额超限响应（不发出软告警）并返回 false；
+//   - 成功：发出软预算告警，把 general/modelDaily 加入 state，有预占时启动续约心跳。
+//
+// 调用方成功后必须把 state 挂到请求 ctx 并用 defer refundUnsettled 兜底退回。
+func (h *Handler) admitQuota(
+	w http.ResponseWriter,
+	r *http.Request,
+	key *model.APIKey,
+	resolved *model.Resolved,
+	reqBody map[string]any,
+	kind IngressKind,
+) (*quotaState, bool) {
+	estimate := reserveTokenEstimateFor(kind, reqBody)
+	now := time.Now()
+	general, modelDaily, status, alerts, err := quota.ReserveRequest(
+		r.Context(), h.store, h.quotaCostEstimator, key, resolved, estimate, now,
+	)
+	if err != nil {
+		if h.quotaFailOpen {
+			slog.Warn("quota reservation failed; allowing request",
+				"error", err, "key_id", keyLogID(key), "provider_model_id", resolvedProviderModelID(resolved))
+			return &quotaState{store: h.store}, true
+		}
+		slog.Error("quota reservation failed",
+			"error", err, "key_id", keyLogID(key), "provider_model_id", resolvedProviderModelID(resolved))
+		h.writeIngressError(w, r, http.StatusServiceUnavailable, msgQuotaUnavailable)
+		return nil, false
+	}
+	if status.Exceeded {
+		h.writeIngressQuotaExceeded(w, r, key, resolved, status)
+		return nil, false
+	}
+	emitQuotaSoftAlerts(alerts, key)
+	st := &quotaState{store: h.store}
+	st.addReservation(general)
+	st.addModelDaily(modelDaily)
+	if len(st.allReservations()) > 0 {
+		st.startHeartbeat()
+	}
+	return st, true
+}
+
+// resolvedProviderModelID 返回日志用上游模型 ID；resolved 为 nil 时记 0。
+func resolvedProviderModelID(resolved *model.Resolved) uint {
+	if resolved == nil {
+		return 0
+	}
+	return resolved.ProviderModelID
+}
+
+// reserveTargetModel 把当前目标的模型日预占替换为 target 的预占：
+//   - 先退回旧目标的模型日预占（通用预占保持不动，旧预占不再参与后续结算）；
+//   - 再为 target 创建新的模型日预占；模型日配额不足返回 Status.Exceeded（由降级链跳过）；
+//   - 数据库/锁等基础设施失败返回 error（由调用方按 quotaFailOpen 决定中止或放行）；
+//   - 首次追加预占时确保续约心跳已启动。
+//
+// ctx/store/now 均由调用方传入；状态字段的读写都在 mu 内完成。
+func (s *quotaState) reserveTargetModel(
+	ctx context.Context,
+	store *model.Store,
+	target *model.Resolved,
+	estimate billing.Tokens,
+	now time.Time,
+) (quota.Status, error) {
+	if s == nil {
+		return quota.Status{}, nil
+	}
+	if target == nil {
+		return quota.Status{}, errors.New("reserve target model: target is nil")
+	}
+	if store == nil {
+		store = s.store
+	}
+	if store == nil {
+		return quota.Status{}, errors.New("reserve target model: store is nil")
+	}
+
+	s.mu.Lock()
+	old := s.modelDaily
+	s.modelDaily = nil
+	if old != nil {
+		s.removeReservationLocked(old)
+	}
+	s.mu.Unlock()
+	if old != nil {
+		if err := quota.ReleaseReservations(ctx, store, []*quota.Reservation{old}, now); err != nil {
+			return quota.Status{}, fmt.Errorf("release previous model quota reservation: %w", err)
+		}
+	}
+
+	res, status, err := quota.ReserveModelDaily(ctx, store, target.ProviderModelID, target.QuotaDay, estimate, now)
+	if err != nil {
+		return quota.Status{}, err
+	}
+	if status.Exceeded || res == nil {
+		return status, nil
+	}
+
+	s.mu.Lock()
+	if s.settled || s.refunded {
+		s.mu.Unlock()
+		// 状态已结算/退回（并发兜底）：新预占不再计入本次请求，立即释放。
+		rctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
+		if rerr := quota.ReleaseReservations(rctx, store, []*quota.Reservation{res}, now); rerr != nil {
+			slog.Warn("release stale model quota reservation failed", "error", rerr)
+		}
+		cancel()
+		return quota.Status{}, nil
+	}
+	s.modelDaily = res
+	s.reservations = append(s.reservations, res)
+	s.mu.Unlock()
+	s.startHeartbeat()
+	return status, nil
 }

@@ -22,7 +22,7 @@ package proxy
 //          把父行 items 前置于本轮 input（background 仍 400，属 Task 9）；
 //       4. prepareResponsesTokens：**在转 chat 之前**对 Responses 形态 body 压 max_output_tokens
 //          （enforceMaxTokens 靠请求体形态判定协议，转成 chat 后再压就压不到了）；
-//       5. resolveAndCheckQuota：模型解析 + 配额（**每条路径恰好一次**）；随后按命中模型的
+//       5. resolveAndCheckQuota：模型解析（**每条路径恰好一次**），随后按命中模型的
 //          compat_options 补默认值 / 模型级封顶并复压密钥上限，直通路径再修补历史；
 //       6. 按 resolved.ModelType 三选一：
 //            openai-responses → forwardResponsesPassthrough（格 7，用原始 Responses body，
@@ -34,7 +34,8 @@ package proxy
 //                               转 chat，再由 GetProvider 处理上游差异）；转出的 chat 形态
 //                               再做一次**兜底压制**（正常流下幂等无操作，用于兜住转换器
 //                               未映射 max_output_tokens 的情形，详见该函数内的注释）。
-//   - 「解析 + 配额」每条路径恰好一次（第 5 步），两条路径都不调用 prepareForward。
+//   - 「解析」每条路径恰好一次（第 5 步），配额准入统一在 body 定型后调用 admitQuota；
+//     两条路径都不调用 prepareForward。
 //   - 收尾：logUsage + store 为 true 时落一行 response_states（流式在流结束后）。
 
 import (
@@ -162,7 +163,7 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	//    这里**不能**用 prepareForward：它会原地改写传入的 body。转换路径传入的是 Responses
 	//    形态 body，一旦经过它，max_output_tokens 会被再压一次（并混入 chat 的 max_tokens），
 	//    第 4 步是否真的执行就再也观测不到了——顺序契约重新变成盲区（review I-2）。
-	//    因此解析/配额走 resolveAndCheckQuota，两条路径各自施加自己的一处上限压制：
+	//    因此解析走 resolveAndCheckQuota，两条路径各自施加自己的一处上限压制：
 	//      · 直通：第 4 步已压 max_output_tokens，路径内只改 model 与 store；
 	//      · 转换：第 4 步 → 转换器映射成 max_tokens → 转换路径内再幂等复压。
 	resolved, ok := h.resolveAndCheckQuota(w, r, key, reqBody, KindChat, model.ModelTypeResponses)
@@ -194,6 +195,14 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	// max_output_tokens 常常大于上游真实上限（管理端把最大输出配成 1024000 时尤其如此），
 	// 原样下发会被上游 400。这里按模型声明再收敛一次，只收紧、不放大。
 	capOutputBudgetByModel(reqBody, resolved)
+
+	// 配额准入（预占）：排在输出预算收敛之后、密钥限流准入与护栏 pre_call 之前。
+	qst, ok := h.admitQuota(w, r, key, resolved, reqBody, KindChat)
+	if !ok {
+		return
+	}
+	r = r.WithContext(withQuotaState(r.Context(), qst))
+	defer qst.refundUnsettled()
 
 	// 密钥限流准入（设计 §5.4a）：排在输出预算收敛之后、护栏 pre_call 与 background 分支
 	// 之前，background 请求同样必经；超限已写出 429，直接返回。
@@ -401,11 +410,22 @@ func (h *Handler) forwardResponsesWithFallback(
 	if st != nil {
 		reserved = st.reserve()
 	}
+	quotaTarget := attemptQuotaTarget{primary: primary, estimate: reserveTokenEstimateFor(kind, reqBody)}
 
 	for attempt := 0; ; attempt++ {
 		// 候选选择处同时占用上游桶；被限流跳过的候选也已标记进 tried（预检与失败语义一致）。
-		target := h.nextAttemptTarget(ctx, chain, tried, sel, reserved)
+		target, quotaErr := h.nextAttemptTarget(ctx, chain, tried, sel, reserved, quotaTarget)
+		if quotaErr != nil {
+			// 降级目标的模型日预占基础设施失败：按入口协议 503 立即终止。
+			h.writeUsageRecordError(w, r, quotaErr)
+			return
+		}
 		if target == nil {
+			// 一次尝试都没发出、且曾因模型日配额跳过候选：配额响应优先于限流 429。
+			if !sel.attempted && sel.quotaSkipped {
+				h.writeIngressQuotaExceeded(w, r, key, primary, sel.quotaStatus)
+				return
+			}
 			// 一次尝试都没发出、且至少跳过过一个满的上游桶：回 429 而非既有 502。
 			if !sel.attempted && sel.rateLimited {
 				h.writeRateLimitExceeded(w, r, msgUpstreamRateLimit, sel.effectiveRetryAfter())
@@ -545,6 +565,7 @@ func (h *Handler) startResponsesBackground(
 		passthrough:    resolved.ModelType == model.ModelTypeResponses,
 		customHeaders:  upstreamHeaders(r, resolved),
 		rateLimit:      rateLimitStateFromContext(r.Context()),
+		quotaState:     quotaStateFromContext(r.Context()),
 		endpoint:       endpointFromContext(r.Context()),
 		agent:          agentFromContext(r.Context()),
 		rawUserAgent:   rawUserAgentFromContext(r.Context()),
@@ -564,6 +585,9 @@ func (h *Handler) startResponsesBackground(
 	// 建行 + 启动 goroutine 成功后结算所有权交给后台任务：入口的兜底 defer 不再退回租约。
 	if bg.rateLimit != nil {
 		bg.rateLimit.transfer()
+	}
+	if bg.quotaState != nil {
+		bg.quotaState.transfer()
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

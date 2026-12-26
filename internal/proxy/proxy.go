@@ -77,6 +77,13 @@ type Handler struct {
 	store               *model.Store
 	usage               UsageRecorder
 	quotaExceededStatus int // 配额超限状态码（429 或 403，默认 429）
+	// quotaFailOpen 控制配额预占基础设施失败时是否放行（默认 false：fail-closed 返回 503）。
+	// 装配阶段由 SetQuotaFailOpen 设置，运行期只读，故不需要加锁。
+	quotaFailOpen bool
+	// quotaCostEstimator 在准入前把估算 token 折算为平台结算币种纳元；nil 时命中 cost 规则
+	// 按 fail-closed 返回错误（由 quotaFailOpen 决定响应或放行）。
+	// 装配阶段由 SetQuotaCostEstimator 设置，运行期只读，故不需要加锁。
+	quotaCostEstimator quota.CostEstimator
 
 	// allowResponseStorage 是 Responses 站点级存储开关（-allow-response-storage，默认 true）。
 	// false 时所有请求按 store:false 处理、显式 store:true 与有状态字段一律 400。
@@ -202,6 +209,18 @@ func (h *Handler) SetMetricsObserver(o metrics.Observer) {
 // 行为等价 every_request。装配阶段调用，运行期只读，故不需要加锁。
 func (h *Handler) SetRouteCache(c routecache.Cache) {
 	h.routeCache = c
+}
+
+// SetQuotaFailOpen 配置配额预占基础设施失败时是否放行（默认 false = fail-closed）。
+// 装配阶段调用，运行期只读，故不需要加锁。
+func (h *Handler) SetQuotaFailOpen(open bool) {
+	h.quotaFailOpen = open
+}
+
+// SetQuotaCostEstimator 装配配额预占的 cost 估算器；nil 表示未装配（cost 规则 fail-closed）。
+// 装配阶段调用，运行期只读，故不需要加锁。
+func (h *Handler) SetQuotaCostEstimator(e quota.CostEstimator) {
+	h.quotaCostEstimator = e
 }
 
 // fetchRuntime 为 RuntimeAware 策略合并候选运行态快照：routemetrics 的
@@ -347,12 +366,21 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 3. 模型解析 → 配额检查 → max_tokens 强制 → body 重写（与 /v1/messages 共用）。
+	// 3. 模型解析 → max_tokens 强制 → body 重写（与 /v1/messages 共用）。
 	resolved, modifiedBody, ok := h.prepareForward(w, r, key, reqBody, KindChat, model.ModelTypeOpenAI)
 	if !ok {
 		return
 	}
 	isStreaming, _ := reqBody["stream"].(bool)
+
+	// 配额准入（预占）：body 收敛之后、密钥限流准入与护栏 pre_call 之前。
+	// 成功后把预占句柄挂到请求 ctx 供记账结算；未结算的预占由 defer 全额释放。
+	qst, ok := h.admitQuota(w, r, key, resolved, reqBody, KindChat)
+	if !ok {
+		return
+	}
+	r = r.WithContext(withQuotaState(r.Context(), qst))
+	defer qst.refundUnsettled()
 
 	// 密钥限流准入（设计 §5.4a）：用 prepareForward 收敛后的 reqBody 计算 TPM 预留，
 	// 排在护栏 pre_call 之前；超限已写出 429，直接返回。
@@ -417,11 +445,22 @@ func (h *Handler) forwardChatWithFallback(
 	if st != nil {
 		reserved = st.reserve()
 	}
+	quotaTarget := attemptQuotaTarget{primary: primary, estimate: reserveTokenEstimateFor(kind, reqBody)}
 
 	for attempt := 0; ; attempt++ {
 		// 候选选择处同时占用上游桶；被限流跳过的候选也已标记进 tried（预检与失败语义一致）。
-		target := h.nextAttemptTarget(ctx, chain, tried, sel, reserved)
+		target, quotaErr := h.nextAttemptTarget(ctx, chain, tried, sel, reserved, quotaTarget)
+		if quotaErr != nil {
+			// 降级目标的模型日预占基础设施失败：按入口协议 503 立即终止。
+			h.writeUsageRecordError(w, r, quotaErr)
+			return
+		}
 		if target == nil {
+			// 一次尝试都没发出、且曾因模型日配额跳过候选：配额响应优先于限流 429。
+			if !sel.attempted && sel.quotaSkipped {
+				h.writeIngressQuotaExceeded(w, r, key, primary, sel.quotaStatus)
+				return
+			}
 			// 一次尝试都没发出、且至少跳过过一个满的上游桶：回 429 而非既有 502。
 			if !sel.attempted && sel.rateLimited {
 				h.writeRateLimitExceeded(w, r, msgUpstreamRateLimit, sel.effectiveRetryAfter())
@@ -686,7 +725,8 @@ func isUpstreamBodyReadError(err error) bool {
 	return errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-// prepareForward 完成「模型解析 → 配额检查 → max_tokens 强制 → body 重写」；
+// prepareForward 完成「模型解析 → max_tokens 强制 → body 重写」（配额准入由调用方在
+// body 定型后经 admitQuota 完成）；
 // 失败时已写出错误响应并返回 ok=false。
 //
 // 返回的 body 是「model 替换为上游原始 ID、max_tokens 已施加密钥上限」后的请求体字节。
@@ -699,7 +739,7 @@ func (h *Handler) prepareForward(
 	kind IngressKind,
 	desiredProtocol string,
 ) (resolved *model.Resolved, body []byte, ok bool) {
-	// 解析模型 + 配额检查。
+	// 解析模型与路由（配额准入在 body 定型后由调用方调用 admitQuota 完成）。
 	res, ok := h.resolveAndCheckQuota(w, r, key, reqBody, kind, desiredProtocol)
 	if !ok {
 		return nil, nil, false
@@ -727,15 +767,17 @@ func (h *Handler) prepareForward(
 	return res, modifiedBody, true
 }
 
-// resolveAndCheckQuota 只完成 prepareForward 的前半段：「模型解析 → 配额检查」；
+// resolveAndCheckQuota 只完成 prepareForward 的前半段：模型解析与路由
+// （配额准入已移至 admitQuota，在 body 定型之后调用）；
 // 不做 max_tokens 压制与 body 重写。失败时已写出错误响应并返回 ok=false。
 //
-// 拆成两段是为了让调用方能「只做解析与配额、不碰请求体」：Responses 入口用它拿 resolved
+// 拆成两段是为了让调用方能「只做解析、不碰请求体」：Responses 入口用它拿 resolved
 // 再按 ModelType 分派，避免把 Responses 形态 body 交给 prepareForward 的改写步骤
 // （那会二次压制并掩盖 §5.4.1 第 4 步）。每条路径对它的调用恰好一次。
 //
 // 七步链：取下游名与候选 → 按入口 kind 过滤 → 取策略 → 跑策略（守住兜底不变量）→
-// 装配 Resolved（凭据不可用顺延下一候选）→ 配额检查 → 响应头回告选中的上游 model_id。
+// 装配 Resolved（凭据不可用顺延下一候选）→ 响应头回告选中的上游 model_id。
+// 历史命名保留：CheckQuota 已不在此执行（调用方在 body 定型后调用 admitQuota）。
 func (h *Handler) resolveAndCheckQuota(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -795,7 +837,7 @@ func (h *Handler) resolveAndCheckQuota(
 	// 响应头只回告实际选中的上游 model_id（下游名由响应体的 model 字段回显）。
 	w.Header().Set(autoRoutedHeader, res.ModelID)
 
-	return res, h.checkQuota(w, r, key, res)
+	return res, true
 }
 
 // resolveRouter 递归解析一个 router（down 行）：
@@ -973,23 +1015,6 @@ func keyLogID(key *model.APIKey) uint {
 		return 0
 	}
 	return key.ID
-}
-
-// checkQuota 做配额检查；超限时已写出错误响应并返回 false。
-func (h *Handler) checkQuota(
-	w http.ResponseWriter,
-	r *http.Request,
-	key *model.APIKey,
-	res *model.Resolved,
-) bool {
-	// 配额检查（Org → 模型日配额 → Group → 用户/项目 → 密钥；首个超限即拒绝，带 Retry-After）。
-	st, alerts := quota.CheckRequest(r.Context(), h.store, key, res, time.Now())
-	if st.Exceeded {
-		h.writeIngressQuotaExceeded(w, r, key, res, st)
-		return false
-	}
-	emitQuotaSoftAlerts(alerts, key)
-	return true
 }
 
 // softAlertEventData 组装软预算告警事件的数据载荷；window_end 仅在窗口存在时携带。
