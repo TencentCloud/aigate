@@ -4767,10 +4767,13 @@ approve 与 reject 接受可选 JSON 请求体 `{"note": "string"}`：空请求�
 `alert.triggered` / `alert.resolved` 事件名（§8、§9「webhook 事件交付」）及与阈值告警相同的
 站内通知/邮件通道。
 
-**成本燃烧率告警（`cost_burn_rate`）**评估所有生效的 cost 预算规则：
+**成本燃烧率告警（`cost_burn_rate`）**仅评估两个作用域的 cost 预算规则：
 
 - 分组规则：`user_groups.global_token_quota_rules`，用量按整棵子树（本组及全部子孙）统计；
 - 项目规则：`users.token_quota_rules`，按项目自身用量统计。
+
+站点全局/默认规则（`settings.global_token_quota_rules`、`settings.default_token_quota_rules`）、
+普通用户规则、分组 `token_quota_rules` 成员默认规则与密钥规则不参与评估。
 
 只有单位为 `cost` 且 `limit > 0` 的规则参与，且仅在其窗口当前生效并带有结束时间时参与。项目
 月度规则若存在已批准且符合条件的月度提额，使用提额后的 limit。已花金额为规则当前窗口
@@ -4811,9 +4814,10 @@ approve 与 reject 接受可选 JSON 请求体 `{"note": "string"}`：空请求�
 | `budget_nanos` | string | 规则 limit × 1,000,000,000。 |
 
 `alert.resolved` 保留触发快照的身份字段（同样的 `rule`、`scope_type`、`scope_id`、`scope_name`、
-`window`、`window_start`、`window_end` 与原 `triggered_at`），增加 `resolved_at`（RFC3339 UTC），
-并覆写当前数值字段（`value`、`threshold`、`spent`、`threshold_percent`、`spent_nanos`、
-`projected_nanos`、`budget_nanos`）。
+`window`、`window_start`、`window_end` 与原 `triggered_at`），增加 `resolved_at`（RFC3339 UTC）；
+在因条件不再命中而 resolved 的路径下同时覆写当前数值字段（`value`、`threshold`、`spent`、
+`threshold_percent`、`spent_nanos`、`projected_nanos`、`budget_nanos`）。因窗口切换或
+规则/作用域消失产生的 resolved 没有当前数值，保留触发快照的数值字段，仅增加 `resolved_at`。
 
 **单日成本突增告警（`cost_spike`）**覆盖所有活跃分组与项目（不论是否有预算）。目标日为业务时区
 最近一个**已结束**的自然日；基线为目标日前连续 7 个完整自然日花费之和除以 **7**（分母固定）。
@@ -4858,8 +4862,13 @@ approve 与 reject 接受可选 JSON 请求体 `{"note": "string"}`：空请求�
 
 **投递与通知。** 每次成功完成状态迁移后，评估器用上述载荷在带签名的 webhook 通道发出
 `alert.triggered` / `alert.resolved`，并把同一载荷转成管理员的站内通知（配置 SMTP 时同时镜像
-邮件）。成本告警通知使用独立标题（`成本燃烧率告警` / `成本燃烧率告警恢复` / `成本突增告警` /
-`成本突增告警恢复`），展示作用域、规则、金额、币种与阈值。通知失败只记日志，不影响状态迁移。
+邮件）。成本告警通知使用独立标题：燃烧率为 `成本燃烧率告警：<项目|分组> <名称>` 与
+`成本燃烧率告警恢复：<项目|分组> <名称>`，突增为 `成本突增告警：<项目|分组> <名称>` 与
+`成本突增告警恢复：<项目|分组> <名称>`。燃烧率触发正文展示规则、预计期末花费、阈值（含阈值
+百分比）、当前已花金额、窗口模式与窗口边界（结算币种）；突增触发正文展示规则、指标日期、目标日
+花费、7 天基线、倍率与最小金额（不含计算得到的阈值）。恢复通知不含金额：只重复作用域、规则与
+原 `triggered_at`，以及窗口（燃烧率为窗口模式与边界，突增为指标日期）。通知失败只记日志，
+不影响状态迁移。
 
 **关闭与停机。** `settings.cost_alert_enabled = false` 时两类评估都被整体跳过：不做状态迁移、
 不发事件、不通知。已有状态行（含 `active`）保持不变，因此关闭不会补发 `alert.resolved`；重新

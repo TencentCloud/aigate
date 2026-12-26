@@ -80,8 +80,9 @@ must switch to the service-model fields.
   `alert.triggered` / `alert.resolved` events with `kind = cost_burn_rate` or `kind = cost_spike`
   on the signed webhook channel, turning the same payload into admin in-site notifications (and
   the email mirror when SMTP is configured) with dedicated cost titles. Burn-rate alerts cover
-  every active `cost` budget rule (`user_groups.global_token_quota_rules` over the subtree,
-  project `users.token_quota_rules` over the project), wait for 10% of the window, trigger when
+  only two scopes' `cost` budget rules (`user_groups.global_token_quota_rules` over the subtree,
+  project `users.token_quota_rules` over the project; site global/default, ordinary-user, group
+  member default and key rules are not evaluated), wait for 10% of the window, trigger when
   projected end-of-window spend reaches `budget × threshold_percent / 100`, notify once per
   window, and resolve when a later evaluation no longer hits or the window/rule disappears. Spike
   alerts compare the previous complete business day with the 7-day average baseline for every

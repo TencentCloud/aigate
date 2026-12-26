@@ -5162,11 +5162,15 @@ without emitting an event. Both alert kinds, `cost_burn_rate` and `cost_spike`, 
 settings in §3.7, the same `alert.triggered` / `alert.resolved` event names (§8,
 §9 "Webhook event delivery") and the same in-site/email notification channel as threshold alerts.
 
-**Cost burn-rate alerts (`cost_burn_rate`)** evaluate every active cost budget rule:
+**Cost burn-rate alerts (`cost_burn_rate`)** evaluate cost budget rules in two scopes only:
 
 - group rules from `user_groups.global_token_quota_rules`, with usage counted over the whole
   subtree (the group itself plus all descendants);
 - project rules from `users.token_quota_rules`, with the project's own usage.
+
+Site global/default rules (`settings.global_token_quota_rules`,
+`settings.default_token_quota_rules`), ordinary-user rules, group member default rules
+(`user_groups.token_quota_rules`) and key rules are not evaluated.
 
 Only rules whose unit is `cost` and whose `limit` is `> 0` participate, and only while their window
 is active and has an end time. A project monthly rule whose approved monthly increase is eligible
@@ -5214,8 +5218,11 @@ Payload fields for both `alert.triggered` and `alert.resolved`:
 
 `alert.resolved` carries the trigger snapshot's identity fields (the same `rule`, `scope_type`,
 `scope_id`, `scope_name`, `window`, `window_start`, `window_end` and original `triggered_at`), adds
-`resolved_at` (RFC3339 UTC), and overlays the current numeric fields (`value`, `threshold`,
-`spent`, `threshold_percent`, `spent_nanos`, `projected_nanos`, `budget_nanos`).
+`resolved_at` (RFC3339 UTC), and, when the alert resolves because the condition is no longer hit,
+overlays the current numeric fields (`value`, `threshold`, `spent`, `threshold_percent`,
+`spent_nanos`, `projected_nanos`, `budget_nanos`). A resolve caused by window rollover or
+rule/scope removal has no current numbers: it keeps the trigger snapshot's numeric fields and adds
+only `resolved_at`.
 
 **Daily cost-spike alerts (`cost_spike`)** cover every active group and project regardless of
 budget. The target day is the last **complete** calendar day in the business time zone; the
@@ -5265,10 +5272,15 @@ removal has no current numbers and only adds `resolved_at` to the snapshot.
 **Delivery and notifications.** On each successful state transition the evaluator emits
 `alert.triggered` / `alert.resolved` on the signed webhook channel with the payload above and turns
 the same payload into an in-site notification (plus an email mirror when SMTP is configured) for
-administrators. Cost-alert notifications use their own titles (`成本燃烧率告警` /
-`成本燃烧率告警恢复` / `成本突增告警` / `成本突增告警恢复`) and show the scope, rule, amount and
-threshold in the settlement currency. A failed notification is only logged and does not change the
-state transition.
+administrators. Cost-alert notifications use their own titles:
+`成本燃烧率告警：<项目|分组> <名称>`, `成本燃烧率告警恢复：<项目|分组> <名称>`,
+`成本突增告警：<项目|分组> <名称>` and `成本突增告警恢复：<项目|分组> <名称>`.
+A burn-rate trigger body shows the rule, projected end-of-window spend, threshold (and
+threshold percentage), spend so far, window mode and window bounds in the settlement currency; a
+spike trigger body shows the rule, metric date, target-day spend, 7-day baseline, multiplier and
+minimum amount (not the computed threshold). Resolved notifications carry no amounts: they repeat
+the scope, rule and original `triggered_at`, plus the window (burn-rate: window mode and bounds;
+spike: metric date). A failed notification is only logged and does not change the state transition.
 
 **Disabling and shutdown.** With `settings.cost_alert_enabled = false`, both evaluations are skipped
 entirely: no state transition, no event, no notification. Existing state rows (including `active`
