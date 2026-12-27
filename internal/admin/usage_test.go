@@ -55,7 +55,11 @@ func seedUsage(t *testing.T, store *model.Store, userID, keyID, groupID, modelID
 //	user2/key12/group22/model31 = 30
 func seedUsageFixture(t *testing.T, store *model.Store) {
 	t.Helper()
-	now := time.Now().UTC()
+	// 以业务时区当天中午为基准：避免 UTC 零点后两分钟内 now-1min/now-2min 跨日，
+	// 使「按日期聚合为一行」的断言依赖测试运行时刻。
+	loc := model.BusinessLocation()
+	day := time.Now().In(loc)
+	now := time.Date(day.Year(), day.Month(), day.Day(), 12, 0, 0, 0, loc)
 	seedUsage(t, store, 1, 11, 21, 31, 100, now)
 	seedUsage(t, store, 1, 11, 21, 32, 50, now.Add(-time.Minute))
 	seedUsage(t, store, 2, 12, 22, 31, 30, now.Add(-2*time.Minute))

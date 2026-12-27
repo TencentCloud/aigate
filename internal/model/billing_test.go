@@ -747,7 +747,11 @@ func TestSumUsageCostNanosInWindow(t *testing.T) {
 func TestCountTowardQuota_ExcludedFromAllQuotaSums(t *testing.T) {
 	s, dsn := newTestStoreAt(t)
 	ctx := testCtx()
-	base := time.Now().UTC().Add(-time.Hour)
+	// 以业务时区当天中午为基准：避免 UTC 零点后一小时内 time.Now().UTC().Add(-time.Hour)
+	// 落到前一天，使「模型日聚合」断言依赖测试运行时刻。
+	loc := model.BusinessLocation()
+	now := time.Now().In(loc)
+	base := time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, loc)
 
 	const (
 		userID  = 7
