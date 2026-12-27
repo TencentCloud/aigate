@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // outbox 任务的状态迁移与清理原语：worker 通过条件 UPDATE 抢占到期任务，
@@ -104,6 +105,62 @@ func (s *Store) MarkUsageOutboxDone(ctx context.Context, id uint, now time.Time)
 	}
 	if res.RowsAffected == 0 {
 		return ErrUsageOutboxConflict
+	}
+	return nil
+}
+
+// GetUsageOutboxByIDForUpdate 按主键读取 outbox 行并加行锁（MySQL SELECT ... FOR UPDATE；
+// SQLite 依赖 _txlock=immediate 的单写事务串行）；行不存在返回 (UsageOutbox{}, false, nil)。
+// worker 在投影事务内用它重读最新 payload 并确认状态仍为 pending。
+func (s *Store) GetUsageOutboxByIDForUpdate(ctx context.Context, id uint) (UsageOutbox, bool, error) {
+	return s.lockedUsageOutbox(ctx, "id = ?", id)
+}
+
+// GetUsageOutboxByUsageIDForUpdate 按 usage_id 读取 outbox 行并加行锁；行不存在返回 false。
+// 价目纠错在同一事务内用它判断用量是否尚未投影并改写其 payload。
+func (s *Store) GetUsageOutboxByUsageIDForUpdate(ctx context.Context, usageID string) (UsageOutbox, bool, error) {
+	return s.lockedUsageOutbox(ctx, "usage_id = ?", usageID)
+}
+
+// lockedUsageOutbox 按条件读取一行 outbox 并对 MySQL 加行锁（SQLite 无行锁，靠写事务串行）。
+func (s *Store) lockedUsageOutbox(ctx context.Context, cond string, arg any) (UsageOutbox, bool, error) {
+	q := s.db.WithContext(ctx)
+	if s.db.Dialector.Name() == "mysql" {
+		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var row UsageOutbox
+	if err := q.Where(cond, arg).First(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return UsageOutbox{}, false, nil
+		}
+		return UsageOutbox{}, false, fmt.Errorf("get usage outbox for update: %w", err)
+	}
+	return row, true, nil
+}
+
+// UpdateUsageOutboxPayload 改写未投影（pending/dead）outbox 行的 payload 快照；
+// 命中 0 行（已 done 或被并发完成）返回 ErrUsageOutboxConflict，调用方应回滚事务。
+// MySQL 对值未变化的 UPDATE 返回 RowsAffected=0，需再查存在性判定，避免幂等改写误报冲突。
+func (s *Store) UpdateUsageOutboxPayload(ctx context.Context, id uint, payload string, now time.Time) error {
+	q := s.db.WithContext(ctx).Model(&UsageOutbox{}).
+		Where("id = ? AND status IN ?", id, []string{UsageOutboxPending, UsageOutboxDead})
+	res := q.Updates(map[string]any{
+		"payload":    payload,
+		"updated_at": now.UTC(),
+	})
+	if res.Error != nil {
+		return fmt.Errorf("update usage outbox payload: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		var count int64
+		if err := s.db.WithContext(ctx).Model(&UsageOutbox{}).
+			Where("id = ? AND status IN ?", id, []string{UsageOutboxPending, UsageOutboxDead}).
+			Count(&count).Error; err != nil {
+			return fmt.Errorf("update usage outbox payload: check outbox %d: %w", id, err)
+		}
+		if count == 0 {
+			return ErrUsageOutboxConflict
+		}
 	}
 	return nil
 }

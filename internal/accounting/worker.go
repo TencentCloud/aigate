@@ -32,8 +32,9 @@ const (
 	OutboxBatchSize = 50
 	// OutboxClaimLease 是抢占一条 outbox 行后的租约时长：期间该行不会被其它实例再次抢占。
 	// 租约约束：单批（OutboxBatchSize 行）的处理时间应远小于该租约，否则租约过期后其它实例可
-	// 重领同一行；届时由 MarkUsageOutboxDone 的 pending 条件更新暴露 ErrUsageOutboxConflict，
-	// worker 回滚本次投影事务以避免重复累加。若未来单批耗时可能逼近租约，可改小批次或改为逐行 claim。
+	// 重领同一行；届时投影事务内重读发现状态已非 pending 或 MarkUsageOutboxDone 的 pending 条件
+	// 更新都会暴露 ErrUsageOutboxConflict，worker 回滚本次投影事务以避免重复累加。
+	// 若未来单批耗时可能逼近租约，可改小批次或改为逐行 claim。
 	OutboxClaimLease = time.Minute
 	// OutboxMaxAttempts 是单条 outbox 行的最大尝试次数，达到后置为死信。
 	OutboxMaxAttempts = 10
@@ -73,9 +74,10 @@ func ProcessOutboxOnce(ctx context.Context, store *model.Store, now time.Time) (
 }
 
 // processClaimedOutboxRows 逐条处理已抢占的 outbox 行：投影成功计入 processed；投影失败在事务外
-// 记录失败规则（累加 attempts、退避重排或置死信）并累加到最后一条行级错误；若
-// MarkUsageOutboxDone 命中 0 行（model.ErrUsageOutboxConflict），事务已回滚、行已被其它实例完成，
-// 此时不计 processed/dead、不回写失败、不列入汇总错误，只记告警。数据库级标记失败立即返回。
+// 记录失败规则（累加 attempts、退避重排或置死信）并累加到最后一条行级错误；若投影事务内
+// 发现行已非 pending/不存在或 MarkUsageOutboxDone 命中 0 行（model.ErrUsageOutboxConflict），
+// 事务已回滚、行已被其它实例完成，此时不计 processed/dead、不回写失败、不列入汇总错误，只记告警。
+// 数据库级标记失败立即返回。
 func processClaimedOutboxRows(ctx context.Context, store *model.Store, rows []model.UsageOutbox, now time.Time) (processed, dead int, err error) {
 	var lastErr error
 	for _, row := range rows {
@@ -110,15 +112,24 @@ func processClaimedOutboxRows(ctx context.Context, store *model.Store, rows []mo
 	return processed, dead, lastErr
 }
 
-// applyOutboxRow 反序列化 outbox 的 LLMUsageLog 快照并在同一事务内应用全部派生投影、
-// 标记 outbox 为 done：投影失败或 MarkUsageOutboxDone 命中 0 行（ErrUsageOutboxConflict）时
-// 整个事务回滚，投影写入与状态迁移均不生效，之后由调用方在事务外处理。
+// applyOutboxRow 在投影事务内先对 outbox 行加锁并重读最新行（MySQL SELECT ... FOR UPDATE；
+// SQLite 写事务串行），确认仍为 pending 后按最新 payload 解析 LLMUsageLog 快照并应用全部
+// 派生投影、标记 outbox 为 done：这样与价目纠错在同一事务语义下串行，不会用 claim 时的旧
+// payload 覆盖新成本。行已非 pending/不存在、投影失败或 MarkUsageOutboxDone 命中 0 行
+// （ErrUsageOutboxConflict）时整个事务回滚，投影写入与状态迁移均不生效，之后由调用方在事务外处理。
 func applyOutboxRow(ctx context.Context, store *model.Store, row model.UsageOutbox, now time.Time) error {
-	var entry model.LLMUsageLog
-	if err := json.Unmarshal([]byte(row.Payload), &entry); err != nil {
-		return fmt.Errorf("unmarshal outbox payload: %w", err)
-	}
 	err := store.WithTxRetry(ctx, 3, func(tx *model.Store) error {
+		latest, found, err := tx.GetUsageOutboxByIDForUpdate(ctx, row.ID)
+		if err != nil {
+			return fmt.Errorf("lock usage outbox: %w", err)
+		}
+		if !found || latest.Status != model.UsageOutboxPending {
+			return model.ErrUsageOutboxConflict
+		}
+		var entry model.LLMUsageLog
+		if err := json.Unmarshal([]byte(latest.Payload), &entry); err != nil {
+			return fmt.Errorf("unmarshal outbox payload: %w", err)
+		}
 		if err := tx.RecordAgentUASample(ctx, entry.RawUserAgent, entry.CreatedAt); err != nil {
 			return fmt.Errorf("record agent ua sample: %w", err)
 		}
@@ -132,7 +143,7 @@ func applyOutboxRow(ctx context.Context, store *model.Store, row model.UsageOutb
 				}
 			}
 		}
-		if err := tx.MarkUsageOutboxDone(ctx, row.ID, now); err != nil {
+		if err := tx.MarkUsageOutboxDone(ctx, latest.ID, now); err != nil {
 			return fmt.Errorf("mark usage outbox done: %w", err)
 		}
 		return nil
