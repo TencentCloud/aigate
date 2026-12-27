@@ -3499,16 +3499,20 @@ API 里所有金额都是**整数纳元**（字段后缀 `_nanos`），1 纳元 
   按新调度与**当前** `billing_calendar` 在该行 `created_at` 重新判定峰谷并写回；原
   `pricing_period` 为 `""`（关闭峰谷计价）时保持 `""`。
 - 平台金额按行上记录的 `fx_rate_micros` 折算（`0` 保持 `0`；同币种 `1e6` 等价于不折算）。
-- 日聚合按每条重算行的新旧差额增量更新已有 `daily_usage_summaries` 行（仅
-  `count_toward_quota=true` 且 `total_tokens > 0` 的行；不新增聚合行）；同一平台金额
-  差额也会增量更新已有五张派生日报表 `daily_usage_models`、`daily_usage_keys`、
-  `daily_usage_users`、`daily_usage_groups`、`daily_usage_agents` 的行（缺失的历史派生行跳过，不补插）。
+- 若用量的 outbox 投影尚未执行（`usage_outbox.status` 为 `pending` 或 `dead`），同一
+  事务会把新成本与时段改写进 outbox payload，并跳过日聚合与派生日表差额；后续 worker
+  按修正后的金额投影一次。对已投影（`done`）或无 outbox 行的历史用量，日聚合按每条
+  重算行的新旧差额增量更新已有 `daily_usage_summaries` 行（仅 `count_toward_quota=true`
+  且 `total_tokens > 0` 的行；不新增聚合行）；同一平台金额差额也会增量更新已有五张派生
+  日报表 `daily_usage_models`、`daily_usage_keys`、`daily_usage_users`、
+  `daily_usage_groups`、`daily_usage_agents` 的行（缺失的历史派生行跳过，不补插）。
 - 写入 `ai_model_price_corrections` 审计行：规范化前后快照 JSON、`affected_usage_count`、
   `skipped_upstream_count`、`corrected_at`；审计只追加，不随价目/模型删除而删除。
 - 纠错事务提交后，handler 先失效该模型缓存，再在独立事务中执行提交后重同步：重新读取
   修正后的快照并再次扫描自算行（兜住纠错事务期间并发落库的行），按记录的
   `pricing_period` 重算（`peak_hours` 变化时重判峰谷），仅更新金额或时段实际变化的行，
-  按差额增量修正日聚合，且不写审计行；`resynced_usage_count` 给出该轮更新的行数。
+  并按同一规则处理未投影 outbox 与已投影日聚合（不写审计行）；`resynced_usage_count`
+  给出该轮更新的行数。
   重同步失败只记服务端警告，因纠错已提交仍返回 `200`；提交后的快照/用量条数回读失败同样
   记警告并以请求值兜底构造响应，不返回 `500`。
 - 无任何用量引用该快照时仍可纠错，计数为 `0`。

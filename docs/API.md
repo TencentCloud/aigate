@@ -3716,12 +3716,17 @@ after commit:
   (peak pricing disabled) stays `""`.
 - Converts platform amounts with the recorded `fx_rate_micros` (`0` stays `0`; same
   currency `1e6` is equivalent to no conversion).
-- Applies each recalculated row's delta to existing `daily_usage_summaries` rows (only rows
-  with `count_toward_quota=true` and `total_tokens > 0`; no new summary rows are created).
-- The same platform-amount delta also updates existing derived daily rows in
-  `daily_usage_models`, `daily_usage_keys`, `daily_usage_users`, `daily_usage_groups`, and
-  `daily_usage_agents`;
-  missing historical derived rows are skipped, not inserted.
+- For rows whose outbox projection has not run yet (`usage_outbox.status` is `pending` or
+  `dead`), the same transaction rewrites the cost and pricing period in the outbox payload
+  and skips both daily-summary and derived-row deltas; the outbox worker later projects the
+  corrected amounts once. For rows whose outbox is `done` (or that have no outbox row,
+  i.e. historical usage), applies each recalculated row's delta to existing
+  `daily_usage_summaries` rows (only rows with `count_toward_quota=true` and
+  `total_tokens > 0`; no new summary rows are created).
+- The same platform-amount delta for projected rows also updates existing derived daily
+  rows in `daily_usage_models`, `daily_usage_keys`, `daily_usage_users`,
+  `daily_usage_groups`, and `daily_usage_agents`; missing historical derived rows are
+  skipped, not inserted.
 - Appends an `ai_model_price_corrections` audit row with normalized before/after snapshot
   JSON, `affected_usage_count`, `skipped_upstream_count`, and `corrected_at`; the audit is
   append-only and is not deleted with the price or model.
@@ -3730,7 +3735,9 @@ after commit:
   scans computed rows again (catching rows accounted concurrently while the correction
   ran), recomputes them from the stored `pricing_period` (re-evaluating peak/off-peak when
   `peak_hours` changed), updates only rows whose vendor/platform/period actually changed,
-  applies the daily-summary deltas, and writes no audit row. `resynced_usage_count`
+  applies the same projected/unprojected rule (rewrites unprojected outbox payloads;
+  applies daily-summary and derived deltas to projected rows), and writes no audit row.
+  `resynced_usage_count`
   reports how many rows this pass updated. A resync failure is logged as a warning and the
   request still returns `200` because the correction is already committed; likewise
   post-commit snapshot/count read failures fall back to a response built from the request

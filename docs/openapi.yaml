@@ -1625,15 +1625,19 @@ paths:
         （`pricing_source = 'upstream'` 的行保持金额不变并计入 `skipped_upstream_count`）；
         `peak_hours` 未变时沿用行上记录的 `pricing_period`，`peak_hours` 变化时对原
         `pricing_period` 非空的行按新调度与当前计费日历在 `created_at` 重判，原 `""`
-        保持 `""`；平台金额按记录的 `fx_rate_micros` 折算（`0` 保持 `0`）；按新旧差额
-        增量更新已存在的 `daily_usage_summaries` 行（仅 `count_toward_quota=true` 且
-        `total_tokens > 0` 的行，不新增聚合行）；同一平台金额差额也会增量更新已存在的
-        五张派生日报表 `daily_usage_models`、`daily_usage_keys`、`daily_usage_users`、
-        `daily_usage_groups`、`daily_usage_agents` 的行（缺失的历史派生行跳过，不补插）；写入
+        保持 `""`；平台金额按记录的 `fx_rate_micros` 折算（`0` 保持 `0`）；outbox 尚未
+        投影（`usage_outbox.status` 为 `pending` 或 `dead`）的行改为在同一事务内把新成本与
+        时段写回 outbox payload 并跳过日聚合/派生日表差额（随后由 worker 按新值投影一次）；
+        已投影或无 outbox 的历史行按新旧差额增量更新已存在的 `daily_usage_summaries` 行
+        （仅 `count_toward_quota=true` 且 `total_tokens > 0` 的行，不新增聚合行）；同一平台
+        金额差额也会增量更新已存在的五张派生日报表 `daily_usage_models`、
+        `daily_usage_keys`、`daily_usage_users`、`daily_usage_groups`、`daily_usage_agents`
+        的行（缺失的历史派生行跳过，不补插）；写入
         `ai_model_price_corrections` 审计行（规范化前后快照 JSON、重算条数、跳过条数、
         `corrected_at`）。任一步失败整体回滚；提交后立即失效该模型的计价缓存。提交后还会
         在独立事务中执行一次重同步：重读快照并补扫纠错期间并发落库的自算行，仅更新金额或
-        时段实际变化的行并增量修正日聚合（不写审计行），`resynced_usage_count` 报告该轮
+        时段实际变化的行，并按同一规则处理未投影 outbox 与已投影日聚合（不写审计行），
+        `resynced_usage_count` 报告该轮
         更新行数；重同步失败只记警告，因纠错已提交仍返回 `200`；提交后的快照/条数回读
         失败也记警告并以请求值兜底构造响应，不返回 `500`。没有任何用量引用该快照时仍可
         修正价目本身，计数为 0。响应 `200`。
