@@ -80,7 +80,7 @@ describe("FinopsPage", () => {
   it("renders project and group showback rows with backend amount strings", async () => {
     renderPage();
 
-    expect(screen.getByRole("heading", { name: "Cost showback" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Cost report" })).toBeTruthy();
     expect(await screen.findByText("Alpha")).toBeTruthy();
     expect(screen.getByText("5.000000000")).toBeTruthy();
     expect(screen.getByText("未归属")).toBeTruthy();

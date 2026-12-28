@@ -909,7 +909,7 @@ export const zhCN: Record<MessageKey, string> = {
   "nav.billingCalendar": "计费日历",
   "nav.currencyRates": "汇率",
   "nav.budgetUsage": "预算与用量",
-  "nav.finops": "费用 / FinOps",
+  "nav.finops": "成本报表",
   "weekday.mon": "一",
   "weekday.tue": "二",
   "weekday.wed": "三",
