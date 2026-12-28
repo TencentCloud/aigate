@@ -64,9 +64,10 @@ to start**.
 
 ## Langfuse implementation configuration
 
-Both Langfuse implementations share the same config parsing: config is a JSON object; `{}` (or
-an empty value) means "use the implementation's defaults". `DisallowUnknownFields` applies, so
-a misspelled key is a startup error, never silently normalised.
+Both Langfuse implementations share the same config parsing: config is a JSON object; omitted
+optional keys take the defaults below, while `public_key` and `secret_key` are required (so
+`{}` is a startup error). `DisallowUnknownFields` applies, so a misspelled key is a startup
+error, never silently normalised.
 
 ```json
 {
@@ -171,10 +172,11 @@ instead; see "Langfuse v4 (OTLP)".
 
 **Model naming.** `model` (`ModelResolved`) is the **upstream** `model_id` that served the
 request — the accounting convention shared with billing and Langfuse; when no upstream was
-resolved it falls back to `model_requested`. `metadata.model_requested` is the **downstream
-service-model name** parsed from the request body (what the data-plane response body echoes).
-The two intentionally differ: callbacks report the upstream name, the client-facing response
-reports the downstream name.
+resolved it falls back to `model_requested`. `metadata.model_requested` is the **raw model
+name** parsed from the request body — the downstream service-model name as sent by the client,
+which may be a global alias. The client-facing response body echoes the canonical model name.
+Callbacks report the upstream name in `model`; with an alias, `model_requested` also differs
+from the canonical name in the response.
 
 `metadata.attempts` is the **model-level attempt count (fallback loop rounds)**, accumulated by
 the three fallback loops at the start of each upstream attempt; it is **not the number of
@@ -216,9 +218,10 @@ Main attribute names (OTLP `stringValue` / `intValue`):
 | `langfuse.observation.metadata` | JSON string of the same fields and omission rules as the `metadata` row above (including the gateway `request_id`) |
 
 **traceId normalisation**: OTLP requires a 32-hex `traceId`. By default it is the gateway
-request id (itself 32 hex); when a client-supplied `X-Langfuse-Trace-Id` is not 32-hex it is
-**derived with sha256** (hex of the first 16 bytes), so the `traceId` equals neither the
-client-supplied value nor the gateway request id. The gateway `request_id` is always kept in
+request id (itself 32 hex); when a client-supplied `X-Langfuse-Trace-Id` is not 32-hex, or is
+the all-zero 32-hex id, it is **derived with sha256** (hex of the first 16 bytes), so the
+`traceId` equals neither the client-supplied value nor the gateway request id. The gateway
+`request_id` is always kept in
 `langfuse.observation.metadata`; use that field to reconcile per request. `session.id` still
 comes from `X-Langfuse-Session-Id`.
 
@@ -249,11 +252,17 @@ aigate -callback=langfuse_otel -callback-config-file=/etc/aigate/callback.json
 
 ## Limitations and risks
 
-- **Content is sent by default**: with `log_content=true` (default) full prompt/completion text
-  goes to Langfuse; `log_content=false` makes `input`, `output` and the error message
+- **Content is sent by default**: with `log_content=true` (default) prompt/completion text
+  goes to Langfuse (except guardrail-matched PII spans masked first, see below);
+  `log_content=false` makes `input`, `output` and the error message
   `redacted-by-aigate` (`statusMessage` in `langfuse`,
   `langfuse.observation.status_message` in `langfuse_otel`). Model parameters and metadata are
   still reported verbatim. Keep credentials in `-callback-config-file` (0600).
+- **Guardrail-matched PII is masked before capture**: keyword guardrail matches in request and
+  response bodies are replaced with masked fragments (`ab****om`; a value of ≤4 runes becomes
+  `****`) before the middleware assembles the event, so neither the original text nor a
+  reversible token is sent. PII that no guardrail rule matched is still sent raw when
+  `log_content=true`; with `log_content=false` all content is replaced by `redacted-by-aigate`.
 - **Redaction has a named boundary**: with `log_content=false`, `user.id` (request-body `user` /
   Anthropic `metadata.user_id`), `session.id` (`X-Langfuse-Session-Id` header) and the `stop` /
   `stop_sequences` entries of `model.parameters` (`langfuse.observation.model.parameters`) are

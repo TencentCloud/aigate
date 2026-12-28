@@ -27,7 +27,7 @@ make build-cli   # 产出 bin/aigatectl
 aigatectl [global flags] <resource> <command> [flags]
 ```
 
-`--help` / `-h` 与 `version` 是本地命令，不发 HTTP 请求；`aigatectl version` 打印
+`--help` / `-h` 与 `version`（不带 `--remote`）是本地命令，不发 HTTP 请求；`aigatectl version` 打印
 `aigatectl <版本> (local binary)` 后退出 0。
 
 `aigatectl` 与网关是**两个不同的二进制**，两边的版本必须区分：
@@ -36,7 +36,7 @@ aigatectl [global flags] <resource> <command> [flags]
 |---|---|---|
 | CLI 二进制自身的版本 | `aigatectl version` | 本机 `aigatectl`（带 `(local binary)` 标识） |
 | 后端服务的版本 / commit | `aigatectl build-info` | 远端网关，经 `GET /version` |
-| 后端服务的版本 / commit | `aigatectl version --remote` | 请求与输出同 `build-info`，但先打一行标明本地二进制版本与所查询的网关地址（该行只在请求成功后写 stdout；失败时 stdout 为空、诊断写 stderr、退出码 5） |
+| 后端服务的版本 / commit | `aigatectl version --remote` | 请求与输出同 `build-info`，但先打一行标明本地二进制版本与所查询的网关地址（该行只在请求成功后写 stdout；失败时 stdout 为空、诊断写 stderr，退出码见 §5） |
 
 ## 2. 配置与凭据
 
@@ -70,7 +70,7 @@ aigatectl [global flags] <resource> <command> [flags]
 ```bash
 aigatectl --help                       # 顶层：全局 flag 与资源列表
 aigatectl provider-models --help        # 资源级：上游部署下的命令
-aigatectl provider-models create --help # 命令级：该命令的 Usage / 参数
+aigatectl provider-models create --help # 命令级：该命令的 Usage 行
 aigatectl service-models --help         # 资源级：下游对外模型（原 routers）
 aigatectl self --help                  # self 下的命令（含子组 usage / keys / token / quota-requests / notifications）
 aigatectl self keys --help             # 子组：list/get/create/update/delete/rotate/usage
@@ -251,9 +251,9 @@ aigatectl self notifications --help    # 子组：list/read/read-all
 | 158 | `usage reconciliation` | `GET /admin/usage/reconciliation` → GET `/admin/usage/reconciliation` | `aigatectl usage reconciliation --start 2026-01-01 --end 2026-01-31` |
 | 159 | `usage outbox-retry` | `POST /admin/usage/outbox/retry` → POST `/admin/usage/outbox/retry` | `aigatectl usage outbox-retry --data '{"usage_ids":[]}'` |
 
-`health` 与 `metrics` 是单 token 命令（`aigatectl health`、`aigatectl metrics`）：
-`health` 不需要任何凭据，`metrics` 使用 admin token；其余命令为
-`<resource> <command>` 两级（`self` 子组为三级）。本地命令 `version` 与 `--help`
+`health`、`build-info` 与 `metrics` 是单 token 命令（`aigatectl health`、`aigatectl build-info`、
+`aigatectl metrics`）：`health` 与 `build-info` 不需要任何凭据，`metrics` 使用 admin token；
+其余命令为 `<resource> <command>` 两级（`self` 子组为三级）。本地命令 `version` 与 `--help`
 不计入这 159 条 HTTP 命令。
 带多段路径参数的命令用全局 flag 传参：`--id` 是前一段路径参数（正整数；`guardrails
 instantiate --id <template>` 与 `request-logs get --id <id>` 是字符串路径段，`calendar
@@ -324,8 +324,9 @@ delete --id` 是日期），`--sub-id` 是末段整数路径参数（如 `target
   `text/csv` 附件，CLI 原样打印）上。
 - `--scope`（`project` 或 `group`，服务端必填）与 `--period`（`YYYY-MM`，缺省当前业务月）只出现在
   `finops showback` 上；该命令只接受这三个 flag，非法值由网关返回 400。
-- `--start` / `--end` 出现在全部管理面用量命令（`usage summary`、`usage logs`、`usage turns`、`usage export`、
-  `usage dashboard`、`usage group-tree`、`usage reconciliation`）与 `mcp summary`、`agent summary` 上；`usage group-tree` 只接受这两个 flag。
+- `--start` / `--end` 出现在 `usage summary`、`usage logs`、`usage turns`、`usage export`、
+  `usage dashboard`、`usage group-tree`、`usage reconciliation` 与 `mcp summary`、`agent summary` 上；
+  `usage group-tree` 只接受这两个 flag。
   `usage reconciliation`、`mcp summary` 与 `agent summary` 的两个 flag 都可选（`YYYY-MM-DD` 按业务时区解释，或 RFC 3339）；同时缺省则区间不设时间边界
   （summary 类接口仍受调用记录保留期影响，对账报表则账本不过滤），区间为半开 `[start, end)`。
   对账报表只有 `ledger` 组按时间区间过滤；`reservations` 与 `outbox` 始终反映查询时刻的当前状态。
@@ -333,8 +334,10 @@ delete --id` 是日期），`--sub-id` 是末段整数路径参数（如 `target
 - `--agent` 只出现在 `usage dashboard` 上；按请求 `User-Agent` 归一化出的智能体（如 `codex`、`dsh`）过滤，仅与 `--group-by agent` 或 `--group-by date` 组合时有效（两者均可再带 `--endpoint`），其他组合返回 400。`--agent ""` 匹配未知智能体。
 - `--provider-model-id` 与 `--service-model-id` 是取代已退役 `--ai-model-id` 的两个模型维度：
   前者按上游部署（`ai_model` 行中 `model_type='up'`）过滤，后者按调用方请求的下游名（`ai_model` 行中 `model_type='down'`）过滤；
-  二者可同时给出；除 `self usage dashboard` 外所有用量命令都暴露它们（该命令不暴露 `--provider-model-id`）；
-  `request-logs list` 也提供 `--provider-model-id`。
+  二者可同时给出；`usage summary`、`usage logs`、`usage turns`、`usage export`、`usage dashboard` 与
+  `self usage summary`、`self usage logs`、`self usage by-model` 都同时暴露它们；`self usage dashboard`
+  只暴露 `--service-model-id`，`request-logs list` 只暴露 `--provider-model-id`，`usage group-tree`
+  与 `usage reconciliation` 两者都不接受。
 - `--year`（4 位年份，缺省按当前业务年度）只出现在 `calendar list` 上；
   `--from` / `--to`（ISO 4217 币种）只出现在 `rates list` 上，二者服务端均为必填，
   缺一个由网关返回 400。
@@ -372,8 +375,9 @@ cat credential.json | aigatectl credentials create --data -     # 或从 stdin �
 
 > **安全警告**：`--data` 的 JSON 字面量会出现在 argv 中，可能被 `ps`、shell 历史或
 > 进程列表看到。**含敏感字段的请求体——`provider-models discover` / `probe-protocols` 的一次性 `api_key`、
-> 凭据 `secrets`（`secret_value`）、导入数据里的明文 `token`、webhook `secret`——必须用
-> `--data @file` 或 `--data -`，绝不能放 argv。** 上游模型已不再保存 `api_key`，
+> 凭据 `secrets[].value`、密码（`password`、`current_password`、`new_password`、`smtp_password`）、
+> 自定义请求头映射（`custom_headers`、`custom_http_headers`、`upstream_headers`）、导入数据里的明文
+> `token`、webhook `secret`——必须用 `--data @file` 或 `--data -`，绝不能放 argv。** 上游模型已不再保存 `api_key`，
 > 只通过 `credential_id` 引用凭据；仅 `discover` 与 `probe-protocols` 接收一次性明文且不落库。
 > CLI 不检测请求体内容，是否走文件/stdin 由调用方负责。同理，凭据只从环境变量读取，
 > 不提供 `--token`。
@@ -386,7 +390,7 @@ cat credential.json | aigatectl credentials create --data -     # 或从 stdin �
   `error_kind` / `message`，能列出时返回 `ok:true` + `models: []`；入参与控制台
   「拉取模型」一致，接受一次性的 `api_key` 或 `credential_id`。
 - `provider-models probe-protocols` 以 `--data` 调 `POST /admin/provider-models/probe-protocols`；
-  响应含 `protocols`（确认支持的协议，按 Responses > Messages > Chat 排序）与 `results`
+  响应含 `protocols`（确认支持的协议，按 Responses > Messages > Completions 排序）与 `results`
   （每个对话端点的探测明细）。
 - 供应商协议集合使用 `protocol_types` 数组字段，出现在 `provider-models create` /
   `provider-models update` 以及 `provider-model-groups` 的创建/更新请求体；单值 `model_type`
@@ -401,14 +405,15 @@ cat credential.json | aigatectl credentials create --data -     # 或从 stdin �
   CLI 原样打印，不做 JSON 解码；JSON 响应中的金额为固定 9 位小数的字符串而非数字。
 - `metrics` 对应 `GET /metrics`，使用 admin token，原样打印 `text/plain` 的
   Prometheus 文本指标，不做 JSON 解码。
-- `DELETE` 类命令返回 `{"ok":true}`，原样输出。
+- 多数 `DELETE` 类命令返回 `{"ok":true}`，原样输出；`service-models delete` 与 `service-models targets-delete`
+  例外，返回 HTTP 204 空响应体（退出 0，stdout 为空）。
 - `create` / `rotate` 类命令响应里的 `token`（含 `self token rotate`）是一次性明文，只经 stdout 出现一次，
   不写日志、不缓存、不落盘；之后任何列表/详情接口都不再回显。
 - 管理面没有 `GET /admin/users/{id}`，故不提供 `users get`；也没有 `GET /admin/projects/{id}`，故不提供 `projects get`。
 - `project-admins get` / `project-admins set` 对应 `/admin/projects/{id}/admins`（仅
   `admin`；`--id` 为项目 id，`set` 以 `--data` 全量替换 `user_ids`）；`self projects` 对应
   `GET /api/user/projects`。
-- `health` 对应 `GET /healthz`，不需要任何凭据；`version` 是本地命令，报告的是
+- `health` 对应 `GET /healthz`，不需要任何凭据；`version`（不带 `--remote`）是本地命令，报告的是
   **aigatectl 二进制自身**，不发请求。
 - `build-info` 对应 `GET /version`，不需要凭据，原样打印**网关**的构建信息
   （`version`、`commit`、`build_time`、`dirty`、`go_version`、`started_at`、`features`），

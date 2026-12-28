@@ -116,8 +116,8 @@ only) must not be run against a 0.3.0 schema. The upgrade-only scripts for insta
 whose schema predates these columns are documented in `CHANGELOG.md` (0.3.0 → Database
 migration); fresh installs from the updated `sql/init.sql` already include all columns
 and tables.
-Incremental scripts for the Unreleased changes are listed in `CHANGELOG.md` → Unreleased →
-Database migration: for example `sql/20261226-quota-accounting.sql` adds
+Incremental scripts for the 0.4.0 changes are documented in `CHANGELOG.md` (0.4.0 → Breaking and
+0.4.0 → Database migration): for example `sql/20261226-quota-accounting.sql` adds
 `llm_usage_logs.usage_id` and the four quota/outbox tables, and `sql/20261227-finops.sql` adds
 the FinOps settings columns and tables. Fresh installs from `sql/init.sql` already include
 them and must not run those scripts.
@@ -127,15 +127,17 @@ them and must not run those scripts.
 Every option is available as both a command-line flag and a `AIGATE_*`
 environment variable. Precedence is: **flag > environment variable > default**.
 Configuration is validated at startup; an invalid value (unknown `db-type`,
-bad `timezone`, `usage-buffer < 1`, `webhook-buffer < 1`, a negative
-`webhook-delivery-retention-days`, a negative `response-retention-days` or one
-above 36500, a non-positive `response-background-timeout`, a
-`quota-exceeded-status` other than 429 or 403, a non-boolean `quota-fail-open`, an
-invalid `redis-url`, a negative
-`mcp-call-retention-days` or `agent-call-retention-days` or `notification-retention-days` or one above 36500, empty `addr`/`db-dsn`, a
-malformed master key, a missing master key when `-dev` is not set, a
-`-previous-master-key` without `-master-key`, a non-JSON-object `-alert-config`
-or an invalid alert rule)
+bad `timezone`, `usage-buffer < 1`, `webhook-buffer < 1`, a retention-days value
+outside `0`..`36500` (`webhook-delivery-retention-days`, `response-retention-days`,
+`mcp-call-retention-days`, `agent-call-retention-days`,
+`guardrail-run-retention-days` or `notification-retention-days`),
+`max-request-body-mb` outside `1`..`1024`, a non-positive
+`response-background-timeout`, a `quota-exceeded-status` other than 429 or 403, a
+non-boolean `quota-fail-open`, an invalid `redis-url`, empty `addr`/`db-dsn`, an
+empty `request-log`/`callback` name or an invalid config object/path for either or
+for `-alert-config`, a malformed master key, a missing master key when `-dev` is not
+set, a `-previous-master-key` without `-master-key`, `-migrate-encrypt` without a
+master key, or an invalid alert rule)
 makes the process exit rather than fall back silently.
 
 | Flag | Environment variable | Default | Validation / notes |
@@ -147,7 +149,7 @@ makes the process exit rather than fall back silently.
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | IANA name; used for quota windows and daily aggregation labels. Must load. |
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | Deprecated no-op, retained for backward compatibility. The value is still parsed and must be >= 1; usage accounting is synchronous and no longer uses this queue. |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | Capacity of the webhook event queue. Must be >= 1; an invalid value is rejected at startup rather than silently clamped. |
-| `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | Days to retain `webhook_deliveries` rows before they are pruned (`0` = keep forever). The dispatcher prunes at startup and then hourly; must be >= 0. |
+| `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | Days to retain `webhook_deliveries` rows before they are pruned (`0` = keep forever). The dispatcher prunes at startup and then hourly; must be >= 0 and <= 36500. |
 | `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | Site-level Responses storage switch. When `false` every request is treated as `store:false`, and `store` / `previous_response_id` / `conversation` / `background` all return `400` (an explicit `store:true` is rejected rather than silently rewritten). |
 | `-response-retention-days` | `AIGATE_RESPONSE_RETENTION_DAYS` | `7` | Days to retain `response_states` rows (`0` = keep forever). The gateway prunes at startup and then hourly; must be >= 0 and <= 36500. |
 | `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | Maximum run time of a `background:true` Responses job; rows that time out or are left behind by a restart are marked `failed`. Must be positive. |
@@ -160,9 +162,9 @@ makes the process exit rather than fall back silently.
 | `-master-key` | `AIGATE_MASTER_KEY` | (empty) | AES-256-GCM master key: 64 hex characters or base64 decoding to 32 bytes. **Required unless `-dev` is set**: without either the process refuses to start. With `-dev`, empty disables encryption (plaintext storage plus a startup warning). See "Secret encryption". |
 | `-previous-master-key` | `AIGATE_PREVIOUS_MASTER_KEY` | (empty) | Old master key for an online rotation window. Requires `-master-key` and must differ from it. When set, startup launches background rotation of the three secret columns to the current key. Remove it only after clearing old tokenvault entries. See "Secret encryption". |
 | `-migrate-encrypt` | — | `false` | One-off start-up switch: encrypt existing plaintext secret rows and exit without serving. Requires `-master-key`. See "Secret encryption". |
-| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite` or `es`. An unknown name is rejected at startup. Enabling it registers `GET /admin/request-logs` and `GET /admin/request-logs/{id}`. |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite`, `es` or `cls`. An unknown name is rejected at startup. Enabling it registers `GET /admin/request-logs` and `GET /admin/request-logs/{id}`. |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON object handed verbatim to the request-log plugin; a non-empty value must be a valid JSON object. |
-| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-request-log-config`. **Put ES credentials here**, not in the inline flag or argv. |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-request-log-config`. **Put backend credentials (ES or CLS) here**, not in the inline flag or argv. |
 | `-callback` | `AIGATE_CALLBACK` | `none` | Log callback implementation: `none` (default, off), `langfuse` or `langfuse_otel`. An unknown name is rejected at startup. |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | (empty) | Inline JSON object handed verbatim to the callback plugin; a non-empty value must be a valid JSON object. |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-callback-config`. **Put Langfuse credentials here**. |
@@ -179,10 +181,11 @@ enabling it needs **no SQL migration**. Implementation-specific configuration (a
 credentials) belongs in the JSON supplied via `-request-log-config-file`, which keeps
 secrets out of the process command line — see [docs/request-log.md](request-log.md).
 
-With `-request-log=es`, ES must be reachable and the index creatable **before the gateway
-starts**: `Init` probes/creates the index at startup (bounded by `timeout`, default `5s`)
-and a failure makes the gateway refuse to start. Runtime ES outages, by contrast, only
-produce warnings and never block the data plane.
+With `-request-log=es` (`timeout` default `5s`) or `-request-log=cls` (`timeout` default
+`10s`), the backend must be reachable and its index usable or creatable **before the gateway
+starts**: `Init` probes/creates the index at startup and a failure makes the gateway refuse
+to start. Runtime outages, by contrast, only produce warnings and never block the data
+plane.
 
 Log callbacks are also **off by default** (`-callback=none`). With `-callback=langfuse` the
 gateway asynchronously delivers a trace/generation to Langfuse per request; for the setup
@@ -313,7 +316,11 @@ Usage accounting and hard budgets are synchronous and backed by the database led
   Failures retry with exponential backoff; after the maximum attempts the row becomes `dead`
   with `last_error` and can be re-driven via `POST /admin/usage/outbox/retry`. Ledger rows are
   never rolled back by projection failures. `-usage-buffer` is a deprecated no-op: the flag is
-  still parsed and must be `>= 1`, but usage no longer uses a queue.
+  still parsed and must be `>= 1`, but usage no longer uses a queue. A price correction for a
+  ledger row whose outbox row is still `pending` or `dead` rewrites the cost/period in that
+  outbox payload and leaves the daily-summary and derived-row deltas to the outbox worker, so
+  the corrected amount is projected once; rows whose outbox is `done` (or that have no outbox
+  row) get the direct daily-summary and derived-row deltas instead.
 - **Reconciliation.** `GET /admin/usage/reconciliation` reports ledger counts/totals, unpriced
   rows (`price_id = 0`), reservation status counts and consistency anomalies, in-flight amount
   and estimation overshoot, and outbox pending/dead counts with dead-letter samples (CLI:
@@ -481,7 +488,7 @@ released — never lost, but the delay can be longer.
 
 ## Email notifications (SMTP)
 
-Notifications (threshold alert trigger/resolve events, and future producers) are stored in the
+Notifications (threshold-alert and FinOps cost-alert trigger/resolve events) are stored in the
 `notifications` table, one row per recipient. When SMTP is configured, the same notification is
 also mirrored to the recipient's account email; email delivery is asynchronous and retried, and a
 failure never affects the in-site notification. With no SMTP configuration, in-site notifications
@@ -745,10 +752,10 @@ never prints key material or tokens. Each finding is one structured slog line
 | `check` | Fields | Warns when |
 |---------|--------|------------|
 | `mode` | `dev` | — (reports whether `-dev` is active) |
-| `encryption` | `enabled`, `key_id`, `previous_key_id` | encryption is disabled (`key_id` / `previous_key_id` are empty when not configured) |
+| `encryption` | `enabled`, `key_id`, `previous_key_id` (plus `rotation`: `on-startup` while a previous key is configured) | encryption is disabled (`key_id` / `previous_key_id` are empty when not configured) |
 | `ssrf` | `allow_private_upstreams`, `source` (`flag` / `env` / `default`) | private/loopback upstreams are allowed |
-| `admin_bootstrap` | `outcome` (`existing` / `configured` / `generated`) | — (`generated` means the token was printed once at startup) |
-| `secret_rows` | `table`, `column`, `plaintext`, `current_key`, `legacy_v1`, `unknown_key` (one line per column) | any plaintext, legacy `enc:v1:`, or `unknown_key` row (any `enc:v2:` row not sealed by the current key, including old-key rows during a rotation window); or ciphertext rows while encryption is disabled; a failed scan is one line with `error` |
+| `admin_bootstrap` | `outcome` (`existing` / `configured` / `generated`; plus `token`: `printed once` when `generated`) | — (`generated` means the token was printed once at startup) |
+| `secret_rows` | `table`, `column`, `plaintext`, `current_key`, `legacy_v1`, `unknown_key` (one line per column; plus `action`: `run -migrate-encrypt` when plaintext rows exist) | any plaintext, legacy `enc:v1:`, or `unknown_key` row (any `enc:v2:` row not sealed by the current key, including old-key rows during a rotation window); or ciphertext rows while encryption is disabled; a failed scan is one line with `error` |
 | `risky_flags` | `metrics_public` | `-metrics-public=true` |
 
 The three scanned columns are `credentials.secrets_json`, `webhooks.secret` and
@@ -783,9 +790,11 @@ the gateway does not recreate or reprint the admin.
 
 ### Request limits
 
-Request bodies are limited to 1 MiB. The HTTP server uses a 10-second header
-read timeout; upstream calls use a 5-minute client timeout (30 minutes for a
-streaming `/v1/messages` request).
+Admin and user-plane request bodies are limited to 1 MiB; data-plane `/v1/*`
+requests default to 200 MiB (`-max-request-body-mb`, 1–1024). The HTTP server uses
+a 10-second header read timeout; upstream calls use a 5-minute timeout;
+decision-model calls use 2 minutes, and streaming `/v1/messages` and `/v1/responses`
+requests (and Gemini streaming) may run up to 30 minutes.
 
 ### Health check
 
@@ -808,16 +817,17 @@ curl -sS "http://127.0.0.1:8080/admin/webhooks/1/deliveries?page=1&page_size=50"
   -H "Authorization: Bearer <ADMIN_TOKEN>"
 ```
 
-Each record carries `status`, `attempts`, `last_status`, and `last_error`, which
-distinguishes a receiver that is down (`network_unreachable`, `last_status` 0)
-from one returning an error (`last_status` 5xx). Because delivery is
+Each record carries `status`, `attempts`, `last_status`, and `last_error`; an
+unreachable receiver has `last_status` 0 and the transport error in `last_error`,
+while a receiver returning an error reports `last_status` 5xx. Because delivery is
 asynchronous, a receiver that is slow or unavailable cannot affect the data
 plane: when the event queue (`-webhook-buffer`) is full, events are dropped and
 counted rather than blocking.
 
-> **No retention policy.** Delivery records are not trimmed or expired by the
-> gateway; they accumulate indefinitely. There is no built-in TTL or pruning
-> job, so plan to archive or delete old `webhook_deliveries` rows yourself.
+> **Delivery-record retention.** `webhook_deliveries` rows are pruned by
+> `-webhook-delivery-retention-days` (default `7`; `0` keeps them forever): the
+> dispatcher prunes expired rows at startup and then hourly. Set it to `0` to keep
+> the history indefinitely and archive or delete old rows yourself.
 
 ## Building and testing
 
@@ -829,8 +839,9 @@ make test-e2e       # end-to-end smoke test on SQLite (no external service neede
 make test-e2e-mysql # the same suite on MySQL (starts a mysql:8.0 container; requires Docker)
 ```
 
-Building from source requires **Go 1.27+** (the Go SDK and Go 1.22 routing patterns used by
-the MCP gateway are pinned to that version).
+Building from source requires **Go 1.27+** (`go.mod` declares `go 1.27.0`). `make build`
+also builds the embedded WebUI first, so it additionally requires Node.js and pnpm (the
+Dockerfile uses `node:22-alpine` and pins `pnpm@10.4.1`).
 
 `make test-e2e` builds both binaries and drives them with a mock upstream against a
 throwaway SQLite database (created by the gateway via `AutoMigrate`, deleted after the run).
@@ -867,10 +878,11 @@ the production default is now `false`.
 
 1. Stop all 0.3.0 replicas.
 2. On MySQL, run the schema migrations required by 0.4.0 — in particular
-   `sql/20261223-remove-routing-scope.sql`, `sql/20261225-user-access-token.sql`
-   and `sql/20261225-quota-unit.sql`, plus any other script required by the
-   `CHANGELOG.md` 0.4.0 notes and the MySQL sections below — and rebuild from the
-   updated `sql/init.sql` for the `protocol_type` JSON-array change. SQLite uses
+   `sql/20261223-remove-routing-scope.sql`, `sql/20261225-user-access-token.sql`,
+   `sql/20261225-quota-unit.sql`, `sql/20261226-quota-accounting.sql` and
+   `sql/20261227-finops.sql`, plus any other script required by the `CHANGELOG.md`
+   0.4.0 notes and the MySQL sections below — and rebuild from the updated
+   `sql/init.sql` for the `protocol_type` JSON-array change. SQLite uses
    AutoMigrate at startup.
 3. Start 0.4.0 on all replicas with the same master key the 0.3.0 deployment used,
    or set a master key now if it had none (no previous key is needed in this step).
@@ -921,29 +933,33 @@ MySQL deployments do **not** auto-migrate; SQLite deployments pick everything up
 AutoMigrate at startup. On MySQL, run the scripts below **in this order** before
 starting the new binary. A fresh install only needs `sql/init.sql`. The first four
 are not idempotent — a second run fails with `Duplicate column name`, which is
-deliberate. **The fifth is the exception**: `sql/20261214-mcp-gateway.sql` contains
-only `CREATE TABLE IF NOT EXISTS` and can be re-run.
+deliberate. **The last two are exceptions**: `sql/20261214-guardrails.sql` and
+`sql/20261214-mcp-gateway.sql` contain only `CREATE TABLE IF NOT EXISTS` and can be
+re-run.
 
 ```bash
 mysql -u... -p dbname < sql/20261123-cost-billing.sql         # billing_mode + prices/rates
 mysql -u... -p dbname < sql/20261124-auto-routing.sql         # model routers + auto routing
 mysql -u... -p dbname < sql/20261124-model-capabilities.sql   # context_window, max_output_tokens, supports_image, effort_levels
 mysql -u... -p dbname < sql/20261130-model-compat-options.sql # compat_options (backfilled to '{}')
+mysql -u... -p dbname < sql/20261214-guardrails.sql          # guardrail tables: guardrails / guardrail_bindings / guardrail_runs
 mysql -u... -p dbname < sql/20261214-mcp-gateway.sql         # MCP tables: mcp_servers / api_key_mcp_servers / mcp_tool_calls
 ```
 
-All five only add columns/tables and rewrite no existing rows, so they can run online
-without downtime; existing models keep their previous behaviour until someone sets the
-new fields. The `response_states` table for stateful Responses calls is created by
+All six only add columns/tables and backfill newly added columns (plus migrate an enabled
+legacy auto-router config into one `model_routers` row when present); they delete no existing
+data and can run online, though the column additions may lock tables briefly. Existing models
+keep their previous behaviour until someone sets the new fields. The `response_states` table
+for stateful Responses calls is created by
 AutoMigrate on SQLite and is part of `sql/init.sql` for MySQL — run that script first if
 the instance predates it. MCP routes are always registered with no separate switch; with no
 upstream servers registered the list is simply empty.
 
-**Run the fifth script on every upgrade.** Existing key-management
+**Run the `sql/20261214-mcp-gateway.sql` script on every upgrade.** Existing key-management
 endpoints read `api_key_mcp_servers` on this version: `BuildKeyResponse` / `ListKeyResponses`
 call `ListMCPServers` and credential deletion calls `CountMCPCredentialRefs`. On a MySQL
 instance where `sql/20261214-mcp-gateway.sql` has not been applied, those pre-existing key
-CRUD/list and credential-delete requests fail with 500. The upgrade must apply all five
+CRUD/list and credential-delete requests fail with 500. The upgrade must apply all six
 scripts before starting the new binary.
 
 The data-plane body limit is a flag rather than a schema change: `-max-request-body-mb`
@@ -1217,3 +1233,27 @@ is not (a second run fails with `Duplicate column name`, deliberately). SQLite p
 and columns through AutoMigrate at startup. Fresh installs from the updated `sql/init.sql` already
 include them and must not run the script. SMTP settings configured through the admin console take
 effect without a restart (see "Email notifications (SMTP)").
+
+### Additional 0.4.0 schema upgrade scripts (MySQL only)
+
+The remaining 0.4.0 schema changes below also require their scripts on a MySQL instance
+whose schema predates them (they are documented in `CHANGELOG.md`). Run the matching
+scripts before starting the new binary. Fresh installs from the updated `sql/init.sql`
+already contain all of them and must not run the scripts; SQLite picks them up through
+AutoMigrate at startup. Scripts containing only `CREATE TABLE IF NOT EXISTS`
+(`sql/20261225-quota-increase-request.sql`) are safe to re-run; scripts with `ALTER TABLE`
+are upgrade-only, and a second run fails with `Duplicate column name` / `Duplicate key name`,
+deliberately.
+
+```bash
+mysql -u... -p dbname < sql/20261222-tenant-hierarchy-quota.sql # user/group/site limits + quota_soft_alerts
+mysql -u... -p dbname < sql/20261224-user-login.sql            # users email/password_hash + user_sessions
+mysql -u... -p dbname < sql/20261225-quota-unit.sql            # settings.quota_unit
+mysql -u... -p dbname < sql/20261225-user-profile.sql          # users display_name + active_username_key
+mysql -u... -p dbname < sql/20261225-quota-increase-request.sql # quota_requests table
+mysql -u... -p dbname < sql/20261225-usage-turns.sql           # turn_key/turn_source/turn_id/request_id columns + indexes
+mysql -u... -p dbname < sql/20261226-agent-summary.sql         # agents probe-health columns + agent_calls index
+mysql -u... -p dbname < sql/20261226-mcp-summary.sql           # mcp_servers probe-health columns + mcp_tool_calls index
+mysql -u... -p dbname < sql/20261226-quota-accounting.sql      # usage_id + quota/outbox tables
+mysql -u... -p dbname < sql/20261227-finops.sql                # FinOps settings columns + alert override/state tables
+```

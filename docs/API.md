@@ -22,7 +22,7 @@ All examples below use the base URL `http://127.0.0.1:8080`.
 | Build info | `/version` | none | — |
 | Prometheus metrics | `/metrics` | `Authorization: Bearer <token>` by default; none when `-metrics-public=true` | Access token of a user with `role=admin` (`gk-…`) |
 
-The `Authorization` header value must start with `Bearer ` (case-insensitive scheme match on the admin plane; the data plane requires the exact `Bearer ` prefix). The token is trimmed of surrounding whitespace. Tokens are never accepted from query strings or other headers. On `/v1/messages` and the MCP plane, an `x-api-key` header takes precedence over `Authorization` when both are present.
+The `Authorization` header value must start with `Bearer ` (case-insensitive scheme match on the admin plane; the data plane requires the exact `Bearer ` prefix). The token is trimmed of surrounding whitespace. Tokens are never accepted from query strings or other headers. On `/v1/messages`, the MCP plane, and the A2A plane, an `x-api-key` header takes precedence over `Authorization` when both are present.
 
 On the user plane, a `user`, `group_admin`, or `project_admin` token is forced to act on its own data; an `admin` token may target another user with `?user_id=`. A `project_admin` token may also select a project it is bound to with `?project_id=` (§4.9).
 
@@ -100,6 +100,7 @@ On startup the gateway ensures that at least one `role=admin` user exists:
 - The data plane (`/v1/*`) caps request bodies at **200 MiB** by default, configurable with `-max-request-body-mb` (`AIGATE_MAX_REQUEST_BODY_MB`, 1–1024); the admin and user planes stay at 1 MiB. Larger bodies are rejected outright — never truncated: the data plane returns `413`, the admin and user planes return `400`, all with `request body too large`.
 - Write endpoints require a JSON object body. An empty body yields `400`: the data plane reports `invalid json body`; the admin and user planes append the parser cause, e.g. `invalid json body: EOF`.
 - The MCP plane (`/mcp*`) is capped separately by the MCP SDK at **8 MiB** (`MaxRequestBodyBytes`), outside the 1 MiB `httpx` limit; `tools/call` arguments can be large text.
+- The A2A plane (`POST /a2a/{name}`) caps JSON-RPC request bodies separately at **8 MiB**.
 
 ## 2. Data plane
 
@@ -1132,7 +1133,8 @@ the data plane only ever reaches enabled Agents.
 
 - Authentication uses a data-plane key (`sk-ag-…`) via `x-api-key` (preferred) or
   `Authorization: Bearer`. A missing token yields `401 missing API key`; an unknown, disabled or
-  expired key yields `401 invalid API key` (an expired key also emits one `key.expired` event).
+  expired key — or an unknown, disabled or missing key owner user — yields `401 invalid API key`
+  (an expired key also emits one `key.expired` event).
   A 401 carries a `WWW-Authenticate: Bearer` challenge.
 - The key must be granted the Agent via `api_key_agents` (written through the `agents` field of
   keys in §3.3); otherwise `403 agent is not available to this key`. An unregistered or disabled
@@ -1324,6 +1326,7 @@ the row to the existing destination instance and retains the old instance with a
 | `url` | string | Rejected with `400` if empty. |
 | `credential_id` | integer | `> 0` must reference an existing credential; `0` detaches the reference. |
 | `protocol_types` | array of string | Protocol set (stored in `ai_model.protocol_type`). Must be valid enum values; a one-element array may use any protocol, while a multi-element array may only contain the three chat protocols. Deduplicated and sorted as Responses > Messages > Completions. |
+| `billing_mode` | string | `per_token` or `input_only`; validated like create. |
 | `custom_http_headers` | object \| null | An object replaces the value; `null` clears it. |
 | `compat_options` | object \| null | An object replaces the whole value; `null` or `{}` clears it. Same validation as on create. |
 | `quota_day` | integer | |
@@ -1940,7 +1943,9 @@ For a `group_admin`, this section exposes only keys owned by projects inside its
 list/get/update/delete/rotate return `404 key not found` for keys owned by normal users or
 out-of-scope projects. `POST /admin/keys` requires the owner to be an in-scope project and
 `group_id` to equal that project's `group_id` (`403 insufficient permission` /
-`400 group_id must match the project's group_id`).
+`400 group_id must match the project's group_id`). `PUT /admin/keys/{id}` also rejects
+`mcp_servers` or `agents` (even `[]`) from a `group_admin` with
+`403 group_admin cannot update mcp_servers or agents`.
 
 Key objects returned by the API:
 
@@ -2094,6 +2099,9 @@ Partial update.
 
 `user_id` and `group_id` are not updatable.
 
+`group_admin` cannot submit `mcp_servers` or `agents` (even `[]`); doing so returns
+`403 group_admin cannot update mcp_servers or agents`.
+
 ```bash
 curl -X PUT http://127.0.0.1:8080/admin/keys/1 \
   -H "Authorization: Bearer <ADMIN_TOKEN>" \
@@ -2107,6 +2115,7 @@ Response `200 OK` — the updated key object (no `token`).
 |--------|-----------|
 | 200 | Updated. |
 | 400 | Invalid JSON; invalid binding set; invalid MCP grant set or unknown server; negative rate/concurrency limits (`rpm_limit must not be negative` / `tpm_limit must not be negative` / `max_parallel_requests must not be negative`), empty map keys or unknown downstream names in `model_rpm_limit` / `model_tpm_limit` (`... must not be negative`, `model_..._limit key must not be empty`, `unknown service model "…"`); invalid id. |
+| 403 | `group_admin` submitted `mcp_servers` or `agents` (even `[]`) — `group_admin cannot update mcp_servers or agents`. |
 | 404 | Key not found. |
 
 #### DELETE /admin/keys/{id}
@@ -2148,7 +2157,7 @@ User objects returned by the API:
 | `group_id` | integer | `0` when unset. |
 | `email` | string | Login email, trimmed and lowercased; `""` when unset. |
 | `has_password` | bool | Whether a login password is set. The password and its hash are never returned. |
-| `enabled` | bool | Disabled users fail authentication with `401`. |
+| `enabled` | bool | Disabled users fail authentication with `401`, and their data-plane keys return `401 invalid API key` while disabled. |
 | `token_quota_rules` | string | Per-user personal budget rule JSON; `""` means unconfigured (fall back to group member default rules, then `settings.default_token_quota_rules`). |
 | `rpm_limit` | integer | User-wide requests per minute (`0` = unlimited). |
 | `tpm_limit` | integer | User-wide tokens per minute (`0` = unlimited). |
@@ -2648,6 +2657,7 @@ Per-request usage details, newest first. Accepts the same time-range and id filt
       "currency": "CNY",
       "cost_vendor_nanos": "500000000",
       "cost_platform_nanos": "500000000",
+      "count_toward_quota": true,
       "created_at": "2026-09-01T16:00:00Z"
     }
   ],
@@ -4269,8 +4279,11 @@ returned a router identifier header; that header is gone, and usage has no `rout
 
 ### 3.12 Request Logs
 
-Request logs record the raw client-side request/response pair for every inference
-ingress. They are **off by default** (`-request-log=none`): the two routes below are
+Request logs record the client-side request/response pair for a fixed set of inference
+ingresses (POST `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/decisions`,
+`/decisions`, `/v1/systemone` and `/systemone`; `/v1/embeddings`, `/v1/images/generations`
+and `/v1/rerank` are not captured). Keyword guardrail matches in either body are replaced
+with masked fragments before storage. They are **off by default** (`-request-log=none`): the two routes below are
 registered only when a plugin is enabled and return `404` otherwise. Only admins can
 read them (they hang off the existing `/admin/` auth subtree). Each captured request
 carries an `X-AIGate-Request-Id` response header equal to the log row's `id`. See
@@ -4294,7 +4307,7 @@ All 14 filter parameters are optional and may be combined; `0` / empty means "no
 | `status_code` | integer | Exact HTTP status code match. |
 | `stream` | bool | `true` / `false` — only streaming or non-streaming rows. |
 | `min_latency_ms` / `max_latency_ms` | integer | Inclusive latency bounds (ms). `min > max` → `400 invalid latency range`. |
-| `q` | string | Full text, best effort: `LIKE` in sqlite, `multi_match` in ES; no consistent scoring is promised. |
+| `q` | string | Full text, best effort: `LIKE` in sqlite, `multi_match` in ES, literal CQL search in CLS; no consistent scoring is promised. |
 | `page` / `page_size` | integer | Defaults `1` / `50`; `page_size` capped at `500`. `(page-1)*page_size + page_size` must not exceed the shared `10000` result window, else `400 page out of range`. |
 
 ```json
@@ -4332,7 +4345,7 @@ All 14 filter parameters are optional and may be combined; `0` / empty means "no
 `logs` is `[]` (never `null`) when nothing matches. `model` is the model name parsed from
 the request body, while `provider_model_id` is the upstream `ai_model.id` actually used or
 last attempted for the request; it is `0` when no upstream was attempted, including
-requests rejected before forwarding. Both implementations return the same
+requests rejected before forwarding. All built-in implementations return the same
 field set and the same filter/pagination semantics. `created_at` is UTC; `error` is a
 status classification only when `status_code >= 400`; `truncated` marks a body cut at the
 capture limit: the request body follows `-max-request-body-mb` (default 200 MiB) and the
@@ -4350,9 +4363,10 @@ when `api_key_id` refers to a missing key), `500` (storage error).
 #### GET /admin/request-logs/{id}
 
 Returns the full entry for one request: the list row plus `request_body`,
-`response_body`, `request_headers` and `response_headers`. `request_body` is the raw
-client request body as sent; `response_body` is the raw response body (the raw SSE bytes
-for streaming responses). Header fields are JSON objects of whitelisted headers.
+`response_body`, `request_headers` and `response_headers`. `request_body` is the
+client request body as sent; `response_body` is the response body (the raw SSE bytes
+for streaming responses); keyword guardrail matches in either body are masked before
+storage and unmatched content is stored as-is. Header fields are JSON objects of whitelisted headers.
 Credential headers are never stored.
 
 Path parameter `id` — the 32-character hex request ID from `X-AIGate-Request-Id`.
@@ -4460,7 +4474,8 @@ value other than `true`/`false` yields `400 enabled must be true or false`.
 `POST /admin/mcp/servers/test` and `POST /admin/mcp/servers/{id}/test` connect to the upstream,
 complete `initialize` and fetch `tools/list`, following the same convention as §3.1's model
 connectivity probe: **always 200**, with success/failure in `ok`; only "server not found" (404),
-"invalid id" (400) and credential-resolution failures (500) use the unified error envelope:
+"invalid id" (400), unreadable/invalid stored config (500) and credential-resolution failures
+(500) use the unified error envelope:
 
 | Field | Type | Notes |
 |-------|------|-------|
@@ -4476,7 +4491,8 @@ HTTP 401/403 from the upstream yields `error_kind=unauthorized` with
 `message=upstream rejected credential`.
 
 `GET /admin/mcp/servers/{id}/tools` responds `200 OK`, including tools filtered out by the
-server-level allow/deny lists:
+server-level allow/deny lists; a config/credential failure or an upstream catalog failure
+returns the unified `500 internal server error`:
 
 ```json
 {"tools": [{"name": "echo", "description": "Echo the input", "allowed": true}]}
@@ -5547,7 +5563,7 @@ newest-first ordering, and row-level isolation are unchanged. `/admin/usage/logs
 `/api/user/keys` lets a user mint and manage their own data-plane keys. Four guardrails apply:
 
 - **Count limit** — `settings.user_key_limit` (default `5`; `0` = unlimited). Exceeding it returns `400 key limit reached (limit N)`.
-- **Model scope** — a new or updated key may only bind downstream service models inside the member's effective allowlist: the owner's `users.allowed_model_ids` intersected with the effective group allowlist (`user_groups.allowed_model_ids_cap` ∩ `user_groups.allowed_model_ids` along the active ancestor chain). An empty layer means "not restricted"; when every layer is empty the user may bind any enabled downstream service model. Creating a key uses the user's current group; updating uses the key's `group_id` snapshot. Binding a service model outside the set returns `400 model not available for this user`; when an allowlist exists but the intersection has no models, it returns `400 no available models, please contact an administrator`.
+- **Model scope** — a new or updated key may only bind downstream service models inside the member's effective allowlist: the owner's `users.allowed_model_ids` intersected with the effective group allowlist (`user_groups.allowed_model_ids_cap` ∩ `user_groups.allowed_model_ids` along the active ancestor chain). An empty layer means "not restricted"; when every layer is empty the user may bind any non-deleted downstream service model (whether enabled or not). Creating a key uses the user's current group; updating uses the key's `group_id` snapshot. Binding a service model outside the set returns `400 model not available for this user`; when an allowlist exists but the intersection has no models, it returns `400 no available models, please contact an administrator`.
   A wildcard binding (`service_model_id: 0`) is rejected on this plane (`403 model not available for this user`) and does not affect the scope.
 - **MCP grant scope** — `mcp_servers` (§3.3) is readable on the user plane; on create or update it may only select servers and tools already granted to the user's existing keys (a per-user union, not a site-wide one). Exceeding it returns `403 mcp server not available for this user` or `403 mcp tool not available for this user`. The whole request is validated before any write.
 - **Agent grant scope** — `agents` (§3.3) on create or update may only select Agents already granted to the user's existing keys (a per-user union, not a site-wide one). Exceeding it returns `403 agent not available for this user`. The whole request is validated before any write.
@@ -5947,7 +5963,8 @@ URL with `?sessionid=`, and clients POST to that URL.
 - Every MCP HTTP request (including GET/POST/DELETE carrying a session id) is authenticated
   again. `x-api-key` takes precedence over `Authorization: Bearer`; both carry a data-plane
   `sk-ag-…` key. A missing token yields `401 missing API key`; an unknown, disabled or expired key
-  yields `401 invalid API key` (indistinguishable), and an expired key also emits one
+  — or an unknown, disabled or missing key owner user — yields `401 invalid API key`
+  (indistinguishable), and an expired key also emits one
   `key.expired` event.
 - The accessible server set comes from `api_key_mcp_servers`; disabled or deleted servers are
   absent from the registry and are never invented. The aggregate endpoint can **narrow** the set
@@ -6231,13 +6248,14 @@ See [docs/deploy.md](deploy.md) for the full runbook, including the warning to b
 
 | Topic | Detail |
 |-------|--------|
-| Request log / callback capture | Request/response capture (request log and callback middleware) covers `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/decisions`, `/v1/systemone`; `/v1/embeddings`, `/v1/images/generations` and `/v1/rerank` are **not** captured in this release. |
+| Request log capture | Request-log middleware covers the fixed POST paths `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/decisions`, `/decisions`, `/v1/systemone` and `/systemone`; `/v1/embeddings`, `/v1/images/generations` and `/v1/rerank` are **not** captured in this release. |
+| Callback capture | Callback middleware captures only the three chat paths `/v1/chat/completions`, `/v1/messages` and `/v1/responses`; it does **not** capture the decisions/systemone ingresses or embeddings/images/rerank. |
 | Upstream URL joining | See "Upstream URL joining" below. Trailing slashes on `url` are trimmed. |
 | SSRF policy | Outbound requests (upstreams and webhook receivers) always run through URL, dial and redirect validation. Private/loopback targets are **blocked by default**; allow them explicitly with `-allow-private-upstreams=true` (or `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`), or run with `-dev` where the default is `true`. The permanently denied set (cloud metadata, link-local, unspecified, multicast, TEST-NET) is blocked in every configuration. |
 | Body size | 200 MiB per request on the data plane by default (`-max-request-body-mb`), 1 MiB on the admin/user planes; larger bodies are rejected (`413` on the data plane, `400` on the admin/user planes) — never truncated. |
 | Business timezone | Affects quota windows and usage/date bookkeeping only; it does not change API responses. |
 | Usage write path | The ledger row is committed synchronously before a successful terminal response; if accounting fails the request fails instead of succeeding. Derived aggregates are projected asynchronously through the usage outbox. Amounts that cannot be computed are still booked as zero/partial values: no effective price or a pricing failure yields zero amounts and `price_id = 0` (counted as `ledger.unpriced_rows` in `GET /admin/usage/reconciliation`), while a missing FX rate keeps the model-currency amount and sets only the platform amount to zero (the row may keep a non-zero `price_id`). The gateway is still not the upstream bill's source of truth. |
-| Delivery retention | `webhook_deliveries` rows are kept indefinitely — there is no TTL, pruning, or table cap. |
+| Delivery retention | `webhook_deliveries` rows are pruned by `-webhook-delivery-retention-days` (default `7`; `0` = keep forever): the dispatcher prunes once at startup and then hourly; there is no table cap. |
 
 #### Upstream URL joining
 
@@ -6303,8 +6321,8 @@ implementation (see [docs/request-log.md](request-log.md)).
 
 | Flag | Environment variable | Default | Notes |
 |------|----------------------|---------|-------|
-| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Implementation name: `none` / `sqlite` / `es`. Unknown names are rejected at startup. |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Implementation name: `none` / `sqlite` / `es` / `cls`. Unknown names are rejected at startup. |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON object passed verbatim to the implementation; a non-empty value must be a valid JSON object. |
-| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-request-log-config`. Use it for ES credentials so they stay out of argv. |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-request-log-config`. Use it for ES/CLS credentials so they stay out of argv. |
 
 The core storage schema is unchanged — **no SQL migration is needed**.

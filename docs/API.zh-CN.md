@@ -22,7 +22,7 @@ Tencent Cloud AIGate 是自托管的 LLM API 网关。对外提供六个层面�
 | 构建信息 | `/version` | 无 | — |
 | Prometheus 指标 | `/metrics` | 默认 `Authorization: Bearer <token>`；`-metrics-public=true` 时为无 | `role=admin` 用户的访问 token（`gk-…`） |
 
-`Authorization` 头的值必须以 `Bearer ` 开头（管理面对 scheme 大小写不敏感；数据面要求精确的 `Bearer ` 前缀）。token 两端的空白会被去除。不接受来自查询串或其他头的 token。`/v1/messages` 与 MCP 面上若同时携带 `x-api-key` 与 `Authorization`，以 `x-api-key` 为准。
+`Authorization` 头的值必须以 `Bearer ` 开头（管理面对 scheme 大小写不敏感；数据面要求精确的 `Bearer ` 前缀）。token 两端的空白会被去除。不接受来自查询串或其他头的 token。`/v1/messages`、MCP 面与 A2A 面上若同时携带 `x-api-key` 与 `Authorization`，以 `x-api-key` 为准。
 
 用户面上，`user`、`group_admin` 与 `project_admin` 角色 token 被强制作用于本人数据；`admin` 角色 token 可用 `?user_id=` 指定其他用户。`project_admin` token 还可通过 `?project_id=` 选择其已绑定的项目（见 §4.9）。
 
@@ -97,6 +97,7 @@ Tencent Cloud AIGate 是自托管的 LLM API 网关。对外提供六个层面�
 - 数据面（`/v1/*`）请求体默认上限为 **200 MiB**，可用 `-max-request-body-mb`（`AIGATE_MAX_REQUEST_BODY_MB`，1–1024）调整；管理面与用户面仍为 1 MiB。超限**直接拒绝、不做截断**：数据面返回 `413`，管理面与用户面返回 `400`，文案均为 `request body too large`。
 - 写接口要求 JSON 对象请求体；空请求体返回 `400`：数据面文案为 `invalid json body`，管理面与用户面附带解析器原因（如 `invalid json body: EOF`）。
 - MCP 面（`/mcp*`）单独由 MCP SDK 限 **8 MiB**（`MaxRequestBodyBytes`），不受 `httpx` 的 1 MiB 约束；`tools/call` 的 arguments 可能是大段文本。
+- A2A 面（`POST /a2a/{name}`）单独将 JSON-RPC 请求体限为 **8 MiB**。
 
 ## 2. 数据面
 
@@ -1094,8 +1095,8 @@ OpenAI 入口返回 `{"type":"refusal","name":...}`；System One 上游的 422 `
 | POST | `/a2a/{name}` | A2A JSON-RPC 2.0 转发；请求体上限 8 MiB |
 
 - 以数据面密钥（`sk-ag-…`）鉴权：`x-api-key` 优先，其次 `Authorization: Bearer`。
-  缺少 token 返回 `401 missing API key`；密钥不存在、已禁用或已过期返回 `401 invalid API key`
-  （过期时另发一次 `key.expired` 事件）。401 响应带 `WWW-Authenticate: Bearer` 认证挑战。
+  缺少 token 返回 `401 missing API key`；密钥不存在、已禁用或已过期，或其属主用户不存在、已禁用，
+  返回 `401 invalid API key`（过期时另发一次 `key.expired` 事件）。401 响应带 `WWW-Authenticate: Bearer` 认证挑战。
 - 密钥必须通过 `api_key_agents` 被授予该 Agent（通过 §3.3 密钥的 `agents` 字段写入），
   否则返回 `403 agent is not available to this key`。未登记或已停用的 Agent 返回
   `404 agent not found`。`POST /a2a/{name}` 的 401 / 403 / 404 与 500 使用 JSON-RPC 2.0
@@ -1276,6 +1277,7 @@ key 已被占用时由既有目的地实例接管该行并保留旧实例、记�
 | `url` | string | 为空返回 `400`。 |
 | `credential_id` | integer | `> 0` 必须引用存在的凭据；`0` 解除引用。 |
 | `protocol_types` | string[] | 协议集合（落库到 `ai_model.protocol_type`）。必须是合法枚举；单元素可为任意协议，多元素仅限三种对话协议；服务端去重并按 Responses > Messages > Completions 排序。 |
+| `billing_mode` | string | `per_token` 或 `input_only`；校验同创建。 |
 | `custom_http_headers` | object \| null | 对象则替换；`null` 清空。 |
 | `compat_options` | object \| null | 对象则整体替换；`null` 或 `{}` 清空；校验同创建。 |
 | `quota_day` | integer | |
@@ -1832,6 +1834,8 @@ curl -X POST http://127.0.0.1:8080/admin/credentials \
 遇到普通用户密钥或范围外项目密钥时返回 `404 key not found`。`POST /admin/keys` 要求属主
 是范围内的项目，且 `group_id` 必须等于该项目的 `group_id`（否则分别返回
 `403 insufficient permission` / `400 group_id must match the project's group_id`）。
+`PUT /admin/keys/{id}` 还拒绝 `group_admin` 提交 `mcp_servers` 或 `agents`（即使为 `[]`），
+返回 `403 group_admin cannot update mcp_servers or agents`。
 
 密钥对象的字段：
 
@@ -1983,6 +1987,9 @@ curl -X POST http://127.0.0.1:8080/admin/keys \
 
 `user_id` 与 `group_id` 不可更新。
 
+`group_admin` 不能提交 `mcp_servers` 或 `agents`（即使为 `[]`），否则返回
+`403 group_admin cannot update mcp_servers or agents`。
+
 ```bash
 curl -X PUT http://127.0.0.1:8080/admin/keys/1 \
   -H "Authorization: Bearer <ADMIN_TOKEN>" \
@@ -1996,6 +2003,7 @@ curl -X PUT http://127.0.0.1:8080/admin/keys/1 \
 |--------|------|
 | 200 | 已更新。 |
 | 400 | JSON 非法；绑定集合非法；MCP 授权集合非法或引用不存在的服务器；限流/并发值为负（`rpm_limit must not be negative` / `tpm_limit must not be negative` / `max_parallel_requests must not be negative`）；`model_rpm_limit` / `model_tpm_limit` 含负值、空键或未知下游名（`... must not be negative`、`model_..._limit key must not be empty`、`unknown service model "…"`）；id 非法。 |
+| 403 | `group_admin` 提交了 `mcp_servers` 或 `agents`（即使为 `[]`）—— `group_admin cannot update mcp_servers or agents`。 |
 | 404 | 密钥不存在。 |
 
 #### DELETE /admin/keys/{id}
@@ -2037,7 +2045,7 @@ curl -X PUT http://127.0.0.1:8080/admin/keys/1 \
 | `group_id` | integer | 未设置时为 `0`。 |
 | `email` | string | 登录邮箱（trim 后小写）；未设置时为空串。 |
 | `has_password` | bool | 是否已设置登录密码；密码与哈希不会返回。 |
-| `enabled` | bool | 禁用后鉴权返回 `401`。 |
+| `enabled` | bool | 禁用后鉴权返回 `401`，禁用期间名下数据面密钥返回 `401 invalid API key`。 |
 | `token_quota_rules` | string | 个人预算规则 JSON；`""` 表示未配置（回退组默认成员策略 → `settings.default_token_quota_rules`）。 |
 | `rpm_limit` | integer | 用户整体每分钟请求数上限（`0` = 不限）。 |
 | `tpm_limit` | integer | 用户整体每分钟 token 上限（`0` = 不限）。 |
@@ -2505,6 +2513,7 @@ curl -X POST http://127.0.0.1:8080/admin/user-groups \
       "currency": "CNY",
       "cost_vendor_nanos": "500000000",
       "cost_platform_nanos": "500000000",
+      "count_toward_quota": true,
       "created_at": "2026-09-01T16:00:00Z"
     }
   ],
@@ -3947,8 +3956,11 @@ chat。管理面不做强制校验。
 
 ### 3.12 请求日志
 
-请求日志记录每个推理入口在客户端侧看到的原始请求/响应对。该能力**默认关闭**
-（`-request-log=none`）：只有启用插件时才会注册下面两个路由，否则返回 `404`。仅管理员
+请求日志记录固定推理入口（POST `/v1/chat/completions`、`/v1/messages`、`/v1/responses`、
+`/v1/decisions`、`/decisions`、`/v1/systemone`、`/systemone`；`/v1/embeddings`、
+`/v1/images/generations` 与 `/v1/rerank` 不采集）在客户端侧发来与看到的请求/响应对；
+keyword 护栏命中的片段在入库前替换为掩码。
+该能力**默认关闭**（`-request-log=none`）：只有启用插件时才会注册下面两个路由，否则返回 `404`。仅管理员
 可读（挂在既有 `/admin/` 鉴权子树下）。每个被采集的请求都会带一个
 `X-AIGate-Request-Id` 响应头，取值与日志行的 `id` 一致。插件契约、各实现的配置、
 保留期与「如何新增实现」见 [docs/request-log.zh-CN.md](request-log.zh-CN.md)。
@@ -3970,7 +3982,7 @@ chat。管理面不做强制校验。
 | `status_code` | integer | 精确匹配 HTTP 状态码。 |
 | `stream` | bool | `true` / `false`，只取流式或非流式行。 |
 | `min_latency_ms` / `max_latency_ms` | integer | 延迟区间（毫秒，含端点）。`min > max` → `400 invalid latency range`。 |
-| `q` | string | 全文，尽力而为：sqlite 用 `LIKE`、ES 用 `multi_match`，不承诺打分一致。 |
+| `q` | string | 全文，尽力而为：sqlite 用 `LIKE`、ES 用 `multi_match`、CLS 用 CQL 字面检索，不承诺打分一致。 |
 | `page` / `page_size` | integer | 默认 `1` / `50`，`page_size` 上限 `500`。`(page-1)*page_size + page_size` 不得超过共享的 `10000` 结果窗口，否则 `400 page out of range`。 |
 
 ```json
@@ -4007,7 +4019,7 @@ chat。管理面不做强制校验。
 
 无匹配时 `logs` 为 `[]`（不会是 `null`）。`model` 是从请求体解析出的模型名，
 `provider_model_id` 是请求实际使用或最后尝试的上游 `ai_model.id`；未发起任何上游尝试时为 `0`，
-包括在转发前被拒绝的请求。两种实现返回同一套字段、同一套筛选与分页
+包括在转发前被拒绝的请求。所有内置实现返回同一套字段、同一套筛选与分页
 语义。`created_at` 为 UTC；`error` 仅在 `status_code >= 400` 时填状态归类；
 `truncated` 表示正文被采集上限截断：请求体上限跟随 `-max-request-body-mb`
 （默认 200 MiB），响应体上限 1 MiB。`username` / `key_name` 由管理面按
@@ -4023,8 +4035,9 @@ chat。管理面不做强制校验。
 #### GET /admin/request-logs/{id}
 
 返回单条请求的完整记录：列表行字段之外，补出 `request_body`、`response_body`、
-`request_headers`、`response_headers`。`request_body` 是客户端发来的原始请求体文本；
-`response_body` 是原始响应体文本（流式响应为原始 SSE 字节）。头字段是白名单头的
+`request_headers`、`response_headers`。`request_body` 是客户端发来的请求体文本；
+`response_body` 是响应体文本（流式响应为原始 SSE 字节）；keyword 护栏命中片段入库前
+替换为掩码，未命中内容按原样存储。头字段是白名单头的
 JSON 对象。凭据类头一律不入库。
 
 路径参数 `id` —— 取自 `X-AIGate-Request-Id` 的 32 位十六进制请求 ID。
@@ -4125,7 +4138,8 @@ JSON 对象。凭据类头一律不入库。
 
 `POST /admin/mcp/servers/test` 与 `POST /admin/mcp/servers/{id}/test` 连接上游、完成
 `initialize` 并拉取 `tools/list`，沿用 §3.1「连通性测试」的口径：成功/失败**一律 200**，
-体现在 `ok` 字段，只有「服务器不存在」(404)、「id 非法」(400)、凭据解析失败 (500) 走统一错误体：
+体现在 `ok` 字段，只有「服务器不存在」(404)、「id 非法」(400)、已保存配置无法解析 (500)、
+凭据解析失败 (500) 走统一错误体：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -4139,7 +4153,8 @@ JSON 对象。凭据类头一律不入库。
 
 上游返回 HTTP 401/403 时 `error_kind` 为 `unauthorized`，`message` 为 `upstream rejected credential`。
 
-`GET /admin/mcp/servers/{id}/tools` 响应 `200 OK`，含被服务器级白/黑名单过滤掉的工具：
+`GET /admin/mcp/servers/{id}/tools` 响应 `200 OK`，含被服务器级白/黑名单过滤掉的工具；
+配置/凭据解析失败或上游目录获取失败返回统一 `500 internal server error`：
 
 ```json
 {"tools": [{"name": "echo", "description": "Echo the input", "allowed": true}]}
@@ -5134,7 +5149,7 @@ Org 档与组共享预算不在此视图内。
 - **模型范围** —— 新建或更新的密钥只能绑定成员有效白名单内的下游服务模型：属主的
   `users.allowed_model_ids` 与有效分组白名单（沿活跃祖先链取
   `user_groups.allowed_model_ids_cap ∩ user_groups.allowed_model_ids`）的交集。任一层为空
-  表示不限制；所有层都为空时可绑定任意启用的下游服务模型。新建密钥使用用户当前分组，
+  表示不限制；所有层都为空时可绑定任意未删除的下游服务模型（无论是否启用）。新建密钥使用用户当前分组，
   更新密钥使用密钥自身的 `group_id` 快照。超出范围返回 `400 model not available for this user`；
   白名单存在但交集为空时返回 `400 no available models, please contact an administrator`。
   通配绑定（`service_model_id: 0`）在用户面被拒绝（`403 model not available for this user`），也不扩大范围。
@@ -5515,8 +5530,8 @@ MCP 端点。路由始终注册；未登记任何上游服务器时列表为空�
 
 - 每个 MCP HTTP 请求（含带 session id 的 GET/POST/DELETE）都重新鉴权一次。取 token 时
   `x-api-key` 优先，回落 `Authorization: Bearer`；两者都是数据面密钥 `sk-ag-…`。
-  缺失返回 `401 missing API key`，密钥不存在/禁用/过期返回 `401 invalid API key`（不可区分），
-  过期密钥同样发出一次 `key.expired` 事件。
+  缺失返回 `401 missing API key`，密钥不存在/禁用/过期，或其属主用户不存在/禁用返回
+  `401 invalid API key`（不可区分），过期密钥同样发出一次 `key.expired` 事件。
 - 准入后按 `api_key_mcp_servers` 计算本次可访问的服务器集合；停用/删除的服务器不在注册表内，
   不会被凭空造出来。聚合端点可用 `?servers=a,b` 或 `x-mcp-servers: a,b`（查询参数优先）
   **收窄**范围，绝不能扩大；`/mcp/{name}` 要求该 name 在授权集合内，否则
@@ -5789,13 +5804,14 @@ Agent 未登记或已停用返回 `404 agent not found`，密钥未被授予该 
 
 | 事项 | 说明 |
 |------|------|
-| 请求日志 / 回调采集 | 请求/响应采集（请求日志与 callback 中间件）只覆盖 `/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/decisions`、`/v1/systemone`；本次 `/v1/embeddings`、`/v1/images/generations` 与 `/v1/rerank` **不采集**。 |
+| 请求日志采集 | 请求日志中间件覆盖固定 POST 路径 `/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/decisions`、`/decisions`、`/v1/systemone` 与 `/systemone`；本次 `/v1/embeddings`、`/v1/images/generations` 与 `/v1/rerank` **不采集**。 |
+| 回调采集 | callback 中间件只采集三个对话路径 `/v1/chat/completions`、`/v1/messages` 与 `/v1/responses`；不采集 decisions/systemone 入口，也不采集 embeddings/images/rerank。 |
 | 上游 URL 拼接 | 见下方「上游 URL 拼接规则」。`url` 末尾的斜杠会被去除。 |
 | SSRF 策略 | 出站请求（上游与 webhook 接收端）始终经 URL、拨号与重定向校验。私网/回环地址**默认拒绝**；以 `-allow-private-upstreams=true`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`）显式放行，或 `-dev` 下默认放行。永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET）在任何配置下都拦截。 |
 | 请求体大小 | 数据面默认每请求 200 MiB（可用 `-max-request-body-mb` 调整）、管理面与用户面 1 MiB；超限直接拒绝（数据面 413、管理面/用户面 400），不截断。 |
 | 业务时区 | 仅影响配额窗口与用量/日期记账口径，不改变 API 响应。 |
 | 用量写入 | 用量账本行在成功终态响应之前同步提交；记账失败时请求失败而不是返回成功。派生日聚合经 usage outbox 异步投影。算不出的金额仍会按零值或部分结果入账：无生效价目或计价失败时两个金额都为 0 且 `price_id = 0`（计入 `GET /admin/usage/reconciliation` 的 `ledger.unpriced_rows`）；只缺汇率时保留模型币种金额、仅平台金额为 0（该类行仍可能保留非零 `price_id`）。网关仍不承担上游账单真源职责。 |
-| 投递保留 | `webhook_deliveries` 记录无限保留——没有 TTL、裁剪或表容量上限。 |
+| 投递保留 | `webhook_deliveries` 记录按 `-webhook-delivery-retention-days`（默认 `7`，`0` = 永久保留）清理：投递器启动时清理一次，此后每小时一次；没有表容量上限。 |
 
 #### 上游 URL 拼接规则
 
@@ -5852,8 +5868,8 @@ Agent 未登记或已停用返回 `404 agent not found`，密钥未被授予该 
 
 | Flag | 环境变量 | 默认值 | 说明 |
 |------|----------|--------|------|
-| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 实现名：`none` / `sqlite` / `es`；未知名字在启动阶段拒绝。 |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 实现名：`none` / `sqlite` / `es` / `cls`；未知名字在启动阶段拒绝。 |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | （空） | 内联 JSON 对象，原样交给实现；非空时必须是合法 JSON 对象。 |
-| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-request-log-config`；ES 凭据建议放这里，避免出现在命令行。 |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-request-log-config`；ES/CLS 凭据建议放这里，避免出现在命令行。 |
 
 核心存储 schema 未变，**不需要 SQL 迁移**。

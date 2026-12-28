@@ -4,7 +4,7 @@ info:
   title: Tencent Cloud AIGate
   version: 0.4.0
   description: |
-    Tencent Cloud AIGate 是自托管的 LLM API 网关，同一二进制内置 `/ui/` 管理控制台。四个平面：
+    Tencent Cloud AIGate 是自托管的 LLM API 网关，同一二进制内置 `/ui/` 管理控制台。对外提供以下层面：
 
     - **数据面** `/v1/*`：以数据面密钥（`sk-ag-…`）经 `Authorization: Bearer` 鉴权；
       `/v1/messages` 额外接受 `x-api-key` 头（二者并存时 `x-api-key` 优先）。
@@ -20,15 +20,18 @@ info:
       数据面 `/v1/*`、MCP 与 A2A 路由不接受该 Cookie。
     - **MCP 面** `/mcp/*`：以数据面密钥（`sk-ag-…`）经 `x-api-key`（优先）或 `Authorization: Bearer` 鉴权；
       始终注册；未登记任何上游服务器时服务器列表为空。工具目录由密钥级授权收窄。
+    - **A2A 面** `/a2a/{name}*`：以数据面密钥（`sk-ag-…`）经 `x-api-key`（优先）或 `Authorization: Bearer` 鉴权；
+      始终注册；仅启用的已登记 Agent 可见，授权按密钥级 `api_key_agents` 校验。
     - **健康检查** `/healthz`：无需鉴权。
     - **构建信息** `/version`：无需鉴权，返回版本号、commit、构建时间、进程启动时间与可选功能开关。
     - **Prometheus 指标** `/metrics`：默认需 admin 访问 token，`-metrics-public=true` 时免鉴权；返回 `text/plain` 文本格式指标。
 
     约定：
 
-    - 所有错误（除 Anthropic 风格的 `/v1/messages`）统一为 `ErrorResponse`，`code` 等于 HTTP 状态码。
-    - 请求体上限 1 MiB：超限**直接拒绝、不截断**——数据面 413、管理面/用户面 400，文案均为 `request body too large`；空请求体返回 400。
+    - 所有错误（除 Anthropic 风格的 `/v1/messages` 与 OpenAI Error schema 的 `/v1/responses` 系列端点）统一为 `ErrorResponse`，`code` 等于 HTTP 状态码。
+    - 数据面（`/v1/*`）请求体默认上限 200 MiB（`-max-request-body-mb` / `AIGATE_MAX_REQUEST_BODY_MB`，1–1024）；管理面与用户面为 1 MiB。超限**直接拒绝、不截断**：数据面 413、管理面/用户面 400，文案均为 `request body too large`；空请求体返回 400。
       MCP 面单独为 8 MiB（SDK 的 `MaxRequestBodyBytes`），不受 `httpx` 的 1 MiB 约束。
+      A2A 面（`POST /a2a/{name}`）单独将 JSON-RPC 请求体限为 8 MiB。
     - 数据面 `/v1/*` 的上游成功响应体**原样透传**（本文件中的响应 schema 仅示意），
       上游错误状态码与响应体同样原样透传。
     - 数据面 `/v1/messages` 的错误统一为 Anthropic 风格 `AnthropicErrorResponse`。
@@ -141,7 +144,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
-          description: 凭据缺失、无效、已禁用或已过期（`missing API key` / `invalid API key`）
+          description: 凭据缺失、无效、已禁用或已过期，或其属主用户不存在或已禁用（`missing API key` / `invalid API key`）
           content:
             application/json:
               schema:
@@ -374,10 +377,21 @@ paths:
       responses:
         '200':
           description: 改写后的 Agent 卡片（JSON 对象，字段由上游卡片决定）
+          headers:
+            ETag:
+              description: 卡片内容哈希生成的 ETag
+              schema:
+                type: string
+            Cache-Control:
+              description: 固定为 `private, max-age=300`
+              schema:
+                type: string
           content:
             application/json:
               schema:
                 type: object
+        '304':
+          description: 未修改（`If-None-Match` 与当前 ETag 匹配）
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -402,10 +416,21 @@ paths:
       responses:
         '200':
           description: 改写后的 Agent 卡片
+          headers:
+            ETag:
+              description: 卡片内容哈希生成的 ETag
+              schema:
+                type: string
+            Cache-Control:
+              description: 固定为 `private, max-age=300`
+              schema:
+                type: string
           content:
             application/json:
               schema:
                 type: object
+        '304':
+          description: 未修改（`If-None-Match` 与当前 ETag 匹配）
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -450,35 +475,62 @@ paths:
               schema:
                 type: string
         '400':
-          description: 请求体不可读或不是合法 JSON-RPC 2.0 信封
+          description: |
+            JSON-RPC 错误体：请求体不可读或不是合法 JSON-RPC 2.0 信封（`-32700` / `-32600`），
+            或 `A2A-Version` 与接口声明不符（`-32009` version not supported）。
           content:
             application/json:
               schema:
                 type: object
         '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          description: 密钥未授权访问该 Agent（`agent is not available to this key`）
+          description: |
+            凭据缺失或无效，或其属主用户不存在/已禁用（`missing API key` / `invalid API key`），
+            响应带 `WWW-Authenticate: Bearer`；
+            使用 JSON-RPC 错误体（`error.code = -32010`，`id = null`）。
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
+                type: object
+        '403':
+          description: |
+            密钥未授权访问该 Agent（`agent is not available to this key`）；
+            使用 JSON-RPC 错误体（`error.code = -32010`，`id = null`）。
+          content:
+            application/json:
+              schema:
+                type: object
         '404':
-          description: Agent 不存在或已停用（`agent not found`）
+          description: |
+            Agent 不存在或已停用（`agent not found`）；
+            使用 JSON-RPC 错误体（`error.code = -32010`，`id = null`）。
+          content:
+            application/json:
+              schema:
+                type: object
         '413':
-          description: 请求体超过 8 MiB（`request body too large`）
+          description: |
+            请求体超过 8 MiB（`request body too large`）；
+            使用 JSON-RPC 错误体（`error.code = -32600`，`id = null`）。
+          content:
+            application/json:
+              schema:
+                type: object
+        '500':
+          description: |
+            网关内部错误（`internal server error`）；
+            使用 JSON-RPC 错误体（`error.code = -32010`，`id = null`）。
           content:
             application/json:
               schema:
                 type: object
         '502':
-          description: 上游不可达或凭据注入失败（`upstream unavailable`）
+          description: 上游不可达或凭据注入失败（`upstream unavailable`；JSON-RPC `error.code = -32603`）
           content:
             application/json:
               schema:
                 type: object
         '504':
-          description: 上游超时（`upstream timeout`）
+          description: 上游超时（`upstream timeout`；JSON-RPC `error.code = -32603`）
           content:
             application/json:
               schema:
@@ -608,6 +660,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
         '429':
           $ref: '#/components/responses/QuotaExceeded'
         '502':
@@ -762,6 +816,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
         '429':
           $ref: '#/components/responses/QuotaExceeded'
         '502':
@@ -798,6 +854,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
         '422':
           description: 上游（或本网关）拒绝了本次判断（`decision_refused`）
           content:
@@ -1966,8 +2024,9 @@ paths:
       tags: [admin]
       summary: 列出全部下游服务模型
       description: |
-        列表响应的每个 ServiceModel 额外带只读派生字段 `mode`（只由**直接指向 `up` 行**的候选协议族
-        推导；递归 `down` 目标不参与；disabled 标记**不作为过滤条件**，不会把候选排除在推导之外）。
+        列表响应的每个 ServiceModel 额外带只读派生字段 `mode`（由 `ai_model_targets` 递归收集到的
+        叶子 `up` 候选协议族推导，经 `down` 候选递归可达的 `up` 行同样参与；disabled 标记
+        **不作为过滤条件**，不会把候选排除在推导之外）。
         单资源响应省略 `mode`。
       security:
         - bearerAuth: []
@@ -2710,7 +2769,7 @@ paths:
     post:
       tags: [admin]
       summary: 对未保存的表单做连通性测试
-      description: 连接上游、`initialize`、`tools/list`；成功/失败一律 200 + `ok`，只有凭据解析失败走 500 统一错误体。
+      description: 连接上游、`initialize`、`tools/list`；连接/探测失败走 200 + `ok=false`，只有配置无法解析或凭据解析失败走统一 500 `internal server error`。
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -2832,6 +2891,8 @@ paths:
         写出响应前，把这次探测结果（成功或失败的结果）写入/更新该服务器的最近探测健康缓存
         （尽力而为：写库失败只记日志，不改变本接口的响应与状态码）。健康缓存只由本接口写入；
         未保存表单探测（`POST /admin/mcp/servers/test`）、拉取工具目录与数据面工具调用都不写缓存。
+        在上游连接与探测层面成功/失败一律返回 200 + `ok`；只有服务器不存在（404）、id 非法（400）、
+        已保存配置无法解析或凭据解析失败返回统一 500 `internal server error`。
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -2859,7 +2920,7 @@ paths:
     get:
       tags: [admin]
       summary: 拉取完整工具目录
-      description: 含被服务器级白/黑名单过滤掉的工具，逐项标注 `allowed`。
+      description: 含被服务器级白/黑名单过滤掉的工具，逐项标注 `allowed`；配置无法解析、凭据解析失败或上游目录获取失败返回统一 500 `internal server error`。
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -3300,7 +3361,7 @@ paths:
     put:
       tags: [admin]
       summary: 局部更新密钥
-      description: '`bindings` / `mcp_servers` / `agents` 出现时各自整体替换（`[]` 清空）；`user_id` 与 `group_id` 不可更新。'
+      description: '`bindings` / `mcp_servers` / `agents` 出现时各自整体替换（`[]` 清空）；`user_id` 与 `group_id` 不可更新。`group_admin` 不能提交 `mcp_servers` 或 `agents`（含 `[]`），否则返回 403 `group_admin cannot update mcp_servers or agents`。'
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -4501,9 +4562,12 @@ paths:
       summary: 请求日志列表（按时间倒序）
       description: |
         仅当启用请求日志插件（`-request-log` 不为 `none`）时注册；未启用时路由不存在（404）。
+        仅采集固定 POST 推理入口：`/v1/chat/completions`、`/v1/messages`、`/v1/responses`、
+        `/v1/decisions`、`/decisions`、`/v1/systemone`、`/systemone`；`/v1/embeddings`、
+        `/v1/images/generations` 与 `/v1/rerank` 不采集。
         列表行只含元数据，不含请求/响应正文与头；正文需按 id 调详情接口读取。
         14 个筛选参数全部可选、可组合；`(page-1)*page_size + page_size` 不得超过
-        `MaxResultWindow = 10000`（两种实现共用同一约束），否则 400 `page out of range`。
+        `MaxResultWindow = 10000`（所有实现共用同一约束），否则 400 `page out of range`。
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -6241,8 +6305,9 @@ paths:
         使用项目行；其余校验与个人密钥相同。
         校验顺序：数量上限（`settings.user_key_limit`，默认 5；`0` = 不限，超限 400
         `key limit reached (limit N)`）→ 通配绑定（`service_model_id: 0` 只允许管理面设置，
-        自助接口以 403 `model not available for this user` 拒绝）→ 模型范围（只能绑定该用户名下任意已有密钥出现过的模型，
-        否则 400）→ MCP 授权范围（只能选该用户名下已有密钥已授予的服务器与工具并集，
+        自助接口以 403 `model not available for this user` 拒绝）→ 模型范围（只能绑定该成员有效白名单内的
+        落地服务模型：属主 `users.allowed_model_ids` 与有效分组白名单的交集，所有层为空时允许任意未删除的下游模型（无论是否启用）；
+        越界 400）→ MCP 授权范围（只能选该用户名下已有密钥已授予的服务器与工具并集，
         否则 403 `mcp server not available for this user` / `mcp tool not available for this user`）
         → Agent 授权范围（`agents` 只能选该用户名下已有密钥已授予的 Agent 并集，越界 403
         `agent not available for this user`）
@@ -6539,7 +6604,7 @@ components:
       scheme: bearer
       description: |
         `Authorization: Bearer <token>`。数据面用数据面密钥 `sk-ag-…`；
-        MCP 面同样用 `sk-ag-…`（`x-api-key` 优先）；
+        MCP 面与 A2A 面同样用 `sk-ag-…`（`x-api-key` 优先）；
         管理面全局接口用访问 token `gk-…`（要求 `role=admin`）；部门作用域接口也接受 `role=group_admin`；
         `project_admin` 不授予任何管理面访问。
     apiKeyHeader:
@@ -6547,7 +6612,7 @@ components:
       in: header
       name: x-api-key
       description: |
-        `POST /v1/messages` 与 MCP 面支持：以 `sk-ag-…` 数据面密钥替代 `Authorization` 头；
+        `POST /v1/messages`、MCP 面与 A2A 面支持：以 `sk-ag-…` 数据面密钥替代 `Authorization` 头；
         二者并存时 `x-api-key` 优先。
     cookieAuth:
       type: apiKey
@@ -6787,7 +6852,7 @@ components:
       required: false
       description: |
         结束时间。`YYYY-MM-DD` 含当日（靠 +1 天换算成排他上界）；RFC3339 时刻本身即**排他**上界。
-        两种实现都用 `created_at >= start AND created_at < end`；`start > end` → 400 `invalid time range`。
+        所有实现都使用 `created_at >= start AND created_at < end`；`start > end` → 400 `invalid time range`。
       schema:
         type: string
     FilterAPIKeyHash:
@@ -6845,7 +6910,7 @@ components:
       name: q
       in: query
       required: false
-      description: 全文检索，尽力而为（sqlite 用 LIKE、ES 用 multi_match，不承诺一致打分）
+      description: 全文检索，尽力而为（sqlite 用 LIKE、ES 用 multi_match、CLS 用 CQL 字面检索，不承诺一致打分）
       schema:
         type: string
     RequestLogID:
@@ -6962,7 +7027,7 @@ components:
           schema:
             $ref: '#/components/schemas/QuotaExceededErrorResponse'
     BodyTooLarge:
-      description: 请求体超过 1 MiB（直接拒绝、不截断）
+      description: 请求体超过数据面上限（默认 200 MiB，`-max-request-body-mb`；直接拒绝、不截断）
       content:
         application/json:
           schema:
@@ -6991,7 +7056,7 @@ components:
           schema:
             $ref: '#/components/schemas/AnthropicErrorResponse'
     AnthropicBodyTooLarge:
-      description: 请求体超过 1 MiB（`invalid_request_error`，直接拒绝、不截断）
+      description: 请求体超过数据面上限（默认 200 MiB，`-max-request-body-mb`；`invalid_request_error`，直接拒绝、不截断）
       content:
         application/json:
           schema:
@@ -7832,6 +7897,10 @@ components:
             `cohere-rerank` → `rerank`；`openai-decisions` / `systemone` → `decisions`；
             其余含未知协议 → `chat`）。
             与 `GET /v1/models` 的 `mode` 同源同值。
+        billing_mode:
+          type: string
+          enum: [per_token, input_only]
+          description: 计费口径：`per_token`（默认，如实记账）或 `input_only`（completion 记 0）；创建时按协议类型决定缺省值。
         custom_http_headers:
           type: object
           nullable: true
@@ -7912,7 +7981,7 @@ components:
         updated_at:
           type: string
           format: date-time
-      required: [id, kind, provider, model_id, model_name, url, protocol_types, mode, quota_day, rpm_limit, tpm_limit, enabled, credential_id, currency, enable_peak_pricing, use_upstream_cost, context_window, max_output_tokens, supports_image, effort_levels, created_at, updated_at]
+      required: [id, kind, provider, model_id, model_name, url, protocol_types, mode, billing_mode, quota_day, rpm_limit, tpm_limit, enabled, credential_id, currency, enable_peak_pricing, use_upstream_cost, context_window, max_output_tokens, supports_image, effort_levels, created_at, updated_at]
 
     ModelCompatOptions:
       type: object
@@ -8009,6 +8078,10 @@ components:
             协议集合（写入 `ai_model.protocol_type` 列）。单协议传单元素数组；仅三种对话协议
             （`openai-responses`、`anthropic-messages`、`openai-completions`）允许多元素；
             混合协议族或未知取值返回 400。服务端去重并按 Responses > Messages > Completions 排序。
+        billing_mode:
+          type: string
+          enum: [per_token, input_only]
+          description: 计费口径：`per_token`（默认，如实记账）或 `input_only`（completion 记 0）；省略时按协议类型决定缺省值（决策类协议、`openai-embeddings`、`openai-images` 与 `cohere-rerank` 为 `input_only`）。
         custom_http_headers:
           type: object
           nullable: true
@@ -8088,6 +8161,10 @@ components:
             enum: [openai-completions, anthropic-messages, openai-responses, openai-decisions, systemone, gemini-generate-content, openai-embeddings, openai-images, cohere-rerank]
           description: |
             协议集合整体替换。单元素可为任意合法协议；多元素仅限三种对话协议。校验同创建。
+        billing_mode:
+          type: string
+          enum: [per_token, input_only]
+          description: 计费口径；校验同创建。
         custom_http_headers:
           type: object
           nullable: true
@@ -9891,6 +9968,7 @@ components:
           description: 是否已设置登录密码；不暴露密码或哈希
         enabled:
           type: boolean
+          description: 禁用后鉴权返回 401；禁用期间其名下数据面密钥返回 `401 invalid API key`。
         token_quota_rules:
           type: string
           description: 用户级个人预算规则 JSON 文本；空串 = 未配置（回退组默认策略 → 站点默认规则）。规则单位由 `settings.quota_unit` 决定，提交不匹配单位返回 400。
@@ -10064,7 +10142,7 @@ components:
           description: 所属分组；`0` 表示未指定。
         enabled:
           type: boolean
-          description: 是否启用。
+          description: 是否启用；禁用期间该项目名下数据面密钥返回 `401 invalid API key`。
         token_quota_rules:
           type: string
           description: 项目级预算规则 JSON 文本；空串 = 未配置（回退组默认策略 → 站点默认规则）。规则单位由 `settings.quota_unit` 决定，提交不匹配单位返回 400。
@@ -11178,10 +11256,13 @@ components:
           type: string
           pattern: '^[0-9]+$'
           description: 记账时刻的平台结算币种金额（纳元，十进制字符串，币种见 `currency` 与 `settings.platform_currency`）。
+        count_toward_quota:
+          type: boolean
+          description: 为 false 表示网关内部开销（如 auto 路由的决策调用）：金额照记但不消耗配额。
         created_at:
           type: string
           format: date-time
-      required: [id, api_key_id, user_id, group_id, provider_model_id, service_model_id, model, provider, agent, prompt_tokens, completion_tokens, total_tokens, status_code, latency, currency, cost_vendor_nanos, cost_platform_nanos, created_at]
+      required: [id, api_key_id, user_id, group_id, provider_model_id, service_model_id, model, provider, agent, prompt_tokens, completion_tokens, total_tokens, prompt_cache_read_tokens, prompt_cache_write_tokens, status_code, latency, currency, cost_vendor_nanos, cost_platform_nanos, count_toward_quota, created_at]
 
     UsageLogs:
       type: object
@@ -11790,7 +11871,7 @@ components:
       type: object
       description: |
         列表行：只含元数据，绝不含请求/响应正文与头；完整字段由详情接口返回。
-        两种实现返回同一套字段与同一套筛选/分页语义。
+        所有内置实现返回同一套字段与同一套筛选/分页语义。
       properties:
         id:
           type: string
@@ -12349,11 +12430,11 @@ components:
           enum: [chat, embedding, decisions, image, rerank]
           readOnly: true
           description: |
-            只读模型类型，由 `ai_model_targets` 中**直接指向 up 行**的候选协议族派生，与 `GET /v1/models` 的
-            `mode` 同源同值，按写死优先级 image > embedding > rerank > decisions > chat：
-            任一生图候选（`openai-images`）→ `image`；否则任一嵌入候选 → `embedding`；否则任一重排候选（`cohere-rerank`）→ `rerank`；
-            否则任一决策候选（含 chat+decision 混合）→ `decisions`；其余（含无候选、只有递归 down 候选）→ `chat`。
-            递归 down 候选不参与，
+            只读模型类型，由 `ai_model_targets` 递归收集到的叶子 `up` 候选协议族派生（经递归 `down`
+            候选可达的 `up` 行同样参与），与 `GET /v1/models` 的 `mode` 同源同值，按写死优先级
+            image > embedding > rerank > decisions > chat：任一生图候选（`openai-images`）→ `image`；
+            否则任一嵌入候选 → `embedding`；否则任一重排候选（`cohere-rerank`）→ `rerank`；
+            否则任一决策候选（含 chat+decisions 混合）→ `decisions`；其余（含无候选）→ `chat`。
             disabled 标记**不作为过滤条件**（不排除候选）；混合候选按优先级只给单一值。
             **仅 `GET /admin/service-models` 列表响应返回**，单资源响应省略该字段。
         name:
@@ -12797,13 +12878,16 @@ components:
     UserKeyCreateRequest:
       type: object
       description: |
-        自助密钥创建。`bindings` 中的每个下游服务模型 (`service_model_id`) 都必须在
-        「该用户名下任意已有密钥出现过的下游模型」集合内。`mcp_servers` 同样只能在
+        自助密钥创建。模型白名单按属主的 `users.allowed_model_ids` 与有效分组白名单
+        （`allowed_model_ids_cap ∩ allowed_model_ids` 沿活跃祖先链）的交集判定；任一层为空表示不限制，
+        所有层都为空时可绑定任意未删除的下游服务模型（无论是否启用）。`bindings` 中的每个下游服务模型
+        (`service_model_id`) 都必须在该有效白名单内（否则 400 `model not available for this user`）。
+        `mcp_servers` 同样只能在
         「该用户名下已有密钥已授予的服务器与工具并集」内，超出即 403。
         `agents` 同样只能在「该用户名下已有密钥已授予的 Agent 并集」内，超出即 403。
         通配绑定（`service_model_id: 0`）不扩大模型范围，自助接口也不接受它：
-        返回 403 `model not available for this user`。仅持有通配密钥的用户无可绑定模型，
-        返回 400 `no available models, please contact an administrator`。
+        返回 403 `model not available for this user`。白名单存在但交集为空时返回
+        400 `no available models, please contact an administrator`。
       properties:
         name:
           type: string

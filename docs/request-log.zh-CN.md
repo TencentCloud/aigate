@@ -1,7 +1,7 @@
 # 请求日志插件
 
 请求日志是一个**可替换实现的能力**（能力级插件），不是插件链。一层边缘中间件包住数据面，
-tee 每个推理入口在客户端侧看到的原始请求/响应对，交给所选实现；核心只认插件接口与三个
+tee 被采集推理入口在客户端侧发来与看到的请求/响应正文，交给所选实现；核心只认插件接口与三个
 配置字符串。它**默认关闭**：`-request-log=none`（默认值）不安装中间件、不把任何请求/响应
 正文写到磁盘、也不注册管理面读路由。启用**不需要 SQL 迁移**：核心 schema
 （`sql/init.sql`）未变。
@@ -21,8 +21,9 @@ MCP 面（`/mcp*`）不走本插件，见「已知差异与限制」；其调用
 | `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | `""` | JSON 文件路径，优先于内联配置。 |
 
 优先级为 flag > 环境变量 > 默认值，且配置文件优先于内联配置。核心只校验**结构**：
-实现名非空、非空的内联配置必须是 JSON 对象。对象内容归实现所有——核心里没有
-`es_endpoints` 这类字段。未知实现名在启动阶段直接拒绝。
+实现名非空、文件路径非空、非空的内联配置必须是 JSON 对象；加载到的文件或内联内容本身必须
+是 JSON 对象。对象内容归实现所有——核心里没有 `es_endpoints` 这类字段。未知实现名在启动
+阶段直接拒绝。即使 `-request-log=none` 仍会读取配置，因此文件缺失或非法 JSON 依然拒绝启动。
 
 内置实现：`none`（空实现）、`sqlite`、`es`、`cls`。
 
@@ -89,12 +90,14 @@ pre_call 护栏）——以及该字段出现前写入的旧日志。`model` 仍
    `-request-log-config-file` 提供它自己的配置。其余都不用改：中间件、队列、清理循环与
    管理面路由都与实现无关。
 
-两种读实现的行为必须对齐：同一份 `Query` 必须返回同一套字段、同一套半开日期语义与同一套
+各读实现的行为必须对齐：同一份 `Query` 必须返回同一套字段、同一套半开日期语义与同一套
 分页窗口，绝不能出现某个筛选在一种实现里生效、在另一种里被悄悄忽略。
 
 ## 实现配置
 
-配置是一个 JSON 对象。`{}`（或空值）表示「用实现默认值」；非法配置是启动错误，不做静默归一。
+配置是一个 JSON 对象。缺省键取实现默认值；`{}` 仅在实现没有必填键时可用（`sqlite`；
+`es` 必须提供 `endpoints`，`cls` 必须提供 `region` / `topic_id` / `secret_id` / `secret_key`）。
+非法配置是启动错误，不做静默归一。
 
 ### sqlite
 
@@ -137,7 +140,7 @@ MySQL 生产部署要共享、可检索的存储请用 `es`。它不改 `sql/ini
 | `username` / `password` | `""` | Basic 认证。 |
 | `api_key` | `""` | `Authorization: ApiKey <...>`；**与 `password` 二选一**（同时给出报错）。 |
 | `retention_days` | `7` | `0` = 永不清理；上界 `36500`。 |
-| `timeout` | `5s` | 用 `time.ParseDuration` 解析（如 `5s`、`10s`）。 |
+| `timeout` | `5s` | 用 `time.ParseDuration` 解析（如 `5s`、`10s`）；须为正数。 |
 
 只用标准库 `net/http`（`_bulk` / `_search` / `_doc` / `_delete_by_query`），无新依赖、
 无版本探测；目标 ES 8.x/9.x。端点来自运维配置而非请求输入——不要把不可信地址写进去。
@@ -170,7 +173,7 @@ MySQL 生产部署要共享、可检索的存储请用 `es`。它不改 `sql/ini
 | `region` | （必填） | CLS 地域，如 `ap-guangzhou`。 |
 | `topic_id` | （必填） | 日志主题 ID（不是名称）。 |
 | `secret_id` / `secret_key` | （必填） | 永久密钥 AK/SK。 |
-| `timeout` | `10s` | SDK 请求超时，单位秒（向上取整到秒）。 |
+| `timeout` | `10s` | SDK 请求超时；须为正数，按整秒截断。 |
 | `compress_type` | `""` | `lz4` / `zstd` / `""`（不压缩）。 |
 
 **没有 `retention_days`。** CLS 无法按条件删除日志，保留期由**日志主题的生命周期配置**负责，
@@ -195,10 +198,11 @@ protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
 四个正文/头字段**不建索引**。`created_at` **也不建索引**：时间范围由 `SearchLog` 的 `From` / `To` 参数
 过滤日志时间戳，不走 CQL；它只作为字段写入，供详情接口还原时间。
 
-**检索**：`SearchLog` 显式使用 CQL（`QuerySyntax=1`）。14 个筛选参数转成 CQL：字符串用
+**检索**：`SearchLog` 显式使用 CQL（`QuerySyntax=1`）。非时间筛选参数转成 CQL：字符串用
 `field:"value"`，数值精确匹配用 `field:N`，数值范围用 `field>=a AND field<=b`（CQL 不支持 `[a TO b]`）。`q` 是自由文本，
 其中的 CQL 特殊符号（含 `|`）会被转义后按字面检索——`|` 若不转义会开启 SQL 管道，改变返回列。
-最终检索条件超过 12KB（CLS 上限）时返回错误。
+`start` / `end` 作为 `SearchLog` 的 `From` / `To` 传入，`page` / `page_size` 对应
+`Offset` / `Limit`。最终条件超过 12KB（CLS 上限）时返回错误。
 
 **时间窗口**：缺省查询最近 7 天（`Search` / `Get` 都是）。
 
@@ -215,10 +219,13 @@ protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
 ## 读接口与全部 14 个筛选参数
 
 `GET /admin/request-logs`（列表）与 `GET /admin/request-logs/{id}`（详情）**仅在启用插件时
-注册**，都挂在既有管理面 Bearer 鉴权子树下。列表返回
-`{"logs":[Row...],"total":N,"page":P,"page_size":S}`，只含元数据；详情返回完整 `Entry`
+注册**，都挂在既有管理面鉴权子树下（仅 admin 角色）。列表返回
+`{"logs":[...],"total":N,"page":P,"page_size":S}`：插件 `Row`（只含元数据——不含正文与头列）
+之外，管理面再补齐 `username` / `key_name`（按 `api_key_hash` 关联当前密钥与用户）与
+`prompt_tokens` / `completion_tokens` / `prompt_cache_read_tokens` / `cost_platform_nanos` /
+`provider`（按完成时间与耗时匹配用量日志补齐，无法匹配时为空串或 0）。详情返回完整 `Entry`
 （列表行字段之外补出 `request_body`、`response_body`、`request_headers`、
-`response_headers`）。
+`response_headers`）；它不补上述派生字段，因此详情里这些字段为空串或 0。
 
 14 个筛选参数全部可选、可组合；`0` / 空串表示「不过滤」：
 
@@ -228,20 +235,20 @@ protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
 | 2 | `end` | 范围终点（语义见下）。 |
 | 3 | `api_key_id` | 密钥 ID；由管理面翻译成该密钥当前的 `proxy_token_hash`。密钥不存在 → 404；优先于 `api_key_hash`。 |
 | 4 | `api_key_hash` | 直接按凭据 sha256 hex 过滤。 |
-| 5 | `model` | 精确匹配从请求体解析出的模型名（下游服务模型名；响应侧回显用同一个下游名）。 |
+| 5 | `model` | 精确匹配从请求体解析出的原始模型名。它可能是下游服务模型的别名；响应体回显规范名，因此 `model=<规范名>` 不会命中等价别名请求。 |
 | 6 | `provider_model_id` | 精确匹配实际使用或最后尝试的上游模型（`ai_model.id`）；`0` / 缺省表示不过滤。 |
 | 7 | `path` | 精确匹配入口路径，如 `/v1/messages`。 |
 | 8 | `status_code` | 精确匹配 HTTP 状态码。 |
-| 9 | `stream` | 仅 `true` / `false`。 |
+| 9 | `stream` | 布尔值，按 `strconv.ParseBool` 解析（`true` / `false` 及其它接受形式）；非布尔 → 400 `invalid stream`。 |
 | 10 | `min_latency_ms` | 延迟下界（含端点）。 |
 | 11 | `max_latency_ms` | 延迟上界（含端点）；`min > max` → 400。 |
-| 12 | `q` | 全文，尽力而为：sqlite 用 `LIKE`、es 用 `multi_match`，不承诺打分一致。 |
+| 12 | `q` | 在 `request_body` 与 `response_body` 上做全文，尽力而为：sqlite 用 `LIKE`、es 用 `multi_match`，不承诺打分一致。 |
 | 13 | `page` | 从 1 开始，默认 `1`。 |
 | 14 | `page_size` | 默认 `50`，上限 `500`。 |
 
 ## 日期与分页语义
 
-两种实现消费同一份已归一化的**半开 UTC 区间 `[start, end)`**：
+各实现消费同一份已归一化的**半开 UTC 区间 `[start, end)`**：
 `created_at >= start AND created_at < end`（绝不用 `BETWEEN`，否则 `end` 当天 00:00
 之后的记录会全部漏掉）。
 
@@ -253,7 +260,7 @@ protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
 - `page` / `page_size` 默认 `1` / `50`，`page_size` 上限 `500`，并共用
   **`maxResultWindow = 10000`**：`(page-1)*page_size + page_size > 10000` →
   `400 page out of range`。sqlite 的 `OFFSET` 没有该限制，因此校验放在共享解析器里，
-  保证两种后端一致。结果按 `created_at DESC`（时间倒序）排列。
+  保证各后端一致。结果按 `created_at DESC`（时间倒序）排列。
 - `/admin/request-logs` 的 `YYYY-MM-DD` 按**配置的业务时区**（`-timezone`，默认
   `Asia/Shanghai`）解释为整天（`end` 含当日），与 `/admin/usage/logs` 沿用项目既有的
   「UTC 日历日日期标签」口径（`ParseUsageFilter` / `model.ParseDateLabel`）不同；不要假定
@@ -278,9 +285,11 @@ protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
   `password` / `api_key`、CLS 的 `secret_key` 就在这份配置里，因此**优先用
   `-request-log-config-file`**（权限受限的文件），不要用内联的 `-request-log-config`——
   后者会让凭据出现在进程命令行。
-- 正文是客户端看到的原始字节：请求体上限跟随数据面请求体上限（`-max-request-body-mb`，
-  默认 200 MiB），响应体上限 1 MiB（超限置 `truncated`）。其中可能含
-  prompt 等用户数据，请按合规要求设置保留期；不要把不可信地址写进 `endpoints`。
+- 正文按客户端发来与看到的内容采集，但 keyword 护栏命中片段会在入库前替换为掩码
+  （`ab****om`；≤4 个字符整体变为 `****`）——原文与可逆令牌都不会入库；未被任何护栏规则
+  命中的 PII 仍按原文入库。请求体上限跟随数据面请求体上限（`-max-request-body-mb`，默认
+  200 MiB），响应体上限 1 MiB（超限置 `truncated`）。其中可能含 prompt 等用户数据，请按
+  合规要求设置保留期；不要把不可信地址写进 `endpoints`。
 
 ## 保留期
 
@@ -298,18 +307,21 @@ protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
 `AutoMigrate`；es 自己创建索引与 mappings；cls 自己探测并创建日志主题的索引。核心
 `sql/init.sql` **未改动**，不新增
 `autoMigrateModels` 条目，**不需要 MySQL 迁移 / 增量脚本**。存量 MySQL 部署不会多出
-新表；启用 `sqlite` 时写到本地独立文件，启用 `es` 时写到配置的集群。两种后端仍须返回
+新表；启用 `sqlite` 时写到本地独立文件，启用 `es` 时写到配置的集群。各后端仍须返回
 同一套字段、筛选与分页语义，保证管理面接口与 WebUI 契约一致。
 
 ## 已知差异与限制
 
+- **采集的入口集合。** 只采集以下 7 条路径的 POST 请求：`/v1/chat/completions`、`/v1/messages`、
+  `/v1/responses`、`/v1/decisions`（别名 `/decisions`）、`/v1/systemone`（别名 `/systemone`）。
+  其余路径——包括 `/v1/embeddings`、`/v1/images/generations`、`/v1/rerank`、`/mcp*`——一律直通不采集。
 - **M1 的请求日志插件不覆盖 MCP 路径。** `shouldCapture` 目前对 7 条固定推理入口 POST 路径做
   精确查表，`/mcp`、`/mcp/{name}`、`/mcp/sse` 都不在其中；M2 要把 MCP 纳入采集时须改成前缀
   匹配（光加 map 项覆盖不了 `/mcp/{name}`）。MCP 请求自己生成同格式的 32 位十六进制
   `X-AIGate-Request-Id`，但落的是 `mcp_tool_calls.request_id`，只记元数据、不记正文，
   保留期由 `-mcp-call-retention-days` 控制，与本插件的 `retention_days` 互不相干。
 - **`q` 的匹配语义不同，不只是打分不同。** sqlite 用字面 `LIKE` 子串匹配，es 用分词的
-  `multi_match`（按分析器切词）。同一 `q` 在两种后端可能命中不同的行——这是匹配语义差异，
+  `multi_match`（按分析器切词）。同一 `q` 在不同后端可能命中不同的行——这是匹配语义差异，
   不只是上文提到的打分不一致。
 - **超过请求体上限的正文会丢失尽力解析的元数据。** `model` / `stream` 只从采集到的请求体
   前缀（上限跟随 `-max-request-body-mb`）解析；请求体超过该上限时会被数据面以 413 拒绝，
@@ -318,14 +330,15 @@ protobuf 编码（`cls_pb.go`）生成，不依赖 `protoc` 工具链。
   `sha256(x-api-key)`（`x-api-key` 优先），但 `/v1/chat/completions` 用 Bearer 密钥鉴权。
   因此按该 Bearer 密钥的 `api_key_id` 过滤可能查不到这一行；应改用实际生效的 `x-api-key`
   的 `api_key_hash`。
-- **未知配置键会被拒绝。** `sqlite` 与 `es` 都用 `DisallowUnknownFields`：拼错的键（如
+- **未知配置键会被拒绝。** `sqlite`、`es` 与 `cls` 都用 `DisallowUnknownFields`：拼错的键（如
   `retention_day`）是启动错误，不会静默回退到默认 7 天。
 - **`es` 仅对 mock 测试，生产前请做真实集群冒烟。** `es` 实现的测试只在进程内的 mock
   Elasticsearch 上进行。生产使用前，请针对真实的 ES 8.x/9.x 集群及其实际 mappings/凭据做
   一次冒烟（建索引、`_bulk`、`_search`、`_delete_by_query`）。
-- **`created_at` 精度。** `es` 把 `created_at` 映射为 `date_nanos`，并以 RFC3339Nano
-  （纳秒精度）写入；sqlite 保留 Go `time.Time` 的完整精度。两种后端都按
-  `created_at DESC, id DESC` 排序，用 `id` 打破并列以保证分页稳定。
+- **`created_at` 精度与排序。** `es` 把 `created_at` 映射为 `date_nanos`，并以 RFC3339Nano
+  （纳秒精度）写入；sqlite 保留 Go `time.Time` 的完整精度；`cls` 写 Unix 毫秒。sqlite 与 es
+  按 `created_at DESC, id DESC` 排序，用 `id` 打破并列以保证分页稳定；`cls` 只对日志时间戳
+  请求 `Sort=desc`，没有二级 `id` 排序。
 - **`cls` 没有 `retention_days`。** 保留期由 CLS 主题的生命周期配置负责，网关不清理。
 - **`cls` 必须给时间范围。** `Search` / `Get` 缺省查最近 7 天；`Get` 没有时间参数，因此
   **无法查到 7 天前的单条**。

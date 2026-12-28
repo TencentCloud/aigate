@@ -16,13 +16,14 @@
 </p>
 
 **腾讯云 AIGate 是自托管、单二进制的 LLM 网关。** 它把 OpenAI 与 Anthropic
-统一到一个入口，并把企业真正需要的能力——服务模型路由、四级 token 配额、
+统一到一个入口，并把企业真正需要的能力——服务模型路由、五级 token 配额、
 用量记账、签名 Webhook、SSRF 加固——做成默认行为，而不是附加项。
 
 - **保留你的 SDK，也保留你的上游。** 客户端可用 OpenAI 或 Anthropic 协议，
   上游同样两种皆可；协议不一致时网关转换，一致时原生直通。
 - **不用平台团队也能管控。** 模型绑定、配额、用量记账、密钥生命周期和事件
-  Webhook、MCP 服务器注册与密钥级工具授权全部内置；不需要维护代理集群或边车。
+  Webhook、MCP 服务器注册、A2A Agent 注册与密钥级授权全部内置；不需要维护代理集群
+  或边车。
 - **像 CLI 一样运行，而不是像平台。** 单个静态二进制或非 root 容器；笔记本用
   SQLite，生产用 MySQL。
 
@@ -68,7 +69,7 @@ make run
 
 - **为模型访问而做，不是通用 API 网关。** 路由、配额、凭据、用量和 Webhook
   都是一等概念，不是插件链上的补丁。一等概念不变，但**能力可替换实现**：请求日志
-  以同一个接口提供 `none` / `sqlite` / `es` 三种实现（见
+  以同一个接口提供 `none` / `sqlite` / `es` / `cls` 实现（见
   [docs/request-log.zh-CN.md](docs/request-log.zh-CN.md)）。
 - **从生产里抽出来。** AIGate 是
   [ClawPro](https://cloud.tencent.com/document/product/213/129156) 的模型接入层，
@@ -78,9 +79,9 @@ make run
 
 ## 什么情况下不该用 AIGate
 
-- 需要面向最终用户的门户或 Web 管理后台——AIGate 坚持 API-only。
+- 需要面向最终用户的门户或客户侧界面——内置 `/ui/` 管理台面向运维与已登录用户。
 - 需要模型市场、转售或客户计费产品。
-- 需要 Agent 编排或工作流引擎——这些属于相邻层；MCP 接入由网关提供。
+- 需要 Agent 编排或工作流引擎——这些属于相邻层；MCP 与 A2A Agent 接入由网关提供。
 - 需要 Python 原生插件生态，且不想运行 Go 服务。
 
 ## 与其它方案的关系
@@ -89,7 +90,7 @@ make run
 |---|---|---|---|---|
 | 形态 | 单个 Go 二进制 / 容器 | Python 代理 + SDK | Go 服务 + Web UI | 通用网关 + 插件 |
 | 协议面 | OpenAI + Anthropic，入站与上游 | 广泛的厂商适配 | OpenAI 兼容 | 取决于插件 |
-| 配额 | 四级内置 | 预算 / 限流 | 用户 / 渠道配额 | 插件或配置 |
+| 配额 | 五级内置 | 预算 / 限流 | 用户 / 渠道配额 | 插件或配置 |
 | BYOK | 按 Key 绑定，加密落库 | 厂商 Key | 渠道 Key | 插件 |
 | UI | 内置 `/ui/` 管理台 | 管理 UI | Web UI | 独立 |
 | 适合 | 想自带治理、但不想养平台的团队 | Python 技术栈 | 多渠道 Key 分发 | 已有网关栈 |
@@ -120,74 +121,100 @@ AIGate 由 [ClawPro](https://cloud.tencent.com/document/product/213/129156)
 
 ## 特性
 
-- **管控后台（Web UI）** —— 同一个二进制内嵌 React 单页应用，挂在 `/ui/`；覆盖模型、
-  凭据、密钥、用户、分组、用量、设置、Webhook 与导入，中英双语，单页切换语言即时生效。
+- **管控后台（Web UI）** —— 同一个二进制内嵌 React 单页应用，挂在 `/ui/`；运维页面覆盖
+  供应商与服务模型、凭据、密钥、用户、分组、项目、用量、请求日志、审计日志、护栏、
+  MCP 服务器、Agent、FinOps 成本报表、设置、Webhook 与导入，另为已登录用户提供个人
+  工作台（密钥、用量、配额、项目、通知）；中英双语，单页切换语言即时生效。
 - **双协议数据面** —— `POST /v1/chat/completions`、`POST /v1/messages`
-  （Anthropic Messages 入站）与 `GET /v1/models`，以 `sk-ag-` 密钥鉴权；密钥只存哈希、
-  不落明文。
+  （Anthropic Messages 入站）、`POST /v1/responses`（及 `GET`/`DELETE
+  /v1/responses/{id}`、`POST /v1/responses/{id}/cancel`，可选状态存储）与
+  `GET /v1/models`，以 `sk-ag-` 密钥鉴权；密钥只存哈希、不落明文。
 - **Anthropic 入站与直通保真** —— 鉴权接受 `x-api-key`（优先）或
   `Authorization: Bearer`；`anthropic-messages` 上游收到原生请求（`cache_control`
   等 Anthropic 专有字段不丢失），OpenAI 兼容上游则完成请求/响应/SSE 的双向转换。
-- **双上游适配** —— 同一条请求链路可到达 OpenAI 兼容端点或 Anthropic Messages
-  端点。
+- **协议适配** —— 同一条请求链路可到达 OpenAI Chat Completions、OpenAI Responses、
+  Anthropic Messages、Gemini generateContent、OpenAI 嵌入与生图、Cohere 风格重排与
+  决策模型上游；协议一致时直通，不一致时转换。
 - **下游服务模型与 1:N 路由** —— 客户端调用稳定的下游服务模型名；其路由策略
   （`decision`）从有优先级的关联边里选出候选上游，并在该候选集内回退。
   上游模型名强制替换、`max_tokens` 上限强制，以及可选的请求头透传保持不变。
-- **配额与用量记账** —— 四级 token 配额（全局 → 模型 → 用户 → 密钥），超限返回
-  `429`/`Retry-After`；全局配额支持组级规则覆盖；硬预算在准入时基于持久账本预占；
-  请求级明细（含 cache read/write token）在成功终态前入账，日聚合经 outbox 异步投影；
-  支持 CSV/JSON 用量导出与单密钥趋势。
+- **配额与用量记账** —— 五级 token 配额（全局 → 模型 → 分组 → 用户/项目 → 密钥），
+  超限返回 `429`/`Retry-After`；全局配额支持组级规则覆盖；硬预算在准入时基于持久账本
+  预占；请求级明细（含 cache read/write token）在成功终态前入账，日聚合经 outbox 异步
+  投影，并提供管理面对账报告与死信重试；支持 CSV/JSON 用量导出与单密钥趋势。
+- **金额计费与 FinOps** —— 模型价目快照与价目纠错、峰谷计费日历、汇率与结算币种、金额
+  预算、燃烧率与日环比成本告警，以及按项目/分组的月度 showback 报表与 CSV 导出。
 - **凭据托管** —— 上游凭据与模型分离管理，由 `credential_id` 引用；读取时掩码，
-  配置主密钥后以 AES-256-GCM 加密落库。
+  以主密钥加密为 `enc:v2` AES-256-GCM 密文落库（未传 `-dev` 时主密钥必填）；
+  `-previous-master-key` 支持在线轮换。
 - **存量导入** —— `POST /admin/import` 一次导入存量分组、用户、凭据、上游模型、
   下游服务模型、路由边与密钥，幂等且支持干跑。
-- **连通性测试** —— `POST /admin/provider-models/{id}/connectivity` 以最小请求探测
-  上游，返回结构化的错误分类。
+- **连通性与模型发现** —— `POST /admin/provider-models/{id}/connectivity` 以最小请求
+  探测上游，返回结构化的错误分类；内置上游模型发现与协议探测，`/admin/provider-catalog`
+  提供只读的内置供应商/模型目录。
 - **用户自助密钥** —— 用户在 `/api/user/keys` 下自行签发与 rotate 密钥，受每用户
-  数量上限与「由既有密钥推导出的模型范围」约束；另提供单密钥用量趋势接口。
+  数量上限与成员有效模型白名单（属主 `allowed_model_ids` 与活跃分组链白名单的交集）约束；
+  另提供单密钥用量趋势接口。
 - **密钥生命周期** —— 密钥可选有效期（`expires_at`，RFC 3339；显式 `null` 清除），
   `expired_at` 记录首次过期拒绝：过期密钥按「无效凭据」拒绝并发出一次 `key.expired`
   （同一有效期内不重复）；删除上游模型时若仍有下游服务模型的关联边引用它则拒绝。
-- **webhook 事件出口** —— `request.completed`、`quota.exceeded`、`key.disabled`、
-  `key.expired` 异步投递，带 HMAC-SHA256 签名与失败重投，投递记录可查（超过
-  `-webhook-delivery-retention-days` 的记录会被自动清理，默认 7 天）。
-- **管理面 API** —— `/admin/*` 下提供模型、凭据、密钥、用户、分组、设置、webhook、
-  导入与用量查询；仅 Bearer 鉴权，界面在 `/ui/` 管理台。
+- **webhook 事件出口** —— `request.completed`、`quota.exceeded`、`quota.soft_exceeded`、
+  `key.disabled`、`key.expired`、`guardrail.blocked`、`guardrail.flagged`、
+  `guardrail.error`、`alert.triggered` 与 `alert.resolved` 异步投递，带 HMAC-SHA256
+  签名与失败重投，投递记录可查（超过 `-webhook-delivery-retention-days` 的记录会被
+  自动清理，默认 7 天）。
+- **可观测与审计** —— 可选请求日志（`none` / `sqlite` / `es` / `cls`）、日志回调
+  （`langfuse` / `langfuse_otel`）、Prometheus `GET /metrics` 与内置阈值告警（webhook
+  事件加上站内通知与可选邮件通知），以及可导出 CSV 的追加式管理面审计日志。
+- **管理面 API** —— `/admin/*` 下提供模型、凭据、密钥、用户、分组、项目、提额申请、
+  设置、webhook、导入、用量/成本查询、护栏、MCP 与 Agent 注册表、Agent 上下文策略、
+  可选请求日志查询、审计日志与供应商目录；支持 admin token 或已登录管理会话，界面在
+  `/ui/` 管理台。
 - **MCP 网关** —— 始终启用（无单独开关）：把上游 MCP 服务器聚合成
-  `/mcp` 与 `/mcp/{name}` 端点，以 `sk-ag-` 密钥鉴权，按密钥授权服务器与工具，工具名带
-  服务器前缀，调用写入 `mcp_tool_calls` 审计表（不记正文与凭据明文）；支持 Streamable
-  HTTP 与旧版 SSE，管理面 `/admin/mcp/servers` 与 WebUI 页维护注册表，见
-  [docs/mcp.zh-CN.md](docs/mcp.zh-CN.md)。
-- **护栏** —— 按请求执行策略检查（`keyword`、`preset`、`llm_judge`、
-  `decision_model`、远程 HTTP），可绑定到入口与模型面；通过 `/admin/guardrails*`
+  `/mcp`、`/mcp/{name}` 与旧版 `/mcp/sse` 端点，以 `sk-ag-` 密钥鉴权，按密钥授权服务器
+  与工具，工具名带服务器前缀，调用写入 `mcp_tool_calls` 审计表（不记正文与凭据明文）；
+  支持 Streamable HTTP 与旧版 SSE，管理面 `/admin/mcp/servers` 与 WebUI 页维护注册表，
+  见 [docs/mcp.zh-CN.md](docs/mcp.zh-CN.md)。
+- **A2A Agent 网关** —— 通过 `/admin/agents` 注册上游 A2A Agent；网关在
+  `/a2a/{name}/.well-known/agent-card.json`（及旧版 `.well-known/agent.json`）发布改写
+  后的 Agent 卡片，并把 `POST /a2a/{name}` 的 JSON-RPC 请求转发到上游；以 `sk-ag-` 密钥
+  鉴权，支持按密钥 Agent 授权与调用审计。
+- **护栏** —— 按请求执行策略检查（`keyword`、`llm_judge`、`decision_model`、远程
+  `http`），可绑定到入口与模型面；内置预置数据集与模板，通过 `/admin/guardrails*`
   与 WebUI 配置，支持模板实例化、测试面板与运行历史。
 - **Embeddings 入口** —— `POST /v1/embeddings` 与 `openai-embeddings` 上游协议，
   与对话共享密钥绑定、配额与路由。
 - **Rerank 入口** —— `POST /v1/rerank` 与 `cohere-rerank` 上游协议，
   与对话共享密钥绑定、配额、路由、限流与降级。
-- **限流** —— 按密钥与按上游模型的固定窗口限流，支持进程内或共享 Redis
+- **图像生成入口** —— `POST /v1/images/generations` 与 `openai-images` 上游协议，
+  与对话共享密钥绑定、配额、路由与限流。
+- **决策模型入口** —— `POST /v1/decisions` 与 `POST /v1/systemone`（及无版本别名）
+  通过同一套密钥绑定、配额与路由链路转发决策模型请求。
+- **限流** —— 按密钥、密钥 × 下游服务模型与按上游模型的固定窗口限流，支持进程内或共享 Redis
   （`-redis-url`）状态。
 - **路由策略** —— `decision`、`llm`、`keyword`、`simple-shuffle`（加权）、least-busy、
   latency-based、usage-based、cost-based，配合运行态指标（inflight、延迟、TTFT、
   健康度）与 Redis 共享状态。
-- **加固的出站链路** —— 所有上游请求（以及每次 webhook 投递）都经过 SSRF 防护：
+- **加固的出站链路** —— 所有上游请求、webhook 投递与 SMTP 连接都经过 SSRF 防护：
   URL 校验、拨号时二次解析、重定向校验。
 - **单二进制与容器** —— 静态编译；多阶段 `Dockerfile` 以非 root 用户运行并带健康检查。
 
 ## 从源码启动（SQLite）
 
-需要 Go 1.27+。
+需要 Go 1.27+。构建内嵌 Web UI（`make run` / `make build`）还需要 Node 22 与 pnpm 10。
 
 ```bash
 make run
 ```
 
 `make run` 会构建 `bin/aigate`，并以开发模式（`-dev`）基于本地 SQLite 文件启动。等价的
-显式命令为：
+显式网关启动命令为：
 
 ```bash
 go run ./cmd/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token -dev
 ```
+
+该显式命令不会构建 Web UI；若需要使用 `/ui/` 管理台，请先运行 `make build-webui`。
 
 `-dev` 只放宽两项默认值：允许缺主密钥（明文存储 + 启动告警），且
 `-allow-private-upstreams` 默认 `true`。`dev-admin-token` 是 `make run` 与该示例设置的
@@ -247,11 +274,11 @@ curl -sS "$BASE/admin/service-models/3/targets" \
   -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
   -d '{"provider_model_id": 2}'
 
-# 4) 创建数据面密钥的所属用户，并签发绑定下游服务模型的密钥
-#    （sk-ag- 明文只返回这一次）。
+# 4) 创建数据面密钥的所属用户（创建用户与登录 Web UI 均需邮箱和密码），
+#    再签发绑定下游服务模型的密钥（sk-ag- 明文只返回这一次）。
 curl -sS "$BASE/admin/users" \
   -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
-  -d '{"username": "demo"}'
+  -d '{"username": "demo", "email": "demo@example.com", "password": "demo-password"}'
 
 curl -sS "$BASE/admin/keys" \
   -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
@@ -296,7 +323,7 @@ Docker 说明与上游 SSRF 策略见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.m
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | 配额窗口与日聚合使用的 IANA 时区 |
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | 已废弃（no-op，仍须 >= 1）；用量改为同步记账 |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | webhook 事件投递队列容量（须 >= 1） |
-| `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | `webhook_deliveries` 记录保留天数（`0` = 永久保留；须 >= 0） |
+| `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | `webhook_deliveries` 记录保留天数（`0` = 永久保留；须 0–36500） |
 | `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | Responses 站点级存储开关；`false` 时 `store`/`previous_response_id`/`conversation`/`background` 一律 400 |
 | `-response-retention-days` | `AIGATE_RESPONSE_RETENTION_DAYS` | `7` | `response_states` 记录保留天数（`0` = 永久保留；须 0–36500） |
 | `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | `background:true` 任务超时（超时或重启遗留置 `failed`；须为正数） |
@@ -308,15 +335,20 @@ Docker 说明与上游 SSRF 策略见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.m
 | `-master-key` | `AIGATE_MASTER_KEY` | （空） | AES-256-GCM 主密钥（64 hex 或 base64 的 32 字节）；未传 `-dev` 时必填（`-dev` 下为空 = 明文 + 告警） |
 | `-previous-master-key` | `AIGATE_PREVIOUS_MASTER_KEY` | （空） | 轮换窗口期的旧密钥；需同时配置 `-master-key` 且必须与之不同 |
 | `-migrate-encrypt` | — | `false` | 一次性开关：加密存量明文密钥行后退出（需主密钥） |
-| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite` 或 `es` |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite`、`es` 或 `cls` |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | （空） | 内联 JSON 配置，原样交给请求日志插件 |
-| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | （空） | JSON 配置文件路径（优先）；ES 凭据放这里，避免出现在命令行 |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | （空） | JSON 配置文件路径（优先）；ES/CLS 凭据放这里，避免出现在命令行 |
 | `-callback` | `AIGATE_CALLBACK` | `none` | 日志回调实现：`none`（默认，关闭）、`langfuse` 或 `langfuse_otel`；未知名字在启动阶段拒绝。 |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | （空） | 内联 JSON 对象，原样交给回调插件；非空时必须是合法 JSON 对象。 |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-callback-config`；**Langfuse 凭据请放这里**。 |
 | `-redis-url` | `AIGATE_REDIS_URL` | （空） | 限流与路由运行态共享所用的 Redis URL；空 = 仅进程内 |
-| `-mcp-call-retention-days` | `AIGATE_MCP_CALL_RETENTION_DAYS` | `30` | `mcp_tool_calls` 审计记录保留天数（`0` = 永久保留） |
-| `-guardrail-run-retention-days` | `AIGATE_GUARDRAIL_RUN_RETENTION_DAYS` | `0` | `guardrail_runs` 记录保留天数（`0` = 永久保留） |
+| `-mcp-call-retention-days` | `AIGATE_MCP_CALL_RETENTION_DAYS` | `30` | `mcp_tool_calls` 审计记录保留天数（`0` = 永久保留；须 0–36500） |
+| `-agent-call-retention-days` | `AIGATE_AGENT_CALL_RETENTION_DAYS` | `30` | `agent_calls` 审计记录保留天数（`0` = 永久保留；须 0–36500） |
+| `-guardrail-run-retention-days` | `AIGATE_GUARDRAIL_RUN_RETENTION_DAYS` | `0` | `guardrail_runs` 记录保留天数（`0` = 永久保留；须 0–36500） |
+| `-notification-retention-days` | `AIGATE_NOTIFICATION_RETENTION_DAYS` | `90` | `notifications` 记录保留天数（`0` = 永久保留；须 0–36500） |
+| `-metrics-public` | `AIGATE_METRICS_PUBLIC` | `false` | 免 admin token 暴露 `GET /metrics`；需配合私有监听或入口访问限制 |
+| `-alert-config` | `AIGATE_ALERT_CONFIG` | （空） | 内联 JSON 对象，内置阈值告警规则 |
+| `-alert-config-file` | `AIGATE_ALERT_CONFIG_FILE` | （空） | 告警规则 JSON 文件路径，优先于 `-alert-config` |
 
 非法配置会在启动阶段被直接拒绝，而不是静默兜底。`-version` 打印版本号、commit、
 构建时间与 Go 版本后退出；同样的数据在运行时由 `GET /version` 提供。权威配置表见
@@ -334,7 +366,8 @@ Docker 说明与上游 SSRF 策略见 [docs/deploy.zh-CN.md](docs/deploy.zh-CN.m
 | 护栏 —— 策略、绑定与运行记录 | [docs/guardrail.zh-CN.md](docs/guardrail.zh-CN.md) |
 | MCP 网关 | [docs/mcp.zh-CN.md](docs/mcp.zh-CN.md) |
 | 日志回调（Langfuse / OTLP） | [docs/log-callback.zh-CN.md](docs/log-callback.zh-CN.md) |
-| 请求日志（SQLite / Elasticsearch） | [docs/request-log.zh-CN.md](docs/request-log.zh-CN.md) |
+| 请求日志（SQLite / Elasticsearch / CLS） | [docs/request-log.zh-CN.md](docs/request-log.zh-CN.md) |
+| Web 管理台（中文） | [docs/WEBUI.zh-CN.md](docs/WEBUI.zh-CN.md) |
 | 变更日志 | [CHANGELOG.md](CHANGELOG.md) |
 
 ## 参与贡献

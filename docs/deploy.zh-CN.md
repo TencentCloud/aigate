@@ -92,8 +92,8 @@ SQLite 开发库由启动时 AutoMigrate 重建（删除旧数据库文件）。
 0.3.0 的增量脚本（含仅适用于 pre-0.3.0 实例的 `sql/20261216-rate-limit.sql`）不得对 0.3.0
 schema 执行。增量升级脚本见 `CHANGELOG.md` 的 0.3.0 → Database migration 段；用更新后的
 `sql/init.sql` 全新安装的实例已包含所有列与表。
-Unreleased 变更的增量脚本列在 `CHANGELOG.md` → Unreleased → Database migration 段：例如
-`sql/20261226-quota-accounting.sql` 增加 `llm_usage_logs.usage_id` 与四张配额/outbox 表，
+0.4.0 变更的增量脚本记录在 `CHANGELOG.md`（0.4.0 → Breaking 与 0.4.0 → Database migration）：
+例如 `sql/20261226-quota-accounting.sql` 增加 `llm_usage_logs.usage_id` 与四张配额/outbox 表，
 `sql/20261227-finops.sql` 增加 FinOps 设置列与表。用更新后的 `sql/init.sql` 全新安装的实例
 已包含这些结构，不得再执行这些脚本。
 
@@ -101,9 +101,11 @@ Unreleased 变更的增量脚本列在 `CHANGELOG.md` → Unreleased → Databas
 
 每项配置都同时提供命令行 flag 与 `AIGATE_*` 环境变量，优先级为：
 **flag > 环境变量 > 默认值**。配置在启动阶段校验；非法取值（未知 `db-type`、非法
-`timezone`、`usage-buffer < 1`、`webhook-buffer < 1`、`webhook-delivery-retention-days` 为负、
-`response-retention-days` 为负或超过 36500、`response-background-timeout` 非正数、`redis-url` 非法、`quota-exceeded-status` 非
-429/403、`quota-fail-open` 非布尔值、`mcp-call-retention-days` 或 `agent-call-retention-days` 或 `notification-retention-days` 为负或超过 36500、`addr`/`db-dsn` 为空、主密钥格式错误、未传 `-dev` 时缺主密钥、只配 `-previous-master-key` 而无 `-master-key`）会让进程直接退出，而不是静默兜底。
+`timezone`、`usage-buffer < 1`、`webhook-buffer < 1`、保留天数超出 `0`..`36500`
+（`webhook-delivery-retention-days`、`response-retention-days`、`mcp-call-retention-days`、
+`agent-call-retention-days`、`guardrail-run-retention-days` 或 `notification-retention-days`）、
+`max-request-body-mb` 超出 `1`..`1024`、`response-background-timeout` 非正数、`redis-url` 非法、`quota-exceeded-status` 非
+429/403、`quota-fail-open` 非布尔值、`addr`/`db-dsn` 为空、`request-log`/`callback` 为空或其配置对象/路径非法（含 `-alert-config`）、主密钥格式错误、未传 `-dev` 时缺主密钥、只配 `-previous-master-key` 而无 `-master-key`、`-migrate-encrypt` 未配主密钥）会让进程直接退出，而不是静默兜底。
 
 | Flag | 环境变量 | 默认值 | 校验 / 说明 |
 |------|----------|--------|-------------|
@@ -114,7 +116,7 @@ Unreleased 变更的增量脚本列在 `CHANGELOG.md` → Unreleased → Databas
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | IANA 名称，用于配额窗口与日聚合标签；必须可加载。 |
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | 已废弃（no-op），仅为向后兼容保留。仍会解析并校验 >= 1；用量已改为同步记账，不再使用该队列。 |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | webhook 事件投递队列容量，须 >= 1；非法取值在启动阶段直接拒绝，不做静默归一。 |
-| `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | `webhook_deliveries` 记录的保留天数（`0` = 永久保留）；投递器启动时清理一次、此后每小时清理过期记录；须 >= 0。 |
+| `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | `webhook_deliveries` 记录的保留天数（`0` = 永久保留）；投递器启动时清理一次、此后每小时清理过期记录；须 >= 0 且 <= 36500。 |
 | `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | 站点级 Responses 存储开关。为 `false` 时全部请求按 `store:false` 处理，`store` / `previous_response_id` / `conversation` / `background` 一律返回 `400`（显式 `store:true` 明确拒绝，不静默改写）。 |
 | `-response-retention-days` | `AIGATE_RESPONSE_RETENTION_DAYS` | `7` | `response_states` 记录的保留天数（`0` = 永久保留）；网关启动时清理一次、此后每小时清理过期记录；须 >= 0 且 <= 36500。 |
 | `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | `background:true` 任务的总时长上限；超时或进程重启遗留的行被置为 `failed`；须为正数。 |
@@ -127,9 +129,9 @@ Unreleased 变更的增量脚本列在 `CHANGELOG.md` → Unreleased → Databas
 | `-master-key` | `AIGATE_MASTER_KEY` | （空） | AES-256-GCM 主密钥：64 位 hex 或 base64（解码后 32 字节）。**未传 `-dev` 时为必填**：两者皆无时进程拒绝启动。`-dev` 下为空则禁用加密（明文存储 + 启动告警）。见「密钥加密」。 |
 | `-previous-master-key` | `AIGATE_PREVIOUS_MASTER_KEY` | （空） | 轮换窗口期的旧主密钥。需同时配置 `-master-key` 且必须与之不同。配置后启动即后台轮换三列密文为当前密钥；清完旧 tokenvault 条目后才能移除。见「密钥加密」。 |
 | `-migrate-encrypt` | — | `false` | 一次性启动开关：加密存量明文密钥行后退出（不起服务）。需同时配置 `-master-key`。见「密钥加密」。 |
-| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite` 或 `es`；未知名字在启动阶段拒绝。启用后注册 `GET /admin/request-logs` 与 `GET /admin/request-logs/{id}`。 |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | 请求日志实现：`none`（默认，关闭）、`sqlite`、`es` 或 `cls`；未知名字在启动阶段拒绝。启用后注册 `GET /admin/request-logs` 与 `GET /admin/request-logs/{id}`。 |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | （空） | 内联 JSON 对象，原样交给请求日志插件；非空时必须是合法 JSON 对象。 |
-| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-request-log-config`；**ES 凭据请放这里**，不要放内联 flag 或命令行。 |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-request-log-config`；**后端凭据（ES 或 CLS）请放这里**，不要放内联 flag 或命令行。 |
 | `-callback` | `AIGATE_CALLBACK` | `none` | 日志回调实现：`none`（默认，关闭）、`langfuse` 或 `langfuse_otel`；未知名字在启动阶段拒绝。 |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | （空） | 内联 JSON 对象，原样交给回调插件；非空时必须是合法 JSON 对象。 |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | （空） | JSON 配置文件路径，优先于 `-callback-config`；**Langfuse 凭据请放这里**。 |
@@ -139,12 +141,12 @@ Unreleased 变更的增量脚本列在 `CHANGELOG.md` → Unreleased → Databas
 | `-notification-retention-days` | `AIGATE_NOTIFICATION_RETENTION_DAYS` | `90` | `notifications` 记录的保留天数（`0` = 永久保留）；通知服务启动时清理一次、此后每小时清理；须 >= 0 且 <= 36500。 |
 
 请求日志插件**默认关闭**；核心存储 schema 未变，启用**不需要 SQL 迁移**。实现专属配置
-（含 ES 凭据）放在 `-request-log-config-file` 指向的 JSON 里，避免凭据出现在进程命令行，
+（含 ES/CLS 凭据）放在 `-request-log-config-file` 指向的 JSON 里，避免凭据出现在进程命令行，
 见 [docs/request-log.zh-CN.md](request-log.zh-CN.md)。
 
-启用 `-request-log=es` 时，**网关启动之前** ES 必须可达、索引必须可创建：`Init` 在启动时
-探测/创建索引（受 `timeout` 约束，默认 `5s`），失败即拒绝启动。而运行期 ES 故障只产生告警，
-绝不阻塞数据面。
+启用 `-request-log=es`（`timeout` 默认 `5s`）或 `-request-log=cls`（`timeout` 默认 `10s`）时，
+**网关启动之前**对应后端必须可达、索引必须可用或可创建：`Init` 在启动时探测/创建索引，
+失败即拒绝启动。而运行期故障只产生告警，绝不阻塞数据面。
 
 日志回调同样**默认关闭**（`-callback=none`），启用 `-callback=langfuse` 时按请求向 Langfuse
 异步投递 trace/generation，配置说明（含凭据文件、覆盖范围与限制）见
@@ -242,7 +244,9 @@ Ping 失败只产生告警。运行期 Redis 命令出错按 fail-open 处理：
   派生投影（User-Agent 样本、维度日表、旧日汇总）并把该行置 `done`。失败按指数退避重试，
   达最大次数后置 `dead` 并保留 `last_error`，可经 `POST /admin/usage/outbox/retry` 重驱动。
   投影失败绝不回滚账本行。`-usage-buffer` 已废弃为 no-op：仍解析且须 `>= 1`，用量不再走
-  队列。
+  队列。若价目纠错命中记账行的 outbox 仍为 `pending` / `dead`，同一事务改写该 outbox 载荷中的
+  成本与计费时段，不再直接改日汇总与派生日表，由 worker 据此投影修正后的金额一次；outbox 为
+  `done`（或没有 outbox 行）的行则仍由纠错直接更新日汇总与派生日表。
 - **对账。** `GET /admin/usage/reconciliation` 返回账本计数/合计、未定价（`price_id = 0`）
   行数、预占状态计数与一致性异常、在途金额与估算超出、outbox 的 pending/dead 计数与死信
   样本（CLI：`aigatectl usage reconciliation` / `aigatectl usage outbox-retry`）。算不出的
@@ -295,9 +299,85 @@ Ping 失败只产生告警。运行期 Redis 命令出错按 fail-open 处理：
 Redis（错误告警限频为每 10 秒一次）。`-redis-url` 为空时，在途、延迟与健康状态只在单实例内
 生效，与进程内限流器一致。
 
+## 指标与告警
+
+`GET /metrics` 以 Prometheus 文本格式暴露 9 个 `aigate_` 指标（请求、耗时、在途、token、成本、
+上游尝试/延迟、告警状态与触发次数），外加 Go 运行时与进程采集器。指标与标签清单见
+[API.zh-CN.md](API.zh-CN.md) 第 8 节，两个集群级规则示例见
+[prometheus-alert-rules.yaml](prometheus-alert-rules.yaml)。
+
+**抓取与访问。** 默认 `GET /metrics` 需要管理员访问令牌（`auth.RequireAdmin`）；`aigatectl metrics`
+使用该令牌并原样打印响应体。仅当抓取来源可信时才设置 `-metrics-public=true` /
+`AIGATE_METRICS_PUBLIC=true`：把网关绑定到私网接口，或在入口 / 网络策略上限制 `/metrics` 的源地址。
+**不要把免鉴权的 `/metrics` 暴露到公网**——模型名与流量模式会在这里可见。该端点始终只报告
+**本实例**的计数器；集群级汇总交给 Prometheus。
+
+**单实例（`-redis-url` 为空）。** 阈值评估器只使用进程内滑动窗口；不发送任何 Redis 命令，
+启动日志会记录单实例模式。`error_rate`、`latency`、`slow_request` 与 `upstream_failure_rate`
+都在本地评估，每条规则各有冷却状态机。`/metrics` 无需额外配置。
+
+**多 Pod（配置了 `-redis-url`）。** 数据面观测仍保留在进程内（原子计数，请求路径无 I/O）。
+每个评估 tick，各实例把自己的窗口增量发布到 `aigate:alert:` 前缀下（带短 TTL），读取所有实例的
+增量并累加为**集群级窗口**，因此分散在多个 Pod 的 5% 错误率仍会触发，而单个 Pod 的抖动不会被
+报成全站故障。规则级可重入锁（Lua：`GET == instance` 则续期，否则 `SET NX EX`；TTL 为该规则的
+`cooldown`）选出一个实例执行状态机、翻转 `aigate_alert_state`、递增 `aigate_alerts_triggered_total`
+并发出告警事件；持锁者每次评估都可重入并续期 TTL，因此恢复与后续事故不会被冻结整个冷却周期，
+而其它实例在 TTL 到期前仍被排除。其它实例只记 `slog.Debug`。Publish、Fleet 或选主失败时
+fail-open，回落到本地窗口评估并记 `slog.Warn`（Publish 失败会完全跳过 Fleet 读取）；数据面不会
+接触 Redis 状态。使用与限流、路由运行态相同的 `redis://` / `rediss://` URL。
+
+**规则与事件。** `-alert-config` 接收内联 JSON 对象，`-alert-config-file` 接收文件路径（文件优先，
+与 request-log 配置的优先级一致）；两者都为空时使用默认规则集。负数或零阈值、过短/过长或为零的
+窗口、未知 `kind`、重复规则名与非法时长都会拒绝启动。触发或恢复经现有签名 webhook 通道投递
+`alert.triggered` / `alert.resolved`，载荷只含结构化的 `rule`、`kind`、`value`、`threshold`、
+`window`、`model`、`instance`、`triggered_at` 字段——不含凭据、请求体或用户标识。通过
+`/admin/webhooks` 的 `event_types` 订阅，并在 `/admin/webhooks/{id}/deliveries` 查看投递记录。
+
+包含全部字段与四条默认规则的可复制文件是 [alert-rules.example.json](alert-rules.example.json)
+（严格 JSON，因此字段说明放在这里而不是文件注释里）。同一内容的 `-alert-config` 内联值如下：
+
+```json
+{
+  "rules": [
+    {"name": "error_rate", "kind": "error_rate", "threshold": 0.05, "window": "5m", "min_samples": 20, "cooldown": "10m", "model": "", "provider_model": ""},
+    {"name": "latency", "kind": "latency", "threshold": 10, "window": "5m", "min_samples": 20, "cooldown": "10m", "model": "", "provider_model": ""},
+    {"name": "upstream_failure_rate", "kind": "upstream_failure_rate", "threshold": 0.10, "window": "5m", "min_samples": 20, "cooldown": "10m", "model": "", "provider_model": ""},
+    {"name": "slow_request", "kind": "slow_request", "threshold": 30, "cooldown": "5m", "model": "", "provider_model": ""}
+  ]
+}
+```
+
+| 字段 | 类型 | 含义 |
+|-------|------|---------|
+| `name` | string | 唯一且非空的规则名；同时作为 `rule` 标签与事件字段。 |
+| `kind` | string | `error_rate`、`latency`、`upstream_failure_rate` 或 `slow_request`。 |
+| `threshold` | number | 必填且为正。`error_rate` / `upstream_failure_rate` 是**比例**（如 `0.05` = 5%）；`latency`（P99）/ `slow_request`（单请求）是**秒**。 |
+| `window` | string | 窗口类规则固定为 `5m`（更短或更长会在启动阶段被拒绝，绝不会静默按 5m 数据评估）；`slow_request` **不允许**设置。 |
+| `min_samples` | integer | 可选，`>= 0`；窗口规则触发所需的最小样本数；`slow_request` **不允许**设置。 |
+| `cooldown` | string | 必填且为正的时长（`time.ParseDuration`，如 `10m`）；同时作为选主锁 TTL。 |
+| `model` / `provider_model` | string | 必须为空：本版本不支持按模型过滤，非空值会以 `model filter is not supported` 拒绝启动。 |
+
+四条默认规则（两个 flag 都为空时使用）：`error_rate` 阈值 `0.05`（5%）、`latency` 阈值 `10`
+（秒，P99）、`upstream_failure_rate` 阈值 `0.10`（10%），均为 `window: 5m`、
+`cooldown: 10m`、`min_samples: 20`；另有 `slow_request` 阈值 `30`（秒），`cooldown: 5m`，
+无 `window` / `min_samples`。
+
+要完全关闭内置告警，可显式传入空数组（空的 `-alert-config` 字符串会回退到默认值）：
+
+```bash
+aigate -alert-config '{"rules":[]}'
+aigate -alert-config-file empty-rules.json   # {"rules":[]}
+```
+
+告警只按全站 5m 窗口评估；按模型过滤的规则字段（`model` / `provider_model`）不受支持，这样的
+配置会在启动时以 `model filter is not supported` 被拒绝。`slow_request` 在请求路径上用原子标志
+检测，但事件由 10s 评估 tick 在同样的选主之后发出：单实例/正常情况下投递最多滞后一个 tick；
+集群模式下若该规则的选主锁仍被持有，命中会本地保留，并在锁释放后的第一个 tick 被发出——不会
+丢失，但延迟可能更长。
+
 ## 邮件通知（SMTP）
 
-通知（阈值告警触发/恢复事件，以及后续接入的产生方）按收件人逐行存入 `notifications` 表。
+通知（阈值告警与 FinOps 成本告警的触发/恢复事件）按收件人逐行存入 `notifications` 表。
 配置了 SMTP 时，同一条通知还会镜像发到收件人的账号邮箱；邮件投递异步且带重试，发送失败
 不影响站内通知。未配置 SMTP 时站内通知照常工作，只是不发邮件。
 
@@ -506,10 +586,10 @@ AIGATE_ALLOW_PRIVATE_UPSTREAMS=true bin/aigate ...
 | `check` | 字段 | 告警条件 |
 |---------|------|----------|
 | `mode` | `dev` | —（报告是否启用 `-dev`） |
-| `encryption` | `enabled`、`key_id`、`previous_key_id` | 未启用加密（未配置时 `key_id` / `previous_key_id` 为空） |
+| `encryption` | `enabled`、`key_id`、`previous_key_id`（配置了旧密钥时另有 `rotation`: `on-startup`） | 未启用加密（未配置时 `key_id` / `previous_key_id` 为空） |
 | `ssrf` | `allow_private_upstreams`、`source`（`flag` / `env` / `default`） | 私网/回环上游被放行 |
-| `admin_bootstrap` | `outcome`（`existing` / `configured` / `generated`） | —（`generated` 表示 token 已在前述位置打印一次） |
-| `secret_rows` | `table`、`column`、`plaintext`、`current_key`、`legacy_v1`、`unknown_key`（逐列一条） | 存在明文、历史 `enc:v1:` 或 `unknown_key` 行（任何非当前密钥封存的 `enc:v2:`，含轮换窗口内的旧密钥行）；或加密未启用却存在密文；扫描失败则输出一条带 `error` 的告警 |
+| `admin_bootstrap` | `outcome`（`existing` / `configured` / `generated`；`generated` 时另有 `token`: `printed once`） | —（`generated` 表示 token 已在前述位置打印一次） |
+| `secret_rows` | `table`、`column`、`plaintext`、`current_key`、`legacy_v1`、`unknown_key`（逐列一条；存在明文行时另有 `action`: `run -migrate-encrypt`） | 存在明文、历史 `enc:v1:` 或 `unknown_key` 行（任何非当前密钥封存的 `enc:v2:`，含轮换窗口内的旧密钥行）；或加密未启用却存在密文；扫描失败则输出一条带 `error` 的告警 |
 | `risky_flags` | `metrics_public` | `-metrics-public=true` |
 
 扫描的三列是 `credentials.secrets_json`、`webhooks.secret` 与 `settings.smtp_password`。生产中的
@@ -534,8 +614,9 @@ AIGATE_ALLOW_PRIVATE_UPSTREAMS=true bin/aigate ...
 
 ### 请求限制
 
-请求体上限为 1 MiB。HTTP 服务使用 10 秒的请求头读取超时；上游调用使用 5 分钟客户端
-超时（流式 `/v1/messages` 请求为 30 分钟）。
+管理面与用户面请求体上限为 1 MiB；数据面 `/v1/*` 默认 200 MiB（`-max-request-body-mb`，1–1024）。
+HTTP 服务使用 10 秒的请求头读取超时；上游调用使用 5 分钟超时；决策模型调用为 2 分钟，
+流式 `/v1/messages` 与 `/v1/responses` 请求（以及 Gemini 流式）最长可运行 30 分钟。
 
 ### 健康检查
 
@@ -556,13 +637,14 @@ curl -sS "http://127.0.0.1:8080/admin/webhooks/1/deliveries?page=1&page_size=50"
   -H "Authorization: Bearer <ADMIN_TOKEN>"
 ```
 
-每条记录带 `status`、`attempts`、`last_status` 与 `last_error`，可区分「接收端不可达」
-（`network_unreachable`、`last_status` 为 0）与「接收端返回错误」（`last_status` 5xx）。
+每条记录带 `status`、`attempts`、`last_status` 与 `last_error`：接收端不可达时 `last_status`
+为 0 且 `last_error` 为传输错误，接收端返回错误时 `last_status` 为 5xx。
 由于投递是异步的，接收端缓慢或不可用不会影响数据面：事件队列（`-webhook-buffer`）满时
 事件被丢弃并计数，而非阻塞调用方。
 
-> **暂无保留策略。** 投递记录不会被网关裁剪或过期，会无限累积。当前没有内置 TTL 或
-> 清理任务，请自行规划归档或删除旧的 `webhook_deliveries` 行。
+> **投递记录保留策略。** `webhook_deliveries` 行按 `-webhook-delivery-retention-days`
+> （默认 `7`；`0` = 永久保留）清理：投递器启动时清理一次、此后每小时清理过期记录。
+> 设为 `0` 可无限保留历史，请自行归档或删除旧的 `webhook_deliveries` 行。
 
 ## 构建与测试
 
@@ -574,7 +656,8 @@ make test-e2e       # 端到端冒烟（SQLite，无外部依赖）
 make test-e2e-mysql # 同一套用例跑 MySQL（起 mysql:8.0 容器；需 Docker）
 ```
 
-从源码构建需要 **Go 1.27+**（MCP 网关使用的 Go SDK 与 1.22 路由模式以此版本为准）。
+从源码构建需要 **Go 1.27+**（`go.mod` 声明 `go 1.27.0`）。`make build` 还会先构建内置 WebUI，
+因此还需要 Node.js 与 pnpm（Dockerfile 使用 `node:22-alpine` 并固定 `pnpm@10.4.1`）。
 
 `make test-e2e` 构建两个二进制，用 mock 上游驱动，后端是临时 SQLite 库（由网关启动时
 AutoMigrate 建表，跑完删除）。`make test-e2e-mysql` 默认启动一次性 `mysql:8.0` 容器（需
@@ -605,8 +688,9 @@ schema 迁移仍以 `CHANGELOG.md` 的 0.4.0 Breaking 段与下方「仅 MySQL�
 
 1. 停掉所有 0.3.0 副本。
 2. 在 MySQL 上执行 0.4.0 所需的 schema 迁移——特别是
-   `sql/20261223-remove-routing-scope.sql`、`sql/20261225-user-access-token.sql` 与
-   `sql/20261225-quota-unit.sql`，以及 `CHANGELOG.md` 0.4.0 说明与下方「仅 MySQL」各节要求的
+   `sql/20261223-remove-routing-scope.sql`、`sql/20261225-user-access-token.sql`、
+   `sql/20261225-quota-unit.sql`、`sql/20261226-quota-accounting.sql` 与
+   `sql/20261227-finops.sql`，以及 `CHANGELOG.md` 0.4.0 说明与下方「仅 MySQL」各节要求的
    其它脚本——并按更新后的 `sql/init.sql` 重建以处理 `protocol_type` 的 JSON 数组化变更。
    SQLite 在启动时由 AutoMigrate 补齐。
 3. 所有副本用 0.3.0 当时的同一把主密钥启动 0.4.0，若它当时未配主密钥则现在配置一把（这一步
@@ -640,31 +724,34 @@ schema 迁移仍以 `CHANGELOG.md` 的 0.4.0 Breaking 段与下方「仅 MySQL�
 的当前密钥令牌），直到旧条目被清理；新写入仍然成功。`-previous-master-key` 需要同时配置
 `-master-key`，格式相同且必须不同；非法或相同的密钥会拒绝启动。再次换钥按同一流程执行。
 
-### 历史版本：从 0.1.0 升级到 0.2.0（仅适用于 0.2.x；0.3.0 仅支持全新安装）
+## 历史版本：从 0.1.0 升级到 0.2.0（仅适用于 0.2.x；0.3.0 仅支持全新安装）
 
 MySQL 部署**不会**自动迁移；SQLite 部署由 AutoMigrate 在启动时补齐。MySQL 请在启动新版本前
-按下面顺序执行五个增量脚本。全新安装只导入 `sql/init.sql` 就够了；前四个脚本不可重复执行，
-第二次会以 `Duplicate column name` 报错，这是刻意为之，避免静默漏建。**第五个是例外**：
-`sql/20261214-mcp-gateway.sql` 只含 `CREATE TABLE IF NOT EXISTS`，可以重复执行。
+按下面顺序执行六个增量脚本。全新安装只导入 `sql/init.sql` 就够了；前四个脚本不可重复执行，
+第二次会以 `Duplicate column name` 报错，这是刻意为之，避免静默漏建。**最后两个是例外**：
+`sql/20261214-guardrails.sql` 与 `sql/20261214-mcp-gateway.sql` 只含
+`CREATE TABLE IF NOT EXISTS`，可以重复执行。
 
 ```bash
 mysql -u... -p dbname < sql/20261123-cost-billing.sql         # billing_mode 与价格/汇率表
 mysql -u... -p dbname < sql/20261124-auto-routing.sql         # 路由规则与 auto 伪模型
 mysql -u... -p dbname < sql/20261124-model-capabilities.sql   # context_window、max_output_tokens、supports_image、effort_levels
 mysql -u... -p dbname < sql/20261130-model-compat-options.sql # compat_options（存量行回填为 '{}'）
+mysql -u... -p dbname < sql/20261214-guardrails.sql          # 护栏三张表：guardrails / guardrail_bindings / guardrail_runs
 mysql -u... -p dbname < sql/20261214-mcp-gateway.sql         # MCP 三张表：mcp_servers / api_key_mcp_servers / mcp_tool_calls
 ```
 
-五个脚本都只加列/建表、不重写已有数据，可以在线执行、无需停机；存量模型行为与升级前一致，
-直到有人在管理面配置新字段。Responses 有状态调用所需的 `response_states` 表在 SQLite 由
+六个脚本都只加列/建表并回填新增列（其中 `sql/20261124-auto-routing.sql` 在旧自动路由配置启用时
+会迁移出一条 `model_routers` 行）；它们不删除既有数据，可在线执行，但加列可能短暂锁表。
+存量模型行为保持到有人在管理面配置新字段。Responses 有状态调用所需的 `response_states` 表在 SQLite 由
 AutoMigrate 创建，MySQL 侧已包含在 `sql/init.sql` 中——比它更早的实例请先补导入该脚本。
 MCP 面路由始终注册，没有单独开关；未登记任何上游服务器时列表为空。
 
-**升级必须先执行第 5 个增量脚本。** 本版本的既有密钥管理
+**升级必须先执行 `sql/20261214-mcp-gateway.sql`。** 本版本的既有密钥管理
 接口会读 `api_key_mcp_servers`：`dto.BuildKeyResponse` / `ListKeyResponses` 调
 `ListMCPServers`，凭据删除调 `CountMCPCredentialRefs`。存量 MySQL 未执行
 `sql/20261214-mcp-gateway.sql` 时，既有密钥 CRUD/列表与凭据删除接口会直接 500。
-启动新二进制前请按顺序执行完五个脚本。
+启动新二进制前请按顺序执行完六个脚本。
 
 数据面请求体上限是启动参数而非表结构：`-max-request-body-mb` 默认 200，只作用于 `/v1/*`。
 
@@ -807,6 +894,18 @@ mysql -u... -p dbname < sql/20261223-tiered-auto-routing.sql  # ai_model_targets
 `ALTER TABLE` 原子完成，因此重跑失败不会留下半迁移 schema。三个脚本均不可重复执行（第二次
 会因列/索引/键已缺失或已存在而失败，这是刻意的）。
 
+### Agent 上下文提示词策略 schema 升级（仅 MySQL）
+
+Agent 上下文提示词策略功能新增 `agent_context_policies` 表（每行一个规范化后的 agent 名，
+`''` = 全局默认）。**MySQL 升级前请先执行 `sql/20261224-agent-context-prompts.sql`**：
+
+```bash
+mysql -u... -p dbname < sql/20261224-agent-context-prompts.sql # agent_context_policies 表
+```
+
+该脚本仅包含 `CREATE TABLE IF NOT EXISTS`，可安全重复执行；不会改写存量行。SQLite 由 AutoMigrate
+在启动时补齐该表，旧二进制会忽略它。
+
 ### 部门管理员 RBAC schema 升级（仅 MySQL）
 
 部门管理员 RBAC 新增 `user_group_admins` 表，并为 `users` 增加 `allowed_model_ids` 列，
@@ -894,3 +993,25 @@ mysql -u... -p dbname < sql/20261225-notifications.sql # notifications 表 + set
 执行（第二次会以 `Duplicate column name` 失败，这是刻意的）。SQLite 由 AutoMigrate 在启动时
 补齐表与列；用更新后的 `sql/init.sql` 全新安装的实例已包含它们，不得执行该脚本。通过管理后台
 配置的 SMTP 设置无需重启即生效（见「邮件通知（SMTP）」）。
+
+### 其它 0.4.0 schema 升级脚本（仅 MySQL）
+
+以下其余 0.4.0 schema 变更同样需要在 schema 早于它们的 MySQL 实例上执行对应脚本（详见
+`CHANGELOG.md`）。请在启动新二进制前执行对应脚本。用更新后的 `sql/init.sql` 全新安装的实例
+已包含全部结构，不得执行这些脚本；SQLite 在启动时由 AutoMigrate 补齐。仅含
+`CREATE TABLE IF NOT EXISTS` 的脚本（`sql/20261225-quota-increase-request.sql`）可安全重复执行；
+含 `ALTER TABLE` 的脚本仅用于升级，第二次执行会以 `Duplicate column name` / `Duplicate key name`
+失败，这是刻意的。
+
+```bash
+mysql -u... -p dbname < sql/20261222-tenant-hierarchy-quota.sql # 用户/分组/全站限制 + quota_soft_alerts
+mysql -u... -p dbname < sql/20261224-user-login.sql            # users email/password_hash + user_sessions
+mysql -u... -p dbname < sql/20261225-quota-unit.sql            # settings.quota_unit
+mysql -u... -p dbname < sql/20261225-user-profile.sql          # users display_name + active_username_key
+mysql -u... -p dbname < sql/20261225-quota-increase-request.sql # quota_requests 表
+mysql -u... -p dbname < sql/20261225-usage-turns.sql           # turn_key/turn_source/turn_id/request_id 列 + 索引
+mysql -u... -p dbname < sql/20261226-agent-summary.sql         # agents 探测健康列 + agent_calls 索引
+mysql -u... -p dbname < sql/20261226-mcp-summary.sql           # mcp_servers 探测健康列 + mcp_tool_calls 索引
+mysql -u... -p dbname < sql/20261226-quota-accounting.sql      # usage_id + 配额/outbox 表
+mysql -u... -p dbname < sql/20261227-finops.sql                # FinOps 设置列 + 告警覆盖/状态表
+```

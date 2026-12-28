@@ -17,15 +17,15 @@
 
 **Tencent Cloud AIGate is a self-hosted, single-binary LLM gateway.** It puts
 OpenAI and Anthropic behind one endpoint and makes the enterprise requirements —
-service-model routing, four-tier token quotas, usage accounting, signed
+service-model routing, five-level token quotas, usage accounting, signed
 webhooks, SSRF-hardened egress — default behavior instead of add-ons.
 
 - **Keep your SDK and your upstream.** Clients speak OpenAI or Anthropic;
   upstreams can be either protocol. AIGate translates when they differ and
   passes through natively when they match.
 - **Govern without a platform team.** Model bindings, quotas, usage accounting,
-  key lifecycle, event webhooks, MCP server registration and per-key tool grants
-  are built in. There is no proxy fleet or sidecar to operate.
+  key lifecycle, event webhooks, MCP server registration, A2A agent registration
+  and per-key grants are built in. There is no proxy fleet or sidecar to operate.
 - **Run it like a CLI, not a platform.** One static binary or a non-root
   container; SQLite for a laptop, MySQL for production.
 
@@ -74,8 +74,8 @@ For the `aigatectl` management CLI, see [docs/CLI.md](docs/CLI.md).
 - **Built for model access, not general API traffic.** Routing, quotas,
   credentials, usage and webhooks are first-class concepts, not plugin chains.
   Where a capability needs another backend, its **implementation is replaceable**
-  rather than chained: request logging ships `none` / `sqlite` / `es` behind one
-  interface (see [docs/request-log.md](docs/request-log.md)).
+  rather than chained: request logging ships `none` / `sqlite` / `es` / `cls`
+  behind one interface (see [docs/request-log.md](docs/request-log.md)).
 - **Production-extracted.** AIGate is the model-access layer of
   [ClawPro](https://cloud.tencent.com/document/product/213/129156), so its
   behavior reflects request patterns and failure modes that have already run in
@@ -86,10 +86,11 @@ For the `aigatectl` management CLI, see [docs/CLI.md](docs/CLI.md).
 
 ## When not to use AIGate
 
-- You need an end-user portal or a web admin UI — AIGate is an API-only service.
+- You need an end-user portal or a customer-facing UI — the embedded `/ui/`
+  console is for operators and signed-in users.
 - You need a model marketplace, resale or customer billing product.
 - You need agent orchestration or a workflow engine — those belong to adjacent
-  layers; MCP access is provided by the gateway.
+  layers; MCP and A2A agent access are provided by the gateway.
 - You need a Python-native plugin ecosystem and do not want a Go service.
 
 ## How it compares
@@ -98,7 +99,7 @@ For the `aigatectl` management CLI, see [docs/CLI.md](docs/CLI.md).
 |---|---|---|---|---|
 | Form factor | single Go binary / container | Python proxy + SDK | Go service + web UI | general gateway + plugins |
 | Protocol surface | OpenAI + Anthropic, ingress and upstream | broad provider adapters | OpenAI-compatible | plugin-dependent |
-| Quotas | four-tier built in | budgets / rate limits | user / channel quotas | plugin or config |
+| Quotas | five-level built in | budgets / rate limits | user / channel quotas | plugin or config |
 | BYOK | per-key binding, encrypted at rest | provider keys | channel keys | plugin |
 | UI | embedded `/ui/` console | admin UI | web UI | separate |
 | Best fit | teams that want governance without a platform | Python-centric stacks | multi-channel key distribution | an existing gateway stack |
@@ -132,90 +133,130 @@ access are defaults, not add-ons. The full story is in
 ## Features
 
 - **Admin console (Web UI)** — a React SPA embedded in the same binary under
-  `/ui/`, covering models, credentials, keys, users, groups, usage, settings,
-  webhooks and import; English and Simplified Chinese with instant switching.
+  `/ui/`, with operator pages for providers and service models, credentials, keys,
+  users, groups, projects, usage, request logs, audit logs, guardrails, MCP servers,
+  agents, FinOps cost reports, settings, webhooks and import, plus a personal
+  workspace (keys, usage, quotas, projects, notifications) for signed-in users;
+  English and Simplified Chinese with instant switching.
 - **Dual-format data plane** — `POST /v1/chat/completions`, `POST /v1/messages`
-  (Anthropic Messages ingress), and `GET /v1/models`, authenticated with `sk-ag-`
-  keys that are stored only as SHA-256 hashes and never in plaintext.
+  (Anthropic Messages ingress), `POST /v1/responses` (with `GET` and `DELETE
+  /v1/responses/{id}`, `POST /v1/responses/{id}/cancel`, and optional stateful
+  storage), and `GET /v1/models`, authenticated with `sk-ag-` keys that are stored
+  only as SHA-256 hashes and never in plaintext.
 - **Anthropic ingress with passthrough fidelity** — `x-api-key` (preferred) or
   `Authorization: Bearer`; an `anthropic-messages` upstream receives the request
   natively (so `cache_control` and other Anthropic-only fields survive), while
   an OpenAI-compatible upstream gets full request/response/SSE translation.
-- **Dual upstream adapters** — one request path reaches either an
-  OpenAI-compatible endpoint or an Anthropic Messages endpoint.
+- **Protocol adapters** — one request path reaches OpenAI Chat Completions,
+  OpenAI Responses, Anthropic Messages, Gemini generateContent, OpenAI embeddings
+  and image generation, Cohere-style rerank and decision-model upstreams, passing
+  through when protocols match and translating when they differ.
 - **Service models with 1:N routing** — clients call a stable downstream
   service-model name; its routing strategy (`decision`) picks among candidate
   upstreams attached through prioritized target edges, and falls back
   within that candidate set. Forced replacement of the upstream model ID,
   `max_tokens` cap enforcement, and opt-in custom-header passthrough remain.
-- **Quota and usage accounting** — four-level token quotas (global → model →
-  user → key) with `429`/`Retry-After` rejection; group-level overrides for the
-  global tier; hard budgets reserved at admission from a durable ledger;
+- **Quota and usage accounting** — five-level token quotas (global → model → group →
+  user/project → key) with `429`/`Retry-After` rejection; group-level overrides for
+  the global tier; hard budgets reserved at admission from a durable ledger;
   per-request ledger rows (including cache read/write tokens) committed before
   a success terminal, with daily aggregates projected asynchronously through an
-  outbox; CSV/JSON usage export and per-key usage trends.
+  outbox, an admin reconciliation report, and dead-letter retry; CSV/JSON usage
+  export and per-key usage trends.
+- **Cost billing and FinOps** — per-model price snapshots with price correction,
+  peak/off-peak billing calendar, currency rates and settlement currency, cost
+  budgets, burn-rate and daily-spike cost alerts, and monthly project/group
+  showback reports with CSV export.
 - **Credential vault** — upstream credentials are managed separately from
   models and referenced by `credential_id`; secrets are masked on read and
-  encrypted at rest with AES-256-GCM when a master key is configured.
+  encrypted at rest as `enc:v2` AES-256-GCM ciphertexts with the master key
+  (required unless `-dev`); `-previous-master-key` enables online rotation.
 - **Legacy import** — `POST /admin/import` ingests existing groups, users,
   credentials, provider models, service models, routing edges, and keys in one
   idempotent, dry-run-capable call.
-- **Connectivity testing** — `POST /admin/provider-models/{id}/connectivity`
+- **Connectivity and discovery** — `POST /admin/provider-models/{id}/connectivity`
   probes an upstream with a minimal request and returns a structured error
-  classification.
+  classification; upstream model discovery and protocol probing are built in, and
+  `/admin/provider-catalog` serves the read-only built-in provider/model catalog.
 - **Self-service keys** — users mint and rotate their own keys under
-  `/api/user/keys`, bounded by a per-user limit and a model scope derived from
-  their existing keys; a single-key usage trend endpoint is included.
+  `/api/user/keys`, bounded by a per-user limit and the member's effective model
+  allowlist (the owner's `allowed_model_ids` intersected with the active group
+  chain's allowlist); a single-key usage trend endpoint is included.
 - **Key lifecycle** — optional per-key expiry (`expires_at`, RFC 3339; an
   explicit `null` clears it) with `expired_at` recording the first rejection:
   an expired key is rejected exactly like an invalid credential and emits
   `key.expired` once per validity window. Deleting an upstream model is refused
   while service-model edges still reference it.
 - **Webhook event egress** — `request.completed`, `quota.exceeded`,
-  `key.disabled`, and `key.expired` are delivered asynchronously with HMAC-SHA256
-  signatures, retries, and queryable delivery records (older rows are pruned
-  after `-webhook-delivery-retention-days`, default 7 days).
-- **Admin API** — models, credentials, keys, users, groups, settings, webhooks,
-  import, and usage queries under `/admin/*`; Bearer-only, no frontend.
+  `quota.soft_exceeded`, `key.disabled`, `key.expired`, `guardrail.blocked`,
+  `guardrail.flagged`, `guardrail.error`, `alert.triggered` and `alert.resolved`
+  are delivered asynchronously with HMAC-SHA256 signatures, retries, and queryable
+  delivery records (older rows are pruned after `-webhook-delivery-retention-days`,
+  default 7 days).
+- **Observability and audit** — optional request logs (`none` / `sqlite` / `es` /
+  `cls`), log callbacks (`langfuse` / `langfuse_otel`), Prometheus `GET /metrics`
+  with built-in threshold alerting (webhook events plus in-site and optional email
+  notifications), and an append-only admin audit log with CSV export.
+- **Admin API** — models, credentials, keys, users, groups, projects, quota
+  requests, settings, webhooks, import, usage/cost queries, guardrails, MCP and
+  agent registries, agent context policies, optional request-log queries, audit
+  logs and the provider catalog under `/admin/*`; admin access token or signed-in
+  admin session, with the console at `/ui/`.
 - **MCP gateway** — always enabled (no separate switch): aggregates upstream
-  MCP servers into `/mcp` and `/mcp/{name}` endpoints, authenticated with `sk-ag-`
-  keys and scoped by per-key server/tool grants, with server-prefixed tool names
-  and an `mcp_tool_calls` audit table that stores no bodies or credential
-  plaintext. Supports Streamable HTTP and legacy SSE; the registry is managed via
-  `/admin/mcp/servers` and the WebUI page. See [docs/mcp.md](docs/mcp.md).
-- **Guardrails** — per-request policy checks (`keyword`, `preset`, `llm_judge`,
-  `decision_model`, remote HTTP) bound to ingress and model surfaces; configurable
-  through `/admin/guardrails*` and the WebUI, with template instantiation, test
-  panel and run history.
+  MCP servers into `/mcp`, `/mcp/{name}` and legacy `/mcp/sse` endpoints,
+  authenticated with `sk-ag-` keys and scoped by per-key server/tool grants, with
+  server-prefixed tool names and an `mcp_tool_calls` audit table that stores no
+  bodies or credential plaintext. Supports Streamable HTTP and legacy SSE; the
+  registry is managed via `/admin/mcp/servers` and the WebUI page. See
+  [docs/mcp.md](docs/mcp.md).
+- **A2A agent gateway** — register upstream A2A agents under `/admin/agents`; the
+  gateway publishes rewritten agent cards at `/a2a/{name}/.well-known/agent-card.json`
+  (and the legacy `.well-known/agent.json`) and forwards JSON-RPC requests at
+  `POST /a2a/{name}` using `sk-ag-` keys with per-key agent grants and call
+  auditing.
+- **Guardrails** — per-request policy checks (`keyword`, `llm_judge`,
+  `decision_model`, and remote `http`) bound to ingress and model surfaces; preset
+  datasets and templates, configurable through `/admin/guardrails*` and the WebUI,
+  with template instantiation, test panel and run history.
 - **Embeddings ingress** — `POST /v1/embeddings` with its own `openai-embeddings`
   upstream protocol, sharing key binding, quota and routing with chat.
 - **Rerank ingress** — `POST /v1/rerank` with its own `cohere-rerank` upstream
   protocol, sharing key binding, quota, routing, rate limiting and fallback with chat.
-- **Rate limiting** — per-key and per-provider-model fixed-window limits with
-  in-process or shared Redis (`-redis-url`) state.
+- **Image generation ingress** — `POST /v1/images/generations` with its own
+  `openai-images` upstream protocol, sharing key binding, quota, routing and rate
+  limiting with chat.
+- **Decision-model ingress** — `POST /v1/decisions` and `POST /v1/systemone`
+  (with unversioned aliases) forward decision-model requests through the same
+  key binding, quota and routing path.
+- **Rate limiting** — per-key, key × service-model and per-upstream-model
+  fixed-window limits with in-process or shared Redis (`-redis-url`) state.
 - **Routing strategies** — `decision`, `llm`, `keyword`, `simple-shuffle` (weighted),
   least-busy, latency-based, usage-based and cost-based strategies with runtime
   metrics (inflight, latency, TTFT, health) and Redis-backed shared state.
-- **Hardened outbound path** — every upstream request (and every webhook
-  delivery) passes through SSRF protection: URL validation, dial-time
+- **Hardened outbound path** — every upstream request, webhook delivery and SMTP
+  connection passes through SSRF protection: URL validation, dial-time
   re-resolution, and redirect checks.
 - **Single binary and container** — static build; a multi-stage `Dockerfile`
   runs as a non-root user with a health check.
 
 ## Quick start from source (SQLite)
 
-Requires Go 1.27+.
+Requires Go 1.27+. Building the embedded Web UI (`make run` / `make build`) also
+needs Node 22 and pnpm 10.
 
 ```bash
 make run
 ```
 
 `make run` builds `bin/aigate` and starts it in development mode (`-dev`) over a
-local SQLite file. The equivalent explicit invocation is:
+local SQLite file. The equivalent explicit gateway invocation is:
 
 ```bash
 go run ./cmd/aigate -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token -dev
 ```
+
+The explicit invocation skips the Web UI build; run `make build-webui` first if you
+need the embedded console at `/ui/`.
 
 `-dev` relaxes only two defaults: a missing master key is allowed (plaintext
 storage plus a startup warning) and `-allow-private-upstreams` defaults to
@@ -284,11 +325,12 @@ curl -sS "$BASE/admin/service-models/3/targets" \
   -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
   -d '{"provider_model_id": 2}'
 
-# 4) Create the user that owns the data-plane key and issue a key bound to the
+# 4) Create the user that owns the data-plane key (email and password are
+#    required for user creation and Web UI login) and issue a key bound to the
 #    downstream service model. The sk-ag- token is returned exactly once.
 curl -sS "$BASE/admin/users" \
   -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
-  -d '{"username": "demo"}'
+  -d '{"username": "demo", "email": "demo@example.com", "password": "demo-password"}'
 
 curl -sS "$BASE/admin/keys" \
   -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
@@ -341,7 +383,7 @@ precedence over the default.
 | `-timezone` | `AIGATE_TIMEZONE` | `Asia/Shanghai` | IANA timezone for quota windows and daily aggregates |
 | `-usage-buffer` | `AIGATE_USAGE_BUFFER` | `256` | Deprecated no-op (must still be >= 1); usage accounting is synchronous |
 | `-webhook-buffer` | `AIGATE_WEBHOOK_BUFFER` | `256` | Capacity of the webhook event queue (must be >= 1) |
-| `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | Days to retain `webhook_deliveries` rows (`0` = keep forever; must be >= 0) |
+| `-webhook-delivery-retention-days` | `AIGATE_WEBHOOK_DELIVERY_RETENTION_DAYS` | `7` | Days to retain `webhook_deliveries` rows (`0` = keep forever; must be 0–36500) |
 | `-allow-response-storage` | `AIGATE_ALLOW_RESPONSE_STORAGE` | `true` | Responses storage switch; `false` makes `store`/`previous_response_id`/`conversation`/`background` return 400 |
 | `-response-retention-days` | `AIGATE_RESPONSE_RETENTION_DAYS` | `7` | Days to retain `response_states` rows (`0` = keep forever; must be 0–36500) |
 | `-response-background-timeout` | `AIGATE_RESPONSE_BACKGROUND_TIMEOUT` | `30m` | Run-time cap for `background:true` jobs (timed-out or restart-orphaned rows become `failed`; must be positive) |
@@ -353,15 +395,20 @@ precedence over the default.
 | `-master-key` | `AIGATE_MASTER_KEY` | (empty) | 64-hex or base64 32-byte key for AES-256-GCM; required unless `-dev` is set (`-dev`: empty = plaintext + warning) |
 | `-previous-master-key` | `AIGATE_PREVIOUS_MASTER_KEY` | (empty) | Old key for an online rotation window; requires `-master-key` and must differ from it |
 | `-migrate-encrypt` | — | `false` | One-off: encrypt existing plaintext secret rows, then exit (requires a master key) |
-| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite` or `es` |
+| `-request-log` | `AIGATE_REQUEST_LOG` | `none` | Request-log implementation: `none` (default, off), `sqlite`, `es` or `cls` |
 | `-request-log-config` | `AIGATE_REQUEST_LOG_CONFIG` | (empty) | Inline JSON config passed verbatim to the request-log plugin |
-| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | JSON config file path (takes precedence); put ES credentials here so they stay out of argv |
+| `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | (empty) | JSON config file path (takes precedence); put ES/CLS credentials here so they stay out of argv |
 | `-callback` | `AIGATE_CALLBACK` | `none` | Log callback implementation: `none` (default, off), `langfuse` or `langfuse_otel`. An unknown name is rejected at startup. |
 | `-callback-config` | `AIGATE_CALLBACK_CONFIG` | (empty) | Inline JSON object handed verbatim to the callback plugin; a non-empty value must be a valid JSON object. |
 | `-callback-config-file` | `AIGATE_CALLBACK_CONFIG_FILE` | (empty) | Path to a JSON config file; takes precedence over `-callback-config`. **Put Langfuse credentials here**. |
 | `-redis-url` | `AIGATE_REDIS_URL` | (empty) | Redis URL for shared rate limiting and routing runtime state; empty = in-process |
-| `-mcp-call-retention-days` | `AIGATE_MCP_CALL_RETENTION_DAYS` | `30` | Days to retain `mcp_tool_calls` audit rows (`0` = keep forever) |
-| `-guardrail-run-retention-days` | `AIGATE_GUARDRAIL_RUN_RETENTION_DAYS` | `0` | Days to retain `guardrail_runs` rows (`0` = keep forever) |
+| `-mcp-call-retention-days` | `AIGATE_MCP_CALL_RETENTION_DAYS` | `30` | Days to retain `mcp_tool_calls` audit rows (`0` = keep forever; must be 0–36500) |
+| `-agent-call-retention-days` | `AIGATE_AGENT_CALL_RETENTION_DAYS` | `30` | Days to retain `agent_calls` audit rows (`0` = keep forever; must be 0–36500) |
+| `-guardrail-run-retention-days` | `AIGATE_GUARDRAIL_RUN_RETENTION_DAYS` | `0` | Days to retain `guardrail_runs` rows (`0` = keep forever; must be 0–36500) |
+| `-notification-retention-days` | `AIGATE_NOTIFICATION_RETENTION_DAYS` | `90` | Days to retain `notifications` rows (`0` = keep forever; must be 0–36500) |
+| `-metrics-public` | `AIGATE_METRICS_PUBLIC` | `false` | Expose `GET /metrics` without an admin token; pair with a private listener or ingress restriction |
+| `-alert-config` | `AIGATE_ALERT_CONFIG` | (empty) | Inline JSON object with built-in threshold rules |
+| `-alert-config-file` | `AIGATE_ALERT_CONFIG_FILE` | (empty) | Path to an alert-rules JSON file; takes precedence over `-alert-config` |
 
 Invalid configuration is rejected at startup rather than silently defaulted.
 `-version` prints the version, commit, build time and Go version and exits; the same
@@ -380,7 +427,8 @@ data is served at runtime by `GET /version`. The authoritative table lives in
 | Guardrails — policies, bindings, runs (Chinese) | [docs/guardrail.zh-CN.md](docs/guardrail.zh-CN.md) |
 | MCP gateway | [docs/mcp.md](docs/mcp.md) |
 | Log callback (Langfuse / OTLP) | [docs/log-callback.md](docs/log-callback.md) |
-| Request logs (SQLite / Elasticsearch) | [docs/request-log.md](docs/request-log.md) |
+| Request logs (SQLite / Elasticsearch / CLS) | [docs/request-log.md](docs/request-log.md) |
+| Web UI console (Chinese) | [docs/WEBUI.zh-CN.md](docs/WEBUI.zh-CN.md) |
 | Changelog | [CHANGELOG.md](CHANGELOG.md) |
 
 ## Contributing

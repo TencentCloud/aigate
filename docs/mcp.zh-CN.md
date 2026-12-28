@@ -3,8 +3,8 @@
 MCP 网关**始终启用**（不是插件链）。没有登记任何上游 MCP 服务器时，MCP 路由照常注册，
 只是列表为空、调用不具备可用的上游服务器。它把管理面登记的上游 MCP
 服务器聚合成一个下游 MCP 端点：用同一把数据面密钥（`sk-ag-…`）鉴权，按密钥授权服务器与工具，
-给工具名加服务器前缀，逐请求复核会话归属，并把工具调用元数据写入审计表。它不需要额外服务，
-但 MySQL 存量实例要补增量脚本。
+给工具名加服务器前缀，逐请求复核会话归属，并把工具调用元数据写入审计表。它不需要额外服务；
+MySQL 存量实例的建表/升级说明见「接入步骤」。
 
 本文是能力说明、客户端接入示例与鉴权/授权语义的事实源。HTTP 契约（端点、字段、错误码）
 见 [API.zh-CN.md](API.zh-CN.md) §3.13 与 §5、[openapi.yaml](openapi.yaml)；部署与配置见
@@ -25,11 +25,15 @@ MCP 网关**始终启用**（不是插件链）。没有登记任何上游 MCP �
 
 ## 接入步骤
 
-1. **建表**：全新安装导入 `sql/init.sql` 即可（已含全部表与索引）；已部署的 MySQL 实例执行
-   `sql/20261214-mcp-gateway.sql`。该脚本只含 `CREATE TABLE IF NOT EXISTS`，**可以重复执行**，
-   与其他不可重跑的增量脚本不同。已部署的 MySQL 实例还需要执行 `sql/20261226-mcp-summary.sql`：
-   为 `mcp_servers` 增加最近探测缓存五列、为 `mcp_tool_calls` 增加 `(mcp_server_id, created_at)` 索引；
-   该脚本**非幂等**——重复执行会因列或索引已存在而报错。SQLite 由 AutoMigrate 在启动时补齐。
+1. **建表**：全新安装只导入 `sql/init.sql` 即可（已含全部表与索引）；SQLite 由启动时 AutoMigrate
+   补齐。0.3.0 不支持从 0.2.x 就地升级——按 `sql/init.sql` 重建。schema 早于当前版本的 MySQL
+   存量实例（0.3.0/0.4.0）执行 `CHANGELOG.md`（0.4.0 → Breaking 与 0.4.0 → Database migration）
+   及 [deploy.zh-CN.md](deploy.zh-CN.md)「其它 0.4.0 schema 升级脚本（仅 MySQL）」列出的 0.4.0
+   增量脚本；MCP 相关的是 `sql/20261226-mcp-summary.sql`：为 `mcp_servers` 增加最近探测缓存五列、
+   为 `mcp_tool_calls` 增加 `(mcp_server_id, created_at)` 索引。该脚本**非幂等**——重复执行会因
+   列或索引已存在而报错；用更新后的 `sql/init.sql` 全新安装的实例不得执行。
+   `sql/20261214-mcp-gateway.sql` 是 0.3.0 之前（0.1.0 → 0.2.0）的历史脚本：它只含
+   `CREATE TABLE IF NOT EXISTS`，**可以重复执行**，但不得对 0.3.0 及之后的 schema 执行。
 2. **核对路由**：网关启动后 `GET /mcp/enabled` 免鉴权返回 `{"enabled": true}`，只回布尔开关、
    不含目录或授权信息。
 3. **登记上游服务器**：`POST /admin/mcp/servers`，必要时先建凭据再用
@@ -38,13 +42,15 @@ MCP 网关**始终启用**（不是插件链）。没有登记任何上游 MCP �
    最近探测健康缓存（尽力而为；未保存表单探测不写缓存）；`GET /admin/mcp/servers/{id}/summary?start=…&end=…`
    返回该健康状态、区间调用汇总与当前密钥授权，连接字段（`transport` / `url` / `auth_mode` /
    `credential_id` / `custom_headers` / `timeout_seconds`）变化会清空缓存；
-   `GET /admin/mcp/servers/{id}/tools` 看完整工具目录（含被过滤掉的，逐项标 `allowed`）。
+   `GET /admin/mcp/servers/{id}/tools` 看完整工具目录（含被过滤掉的，逐项按服务器级白/黑名单标 `allowed`）。
    写操作会立刻重载注册表并失效目录缓存；注册表还会在每 30 秒从数据库收敛一次（内容未变化时不重建快照）。
 4. **给密钥授权**：`PUT /admin/keys/{id}` 的 `mcp_servers` 是**全量替换**字段，形如
    `[{"server_id": 1, "allowed_tools": ["echo"]}]`；`allowed_tools` 为 `[]` 表示该服务器
    全部工具（仍受服务器级白/黑名单约束）。省略该字段表示不改动。管理面 `POST /admin/keys`
    **不接受**该字段；用户面 `POST|PUT /api/user/keys` 接受，但只能选「该用户名下已有密钥
-   已授予的服务器与工具并集」，超出即 403，防止普通用户自授任意 MCP 服务器。
+   已授予的服务器与工具并集」，超出即 403，防止普通用户自授任意 MCP 服务器。只有系统
+   `admin` 能在 `PUT /admin/keys/{id}` 上设置 `mcp_servers`；`group_admin` 会被拒绝并返回
+   `403 group_admin cannot update mcp_servers or agents`。
 5. **客户端接入**：见下文「客户端接入示例」。
 
 三张表：`mcp_servers`（注册表）、`api_key_mcp_servers`（密钥级授权）、
@@ -78,9 +84,9 @@ handler ctx 派生自该 GET），之后每个请求只把该冻结集合与密�
 
 - 每个 MCP HTTP 请求（含带 session id 的 GET/POST/DELETE）都重新鉴权一次。取 token 时
   `x-api-key` 优先、回落 `Authorization: Bearer`，两者都是 `sk-ag-…` 数据面密钥；不接受
-  查询串里的 token。密钥哈希查库、`enabled` 与过期判定同数据面口径（过期同样发出一次
-  `key.expired` 事件）。缺失为 `401 missing API key`，不存在/禁用/过期统一为
-  `401 invalid API key`，不区分具体原因。
+  查询串里的 token。密钥哈希查库、`enabled` 与过期判定同数据面口径（属主用户缺失或禁用的
+  密钥按不存在处理，过期同样发出一次 `key.expired` 事件）。缺失为 `401 missing API key`，
+  不存在/禁用/过期以及属主用户禁用或缺失的密钥统一为 `401 invalid API key`，不区分具体原因。
 - 准入后按 `api_key_mcp_servers` 算本次可访问的服务器集合；停用/删除的服务器不在注册表内，
   不会被凭空造出来。单服务器端点还要求 `name` 在授权集合内，否则
   `403 MCP server is not available to this key`。Streamable HTTP 的范围逐请求现算，经内部头
@@ -116,8 +122,10 @@ handler ctx 派生自该 GET），之后每个请求只把该冻结集合与密�
 
 ## 审计与保留期
 
-每次 `tools/call` 写一行 `mcp_tool_calls`：32 位十六进制 `request_id`（同时是
-`X-AIGate-Request-Id` 响应头）、`session_id`、密钥/用户/分组 id、服务器、上游原始工具名与
+每次完成的 `tools/call` 写一行 `mcp_tool_calls`（上下文在完成前被取消的调用不写行，例如
+`notifications/cancelled`）：32 位十六进制 `request_id`（同时是
+`X-AIGate-Request-Id` 响应头）、`session_id`（Streamable HTTP 取 `Mcp-Session-Id`，旧版 SSE
+调用为空）、密钥/用户/分组 id、服务器、上游原始工具名与
 带前缀工具名、请求/响应字节数、`is_error`、`error_kind`、`latency_ms`；`cost_nanos` 列已由 0.3.0 从旧微元列更名为纳元（当前无读写方，仅预留）。**不记调用正文、
 不记凭据明文**。`error_kind` 是封闭枚举：`""`、`upstream_timeout`、`upstream_unreachable`、
 `upstream_error`、`invalid_arguments`、`tool_not_found`、`forbidden`。写入是异步有界队列，
@@ -215,9 +223,11 @@ curl -X PUT http://127.0.0.1:8080/admin/keys/7 \
   -d '{"mcp_servers":[{"server_id":1,"allowed_tools":["echo"]}]}'
 ```
 
-`POST /admin/mcp/servers/test` 与 `POST /admin/mcp/servers/{id}/test` 一律 200 + `ok`
+`POST /admin/mcp/servers/test` 与 `POST /admin/mcp/servers/{id}/test` 对探测结果返回 200 + `ok`
 响应（`{ok, latency_ms, server_name, server_version, tool_count, tools_preview,
-error_kind, message}`），失败不回显原始上游错误链。
+error_kind, message}`），不回显原始上游错误链；只有请求格式错误或 id 非法（`400`）、已保存
+服务器不存在（`404`）、凭据解析失败或已保存配置无法解析（`500 internal server error`）
+使用统一错误响应。
 上游返回 HTTP 401/403 时 `error_kind=unauthorized`、`message=upstream rejected credential`。
 
 ## 已知限制（后续里程碑）
@@ -225,7 +235,7 @@ error_kind, message}`），失败不回显原始上游错误链。
 - 目前支持 `auth_mode=none` / `credential` / `bearer`；上游 OAuth（含 RFC 9728 下游发现）、
   `passthrough` 属 M3，`/.well-known/oauth-protected-resource` 尚未注册。
 - toolset、`/mcp-rest/*`、虚拟工具、按次计价与请求日志插件覆盖 MCP 路径属 M2；
-  `/v1/responses` / `/v1/chat/completions` 的内嵌工具循环与护栏属 M4。
+  `/v1/responses` / `/v1/chat/completions` 的内嵌 `aigate_proxy` 工具循环与 MCP 调用护栏属 M4。
 - 上游 SSE 重连/续传在 M1 关闭；`protocol_version` 由 SDK 协商，不由管理员配置。
 - M1 每次 `tools/call` 与目录缓存 miss 都新建上游 client/session，无连接复用与空闲回收
   （§8.3 的上游会话池属 M2）；代价是每次调用多一次 `initialize` 与凭据读，M2 补会话池。

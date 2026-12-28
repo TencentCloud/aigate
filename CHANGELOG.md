@@ -181,7 +181,8 @@ first start with an empty init token generates and prints one instead of accepti
   cost report page under Billing (`/ui/finops`) with a month picker, project and group tables and
   two CSV export buttons; the Settings page gains a cost-alert card (switch, threshold,
   multiplier, minimum) and the project/group edit dialogs gain the spike override inputs for
-  admins. API details are in docs/API.md §3.19 and docs/API.zh-CN.md §3.19; schema is in
+  admins (showing the inherited global values while an override is blank). API details are in
+  docs/API.md §3.19 and docs/API.zh-CN.md §3.19; schema is in
   docs/er-diagram.md.
 - **Agent summary page.** Clicking an Agent name in `/ui/agents` opens a read-only summary at
   `/ui/agents/:agentId`: basic info, card skills, the latest card-probe health, the current key
@@ -693,6 +694,9 @@ first start with an empty init token generates and prints one instead of accepti
 - **Usage logs read API and export semantics are unchanged.** Only `/ui/usage?tab=logs` switched
   to turns; `/admin/usage/logs`, `/admin/usage/export` and `/api/user/usage/logs` keep their
   rows, fields, filters and export behavior, and legacy usage rows keep their history.
+- **WebUI label wording.** The FinOps menu entry and page title now read `Cost report`
+  (`成本报表` in Chinese); the Chinese UI consistently uses `智能体` in place of `Agent`
+  (the English labels remain `Agents` / `Agent context`).
 
 ### Fixed
 
@@ -757,6 +761,19 @@ first start with an empty init token generates and prints one instead of accepti
   `sql/20261224-service-model-name-key.sql` before upgrading the binary; pre-existing active
   duplicate `name_key` rows must be resolved first (the preflight query in the script reports
   their ids).
+- **Accounting is persisted when the client cancels.** The usage transaction (ledger row,
+  outbox payload and reservation settlement) now runs with a 5-second timeout detached from the
+  request/background context, so a client disconnect, background `cancel` or request timeout
+  after upstream tokens were produced still books usage and settles the reservation instead of
+  failing accounting and releasing the quota; a real storage failure still returns the
+  accounting error.
+- **Price corrections handle usage that is not yet projected.** Correcting a price snapshot
+  while referenced usage rows still have pending or dead outbox entries no longer fails: the
+  correction rewrites those outbox payloads with the corrected cost fields and peak period
+  (keeping other fields), and the later projection applies them once. The
+  projection transaction now locks and re-reads the latest outbox payload so it cannot overwrite
+  a correction with a stale snapshot; price correction and resync transactions retry transient
+  lock conflicts up to 3 times.
 
 
 ### Database migration

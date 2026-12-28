@@ -2,7 +2,7 @@
 
 > 事实源：`sql/init.sql`（49 张表，与 `internal/model` 的 GORM 模型一一对应）。
 > 说明：表间仅通过逻辑外键（`*_id` 列）关联，**未建立物理 FOREIGN KEY 约束**；下表用中文注释标注字段含义。
-> 软删除：16 张配置实体表带 `deleted_at` 列，零值哨兵 `1970-01-01 00:00:00.000` 表示「未删除」；这些表的唯一键均包含 `deleted_at`，使软删后可同名重建。`ai_model` 的活跃下游 `name_key` 另由生成列 `active_name_key` 的唯一索引约束（非活跃行与 up 行为 `NULL`）。
+> 软删除：16 张配置实体表带 `deleted_at` 列，零值哨兵 `1970-01-01 00:00:00.000` 表示「未删除」；其中带唯一键的表多数把 `deleted_at` 纳入唯一键，使软删后可同名重建（`user_groups`、`credentials`、`webhooks` 没有唯一键）。`users.active_username_key` 与 `ai_model.active_name_key` 为生成列唯一键，仅活跃普通用户（用户名非空）/ 活跃 down 行分别取小写用户名 / 归一化模型名，其余行为 `NULL`，同样不阻塞软删后重建。
 
 ## 用户与密钥
 
@@ -21,6 +21,7 @@ erDiagram
     api_keys ||--o{ response_states : "归属"
     api_keys ||--o{ api_key_service_models : "授权下游模型"
     api_keys ||--o{ api_key_mcp_servers : "授权MCP服务器"
+    api_keys ||--o{ api_key_agents : "授权Agent"
     api_keys ||--o{ api_key_model_rate_limits : "模型级限流"
 
     user_groups {
@@ -59,7 +60,7 @@ erDiagram
         varchar api_token_hash "API令牌哈希"
         varchar email "登录邮箱(小写，可空)"
         varchar password_hash "密码哈希(空=未设置)"
-        varchar active_username_key "活跃用户名唯一键(小写生成列)"
+        varchar active_username_key "生成列:活跃普通用户的小写username,否则NULL(唯一)"
         boolean enabled "是否启用"
         datetime deleted_at "软删除时间(哨兵=未删除)"
         datetime created_at "创建时间"
@@ -169,7 +170,7 @@ erDiagram
 erDiagram
     credentials ||--o{ ai_model : "上游凭据引用"
     ai_model ||--o{ ai_model_targets : "路由源(下游)"
-    ai_model ||--o{ ai_model_targets : "路由目标(上游)"
+    ai_model ||--o{ ai_model_targets : "路由候选(上游或下游)"
     ai_model ||--o{ api_key_service_models : "下游模型授权"
     ai_model ||--o{ api_key_model_rate_limits : "下游模型限流"
     ai_model ||--o{ llm_usage_logs : "上游模型用量"
@@ -195,7 +196,7 @@ erDiagram
         varchar provider "供应商"
         varchar url "上游地址"
         bigint credential_id "凭据ID"
-        varchar protocol_type "上游协议类型"
+        text protocol_type "上游协议集合(JSON数组，down行为空串)"
         varchar billing_mode "计费模式"
         text custom_http_headers "自定义HTTP头(JSON)"
         bigint quota_day "每日配额"
@@ -228,7 +229,7 @@ erDiagram
     ai_model_targets {
         bigint id "主键"
         bigint router_id "下游路由节点ID"
-        bigint upstream_id "上游候选节点ID"
+        bigint upstream_id "路由候选节点ID(上游或下游)"
         int priority "优先级"
         varchar tier "层级标签(空串=未标注)"
         boolean enabled "是否启用"
@@ -818,7 +819,7 @@ erDiagram
         text default_token_quota_rules "默认配额规则(JSON)"
         text global_token_quota_rules "全局配额规则(JSON)"
         varchar quota_unit "全局预算计量单位(token/cost)"
-        varchar global_quota_scope "全局配额作用域"
+        varchar global_quota_scope "全局配额作用域(兼容字段，仅校验存储，不再影响配额判定)"
         int global_rpm_limit "全站每分钟请求数限制"
         int global_tpm_limit "全站每分钟Token数限制"
         int global_max_parallel_requests "全站最大并发请求数"

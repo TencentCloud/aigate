@@ -31,8 +31,8 @@ Usage form:
 aigatectl [global flags] <resource> <command> [flags]
 ```
 
-`--help` / `-h` and `version` are local commands that issue no HTTP request;
-`aigatectl version` prints `aigatectl <version> (local binary)` and exits 0.
+`--help` / `-h` and `version` (without `--remote`) are local commands that issue no HTTP
+request; `aigatectl version` prints `aigatectl <version> (local binary)` and exits 0.
 
 `aigatectl` is a **separate binary** from the gateway, so the two versions are distinct:
 
@@ -40,7 +40,7 @@ aigatectl [global flags] <resource> <command> [flags]
 |---|---|---|
 | The CLI binary's own version | `aigatectl version` | This `aigatectl` binary (local, `(local binary)` marker) |
 | The gateway's version / commit | `aigatectl build-info` | The running gateway via `GET /version` |
-| The gateway's version / commit | `aigatectl version --remote` | Same request and output as `build-info`, prefixed with one line naming this local binary and the gateway URL it queried (the header goes to stdout only when the request succeeds; a failure leaves stdout empty and reports on stderr with exit code 5) |
+| The gateway's version / commit | `aigatectl version --remote` | Same request and output as `build-info`, prefixed with one line naming this local binary and the gateway URL it queried (the header goes to stdout only when the request succeeds; a failure leaves stdout empty and reports on stderr, with the exit code defined in §5) |
 
 ## 2. Configuration and credentials
 
@@ -76,7 +76,7 @@ no request is sent.
 ```bash
 aigatectl --help                       # top level: global flags and resource list
 aigatectl provider-models --help        # resource level: upstream deployments
-aigatectl provider-models create --help # command level: that command's Usage / parameters
+aigatectl provider-models create --help # command level: that command's Usage line
 aigatectl service-models --help         # resource level: downstream models (was `routers`)
 aigatectl self --help                  # commands under self (including subgroups usage / keys / token / quota-requests / notifications)
 aigatectl self keys --help             # subgroup: list/get/create/update/delete/rotate/usage
@@ -260,10 +260,11 @@ likewise there is no `GET /admin/projects/{id}`, so no `projects get` command ex
 | 158 | `usage reconciliation` | `GET /admin/usage/reconciliation` → GET `/admin/usage/reconciliation` | `aigatectl usage reconciliation --start 2026-01-01 --end 2026-01-31` |
 | 159 | `usage outbox-retry` | `POST /admin/usage/outbox/retry` → POST `/admin/usage/outbox/retry` | `aigatectl usage outbox-retry --data '{"usage_ids":[]}'` |
 
-`health` and `metrics` are single-token commands (`aigatectl health`, `aigatectl metrics`);
-`health` needs no credentials while `metrics` uses the admin token. Every
-other command uses two tokens `<resource> <command>` (three for `self` subgroups). The
-local commands `version` and `--help` are not counted among these 159 HTTP commands.
+`health`, `build-info` and `metrics` are single-token commands (`aigatectl health`,
+`aigatectl build-info`, `aigatectl metrics`); `health` and `build-info` need no credentials
+while `metrics` uses the admin token. Every other command uses two tokens `<resource>
+<command>` (three for `self` subgroups). The local commands `version` and `--help` are
+not counted among these 159 HTTP commands.
 Commands with more than one path parameter use global flags: `--id` is the first path
 parameter (positive integer, except `guardrails instantiate --id <template>`,
 `request-logs get --id <id>` and `calendar delete --id <date>`, which are string path
@@ -336,9 +337,9 @@ Key points:
 - `--scope` (`project` or `group`, required by the server) and `--period` (`YYYY-MM`, defaulting to
   the current business month when omitted) appear only on `finops showback`; it accepts only those
   three flags, and invalid values are rejected by the gateway with 400.
-- `--start` / `--end` appear on all admin usage commands (`usage summary`, `usage logs`,
-  `usage turns`, `usage export`, `usage dashboard`, `usage group-tree`, `usage reconciliation`)
-  and on `mcp summary` and `agent summary`; `usage group-tree` accepts only those two flags.
+- `--start` / `--end` appear on `usage summary`, `usage logs`, `usage turns`, `usage export`,
+  `usage dashboard`, `usage group-tree` and `usage reconciliation`, and on `mcp summary`
+  and `agent summary`; `usage group-tree` accepts only those two flags.
   On `usage reconciliation`, `mcp summary` and `agent summary` both are optional
   (`YYYY-MM-DD` in the business time zone, or RFC 3339); omitting both leaves the interval
   unbounded (still bounded by call retention for the summary endpoints; for the reconciliation
@@ -350,9 +351,11 @@ Key points:
 - `--provider-model-id` and `--service-model-id` are the two model dimensions that replaced
   the retired `--ai-model-id` filter: the former selects by the upstream deployment
   (`ai_model` row with `model_type='up'`), the latter by the downstream name a caller requested
-  (`ai_model` row with `model_type='down'`). They can be combined; both are offered on every
-  usage command except `self usage dashboard`, which does not expose `--provider-model-id`.
-  `--provider-model-id` is also offered on `request-logs list`.
+  (`ai_model` row with `model_type='down'`). They can be combined; both are offered on
+  `usage summary`, `usage logs`, `usage turns`, `usage export`, `usage dashboard`,
+  `self usage summary`, `self usage logs` and `self usage by-model`. `self usage dashboard`
+  exposes only `--service-model-id`, `request-logs list` exposes only `--provider-model-id`,
+  and `usage group-tree` / `usage reconciliation` accept neither.
 - `--year` (a 4-digit year; omitted means the current business year) appears only on
   `calendar list`; `--from` / `--to` (ISO 4217 codes) appear only on `rates list` and are
   required by the server — omitting one is reported by the gateway as a 400.
@@ -395,8 +398,10 @@ cat credential.json | aigatectl credentials create --data -     # or read from s
 
 > **Security warning**: a `--data` JSON literal appears in argv and can be seen by `ps`,
 > shell history, or process listings. **Bodies containing sensitive fields — the transient
-> `api_key` of `provider-models discover` / `probe-protocols`, credential `secrets` (`secret_value`), import
-> plaintext `token` values, or webhook `secret` — must use `--data @file` or `--data -`;
+> `api_key` of `provider-models discover` / `probe-protocols`, credential `secrets[].value`,
+> passwords (`password`, `current_password`, `new_password`, `smtp_password`), custom header maps
+> (`custom_headers`, `custom_http_headers`, `upstream_headers`), import plaintext `token`
+> values, or webhook `secret` — must use `--data @file` or `--data -`;
 > never put them in argv.** Provider models no longer carry a stored `api_key`: they
 > reference `credential_id`, and only `discover` and `probe-protocols` take a one-shot plaintext key that is
 > never persisted. The CLI does not inspect body contents, so choosing file/stdin is the
@@ -414,7 +419,7 @@ cat credential.json | aigatectl credentials create --data -     # or read from s
   `credential_id` pair as the console's "pull models" flow.
 - `provider-models probe-protocols` calls `POST /admin/provider-models/probe-protocols` with
   `--data`; the response carries `protocols` (confirmed supported protocols, ordered
-  Responses > Messages > Chat) and `results` (one entry per chat endpoint).
+  Responses > Messages > Completions) and `results` (one entry per chat endpoint).
 - Provider protocol lists use the `protocol_types` array on `provider-models create` /
   `provider-models update` and the `provider-model-groups` create/update payloads; the scalar
   `model_type` remains only on `provider-models discover` (a probe parameter).
@@ -432,7 +437,8 @@ cat credential.json | aigatectl credentials create --data -     # or read from s
   JSON responses carry cost amounts as fixed 9-decimal strings, not numbers.
 - `metrics` maps to `GET /metrics`, uses the admin token, and prints the `text/plain`
   Prometheus exposition verbatim without JSON decoding.
-- `DELETE` commands return `{"ok":true}`, printed verbatim.
+- Most `DELETE` commands return `{"ok":true}`, printed verbatim; `service-models delete` and
+  `service-models targets-delete` return HTTP 204 with an empty body (exit 0, stdout empty).
 - The `token` in `create` / `rotate` responses (including `self token rotate`) is a one-time plaintext value: it appears
   on stdout exactly once, is never logged, cached, or written to disk, and no list or
   detail endpoint ever echoes it again.
@@ -441,17 +447,16 @@ cat credential.json | aigatectl credentials create --data -     # or read from s
 - `project-admins get` / `project-admins set` map `/admin/projects/{id}/admins` (admin-only;
   `--id` is the project id, `set` replaces `user_ids` via `--data`); `self projects` maps
   `GET /api/user/projects`.
-- `health` maps to `GET /healthz` and needs no credentials; `version` is a local command
-  that issues no request.
+- `health` maps to `GET /healthz` and needs no credentials; `version` (without `--remote`)
+  is a local command that issues no request.
 - `build-info` maps to `GET /version` and needs no credentials. It prints the **gateway's**
   build info (`version`, `commit`, `build_time`, `dirty`, `go_version`,
   `started_at`, `features`) verbatim, so `aigatectl build-info | jq .commit` works in scripts.
   `version --remote` is an alias: same request and same JSON, preceded by one stdout line
   naming this local binary and the gateway URL, so the two binaries are never confused.
   That header is written only after a successful response — when the gateway is
-  unreachable or returns non-2xx, stdout stays empty (or carries only the verbatim error
-  body rules above) and the failure is reported on stderr, so piping to `jq` never sees a
-  stray header line.
+  unreachable or returns non-2xx, stdout stays empty and the failure is reported on
+  stderr, so piping to `jq` never sees a stray header line.
 - `prices list` / `prices create` take the **provider-model** id, while `prices delete` /
   `prices correct` take the **price-row** id (`/admin/model-prices/{id}`); the two are not
   interchangeable. Group price correction

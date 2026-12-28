@@ -5,8 +5,8 @@ registered, the MCP routes are still served and simply expose an empty server li
 aggregates upstream MCP servers registered on the admin plane into a downstream MCP endpoint:
 authentication with the same data-plane `sk-ag-…` key, per-key server/tool grants, server-prefixed
 tool names, per-request session-ownership checks, and an audit row for every tool call.
-It requires no extra service, but an existing MySQL instance needs the incremental
-schema script.
+It requires no extra service; schema notes for existing MySQL deployments are in
+Getting started below.
 
 This document is the source of truth for capabilities, client setup examples and
 authentication/authorisation semantics. The HTTP contract (endpoints, fields, error codes) is in
@@ -25,19 +25,24 @@ Precedence is flag > environment variable > default. The full configuration tabl
 [deploy.md](deploy.md). The per-call upstream timeout is configured per server with
 `timeout_seconds` (default 60) and applies **only to the context of a single RPC**, never to
 `http.Client.Timeout`: SSE is a long-lived connection and a client-level timeout would cut the
-session periodically. The tool catalog caches for 60 seconds by default (shorter if the upstream declares a shorter TTL hint), catalog fan-out is capped at 16,
+session periodically. The tool catalog caches for 60 seconds by default (shorter if the upstream declares a shorter TTL hint), the number of concurrent catalog fetches is capped at 16,
 and a single `tools/list` is capped at 2000 tools (truncated and marked in
 `_meta["aigate/truncated"]`).
 
 ## Getting started
 
 1. **Create the tables**: a fresh install only needs `sql/init.sql` (it already contains every
-   table and index); an existing MySQL instance runs `sql/20261214-mcp-gateway.sql`. That script
-   contains only `CREATE TABLE IF NOT EXISTS` and **can be re-run**, unlike the other incremental
-   scripts. An already-deployed MySQL instance also needs `sql/20261226-mcp-summary.sql`, which
-   adds the latest-probe cache columns to `mcp_servers` and the `(mcp_server_id, created_at)`
-   index on `mcp_tool_calls`; it is **not idempotent** — re-running fails because the columns and
-   index already exist. SQLite gets everything from AutoMigrate at startup.
+   table and index); SQLite gets everything from AutoMigrate at startup. 0.3.0 does not support
+   in-place upgrades from 0.2.x — rebuild from `sql/init.sql`. An existing MySQL instance
+   (0.3.0/0.4.0) whose schema predates the current one runs the 0.4.0 incremental scripts
+   documented in `CHANGELOG.md` (0.4.0 → Breaking and 0.4.0 → Database migration) and in
+   [deploy.md](deploy.md) "Additional 0.4.0 schema upgrade scripts (MySQL only)"; for MCP that is
+   `sql/20261226-mcp-summary.sql`, which adds the latest-probe cache columns to `mcp_servers` and
+   the `(mcp_server_id, created_at)` index on `mcp_tool_calls`. It is **not idempotent** —
+   re-running fails because the columns and index already exist; fresh installs from the updated
+   `sql/init.sql` must not run it. `sql/20261214-mcp-gateway.sql` is a historical pre-0.3.0
+   (0.1.0 → 0.2.0) script only: it contains only `CREATE TABLE IF NOT EXISTS` and **can be
+   re-run**, but it must not be run against a 0.3.0 or later schema.
 2. **Check the routes**: once the gateway is running, `GET /mcp/enabled` returns
    `{"enabled": true}` without authentication — a boolean only, never a catalog or grant
    information.
@@ -49,7 +54,7 @@ and a single `tools/list` is capped at 2000 tools (truncated and marked in
    summary and the current key grants, and changing a connection field (`transport` / `url` /
    `auth_mode` / `credential_id` / `custom_headers` / `timeout_seconds`) clears the cache;
    `GET /admin/mcp/servers/{id}/tools` returns the full catalog (including filtered-out tools,
-   each marked `allowed`). Every write reloads the registry and invalidates the catalog cache
+   each marked `allowed` according to the server-level allow/deny lists). Every write reloads the registry and invalidates the catalog cache
    immediately; the registry also converges from the database every 30 seconds (unchanged
    snapshots are not rebuilt).
 4. **Grant servers to keys**: `PUT /admin/keys/{id}` accepts `mcp_servers` as a **full
@@ -58,7 +63,8 @@ and a single `tools/list` is capped at 2000 tools (truncated and marked in
    the field leaves grants untouched. Admin `POST /admin/keys` does **not** accept it; the user
    plane `POST|PUT /api/user/keys` does, but only within the union of servers and tools already
    granted to that user's existing keys — anything beyond it is 403, so a regular user cannot
-   self-grant arbitrary MCP servers.
+   self-grant arbitrary MCP servers. Only a system `admin` may set `mcp_servers` on
+   `PUT /admin/keys/{id}`; a `group_admin` receives `403 group_admin cannot update mcp_servers or agents`.
 5. **Connect a client**: see "Client setup examples" below.
 
 The three tables are `mcp_servers` (registry), `api_key_mcp_servers` (per-key grants) and
@@ -95,9 +101,10 @@ and re-reads per-key `allowed_tools`. Message-return POSTs to `/mcp/sse` do **no
 - Every MCP HTTP request (including GET/POST/DELETE carrying a session id) is authenticated
   again. `x-api-key` takes precedence over `Authorization: Bearer`; both carry an `sk-ag-…`
   data-plane key. Tokens are never accepted from the query string. Key lookup by hash,
-  `enabled` and expiry checks follow the data-plane semantics (an expired key also emits one
-  `key.expired` event). A missing token yields `401 missing API key`; unknown, disabled and
-  expired keys all yield `401 invalid API key`, so the reason cannot be distinguished.
+  `enabled` and expiry checks follow the data-plane semantics (keys whose owner user is missing
+  or disabled are treated as unknown, and an expired key also emits one `key.expired` event).
+  A missing token yields `401 missing API key`; unknown, disabled and expired keys, and keys
+  whose owner user is disabled or missing, all yield `401 invalid API key`, so the reason cannot be distinguished.
 - The accessible server set then comes from `api_key_mcp_servers`. Disabled or deleted servers
   are absent from the registry and never invented. The single-server endpoint additionally
   requires `name` to be granted, otherwise `403 MCP server is not available to this key`.
@@ -144,8 +151,10 @@ aggregate endpoint, and `-32603` is returned only when all of them fail.
 
 ## Auditing and retention
 
-Every `tools/call` writes one `mcp_tool_calls` row: a 32-character hex `request_id` (also the
-`X-AIGate-Request-Id` response header), `session_id`, key/user/group ids, server, raw upstream
+Every finished `tools/call` writes one `mcp_tool_calls` row (a call whose context is cancelled
+before completion, for example `notifications/cancelled`, writes none): a 32-character hex
+`request_id` (also the `X-AIGate-Request-Id` response header), `session_id` (taken from
+`Mcp-Session-Id` on Streamable HTTP; legacy SSE calls leave it empty), key/user/group ids, server, raw upstream
 tool name and namespaced tool name, request/response byte counts, `is_error`, `error_kind`,
 `latency_ms`; the `cost_nanos` column was renamed from micros to nanos in 0.3.0 (reserved for
 billing, no readers/writers yet). **No call bodies and no credential plaintext** are stored. `error_kind` is a
@@ -248,9 +257,12 @@ curl -X PUT http://127.0.0.1:8080/admin/keys/7 \
   -d '{"mcp_servers":[{"server_id":1,"allowed_tools":["echo"]}]}'
 ```
 
-`POST /admin/mcp/servers/test` and `POST /admin/mcp/servers/{id}/test` always return 200 with
+`POST /admin/mcp/servers/test` and `POST /admin/mcp/servers/{id}/test` return 200 with
 `ok` (`{ok, latency_ms, server_name, server_version, tool_count, tools_preview, error_kind,
-message}`); failures never echo the raw upstream error chain.
+message}`) for probe outcomes, and never echo the raw upstream error chain; only a malformed
+request or invalid id (`400`), a missing saved server (`404`), and a credential-resolution
+failure or unreadable stored configuration (`500 internal server error`) use the unified error
+envelope.
 HTTP 401/403 from the upstream yields `error_kind=unauthorized` and
 `message=upstream rejected credential`.
 
@@ -260,8 +272,8 @@ HTTP 401/403 from the upstream yields `error_kind=unauthorized` and
   discovery) and `passthrough` belong to M3, and `/.well-known/oauth-protected-resource` is not
   registered yet.
 - Toolsets, `/mcp-rest/*`, virtual tools, per-call pricing and request-log plugin coverage of
-  MCP paths belong to M2; the embedded tool loop and guardrails in `/v1/responses` /
-  `/v1/chat/completions` belong to M4.
+  MCP paths belong to M2; the embedded `aigate_proxy` tool loop and MCP call guardrails in
+  `/v1/responses` / `/v1/chat/completions` belong to M4.
 - Upstream SSE reconnect/resume is disabled in M1; `protocol_version` is negotiated by the SDK
   and is not configurable by administrators.
 - M1 creates a fresh upstream client/session for every `tools/call` and every catalog-cache miss —
