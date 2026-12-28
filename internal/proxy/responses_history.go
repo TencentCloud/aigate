@@ -18,7 +18,8 @@ package proxy
 // Agent 客户端每轮都会带上完整历史，而历史可能来自另一个模型（会话中途切换）或另一条路线，
 // 直接转发给新上游常会 400。这里按目标模型的兼容选项，在转发前对请求体做最小必要的修补：
 //   - 默认值 / 封顶：max_output_tokens、reasoning.effort；
-//   - openai-responses 直通：丢弃网关自有思考封装、按 reasoning_history 过滤推理项、按需剥离图片；
+//   - openai-responses 直通：丢弃网关自有思考封装、按 reasoning_history 过滤推理项、按需剥离图片、
+//     按 drop_tool_fields 删除严格上游不认识的工具字段；
 //   - messages 路线：修复工具调用历史（非法参数、重复 call_id、孤立调用/结果）。
 
 import (
@@ -62,6 +63,7 @@ func applyResponsesCompatDefaults(reqBody map[string]any, compat model.CompatOpt
 
 // cleanPassthroughHistory 在 openai-responses 直通前修补历史 input。
 func cleanPassthroughHistory(reqBody map[string]any, compat model.CompatOptions) {
+	dropToolFields(reqBody, compat.DropToolFields)
 	items, ok := reqBody["input"].([]any)
 	if !ok {
 		return
@@ -69,6 +71,7 @@ func cleanPassthroughHistory(reqBody map[string]any, compat model.CompatOptions)
 	out := items[:0]
 	for _, raw := range items {
 		item, _ := raw.(map[string]any)
+		dropNullItemFields(item)
 		if itemType(item) == "reasoning" && !keepPassthroughReasoning(item, compat.ReasoningHistory) {
 			continue
 		}
@@ -80,6 +83,48 @@ func cleanPassthroughHistory(reqBody map[string]any, compat model.CompatOptions)
 	reqBody["input"] = out
 	if compat.RepairHistory {
 		repairHistory(reqBody, false)
+	}
+}
+
+// dropNullItemFields 删除历史项顶层取值为 null 的字段。
+//
+// Responses 规范里可选字段写 null 与省略等价，Codex 回放推理项时就会带上
+// `content: null`、`encrypted_content: null`。严格校验的上游（如 HaiHub DeepSeek 的
+// 反序列化器）不接受 null，会整单 400「data did not match any variant of ResponseInput」，
+// 会话一旦切到这类模型就再也发不出去。删掉 null 字段对宽松上游没有任何语义变化。
+func dropNullItemFields(item map[string]any) {
+	for k, v := range item {
+		if v == nil {
+			delete(item, k)
+		}
+	}
+}
+
+// dropToolFields 按 drop_tool_fields 删除工具定义上的字段（只动 tools，不动历史 input）。
+// namespace 工具内嵌的子工具同样处理。
+func dropToolFields(reqBody map[string]any, spec map[string][]string) {
+	if len(spec) == 0 {
+		return
+	}
+	tools, _ := reqBody["tools"].([]any)
+	for _, raw := range tools {
+		dropToolFieldsOne(raw, spec)
+	}
+}
+
+func dropToolFieldsOne(raw any, spec map[string][]string) {
+	tool, _ := raw.(map[string]any)
+	if tool == nil {
+		return
+	}
+	t, _ := tool["type"].(string)
+	for _, f := range spec[t] {
+		delete(tool, f)
+	}
+	if nested, ok := tool["tools"].([]any); ok {
+		for _, sub := range nested {
+			dropToolFieldsOne(sub, spec)
+		}
 	}
 }
 

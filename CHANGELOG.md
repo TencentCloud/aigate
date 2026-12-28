@@ -793,6 +793,42 @@ first start with an empty init token generates and prints one instead of accepti
   `ALTER TABLE` is non-idempotent, the `CREATE TABLE IF NOT EXISTS` statements are repeatable).
   Fresh installs from `sql/init.sql` already include them.
 
+## [0.3.3] - 2026-12-23
+
+### Fixed
+
+- **Null history fields on Responses passthrough.** Codex replays reasoning items with
+  `content: null` / `encrypted_content: null`. Strict upstreams (e.g. HaiHub DeepSeek)
+  reject the whole request with `data did not match any variant of ResponseInput`, so a
+  conversation could never switch to such a model. Top-level null fields on history items
+  are now dropped before any `openai-responses` passthrough (null and absent are equivalent
+  in the Responses spec). History cleaning on the primary path no longer depends on the
+  model having `compat_options`, matching the fallback path.
+
+## [0.3.2] - 2026-12-23
+
+### Added
+
+- **`compat_options.drop_tool_fields`.** `openai-responses` models can declare, per tool
+  `type`, which tool-definition fields to delete before passthrough (nested `namespace`
+  tools included). Strict upstreams that validate the tool schema (e.g. HaiHub DeepSeek
+  rejecting Codex's `web_search.search_content_types` with `unknown field`) can now be
+  adapted by configuration; unconfigured models forward tools unchanged.
+
+## [0.3.1] - 2026-12-23
+
+### Fixed
+
+- **Responses output-budget protocol isolation.** `/v1/responses` no longer guesses the
+  wire protocol from whether `max_output_tokens` is present. Legal Codex requests that
+  omit every output budget no longer gain a top-level `max_tokens` field, and model
+  declarations never inject a new `max_output_tokens` when the client omitted it.
+- **Strict Responses upstream compatibility (HaiHub DeepSeek).** Chat-only output fields
+  (`max_tokens`, `max_completion_tokens`) are stripped at the Responses boundary and
+  normalized aliases migrate to valid `max_output_tokens`; passthrough strips them again
+  as a final guard across sync, background, and fallback paths. Explicit key-level
+  `max_tokens` policy continues to enforce a valid `max_output_tokens` cap.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

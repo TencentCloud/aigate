@@ -71,6 +71,12 @@ const (
 // maxCompatHeaders 限制固定上游头的数量，防止把任意大对象塞进模型配置。
 const maxCompatHeaders = 32
 
+// maxDropToolTypes / maxDropToolFields 限制 drop_tool_fields 的规模。
+const (
+	maxDropToolTypes  = 32
+	maxDropToolFields = 32
+)
+
 // CompatOptions 是模型级兼容选项；零值表示「不做任何适配」。
 type CompatOptions struct {
 	// DefaultMaxOutputTokens 客户端未给输出上限时补上的默认值（Responses 入口）；0 表示不补。
@@ -110,6 +116,10 @@ type CompatOptions struct {
 	BreakerThreshold int `json:"breaker_threshold,omitempty"`
 	// BreakerCooldownSeconds 熔断打开后的冷却时长（秒）；0 表示用默认 30 秒。
 	BreakerCooldownSeconds int `json:"breaker_cooldown_seconds,omitempty"`
+	// DropToolFields openai-responses 直通前，按工具类型删除工具定义上的字段，键为工具 type，值为字段名列表。
+	// 客户端（如 Codex）会给托管工具带上新版协议字段（例：web_search.search_content_types），
+	// 按旧版 schema 严格校验的上游会以 unknown field 400 拒绝整次请求；删除后工具本身仍可用。
+	DropToolFields map[string][]string `json:"drop_tool_fields,omitempty"`
 }
 
 // IsZero 报告是否未配置任何兼容选项。
@@ -127,7 +137,8 @@ func (o CompatOptions) IsZero() bool {
 		o.StreamIdleTimeoutSeconds == 0 &&
 		o.Fallback == "" &&
 		o.BreakerThreshold == 0 &&
-		o.BreakerCooldownSeconds == 0
+		o.BreakerCooldownSeconds == 0 &&
+		len(o.DropToolFields) == 0
 }
 
 // MessagesRoute 报告 Responses 入口是否应直接走 Anthropic Messages 转换。
@@ -237,6 +248,22 @@ func (o CompatOptions) Validate() error {
 	}
 	if o.BreakerCooldownSeconds > 0 && o.BreakerThreshold == 0 {
 		return fmt.Errorf("compat_options.breaker_cooldown_seconds requires breaker_threshold")
+	}
+	if len(o.DropToolFields) > maxDropToolTypes {
+		return fmt.Errorf("compat_options.drop_tool_fields allows at most %d tool types", maxDropToolTypes)
+	}
+	for toolType, fields := range o.DropToolFields {
+		if strings.TrimSpace(toolType) == "" {
+			return fmt.Errorf("compat_options.drop_tool_fields has an empty tool type")
+		}
+		if len(fields) == 0 || len(fields) > maxDropToolFields {
+			return fmt.Errorf("compat_options.drop_tool_fields.%s must list 1 to %d fields", toolType, maxDropToolFields)
+		}
+		for _, f := range fields {
+			if strings.TrimSpace(f) == "" || f == "type" {
+				return fmt.Errorf("compat_options.drop_tool_fields.%s has an invalid field %q", toolType, f)
+			}
+		}
 	}
 	return nil
 }

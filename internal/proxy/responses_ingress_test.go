@@ -15,6 +15,7 @@ package proxy_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -1372,4 +1373,346 @@ func TestResponsesIngress_PassthroughNormalizesJSON(t *testing.T) {
 	if store, ok := up["store"]; !ok || store != false {
 		t.Fatalf("upstream body.store = %v (present=%v), want forced false", store, ok)
 	}
+}
+
+// strictResponsesUpstream 模拟 HaiHub 的严格校验：Responses 顶层出现 max_tokens /
+// max_completion_tokens 就按线上原文回 400；否则返回成功的 Responses 响应。
+//
+// startUpstream 会先完整读取并记录请求体，再调用业务处理器，因此这里直接读取
+// e.rec.Body()，不能二次读取已读空的 r.Body。
+func strictResponsesUpstream(t *testing.T, envRef **env, stream bool) func(http.ResponseWriter, *http.Request) {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
+		e := *envRef
+		if e == nil {
+			t.Errorf("env not bound yet")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		body := e.rec.Body()
+		if body == nil {
+			t.Errorf("upstream request body was not recorded")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		for _, key := range []string{"max_tokens", "max_completion_tokens"} {
+			if _, ok := body[key]; !ok {
+				continue
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"Invalid JSON data: Failed to deserialize the JSON body `+
+				`into the target type: `+key+`: unknown field \"`+key+`\"","type":"invalid_request_error",`+
+				`"param":"`+key+`","code":"unknown_parameter"}}`)
+			return
+		}
+		if stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, responsesSSEStream)
+			w.(http.Flusher).Flush()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, okResponsesBody)
+	}
+}
+
+// TestResponsesIngress_ResponsesPassthroughNeverInjectsChatMaxTokens 是线上 HaiHub
+// deepseek-flash 故障的回归：Codex 的合法 Responses 请求既没有 max_output_tokens
+// 也没有 max_tokens，模型声明 max_output_tokens=65535 时，网关绝不能向 /v1/responses
+// 顶层写入 chat 专用的 max_tokens，也不允许凭空补一个客户端没要过的 max_output_tokens。
+func TestResponsesIngress_ResponsesPassthroughNeverInjectsChatMaxTokens(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		// wantOutput 为 nil 表示上游请求体里必须没有 max_output_tokens。
+		wantOutput any
+	}{
+		{
+			name:       "codex shape without any budget field stays absent",
+			raw:        `{"model":"deepseek-flash","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`,
+			wantOutput: nil,
+		},
+		{
+			name:       "over-reported client budget is tightened to the model limit",
+			raw:        `{"model":"deepseek-flash","input":"hi","max_output_tokens":1024000}`,
+			wantOutput: float64(65535),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, respondConstantJSON(http.StatusOK, okResponsesBody))
+			m := newResponsesProviderModel("deepseek-flash", e.upstream.URL)
+			m.ContextWindow = 1000000
+			m.MaxOutputTokens = 65535
+			m = mustCreateProviderModel(t, e.store, m)
+			_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+			resp := e.postResponses(t, token, tc.raw)
+			assertStatus(t, resp, http.StatusOK)
+			_ = readBody(t, resp)
+
+			up := waitUpstreamBody(t, e, 1)
+			if _, ok := up["max_tokens"]; ok {
+				t.Fatalf("Responses upstream must never receive chat max_tokens: %v", up)
+			}
+			if _, ok := up["max_completion_tokens"]; ok {
+				t.Fatalf("Responses upstream must never receive chat max_completion_tokens: %v", up)
+			}
+			got, present := up["max_output_tokens"]
+			if tc.wantOutput == nil {
+				if present {
+					t.Fatalf("upstream gained max_output_tokens the client never sent: %v", up)
+				}
+				return
+			}
+			if !present || got != tc.wantOutput {
+				t.Fatalf("upstream max_output_tokens = %v (present=%v), want %v", got, present, tc.wantOutput)
+			}
+		})
+	}
+}
+
+// TestResponsesIngress_StrictUpstreamAcceptsCodexShape 用严格上游端到端复现线上故障：
+// 模型声明 max_output_tokens=65535、Codex 请求不带任何预算字段。修复前网关注入
+// max_tokens=65535，上游回 400 unknown field；修复后必须 200，且上游看不到任何
+// 客户端没有发送过的预算字段。
+func TestResponsesIngress_StrictUpstreamAcceptsCodexShape(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "non_streaming"
+		if stream {
+			name = "streaming"
+		}
+		t.Run(name, func(t *testing.T) {
+			var e *env
+			e = newEnv(t, strictResponsesUpstream(t, &e, stream))
+			m := newResponsesProviderModel("deepseek-flash", e.upstream.URL)
+			m.ContextWindow = 1000000
+			m.MaxOutputTokens = 65535
+			m = mustCreateProviderModel(t, e.store, m)
+			_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+			resp := e.postResponses(t, token,
+				`{"model":"deepseek-flash","stream":`+strconv.FormatBool(stream)+
+					`,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+			assertStatus(t, resp, http.StatusOK)
+			if body := readBody(t, resp); strings.Contains(body, "unknown field") {
+				t.Fatalf("strict upstream rejected the request: %s", body)
+			}
+
+			up := waitUpstreamBody(t, e, 1)
+			for _, field := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+				if _, ok := up[field]; ok {
+					t.Fatalf("strict upstream gained unexpected field %q: %v", field, up)
+				}
+			}
+		})
+	}
+}
+
+func TestResponsesIngress_ResponsesPassthroughNormalizesAliases(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want float64
+	}{
+		{
+			name: "client max_tokens converts to max_output_tokens",
+			raw:  `{"model":"deepseek-flash","input":"hi","max_tokens":321}`,
+			want: 321,
+		},
+		{
+			name: "client max_completion_tokens converts to max_output_tokens",
+			raw:  `{"model":"deepseek-flash","input":"hi","max_completion_tokens":654}`,
+			want: 654,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, respondConstantJSON(http.StatusOK, okResponsesBody))
+			m := mustCreateProviderModel(t, e.store, newResponsesProviderModel("deepseek-flash", e.upstream.URL))
+			_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+			resp := e.postResponses(t, token, tc.raw)
+			assertStatus(t, resp, http.StatusOK)
+			_ = readBody(t, resp)
+
+			up := waitUpstreamBody(t, e, 1)
+			if _, ok := up["max_tokens"]; ok {
+				t.Fatalf("Responses upstream must not receive max_tokens: %v", up)
+			}
+			if _, ok := up["max_completion_tokens"]; ok {
+				t.Fatalf("Responses upstream must not receive max_completion_tokens: %v", up)
+			}
+			if got, ok := bodyNumber(t, up, "max_output_tokens"); !ok || got != tc.want {
+				t.Fatalf("upstream max_output_tokens = %v (present=%v), want %v", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestResponsesIngress_PassthroughRespectsKeyMaxTokens(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, okResponsesBody))
+	m := mustCreateProviderModel(t, e.store, newResponsesProviderModel("deepseek-flash", e.upstream.URL))
+	token, _ := setupKeyLimit(t, e, m, 77)
+
+	resp := e.postResponses(t, token, `{"model":"deepseek-flash","input":"hi"}`)
+	assertStatus(t, resp, http.StatusOK)
+	_ = readBody(t, resp)
+
+	up := waitUpstreamBody(t, e, 1)
+	if _, ok := up["max_tokens"]; ok {
+		t.Fatalf("Responses upstream must not receive max_tokens: %v", up)
+	}
+	if got, ok := bodyNumber(t, up, "max_output_tokens"); !ok || got != 77 {
+		t.Fatalf("upstream max_output_tokens = %v (present=%v), want key limit 77", got, ok)
+	}
+}
+
+func setupKeyLimit(t *testing.T, e *env, m *model.AIModel, limit int) (string, *model.APIKey) {
+	t.Helper()
+	group := &model.Group{Name: "responses-key-limit", TokenQuotaRules: "[]"}
+	if err := e.store.CreateGroup(ctx(), group); err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	key, token := mustCreateKeyWithGroup(t, e.store, e.user.ID, group.ID, limit, primary(m.ID, 0))
+	return token, key
+}
+
+// TestResponsesIngress_StreamingPassthroughNeverInjectsChatMaxTokens 覆盖流式直通：
+// Codex 风格的合法 Responses 请求同样不能收到顶层 max_tokens。
+func TestResponsesIngress_StreamingPassthroughNeverInjectsChatMaxTokens(t *testing.T) {
+	e := newEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(responsesSSEStream))
+		w.(http.Flusher).Flush()
+	})
+	m := newResponsesProviderModel("deepseek-flash", e.upstream.URL)
+	m.ContextWindow = 1000000
+	m.MaxOutputTokens = 65535
+	m = mustCreateProviderModel(t, e.store, m)
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+	resp := e.postResponses(t, token, `{"model":"deepseek-flash","input":"hi","stream":true}`)
+	assertStatus(t, resp, http.StatusOK)
+	_ = readBody(t, resp)
+
+	up := waitUpstreamBody(t, e, 1)
+	for _, field := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if _, ok := up[field]; ok {
+			t.Fatalf("streaming Responses upstream gained unexpected field %q: %v", field, up)
+		}
+	}
+}
+
+// TestResponsesIngress_DropToolFieldsForStrictUpstream 复现 HaiHub DeepSeek 的严格工具校验：
+// Codex 给托管 web_search 工具带上 search_content_types，严格上游回
+// 400 unknown field。模型配置 drop_tool_fields 后，网关在直通前删除该字段，工具本身保留；
+// 未配置时请求体原样转发（向后兼容）。
+func TestResponsesIngress_DropToolFieldsForStrictUpstream(t *testing.T) {
+	const raw = `{"model":"deepseek-flash","input":"hi","tools":[` +
+		`{"type":"function","name":"shell","parameters":{"type":"object","properties":{}}},` +
+		`{"type":"web_search","external_web_access":true,"search_content_types":["text","image"]},` +
+		`{"type":"namespace","name":"ns","tools":[{"type":"web_search","search_content_types":["text"]}]}]}`
+	strict := func(envRef **env) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			body := (*envRef).rec.Body()
+			if strings.Contains(fmt.Sprint(body["tools"]), "search_content_types") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"tools[1]: unknown field `+"`search_content_types`"+`",`+
+					`"type":"invalid_request_error","param":"tools[1].search_content_types","code":"unknown_parameter"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, okResponsesBody)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		compat string
+		want   int
+	}{
+		{"configured drops the field", `{"drop_tool_fields":{"web_search":["search_content_types"]}}`, http.StatusOK},
+		{"unconfigured passes through unchanged", `{}`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var e *env
+			e = newEnv(t, strict(&e))
+			m := newResponsesProviderModel("deepseek-flash", e.upstream.URL)
+			m.CompatOptions = tc.compat
+			m = mustCreateProviderModel(t, e.store, m)
+			_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+			resp := e.postResponses(t, token, raw)
+			assertStatus(t, resp, tc.want)
+			_ = readBody(t, resp)
+			if tc.want != http.StatusOK {
+				return
+			}
+			up := waitUpstreamBody(t, e, 1)
+			tools, _ := up["tools"].([]any)
+			if len(tools) != 3 {
+				t.Fatalf("tools must be kept, got %v", up["tools"])
+			}
+			ws := tools[1].(map[string]any)
+			if ws["type"] != "web_search" || ws["external_web_access"] != true {
+				t.Fatalf("other web_search fields must be kept: %v", ws)
+			}
+		})
+	}
+}
+
+// TestResponsesIngress_NullHistoryFieldsForStrictUpstream：Codex 回放的推理项带
+// `content: null` / `encrypted_content: null`，严格上游拒收 null；网关必须在直通前删掉，
+// 且不依赖模型是否配置了 compat_options。
+func TestResponsesIngress_NullHistoryFieldsForStrictUpstream(t *testing.T) {
+	const raw = `{"model":"deepseek-flash","input":[` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},` +
+		`{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"s"}],"content":null,"encrypted_content":null},` +
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"again"}]}]}`
+	strict := func(envRef **env) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if hasNullItemField((*envRef).rec.Body()["input"]) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"input: data did not match any variant of untagged enum ResponseInput","type":"invalid_request_error","param":"input","code":"invalid_type"}}`)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, okResponsesBody)
+		}
+	}
+	for _, compat := range []string{`{}`, `{"repair_history":true}`} {
+		t.Run(compat, func(t *testing.T) {
+			var e *env
+			e = newEnv(t, strict(&e))
+			m := newResponsesProviderModel("deepseek-flash", e.upstream.URL)
+			m.CompatOptions = compat
+			m = mustCreateProviderModel(t, e.store, m)
+			_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+			resp := e.postResponses(t, token, raw)
+			assertStatus(t, resp, http.StatusOK)
+			_ = readBody(t, resp)
+		})
+	}
+}
+
+func hasNullItemField(input any) bool {
+	items, _ := input.([]any)
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		for _, v := range item {
+			if v == nil {
+				return true
+			}
+		}
+	}
+	return false
 }

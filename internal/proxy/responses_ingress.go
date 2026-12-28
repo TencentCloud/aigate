@@ -189,14 +189,16 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if !resolved.Compat.IsZero() {
 		applyResponsesCompatDefaults(reqBody, resolved.Compat)
 		prepareResponsesTokens(key, reqBody)
-		if resolved.ModelType == model.ModelTypeResponses {
-			cleanPassthroughHistory(reqBody, resolved.Compat)
-		}
+	}
+	// 直通历史清洗不依赖兼容选项：null 字段、网关自有思考封装对任何直通上游都要处理，
+	// 与 fallback 换模型时 prepareBodyForTarget 的行为保持一致。
+	if resolved.ModelType == model.ModelTypeResponses {
+		cleanPassthroughHistory(reqBody, resolved.Compat)
 	}
 	// 模型声明的输出/上下文上限是转发约束，不只是展示字段：客户端按「能力表」自报的
 	// max_output_tokens 常常大于上游真实上限（管理端把最大输出配成 1024000 时尤其如此），
 	// 原样下发会被上游 400。这里按模型声明再收敛一次，只收紧、不放大。
-	capOutputBudgetByModel(reqBody, resolved)
+	capResponsesOutputBudgetByModel(reqBody, resolved)
 
 	// 配额准入（预占）：排在输出预算收敛之后、密钥限流准入与护栏 pre_call 之前。
 	qst, ok := h.admitQuota(w, r, key, resolved, reqBody, KindChat)
@@ -523,6 +525,9 @@ func (h *Handler) forwardResponsesWithFallback(
 // 顺序与 handleResponses 的第 4/5 步保持一致：兼容选项默认值 → 密钥上限 → 模型级收敛。
 // 三步都「只收紧、不放大」，因此对同一个 body 重复执行是幂等的。
 func (h *Handler) prepareBodyForTarget(key *model.APIKey, target *model.Resolved, reqBody map[string]any) {
+	// 本函数只服务 /v1/responses 的 fallback，协议固定为 Responses：不能按字段猜协议，
+	// 否则缺少预算字段的合法请求会在换模型后被注入 chat 专用的 max_tokens。
+	normalizeResponsesOutputFields(reqBody)
 	if !target.Compat.IsZero() {
 		applyResponsesCompatDefaults(reqBody, target.Compat)
 	}
@@ -530,7 +535,7 @@ func (h *Handler) prepareBodyForTarget(key *model.APIKey, target *model.Resolved
 	if target.ModelType == model.ModelTypeResponses {
 		cleanPassthroughHistory(reqBody, target.Compat)
 	}
-	capOutputBudgetByModel(reqBody, target)
+	capResponsesOutputBudgetByModel(reqBody, target)
 }
 
 // usesMessagesRoute 报告该模型是否走 Responses ⇄ Messages 直译路线（而不是 chat 转换）。
@@ -613,21 +618,43 @@ func (h *Handler) startResponsesBackground(
 // max_output_tokens 是唯一的输出预算字段，留一个非数值给上游等于放弃上限保护；
 // chat 的 max_output_tokens 则是非标准字段，改写它会破坏对严格上游的兼容性。
 func prepareResponsesTokens(key *model.APIKey, reqBody map[string]any) {
-	// 只认 Responses 形态（带 max_output_tokens、无 messages）。
-	// 已转换的 chat 形态绝不能被本步骤改写：否则转换路径的第二道压制变成冗余，
-	// 第 4 步是否真的执行就再也观测不到（review I-2 的根因）。
+	// 只服务 /v1/responses 入口；保留 chat 形态早返回，避免已转换的 chat body 被
+	// Responses 专用归一化误改。协议入口本身足以排除误判，而 max_output_tokens 的
+	// 归一化即使密钥没有上限也必须执行，才能清理严格上游拒绝的 chat 字段。
 	if _, isChat := reqBody["messages"]; isChat {
 		return
 	}
-	if key.MaxTokens <= 0 {
+	normalizeResponsesOutputFields(reqBody)
+	if key == nil || key.MaxTokens <= 0 {
 		return
 	}
-	// 客户端没给 max_output_tokens：先补上让它成为 Responses 形态，
-	// 再由 enforceMaxTokens 统一收敛（它只压制已存在的字段，不会主动注入该字段）。
-	if _, exists := reqBody["max_output_tokens"]; !exists {
-		reqBody["max_output_tokens"] = float64(key.MaxTokens)
+	enforceResponsesMaxTokens(reqBody, key.MaxTokens)
+}
+
+// normalizeResponsesOutputFields 在 Responses 协议边界清理 chat 专有字段并迁移别名。
+//
+// 严格实现（如 HaiHub）会拒绝 Responses 顶层的 max_tokens / max_completion_tokens。
+// 有些 SDK 或代理仍会发送这些别名，因此按明确优先级迁移到 max_output_tokens：
+// 已有合法数值的 max_output_tokens 优先，其次 max_completion_tokens，最后 max_tokens。
+//
+// 迁移不到时删除 max_output_tokens：null / 字符串 / 非正数既不能构成上限，也会被严格
+// 上游当成格式错误拒绝。删除后由上游使用自己的默认值；密钥策略层若配置了上限，会在
+// 下一步补上合法值。
+func normalizeResponsesOutputFields(reqBody map[string]any) {
+	if reqBody == nil {
+		return
 	}
-	enforceMaxTokens(reqBody, key.MaxTokens)
+	if v, ok := reqBody["max_output_tokens"].(float64); !ok || v <= 0 {
+		if v, ok := reqBody["max_completion_tokens"].(float64); ok && v > 0 {
+			reqBody["max_output_tokens"] = v
+		} else if v, ok := reqBody["max_tokens"].(float64); ok && v > 0 {
+			reqBody["max_output_tokens"] = v
+		} else {
+			delete(reqBody, "max_output_tokens")
+		}
+	}
+	delete(reqBody, "max_tokens")
+	delete(reqBody, "max_completion_tokens")
 }
 
 // forwardViaChatConversion 把 Responses 请求转成 chat 请求交给 provider 管线，
@@ -1173,6 +1200,10 @@ func buildResponsesPassthroughBody(reqBody map[string]any, upstreamModelID strin
 	for k, v := range reqBody {
 		out[k] = v
 	}
+	// 协议隔离的最后一道防线：无论调用方来自同步、fallback 还是后台路径，
+	// 都不允许 chat 的输出预算字段污染 Responses 顶层请求体。
+	delete(out, "max_tokens")
+	delete(out, "max_completion_tokens")
 	out["model"] = upstreamModelID
 	// 安全红线：恒关闭上游存储，忽略入站 store。
 	out["store"] = false

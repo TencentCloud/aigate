@@ -1667,6 +1667,20 @@ func enforceMaxTokens(reqBody map[string]any, limit int) {
 	reqBody["max_tokens"] = float64(limit)
 }
 
+// enforceResponsesMaxTokens 是不依赖字段形态猜测的 Responses 协议专用上限收敛。
+//
+// 只操作 Responses 合法的 max_output_tokens，绝不对 Responses 请求注入 chat 专用的
+// max_tokens；非正数、null、字符串等非有效值按未提供处理，由密钥策略补 legal 上限。
+func enforceResponsesMaxTokens(reqBody map[string]any, limit int) {
+	if limit <= 0 || reqBody == nil {
+		return
+	}
+	if v, ok := reqBody["max_output_tokens"].(float64); ok && v > 0 && v <= float64(limit) {
+		return
+	}
+	reqBody["max_output_tokens"] = float64(limit)
+}
+
 // upstreamHeaders 合成一次转发要附带的额外上游头：
 //   - compat_options.upstream_headers：网关无条件注入的固定头（如 anthropic-beta）；
 //   - custom_http_headers：仅当客户端带了同值时透传（extractCustomHeaders 的既有语义）。

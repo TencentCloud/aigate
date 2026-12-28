@@ -309,3 +309,72 @@ func TestPrepareResponsesTokens_OnlyHandlesResponsesShape(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalizeResponsesOutputFields(t *testing.T) {
+	tests := []struct {
+		name string
+		body map[string]any
+		want any
+	}{
+		{
+			name: "no client output limit leaves field absent",
+			body: map[string]any{"model": "m", "input": "hi"},
+			want: nil,
+		},
+		{
+			name: "max_tokens alias converts to max_output_tokens",
+			body: map[string]any{"max_tokens": float64(32)},
+			want: float64(32),
+		},
+		{
+			name: "max_completion_tokens alias wins over max_tokens after max_output_tokens",
+			body: map[string]any{"max_tokens": float64(32), "max_completion_tokens": float64(64)},
+			want: float64(64),
+		},
+		{
+			name: "valid max_output_tokens keeps priority",
+			body: map[string]any{
+				"max_output_tokens":     float64(128),
+				"max_completion_tokens": float64(64),
+				"max_tokens":            float64(32),
+			},
+			want: float64(128),
+		},
+		{
+			name: "null max_output_tokens is dropped so strict upstreams do not 400",
+			body: map[string]any{"max_output_tokens": nil},
+			want: nil,
+		},
+		{
+			name: "non-numeric max_output_tokens is dropped",
+			body: map[string]any{"max_output_tokens": "9000"},
+			want: nil,
+		},
+		{
+			name: "non-positive max_output_tokens is dropped",
+			body: map[string]any{"max_output_tokens": float64(-1)},
+			want: nil,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			normalizeResponsesOutputFields(tc.body)
+			if _, ok := tc.body["max_tokens"]; ok {
+				t.Fatalf("max_tokens must be removed: %v", tc.body)
+			}
+			if _, ok := tc.body["max_completion_tokens"]; ok {
+				t.Fatalf("max_completion_tokens must be removed: %v", tc.body)
+			}
+			got, ok := tc.body["max_output_tokens"]
+			if tc.want == nil {
+				if ok {
+					t.Fatalf("max_output_tokens = %v, want absent", got)
+				}
+				return
+			}
+			if !ok || got != tc.want {
+				t.Fatalf("max_output_tokens = %v (present=%v), want %v", got, ok, tc.want)
+			}
+		})
+	}
+}

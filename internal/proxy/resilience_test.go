@@ -50,7 +50,8 @@ type upstreamCounter struct {
 	mu    sync.Mutex
 	calls int
 	// byModel 记录每个 model 名被命中的次数（用于断言「确实切到了备用模型」）。
-	byModel map[string]int
+	byModel  map[string]int
+	lastBody map[string]any
 }
 
 func newCountingUpstream(t *testing.T, handler func(w http.ResponseWriter, r *http.Request, n int)) *upstreamCounter {
@@ -64,11 +65,18 @@ func newCountingUpstream(t *testing.T, handler func(w http.ResponseWriter, r *ht
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		name, _ := body["model"].(string)
 		u.byModel[name]++
+		u.lastBody = body
 		u.mu.Unlock()
 		handler(w, r, n)
 	}))
 	t.Cleanup(u.srv.Close)
 	return u
+}
+
+func (u *upstreamCounter) Body() map[string]any {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.lastBody
 }
 
 func (u *upstreamCounter) URL() string { return u.srv.URL }
@@ -228,6 +236,81 @@ func TestResilience_L3_FallsBackToBackupModel(t *testing.T) {
 	}
 	if upB.CallsFor("mock-b") != 1 {
 		t.Fatalf("backup calls = %d, want 1", upB.CallsFor("mock-b"))
+	}
+}
+
+// TestResilience_L3_ResponsesFallbackNeverInjectsChatMaxTokens 覆盖 Responses 入口
+// fallback 到 openai-responses 目标的重写路径：切模型后仍只能发送合法
+// max_output_tokens，不能注入 chat 字段 max_tokens。
+func TestResilience_L3_ResponsesFallbackNeverInjectsChatMaxTokens(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		// wantOutput 为 nil 表示兜底上游不得出现 max_output_tokens（客户端没给预算）。
+		wantOutput any
+	}{
+		{
+			name:       "codex shape without any budget field",
+			raw:        `{"model":"primary-responses","input":"hi"}`,
+			wantOutput: nil,
+		},
+		{
+			name:       "client max_tokens alias is migrated and tightened to the fallback limit",
+			raw:        `{"model":"primary-responses","input":"hi","max_tokens":99999}`,
+			wantOutput: float64(43210),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e, upA, upB := newResilienceEnv(t,
+				func(w http.ResponseWriter, _ *http.Request, _ int) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = fmt.Fprint(w, `{"error":{"message":"primary down"}}`)
+				},
+				func(w http.ResponseWriter, _ *http.Request, _ int) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprint(w, okResponsesBody)
+				})
+			pm := newResponsesProviderModel("primary-responses", upA.URL())
+			pm.CompatOptions = compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn, MaxRetries: 1})
+			pm = mustCreateProviderModel(t, e.store, pm)
+			bm := newResponsesProviderModel("fallback-responses", upB.URL())
+			bm.MaxOutputTokens = 43210
+			bm.ContextWindow = 200000
+			bm = mustCreateProviderModel(t, e.store, bm)
+			key, token := mustCreateKey(t, e.store, e.user.ID, 0)
+			seedCandidateChain(t, e.store, key, "primary-responses", pm, bm)
+
+			resp := e.postResponses(t, token, tc.raw)
+			assertStatus(t, resp, http.StatusOK)
+			if got := resp.Header.Get("X-AIGate-Fallback-Model"); got != "fallback-responses" {
+				t.Fatalf("X-AIGate-Fallback-Model = %q, want fallback-responses", got)
+			}
+			_ = readBody(t, resp)
+			if upA.CallsFor("primary-responses") == 0 || upB.CallsFor("fallback-responses") != 1 {
+				t.Fatalf("calls primary=%d fallback=%d, want primary attempted and fallback used once",
+					upA.CallsFor("primary-responses"), upB.CallsFor("fallback-responses"))
+			}
+			body := upB.Body()
+			if _, ok := body["max_tokens"]; ok {
+				t.Fatalf("fallback Responses upstream must never receive max_tokens: %v", body)
+			}
+			if _, ok := body["max_completion_tokens"]; ok {
+				t.Fatalf("fallback Responses upstream must never receive max_completion_tokens: %v", body)
+			}
+			// 客户端没给预算时兜底模型也不得凭空补一个：切模型只允许收紧，不允许新增字段。
+			got, present := body["max_output_tokens"]
+			if tc.wantOutput == nil {
+				if present {
+					t.Fatalf("fallback upstream gained a budget the client never sent: %v", body)
+				}
+				return
+			}
+			if !present || got != tc.wantOutput {
+				t.Fatalf("fallback max_output_tokens = %v (present=%v), want %v", got, present, tc.wantOutput)
+			}
+		})
 	}
 }
 
