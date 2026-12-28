@@ -853,7 +853,7 @@ func deliverGuardrailResponseLogCopy(s *guardrailSink, completeStreaming []strin
 // （post_call block 时为 400）进入用量行。
 //
 // 只有装配了护栏引擎、且当前 writer 是 guardrailSink 时才推迟；其余情形立即提交，
-// 与未接入护栏时逐字一致。
+// 与未接入护栏时逐字一致，错误原样返回给调用方（不再吞掉）。
 func (h *Handler) logUsageDeferred(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -862,19 +862,27 @@ func (h *Handler) logUsageDeferred(
 	usage *provider.Usage,
 	statusCode int,
 	start time.Time,
-) {
+) error {
 	// 非流式：上游响应 body 已写进 sink 缓冲，此处投递响应侧日志副本（§5.5）。
 	// 流式由 commitStream 经 responseLogCopyHook 在流结束后投递，不在这里（避免双投）。
 	if s, ok := w.(*guardrailSink); ok && !s.meta.Stream {
 		deliverGuardrailResponseLogCopy(s, nil)
 	}
 	if sink, ok := w.(*guardrailSink); ok && sink.eng != nil {
+		if !isSuccessStatus(statusCode) {
+			sink.pendingErrorOutcome = true
+		}
 		// 复制入参，避免闭包捕获调用方后续可能改写的变量。
-		keyCopy, resolvedCopy, usageCopy := key, resolved, usage
-		sink.deferUsage(func(status int) {
-			h.logUsage(ctx, keyCopy, resolvedCopy, usageCopy, status, start)
+		keyCopy, resolvedCopy, usageCopy, ctxCopy := key, resolved, usage, ctx
+		sink.deferUsage(func(status int) error {
+			// 尾帧门由 flushPendingUsage 在全部回调成功后统一释放/丢弃。
+			return h.logUsageWithGate(ctxCopy, keyCopy, resolvedCopy, usageCopy, status, start, false)
 		})
-		return
+		return nil
 	}
-	h.logUsage(ctx, key, resolved, usage, statusCode, start)
+	if err := h.logUsage(ctx, key, resolved, usage, statusCode, start); err != nil {
+		slog.Warn("record usage failed", "error", err)
+		return err
+	}
+	return nil
 }

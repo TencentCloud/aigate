@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are applied to the latest v0.1.x release. If you run a fork,
+Security fixes are applied to the latest v0.x release. If you run a fork,
 rebase onto the latest release before reporting an issue that may already be
 fixed.
 

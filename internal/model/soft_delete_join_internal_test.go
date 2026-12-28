@@ -36,7 +36,7 @@ func TestSoftDeleteJoin_MatchTargetsExcludesDeletedUpstream(t *testing.T) {
 	ctx := context.Background()
 
 	up := &AIModel{Provider: "p", ModelID: "soft-del-join-up", URL: "https://u/v1",
-		ProtocolType: ModelTypeOpenAI, Enabled: true, QuotaDay: -1}
+		Protocols: []string{ModelTypeOpenAI}, Enabled: true, QuotaDay: -1}
 	if err := store.CreateProviderModel(ctx, up); err != nil {
 		t.Fatalf("CreateProviderModel: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestSoftDeleteJoin_MatchTargetsExcludesDeletedUpstream(t *testing.T) {
 	if err := store.CreateServiceModel(ctx, svc); err != nil {
 		t.Fatalf("CreateServiceModel: %v", err)
 	}
-	edge := &AIModelTarget{RouterID: svc.ID, UpstreamID: up.ID, Scope: RouterScopeGlobal,
+	edge := &AIModelTarget{RouterID: svc.ID, UpstreamID: up.ID,
 		Priority: 1, Enabled: true, AutoCreated: true}
 	if err := store.CreateAIModelTarget(ctx, edge); err != nil {
 		t.Fatalf("CreateAIModelTarget: %v", err)
@@ -52,7 +52,7 @@ func TestSoftDeleteJoin_MatchTargetsExcludesDeletedUpstream(t *testing.T) {
 	// 只软删上游行，边保持存活（绕过级联），隔离 JOIN 过滤。
 	softDeleteByID(t, store, &AIModel{}, up.ID)
 
-	cands, err := store.MatchTargets(ctx, svc.ID, nil)
+	cands, err := store.MatchTargets(ctx, svc.ID)
 	if !errors.Is(err, ErrNoUsableTarget) {
 		t.Fatalf("MatchTargets = (%+v, %v), want ErrNoUsableTarget", cands, err)
 	}
@@ -64,7 +64,7 @@ func TestSoftDeleteJoin_ServiceModelProtocolsExcludesDeletedUpstream(t *testing.
 	ctx := context.Background()
 
 	up := &AIModel{Provider: "p", ModelID: "soft-del-join-proto-up", URL: "https://u/v1",
-		ProtocolType: ModelTypeDecisions, Enabled: true, QuotaDay: -1}
+		Protocols: []string{ModelTypeDecisions}, Enabled: true, QuotaDay: -1}
 	if err := store.CreateProviderModel(ctx, up); err != nil {
 		t.Fatalf("CreateProviderModel: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestSoftDeleteJoin_ServiceModelProtocolsExcludesDeletedUpstream(t *testing.
 		t.Fatalf("CreateServiceModel: %v", err)
 	}
 	if err := store.CreateAIModelTarget(ctx, &AIModelTarget{RouterID: svc.ID, UpstreamID: up.ID,
-		Scope: RouterScopeGlobal, Enabled: true}); err != nil {
+		Enabled: true}); err != nil {
 		t.Fatalf("CreateAIModelTarget: %v", err)
 	}
 	softDeleteByID(t, store, &AIModel{}, up.ID)
@@ -92,8 +92,7 @@ func TestSoftDeleteJoin_KeyBindingsExcludeDeletedRows(t *testing.T) {
 	store := newInternalTestStore(t)
 	ctx := context.Background()
 
-	owner := &User{Username: "soft-del-join-owner", APITokenHash: "h-soft-del-join",
-		APITokenPrefix: "p"}
+	owner := &User{Username: "soft-del-join-owner", APITokenHash: "h-soft-del-join"}
 	if err := store.CreateUser(ctx, owner); err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}

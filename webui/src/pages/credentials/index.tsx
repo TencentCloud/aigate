@@ -16,6 +16,15 @@ function maskOf(c: Credential): string {
   return header?.value || "—";
 }
 
+const MAX_MASK_DISPLAY = 16;
+
+/** compactMask 压缩已掩码的展示值：超长掩码只留前 4 位与后 2 位，避免长串 * 撑开列宽。 */
+function compactMask(mask: string): string {
+  const chars = Array.from(mask);
+  if (chars.length <= MAX_MASK_DISPLAY) return mask;
+  return chars.slice(0, 4).join("") + "…" + chars.slice(-2).join("");
+}
+
 export function CredentialsPage() {
   const { t } = useI18n();
   const toast = useToast();
@@ -75,15 +84,15 @@ export function CredentialsPage() {
           action={<Button onClick={() => setCreating(true)}>{t("credential.new")}</Button>}
         />
       ) : (
-        <div className="overflow-x-auto rounded-xl border border-line bg-surface">
-          <table className="w-full text-sm">
-            <thead className="bg-surface-muted text-left text-xs font-medium uppercase tracking-wide text-slate-500">
+        <div className="overflow-x-auto rounded-2xl border border-line bg-surface shadow-card">
+          <table className="w-full min-w-[720px] text-sm">
+            <thead className="bg-surface-muted text-left text-xs font-medium text-slate-500">
               <tr>
-                <th className="px-4 py-2">{t("credential.name")}</th>
-                <th className="px-4 py-2">{t("credential.apiKey")}</th>
-                <th className="px-4 py-2">{t("credential.references")}</th>
-                <th className="px-4 py-2">{t("credential.status")}</th>
-                <th className="px-4 py-2 text-right">{t("common.actions")}</th>
+                <th scope="col" className="px-4 py-2.5">{t("credential.name")}</th>
+                <th scope="col" className="px-4 py-2.5">{t("credential.apiKey")}</th>
+                <th scope="col" className="px-4 py-2.5">{t("credential.references")}</th>
+                <th scope="col" className="px-4 py-2.5">{t("credential.status")}</th>
+                <th scope="col" className="px-4 py-2.5 text-right">{t("common.actions")}</th>
               </tr>
             </thead>
             <tbody>
@@ -91,18 +100,23 @@ export function CredentialsPage() {
                 const refs: string[] = [];
                 if (c.model_refs > 0) refs.push(t("credential.refModels", { count: c.model_refs }));
                 if (c.mcp_refs > 0) refs.push(t("credential.refMCP", { count: c.mcp_refs }));
+                const mask = maskOf(c);
                 return (
                   <tr key={c.id} className="border-t border-line" data-testid={"credential-row-" + c.name}>
-                    <td className="px-4 py-2 font-medium">{c.name}</td>
-                    <td className="px-4 py-2 font-mono text-xs text-slate-600">{maskOf(c)}</td>
-                    <td className="px-4 py-2 text-xs text-slate-600">{refs.join(" · ") || "—"}</td>
-                    <td className="px-4 py-2">
+                    <td className="px-4 py-2.5 font-medium">{c.name}</td>
+                    <td className="px-4 py-2.5 font-mono text-xs text-slate-600">
+                      <span className="block max-w-[12rem] truncate" title={mask}>
+                        {compactMask(mask)}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-xs text-slate-600">{refs.join(" · ") || "—"}</td>
+                    <td className="px-4 py-2.5">
                       {c.enabled ? <Badge tone="green">{t("common.enabled")}</Badge> : <Badge>{t("common.disabled")}</Badge>}
                     </td>
-                    <td className="px-4 py-2">
+                    <td className="px-4 py-2.5">
                       <div className="flex justify-end gap-1">
                         <Button variant="ghost" onClick={() => setEditing(c)}>{t("common.edit")}</Button>
-                        <Button variant="ghost" className="text-red-600" onClick={() => setDeleting(c)}>
+                        <Button variant="danger-ghost" onClick={() => setDeleting(c)}>
                           {t("common.delete")}
                         </Button>
                       </div>

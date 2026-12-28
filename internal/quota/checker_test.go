@@ -225,6 +225,7 @@ func TestCheckModelDaily(t *testing.T) {
 // ResolveUserRules：组策略优先、五种分支与回退全局默认。
 func TestResolveUserRules_Branches(t *testing.T) {
 	store := newTestStore(t)
+	now := localTime(t, "2026-04-03 14:00:00")
 	defaultRules := `[{"mode":"day","limit":1000}]`
 	mustSetSettings(t, store, defaultRules, "[]", "site")
 
@@ -232,9 +233,12 @@ func TestResolveUserRules_Branches(t *testing.T) {
 	gNone := mustCreateGroup(t, store, "none", "[]")
 	gValid := mustCreateGroup(t, store, "valid", `[{"mode":"month","limit":2000}]`)
 	gBad := mustCreateGroup(t, store, "bad", `{"mode":"day"}`)
+	uValid := mustCreateUserWithRules(t, store, "u-valid", `[{"mode":"month","limit":500}]`)
+	uEmpty := mustCreateUserWithRules(t, store, "u-empty", "")
+	uBad := mustCreateUserWithRules(t, store, "u-bad", `{"mode":"day"}`)
 
 	t.Run("no group falls back to default", func(t *testing.T) {
-		rules, err := quota.ResolveUserRules(testCtx(), store, 0)
+		rules, err := quota.ResolveUserRules(testCtx(), store, 0, 0, now)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
@@ -242,7 +246,7 @@ func TestResolveUserRules_Branches(t *testing.T) {
 	})
 
 	t.Run("missing group falls back to default", func(t *testing.T) {
-		rules, err := quota.ResolveUserRules(testCtx(), store, 999999)
+		rules, err := quota.ResolveUserRules(testCtx(), store, 0, 999999, now)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
@@ -250,7 +254,7 @@ func TestResolveUserRules_Branches(t *testing.T) {
 	})
 
 	t.Run("unconfigured group falls back to default", func(t *testing.T) {
-		rules, err := quota.ResolveUserRules(testCtx(), store, gEmpty.ID)
+		rules, err := quota.ResolveUserRules(testCtx(), store, 0, gEmpty.ID, now)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
@@ -258,7 +262,7 @@ func TestResolveUserRules_Branches(t *testing.T) {
 	})
 
 	t.Run("invalid group rules json falls back to default", func(t *testing.T) {
-		rules, err := quota.ResolveUserRules(testCtx(), store, gBad.ID)
+		rules, err := quota.ResolveUserRules(testCtx(), store, 0, gBad.ID, now)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
@@ -266,7 +270,7 @@ func TestResolveUserRules_Branches(t *testing.T) {
 	})
 
 	t.Run("empty group rules mean explicitly unlimited", func(t *testing.T) {
-		rules, err := quota.ResolveUserRules(testCtx(), store, gNone.ID)
+		rules, err := quota.ResolveUserRules(testCtx(), store, 0, gNone.ID, now)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
@@ -279,7 +283,31 @@ func TestResolveUserRules_Branches(t *testing.T) {
 	})
 
 	t.Run("group rules take precedence over global default", func(t *testing.T) {
-		rules, err := quota.ResolveUserRules(testCtx(), store, gValid.ID)
+		rules, err := quota.ResolveUserRules(testCtx(), store, 0, gValid.ID, now)
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		assertRules(t, rules, `[{"mode":"month","limit":2000}]`)
+	})
+
+	t.Run("personal rules take precedence over group policy", func(t *testing.T) {
+		rules, err := quota.ResolveUserRules(testCtx(), store, uValid.ID, gValid.ID, now)
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		assertRules(t, rules, `[{"mode":"month","limit":500}]`)
+	})
+
+	t.Run("unconfigured personal rules fall back to group policy", func(t *testing.T) {
+		rules, err := quota.ResolveUserRules(testCtx(), store, uEmpty.ID, gValid.ID, now)
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		assertRules(t, rules, `[{"mode":"month","limit":2000}]`)
+	})
+
+	t.Run("invalid personal rules json falls back to group policy", func(t *testing.T) {
+		rules, err := quota.ResolveUserRules(testCtx(), store, uBad.ID, gValid.ID, now)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
@@ -287,30 +315,17 @@ func TestResolveUserRules_Branches(t *testing.T) {
 	})
 }
 
-// ResolveGlobalScope：作用域返回与非法值归一。
-func TestResolveGlobalScope(t *testing.T) {
+// ResolveOrgRules / ResolveGroupRules：站点规则恒定生效，组共享预算独立读取。
+func TestResolveOrgAndGroupRules(t *testing.T) {
 	store := newTestStore(t)
 	globalRules := `[{"mode":"day","limit":7}]`
 
-	cases := []struct {
-		name      string
-		scope     string
-		wantScope string
-	}{
-		{"group scoped", "group", "group"},
-		{"site wide", "site", "site"},
-		{"invalid scope normalized to site", "bogus", "site"},
-		{"empty scope normalized to site", "", "site"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			mustSetSettings(t, store, "[]", globalRules, tc.scope)
-			rules, scope, err := quota.ResolveGlobalScope(testCtx(), store, 0)
+	for _, scope := range []string{"group", "site", "bogus", ""} {
+		t.Run("org rules ignore global_quota_scope_"+scope, func(t *testing.T) {
+			mustSetSettings(t, store, "[]", globalRules, scope)
+			rules, err := quota.ResolveOrgRules(testCtx(), store)
 			if err != nil {
 				t.Fatalf("err = %v", err)
-			}
-			if scope != tc.wantScope {
-				t.Fatalf("scope = %q, want %q", scope, tc.wantScope)
 			}
 			assertRules(t, rules, globalRules)
 		})
@@ -318,64 +333,64 @@ func TestResolveGlobalScope(t *testing.T) {
 
 	t.Run("invalid global rules json treated as unlimited", func(t *testing.T) {
 		mustSetSettings(t, store, "[]", "not-json", "site")
-		rules, scope, err := quota.ResolveGlobalScope(testCtx(), store, 0)
+		rules, err := quota.ResolveOrgRules(testCtx(), store)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
-		if scope != "site" || len(rules) != 0 {
-			t.Fatalf("ResolveGlobalScope = (%v, %q), want empty rules + site", rules, scope)
+		if len(rules) != 0 {
+			t.Fatalf("ResolveOrgRules = %v, want empty rules", rules)
 		}
 	})
 
-	// 组级显式规则覆盖（对齐上游平台「组策略优先 → 站点默认」链）。
-	t.Run("group explicit rules override site rules with forced group scope", func(t *testing.T) {
-		mustSetSettings(t, store, "[]", globalRules, "site")
-		g := mustCreateGroupWithGlobal(t, store, "g-override", "", `[{"mode":"day","limit":5}]`)
-		rules, scope, err := quota.ResolveGlobalScope(testCtx(), store, g.ID)
+	t.Run("missing group returns no rules", func(t *testing.T) {
+		rules, err := quota.ResolveGroupRules(testCtx(), store, 99999)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
-		if scope != "group" {
-			t.Fatalf("scope = %q, want group (forced by group override)", scope)
-		}
-		assertRules(t, rules, `[{"mode":"day","limit":5}]`)
-	})
-
-	t.Run("group explicit empty array means unlimited (no fallback)", func(t *testing.T) {
-		mustSetSettings(t, store, "[]", globalRules, "site")
-		g := mustCreateGroupWithGlobal(t, store, "g-unlimited", "", `[]`)
-		rules, scope, err := quota.ResolveGlobalScope(testCtx(), store, g.ID)
-		if err != nil {
-			t.Fatalf("err = %v", err)
-		}
-		if scope != "group" || len(rules) != 0 {
-			t.Fatalf("ResolveGlobalScope = (%v, %q), want empty rules + group", rules, scope)
+		if len(rules) != 0 {
+			t.Fatalf("ResolveGroupRules = %v, want empty rules", rules)
 		}
 	})
 
-	t.Run("group without explicit rules falls back to site rules and scope", func(t *testing.T) {
-		mustSetSettings(t, store, "[]", globalRules, "site")
-		g := mustCreateGroupWithGlobal(t, store, "g-fallback", "", "")
-		rules, scope, err := quota.ResolveGlobalScope(testCtx(), store, g.ID)
+	t.Run("zero group id returns no rules", func(t *testing.T) {
+		rules, err := quota.ResolveGroupRules(testCtx(), store, 0)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
-		if scope != "site" {
-			t.Fatalf("scope = %q, want site (fallback)", scope)
+		if len(rules) != 0 {
+			t.Fatalf("ResolveGroupRules = %v, want empty rules", rules)
+		}
+	})
+
+	t.Run("group without global rules returns no rules", func(t *testing.T) {
+		g := mustCreateGroup(t, store, "g-no-global", "[]")
+		rules, err := quota.ResolveGroupRules(testCtx(), store, g.ID)
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if len(rules) != 0 {
+			t.Fatalf("ResolveGroupRules = %v, want empty rules", rules)
+		}
+	})
+
+	t.Run("group global rules are returned", func(t *testing.T) {
+		g := mustCreateGroupWithGlobal(t, store, "g-global", "[]", globalRules)
+		rules, err := quota.ResolveGroupRules(testCtx(), store, g.ID)
+		if err != nil {
+			t.Fatalf("err = %v", err)
 		}
 		assertRules(t, rules, globalRules)
 	})
 
-	t.Run("missing group falls back to site rules", func(t *testing.T) {
-		mustSetSettings(t, store, "[]", globalRules, "group")
-		rules, scope, err := quota.ResolveGlobalScope(testCtx(), store, 99999)
+	t.Run("invalid group global rules json treated as no rules", func(t *testing.T) {
+		g := mustCreateGroupWithGlobal(t, store, "g-bad-global", "[]", "not-json")
+		rules, err := quota.ResolveGroupRules(testCtx(), store, g.ID)
 		if err != nil {
 			t.Fatalf("err = %v", err)
 		}
-		if scope != "group" {
-			t.Fatalf("scope = %q, want group", scope)
+		if len(rules) != 0 {
+			t.Fatalf("ResolveGroupRules = %v, want empty rules", rules)
 		}
-		assertRules(t, rules, globalRules)
 	})
 }
 
@@ -477,27 +492,34 @@ func TestCheckRequest_Priority(t *testing.T) {
 
 	t.Run("global takes precedence over model and user", func(t *testing.T) {
 		mustSetSettings(t, store, `[{"mode":"day","limit":100000}]`, `[{"mode":"day","limit":100000}]`, "site")
-		assertStatus(t, quota.CheckRequest(testCtx(), store, key, ref(m, 500000), now), quota.Status{
+		st, alerts := quota.CheckRequest(testCtx(), store, key, ref(m, 500000), now)
+		if len(alerts) != 0 {
+			t.Fatalf("alerts = %+v, want none", alerts)
+		}
+		assertStatus(t, st, quota.Status{
 			Exceeded: true, Kind: kindGlobal, Used: 150000, Limit: 100000, RetryAfter: 10 * time.Hour,
 		})
 	})
 
 	t.Run("model takes precedence over user after global passes", func(t *testing.T) {
 		mustSetSettings(t, store, `[{"mode":"day","limit":100000}]`, `[{"mode":"day","limit":200000}]`, "site")
-		assertStatus(t, quota.CheckRequest(testCtx(), store, key, ref(m, 500000), now), quota.Status{
+		st, _ := quota.CheckRequest(testCtx(), store, key, ref(m, 500000), now)
+		assertStatus(t, st, quota.Status{
 			Exceeded: true, Kind: kindModel, Used: 500000, Limit: 500000, RetryAfter: 10 * time.Hour,
 		})
 	})
 
 	t.Run("user exceeds after model check skipped", func(t *testing.T) {
-		assertStatus(t, quota.CheckRequest(testCtx(), store, key, ref(m, -1), now), quota.Status{
+		st, _ := quota.CheckRequest(testCtx(), store, key, ref(m, -1), now)
+		assertStatus(t, st, quota.Status{
 			Exceeded: true, Kind: kindUser, Used: 150000, Limit: 100000, RetryAfter: 10 * time.Hour,
 		})
 	})
 
 	t.Run("all three levels pass", func(t *testing.T) {
 		mustSetSettings(t, store, `[]`, `[{"mode":"day","limit":200000}]`, "site")
-		assertStatus(t, quota.CheckRequest(testCtx(), store, key, ref(m, -1), now), quota.Status{})
+		st, _ := quota.CheckRequest(testCtx(), store, key, ref(m, -1), now)
+		assertStatus(t, st, quota.Status{})
 	})
 }
 
@@ -512,31 +534,35 @@ func TestCheckRequest_SkipsModelCheck(t *testing.T) {
 
 	// 无解析结果（resolved=nil）→ 跳过模型检查。
 	unbound := mustCreateKey(t, store, u.ID, 0)
-	assertStatus(t, quota.CheckRequest(testCtx(), store, unbound, nil, now), quota.Status{})
+	st, _ := quota.CheckRequest(testCtx(), store, unbound, nil, now)
+	assertStatus(t, st, quota.Status{})
 
 	// quotaDay<0 → 跳过模型检查（即使模型已超额）。
 	bound := mustCreateKey(t, store, u.ID, 0)
-	assertStatus(t, quota.CheckRequest(testCtx(), store, bound, ref(m, -1), now), quota.Status{})
+	st, _ = quota.CheckRequest(testCtx(), store, bound, ref(m, -1), now)
+	assertStatus(t, st, quota.Status{})
 }
 
-// CheckRequest：全局配额按组隔离（A 组用量不影响 B 组请求）。
-func TestCheckRequest_GroupScopedGlobal(t *testing.T) {
+// CheckRequest：Group 共享预算按 key.GroupID 隔离（A 组用量不影响 B 组请求）。
+func TestCheckRequest_GroupBudgetScoped(t *testing.T) {
 	store := newTestStore(t)
 	now := localTime(t, "2026-04-03 14:00:00")
-	gA := mustCreateGroup(t, store, "A", "")
+	gA := mustCreateGroupWithGlobal(t, store, "A", "[]", `[{"mode":"day","limit":100}]`)
 	gB := mustCreateGroup(t, store, "B", "")
 	uA := mustCreateUser(t, store, "u-a")
 	uB := mustCreateUser(t, store, "u-b")
 	keyA := mustCreateKey(t, store, uA.ID, gA.ID)
 	keyB := mustCreateKey(t, store, uB.ID, gB.ID)
 
-	mustSetSettings(t, store, "[]", `[{"mode":"day","limit":100}]`, "group")
+	mustSetSettings(t, store, "[]", "[]", "group")
 	mustLogUsage(t, store, uA.ID, gA.ID, 0, 200, now)
 
-	assertStatus(t, quota.CheckRequest(testCtx(), store, keyA, nil, now), quota.Status{
-		Exceeded: true, Kind: kindGlobal, Used: 200, Limit: 100, RetryAfter: 10 * time.Hour,
+	st, _ := quota.CheckRequest(testCtx(), store, keyA, nil, now)
+	assertStatus(t, st, quota.Status{
+		Exceeded: true, Kind: kindGroup, Used: 200, Limit: 100, RetryAfter: 10 * time.Hour,
 	})
-	assertStatus(t, quota.CheckRequest(testCtx(), store, keyB, nil, now), quota.Status{})
+	st, _ = quota.CheckRequest(testCtx(), store, keyB, nil, now)
+	assertStatus(t, st, quota.Status{})
 }
 
 // ref 构造一次模型解析结果（测试用）。
@@ -574,13 +600,16 @@ func TestCheckRequest_UsesResolvedModel(t *testing.T) {
 	mustSetSettings(t, store, "[]", "[]", "site")
 
 	// 实际路由到 alt（日配额 100、已用 150）→ 命中模型检查。
-	assertStatus(t, quota.CheckRequest(testCtx(), store, key, ref(alt, alt.QuotaDay), now), quota.Status{
+	st, _ := quota.CheckRequest(testCtx(), store, key, ref(alt, alt.QuotaDay), now)
+	assertStatus(t, st, quota.Status{
 		Exceeded: true, Kind: kindModel, Used: 150, Limit: 100, RetryAfter: 10 * time.Hour,
 	})
 	// 实际路由到 primary（quota_day=-1）→ 跳过模型检查，通过。
-	assertStatus(t, quota.CheckRequest(testCtx(), store, key, ref(primary, primary.QuotaDay), now), quota.Status{})
+	st, _ = quota.CheckRequest(testCtx(), store, key, ref(primary, primary.QuotaDay), now)
+	assertStatus(t, st, quota.Status{})
 	// resolved 为 nil → 跳过模型检查，通过。
-	assertStatus(t, quota.CheckRequest(testCtx(), store, key, nil, now), quota.Status{})
+	st, _ = quota.CheckRequest(testCtx(), store, key, nil, now)
+	assertStatus(t, st, quota.Status{})
 }
 
 // CheckKey：密钥级配额的窗口判定、显式不限与用量隔离。
@@ -652,7 +681,10 @@ func TestCheckRequest_KeyLevel(t *testing.T) {
 	mustLogKeyUsage(t, store, key.ID, u.ID, 0, 50, now)
 
 	resolved := &model.Resolved{ProviderModelID: m.ID, ModelID: m.ModelID, QuotaDay: -1}
-	st := quota.CheckRequest(testCtx(), store, key, resolved, now)
+	st, alerts := quota.CheckRequest(testCtx(), store, key, resolved, now)
+	if len(alerts) != 0 {
+		t.Fatalf("alerts = %+v, want none", alerts)
+	}
 	assertStatus(t, st, quota.Status{Exceeded: true, Kind: kindKey, Used: 50, Limit: 50, RetryAfter: 10 * time.Hour})
 
 	// 清除密钥级规则后恢复放行（其余三级均不限制）。
@@ -660,7 +692,7 @@ func TestCheckRequest_KeyLevel(t *testing.T) {
 		t.Fatalf("clear key rules: %v", err)
 	}
 	key, _ = store.GetAPIKeyByID(testCtx(), key.ID)
-	if st := quota.CheckRequest(testCtx(), store, key, resolved, now); st.Exceeded {
+	if st, _ := quota.CheckRequest(testCtx(), store, key, resolved, now); st.Exceeded {
 		t.Fatalf("after clearing key rules = %+v, want not exceeded", st)
 	}
 
@@ -669,13 +701,13 @@ func TestCheckRequest_KeyLevel(t *testing.T) {
 		t.Fatalf("set malformed rules: %v", err)
 	}
 	key, _ = store.GetAPIKeyByID(testCtx(), key.ID)
-	if st := quota.CheckRequest(testCtx(), store, key, resolved, now); st.Exceeded {
+	if st, _ := quota.CheckRequest(testCtx(), store, key, resolved, now); st.Exceeded {
 		t.Fatalf("malformed rules = %+v, want not exceeded", st)
 	}
 }
 
-// 组级全局覆盖的端到端判定：组 A 独立池，组 B 回退站点规则不受影响。
-func TestCheckRequest_GroupGlobalOverride(t *testing.T) {
+// Group 共享预算与 Org 预算同时生效：组命中返回 kind=group，组 B 不受影响。
+func TestCheckRequest_GroupBudgetApplies(t *testing.T) {
 	store := newTestStore(t)
 	now := localTime(t, "2026-04-03 14:00:00")
 	u := mustCreateUser(t, store, "u-goverride")
@@ -692,12 +724,36 @@ func TestCheckRequest_GroupGlobalOverride(t *testing.T) {
 	// 组 A 用量 50 → 命中组级规则被拒；组 B 无用量 → 放行。
 	mustLogKeyUsage(t, store, keyA.ID, u.ID, gA.ID, 50, now)
 	keyA, _ = store.GetAPIKeyByID(testCtx(), keyA.ID)
-	st := quota.CheckRequest(testCtx(), store, keyA, resolved, now)
-	assertStatus(t, st, quota.Status{Exceeded: true, Kind: kindGlobal, Used: 50, Limit: 50, RetryAfter: 10 * time.Hour})
+	st, _ := quota.CheckRequest(testCtx(), store, keyA, resolved, now)
+	assertStatus(t, st, quota.Status{Exceeded: true, Kind: kindGroup, Used: 50, Limit: 50, RetryAfter: 10 * time.Hour})
 
 	keyB, _ = store.GetAPIKeyByID(testCtx(), keyB.ID)
-	if st := quota.CheckRequest(testCtx(), store, keyB, resolved, now); st.Exceeded {
+	if st, _ := quota.CheckRequest(testCtx(), store, keyB, resolved, now); st.Exceeded {
 		t.Fatalf("group B = %+v, want not exceeded", st)
+	}
+}
+
+// CheckRequest：本月已通过的月度提额申请叠加到基础月度规则后，原本超限的请求被放行。
+func TestCheckRequestIncludesApprovedMonthlyIncrease(t *testing.T) {
+	store := newTestStore(t)
+	now := localTime(t, "2026-12-15 12:00:00")
+	mustSetSettings(t, store, "[]", "[]", "site")
+	u := mustCreateUserWithRules(t, store, "u-increase", `[{"mode":"month","limit":100,"unit":"cost"}]`)
+	key := mustCreateKey(t, store, u.ID, 0)
+	// 本月已用 100 个整单位（100 × 1e9 纳元），恰达 cost 限额。
+	mustLogKeyUsageCost(t, store, key.ID, u.ID, 0, 0, 100_000_000_000, now)
+
+	st, _ := quota.CheckRequest(testCtx(), store, key, nil, now)
+	if !st.Exceeded || st.Kind != kindUser || st.Limit != 100 ||
+		st.Used != 100_000_000_000 || st.Unit != quota.UnitCost {
+		t.Fatalf("status before increase = %+v, want user cost exceeded", st)
+	}
+
+	// 审批通过本月 cost 20 的追加申请 → 限额提升到 120，同一请求放行。
+	mustApproveQuotaRequest(t, store, u.ID, "2026-12", quota.UnitCost, 20)
+
+	if st, _ := quota.CheckRequest(testCtx(), store, key, nil, now); st.Exceeded {
+		t.Fatalf("status after increase = %+v, want not exceeded", st)
 	}
 }
 
@@ -730,5 +786,51 @@ func TestCheckUser_TokenUnitIgnoresCostRows(t *testing.T) {
 	}
 	if st := quota.CheckUser(ctx, store, 1, 0, []quota.Rule{{Mode: quota.ModeDay, Limit: 100}}, time.Now()); st.Exceeded {
 		t.Fatalf("token rule must ignore cost: %+v", st)
+	}
+}
+
+func TestGlobalRuleUsages(t *testing.T) {
+	store := newTestStore(t)
+	now := localTime(t, "2026-04-03 14:00:00")
+	u := mustCreateUser(t, store, "u-global-usage")
+	mustLogUsage(t, store, u.ID, 0, 0, 35, now)
+	costLog := &model.LLMUsageLog{TotalTokens: 5, CostPlatformNanos: 2_000_000_000, CreatedAt: now.UTC()}
+	if err := store.InsertUsageLog(testCtx(), costLog); err != nil {
+		t.Fatalf("insert cost usage: %v", err)
+	}
+	rules := mustParseRules(t, `[{"mode":"day","limit":100},{"mode":"month","limit":10,"unit":"cost"}]`)
+	usages, err := quota.GlobalRuleUsages(testCtx(), store, rules, now)
+	if err != nil {
+		t.Fatalf("GlobalRuleUsages err = %v", err)
+	}
+	if len(usages) != 2 {
+		t.Fatalf("usages len = %d, want 2", len(usages))
+	}
+	if usages[0].Unit != quota.UnitToken || usages[0].Used != 40 || !usages[0].Active {
+		t.Fatalf("token usage = %+v, want 40 active token", usages[0])
+	}
+	if usages[1].Unit != quota.UnitCost || usages[1].Used != 2_000_000_000 || !usages[1].Active {
+		t.Fatalf("cost usage = %+v, want 2000000000 active cost", usages[1])
+	}
+}
+
+func TestKeyRuleUsages(t *testing.T) {
+	store := newTestStore(t)
+	now := localTime(t, "2026-04-03 14:00:00")
+	logFor := func(keyID uint, total int, cost int64) {
+		entry := &model.LLMUsageLog{APIKeyID: keyID, TotalTokens: total, CostPlatformNanos: cost, CreatedAt: now.UTC()}
+		if err := store.InsertUsageLog(testCtx(), entry); err != nil {
+			t.Fatalf("insert usage: %v", err)
+		}
+	}
+	logFor(101, 20, 1_500_000_000)
+	logFor(102, 7, 3_000_000_000)
+	rules := mustParseRules(t, `[{"mode":"day","limit":100},{"mode":"month","limit":10,"unit":"cost"}]`)
+	usages, err := quota.KeyRuleUsages(testCtx(), store, 101, rules, now)
+	if err != nil {
+		t.Fatalf("KeyRuleUsages err = %v", err)
+	}
+	if len(usages) != 2 || usages[0].Used != 20 || usages[1].Used != 1_500_000_000 {
+		t.Fatalf("key usage = %+v, want 20 token / 1500000000 cost", usages)
 	}
 }

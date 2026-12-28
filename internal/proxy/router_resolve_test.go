@@ -13,7 +13,7 @@
 
 package proxy_test
 
-// 本文件钉住「下游名 → 权限 → 分档候选 → 策略 → 凭据顺延 → 配额」解析链的行为，
+// 本文件钉住「下游名 → 权限 → 候选边 → 策略 → 凭据顺延 → 配额」解析链的行为，
 // 以及预览与 /v1/models 的新契约。用例经真实 HTTP 或 Store 公开方法驱动，不碰内部实现。
 
 import (
@@ -44,13 +44,12 @@ func mustCreateServiceModel(t *testing.T, store *model.Store, name string) *mode
 	return svc
 }
 
-// mustAddTarget 给下游名追加一条 global 关联边。
+// mustAddTarget 给下游名追加一条关联边。
 func mustAddTarget(t *testing.T, store *model.Store, serviceModelID, providerModelID uint, priority int) {
 	t.Helper()
 	tgt := &model.AIModelTarget{
 		RouterID:   serviceModelID,
 		UpstreamID: providerModelID,
-		Scope:      model.RouterScopeGlobal,
 		Priority:   priority,
 		Enabled:    true,
 	}
@@ -173,7 +172,7 @@ func TestErrorMessages(t *testing.T) {
 	var targetID uint
 	tgt := &model.AIModelTarget{
 		RouterID: svc.ID, UpstreamID: pm.ID,
-		Scope: model.RouterScopeGlobal, Enabled: true,
+		Enabled: true,
 	}
 	if err := e.store.CreateAIModelTarget(ctx(), tgt); err != nil {
 		t.Fatalf("create target: %v", err)
@@ -533,7 +532,12 @@ func TestResolveRoutingLoopFails(t *testing.T) {
 func TestResolveSelfLoopFails(t *testing.T) {
 	e := newEnv(t, respondConstantJSON(http.StatusOK, okChatBody))
 	downA := mustCreateDown(t, e.store, "down-self")
-	mustAddTarget(t, e.store, downA.ID, downA.ID, 0)
+	// 自环边会被管理面拒绝，这里绕过校验直接写库，验证数据面的环路防护仍然生效。
+	if err := openReadDB(t, e.dsn).Create(&model.AIModelTarget{
+		RouterID: downA.ID, UpstreamID: downA.ID, Enabled: true,
+	}).Error; err != nil {
+		t.Fatalf("insert self-loop target: %v", err)
+	}
 
 	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
 	mustBindServiceModels(t, e.store, key.ID, downA.ID)
@@ -599,24 +603,21 @@ func TestResolveFallbackReachesDownCandidate(t *testing.T) {
 	}
 }
 
-// TestResolveRecursiveHopIgnoresKeyScopedEdge：递归到 downB 时不按请求密钥匹配 key 级边，
-// 只看 global 档；否则未绑定 downB 的密钥也能通过 downB 的 key 级边转发。
-func TestResolveRecursiveHopIgnoresKeyScopedEdge(t *testing.T) {
+// TestResolveRecursiveHopUsesAllEnabledTargets：递归下钻同样取路由的全部启用候选边，
+// 不再按请求密钥过滤历史 key 级边。
+func TestResolveRecursiveHopUsesAllEnabledTargets(t *testing.T) {
 	e := newEnv(t, respondConstantJSON(http.StatusOK, okChatBody))
 	keyScopedUp := mustCreateProviderModel(t, e.store, newProviderModel("key-scoped-up", e.upstream.URL))
-	globalUp := mustCreateProviderModel(t, e.store, newProviderModel("global-up", e.upstream.URL))
 
 	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
 	downB := mustCreateDown(t, e.store, "down-b")
-	// key 级边优先级更高，但递归跳转必须忽略它。
 	kt := &model.AIModelTarget{
 		RouterID: downB.ID, UpstreamID: keyScopedUp.ID,
-		Scope: model.RouterScopeKey, ScopeID: key.ID, Priority: 0, Enabled: true,
+		Priority: 0, Enabled: true,
 	}
 	if err := e.store.CreateAIModelTarget(ctx(), kt); err != nil {
 		t.Fatalf("create key-scoped target: %v", err)
 	}
-	mustAddTarget(t, e.store, downB.ID, globalUp.ID, 1)
 
 	downA := mustCreateDown(t, e.store, "down-a")
 	mustAddTarget(t, e.store, downA.ID, downB.ID, 0)
@@ -625,8 +626,25 @@ func TestResolveRecursiveHopIgnoresKeyScopedEdge(t *testing.T) {
 	resp := e.postChat(t, token, reqWithModel("down-a"), nil)
 	assertStatus(t, resp, http.StatusOK)
 	_ = readBody(t, resp)
-	if got := e.rec.Body()["model"]; got != "global-up" {
-		t.Fatalf("upstream model = %v, want global-up (key-scoped edge must be ignored on recursive hop)", got)
+	if got := e.rec.Body()["model"]; got != "key-scoped-up" {
+		t.Fatalf("upstream model = %v, want key-scoped-up (recursive hop uses all enabled targets)", got)
+	}
+}
+
+// TestResolveEmptyDownstreamRouteReturnsNoUsableTarget：唯一候选是一条没有可用目标的
+// 服务模型时，外层应返回 400 无可用上游，而不是把错误吞成 500。
+func TestResolveEmptyDownstreamRouteReturnsNoUsableTarget(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, okChatBody))
+	downB := mustCreateDown(t, e.store, "empty-b")
+	downA := mustCreateDown(t, e.store, "empty-a")
+	mustAddTarget(t, e.store, downA.ID, downB.ID, 0)
+	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
+	mustBindServiceModels(t, e.store, key.ID, downA.ID)
+
+	resp := e.postChat(t, token, reqWithModel("empty-a"), nil)
+	assertErrorResponse(t, resp, http.StatusBadRequest, "no available upstream model for this model")
+	if got := e.rec.Calls(); got != 0 {
+		t.Fatalf("upstream calls = %d, want 0", got)
 	}
 }
 
@@ -676,5 +694,40 @@ func TestResolveFallbackDownOnAnthropicIngress(t *testing.T) {
 	_ = readBody(t, resp)
 	if upB.CallsFor("anthropic-down-up") != 1 {
 		t.Fatalf("downB's up calls = %d, want 1", upB.CallsFor("anthropic-down-up"))
+	}
+}
+
+// TestPreviewInfersKindThroughDownCandidate：候选里混有 down 行时，预览应按递归后的叶子协议族
+// 推断入口种类，而不是因为看到 down 行就退回 chat。
+func TestPreviewInfersKindThroughDownCandidate(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, okChatBody))
+	embedModel := newProviderModel("leaf-embed-a", e.upstream.URL)
+	embedModel.Protocols = []string{model.ModelTypeEmbeddings}
+	embed := mustCreateProviderModel(t, e.store, embedModel)
+	embedModelB := newProviderModel("leaf-embed-b", e.upstream.URL)
+	embedModelB.Protocols = []string{model.ModelTypeEmbeddings}
+	embedB := mustCreateProviderModel(t, e.store, embedModelB)
+
+	downEmbed := mustCreateDown(t, e.store, "down-embed")
+	mustAddTarget(t, e.store, downEmbed.ID, embedB.ID, 0)
+	svc := mustCreateDown(t, e.store, "svc-kind")
+	mustAddTarget(t, e.store, svc.ID, embed.ID, 0)
+	mustAddTarget(t, e.store, svc.ID, downEmbed.ID, 1)
+	if _, err := e.store.UpdateServiceModel(ctx(), svc.ID, map[string]any{
+		"routing_strategy":      "keyword",
+		"routing_strategy_args": `{"rules":[{"keywords":["zzz"],"provider_model_id":999999}]}`,
+	}); err != nil {
+		t.Fatalf("configure keyword strategy: %v", err)
+	}
+	key, _ := mustCreateKey(t, e.store, e.user.ID, 0)
+	mustBindServiceModels(t, e.store, key.ID, svc.ID)
+
+	h := proxy.NewHandler(e.store, e.usage, 429)
+	out, err := h.Preview(ctx(), svc.ID, key.ID, map[string]any{"input": "hello"})
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if out.ModelID != "leaf-embed-a" {
+		t.Fatalf("preview selected %q, want leaf-embed-a (direct embedding candidate kept alongside down candidate)", out.ModelID)
 	}
 }

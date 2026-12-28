@@ -456,7 +456,7 @@ export function GuardrailForm({ guardrail, onClose }: { guardrail: Guardrail | n
         </div>
 
         <BindingsEditor value={state.bindings} onChange={(bindings) => patch({ bindings })} />
-        {error ? <p className="text-xs text-red-600">{t(error)}</p> : null}
+        {error ? <p className="text-xs text-red-600 dark:text-red-400">{t(error)}</p> : null}
       </div>
     </Drawer>
   );

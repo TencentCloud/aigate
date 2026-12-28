@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -51,6 +52,12 @@ func TestE2E_User_SelfServiceKeys(t *testing.T) {
 	t.Run("4. self-service keys: creation / scope narrowing / limit / row-level isolation", func(t *testing.T) {
 		// 建用户 U，并由管理员为其建一把带绑定的密钥（下游名 = 凭据模型）。
 		u := createUser(t, gw.baseURL, "m3b-self-user", 0)
+		// 管理员为 U 配置允许模型范围：仅 credServiceModelID 获批，绑定其他下游模型应被拒绝。
+		adminCLI(t, requireEnv(t, envCLIBinKey), gw.baseURL, nil,
+			"users", "update", "--id", strconv.FormatInt(u.ID, 10),
+			"--data", "@"+cliDataFile(t, "user-scope.json", map[string]any{
+				"allowed_model_ids": []int64{credServiceModelID},
+			}))
 
 		seed := createKey(t, gw.baseURL, map[string]any{
 			"name": "m3b-self-seed", "user_id": u.ID,
@@ -66,11 +73,11 @@ func TestE2E_User_SelfServiceKeys(t *testing.T) {
 			t.Fatalf("self-service creation expected exit 0, got %d, stdout: %s", status, body)
 		}
 		var created createKeyResponse
-		if err := json.Unmarshal(body, &created); err != nil || !strings.HasPrefix(created.Token, "sk-") {
-			t.Fatalf("self-service creation should return a one-time sk- plaintext: %v, response: %s", err, body)
+		if err := json.Unmarshal(body, &created); err != nil || !strings.HasPrefix(created.Token, "sk-ag-") {
+			t.Fatalf("self-service creation should return a one-time sk-ag- plaintext: %v, response: %s", err, body)
 		}
 
-		// 绑定未获批模型（不可达模型不属于 U 的任何已有密钥）→ 400：CLI 退出码 4，文案落到 stderr。
+		// 绑定未获批模型（不在 U 的 allowed_model_ids 内）→ 400：CLI 退出码 4，文案落到 stderr。
 		status, body, errOut := m3bCreateSelfKey(t, gw.baseURL, u.Token, downServiceModelID, "self-bad")
 		if status != cliExitRemoteFail {
 			t.Fatalf("binding an unapproved model expected exit %d, got %d, stdout: %s", cliExitRemoteFail, status, body)

@@ -3,9 +3,11 @@
 # environment, so every run starts from a clean state and leaves nothing behind:
 #
 #   SQLite: delete and recreate the database file -> wait until it is writable ->
-#           build the binaries -> run test/e2e -> delete the database file.
+#           build the binaries -> run the default round -> reset the database ->
+#           run the isolated `quota_unit` round -> delete the database file.
 #   MySQL:  start a fresh MySQL container -> wait until it answers a query -> reset the schema ->
-#           build the binaries -> run test/e2e -> stop and remove the container. Only `docker` plus
+#           build the binaries -> run the default round -> reset the database ->
+#           run the isolated `quota_unit` round -> stop and remove the container. Only `docker` plus
 #           the MySQL image are needed; the image's own mysql client inside the container creates
 #           the schema, so nothing is installed on the host.
 #           With AIGATE_E2E_MYSQL_USE_EXISTING=1 the script instead talks to an already running
@@ -17,6 +19,13 @@
 # The gateway processes started by the test cases are stopped in their own t.Cleanup; the exit trap
 # here is a backstop that kills anything still running against the test database (it never touches
 # an unrelated gateway such as the local systemd service).
+#
+# Two rounds: `settings.quota_unit` is a database-level setting. `TestE2E_BillingCostLoop` switches
+# it to `cost` to exercise a cost-denominated quota rule, while every other case expects the
+# default `token` unit and leaves its own token-denominated quota rules behind. The two cannot
+# share one database (the switch guard rejects it, and a cost unit would then reject the token
+# rules of the other cases), so the default cases run first, the database is reset, and the cost
+# case runs alone.
 #
 # Usage (works from any directory in the repository):
 #   bash test/e2e/run.sh                          # default: MySQL
@@ -54,6 +63,8 @@ SQLITE_DSN="${AIGATE_E2E_SQLITE_DSN:-${REPO_ROOT}/.e2e/aigate_e2e.db}"
 INIT_SQL="${REPO_ROOT}/sql/init.sql"
 AIGATE_BIN="${REPO_ROOT}/bin/aigate"
 CLI_BIN="${REPO_ROOT}/bin/aigatectl"
+# 计费金额配额用例会切换全局 settings.quota_unit，必须放在独立数据库轮次运行（见文件头注释）。
+ISOLATED_CASE='^TestE2E_BillingCostLoop$'
 
 # container_started=1 表示本次运行由脚本自己创建的容器，退出时负责删除。
 container_started=0
@@ -224,26 +235,33 @@ if [[ "${DB_TYPE}" == "mysql" ]]; then
   done
   log "MySQL is ready."
 
-  log "Resetting test database ${DB_NAME} ..."
-  mysql_exec -e "DROP DATABASE IF EXISTS \`${DB_NAME}\`; CREATE DATABASE \`${DB_NAME}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-
-  log "Importing ${INIT_SQL} ..."
-  mysql_exec "${DB_NAME}" < "${INIT_SQL}"
-
   export AIGATE_E2E_DSN="${MYSQL_USER}:${MYSQL_PASSWORD}@tcp(${MYSQL_HOST}:${MYSQL_PORT})/${DB_NAME}?charset=utf8mb4&parseTime=True&loc=Local"
 elif [[ "${DB_TYPE}" == "sqlite" ]]; then
-  # SQLite 建表由网关启动时的 AutoMigrate 完成，不需要 init.sql；删掉旧库文件即可保证从空库开始。
-  mkdir -p "$(dirname "${SQLITE_DSN}")"
-  rm -f "${SQLITE_DSN}" "${SQLITE_DSN}-wal" "${SQLITE_DSN}-shm"
-  : >"${SQLITE_DSN}"
-  [[ -w "${SQLITE_DSN}" ]]
-  log "Recreated SQLite test database ${SQLITE_DSN}"
-
   export AIGATE_E2E_DSN="${SQLITE_DSN}"
 else
   log "Unsupported AIGATE_E2E_DB_TYPE=${DB_TYPE} (want mysql or sqlite)."
   exit 1
 fi
+
+# reset_database 把测试库重置到空库状态（MySQL 重建库并导入 sql/init.sql；SQLite 重建空文件），
+# 供首次初始化与两轮之间复用。SQLite 建表由网关启动时的 AutoMigrate 完成，不需要 init.sql；
+# TestMain 每轮结束会删除 SQLite 库文件，这里要能处理文件已不存在的情况。
+reset_database() {
+  if [[ "${DB_TYPE}" == "mysql" ]]; then
+    log "Resetting test database ${DB_NAME} ..."
+    mysql_exec -e "DROP DATABASE IF EXISTS \`${DB_NAME}\`; CREATE DATABASE \`${DB_NAME}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+    log "Importing ${INIT_SQL} ..."
+    mysql_exec "${DB_NAME}" < "${INIT_SQL}"
+  else
+    mkdir -p "$(dirname "${SQLITE_DSN}")"
+    remove_sqlite_files
+    : >"${SQLITE_DSN}"
+    [[ -w "${SQLITE_DSN}" ]]
+    log "Recreated SQLite test database ${SQLITE_DSN}"
+  fi
+}
+
+reset_database
 
 # ---------------------------------------------------------------- 构建与运行
 
@@ -260,5 +278,11 @@ export AIGATE_E2E_DB_TYPE="${DB_TYPE}"
 # 上游 mock 由用例内的 httptest 自行拉起与关闭，无需脚本管理额外进程。
 log "AIGATE_E2E_DB_TYPE=${AIGATE_E2E_DB_TYPE} AIGATE_E2E_DSN=${AIGATE_E2E_DSN%%@*}@... (user only, password masked)"
 
-log "Running e2e (go test -tags e2e) ..."
-go test -tags e2e -count=1 -v ./test/e2e/
+log "Running e2e round 1/2 (all cases except ${ISOLATED_CASE}) ..."
+go test -tags e2e -count=1 -v ./test/e2e/ -skip "${ISOLATED_CASE}"
+
+log "Resetting the test database before e2e round 2/2 ..."
+reset_database
+
+log "Running e2e round 2/2 (${ISOLATED_CASE} alone, switches quota_unit to cost) ..."
+go test -tags e2e -count=1 -v ./test/e2e/ -run "${ISOLATED_CASE}"

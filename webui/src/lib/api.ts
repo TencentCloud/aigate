@@ -1,13 +1,45 @@
 import { ApiError, UnauthorizedError } from "./errors";
-import { clearToken, getToken } from "./session";
+import { clearCSRFToken, clearToken, getCSRFToken, getToken } from "./session";
 
 export const UNAUTHORIZED_EVENT = "aigate:unauthorized";
 
 type ErrorBody = { error?: { message?: string } };
 
-/** api 统一注入鉴权头、解析错误体；401 清 token 并广播，由路由层跳登录页。 */
+/** GatewayFeatures 对齐 GET /version 暴露的后端能力开关。 */
+export type GatewayFeatures = { requestLogs: boolean };
+
+type VersionPayload = { features?: { request_logs?: boolean } };
+
+/**
+ * loadGatewayFeatures 读取公开接口 GET /version 的能力开关。
+ * 缓存由调用方（React Query）负责，失败后可再次调用以重试。
+ * 请求失败或字段缺失按未开启处理，避免前端调用未注册的可选接口。
+ */
+export async function loadGatewayFeatures(): Promise<GatewayFeatures> {
+  try {
+    const res = await fetch("/version");
+    if (!res.ok) return { requestLogs: false };
+    const body = (await res.json()) as VersionPayload | null;
+    return { requestLogs: body?.features?.request_logs === true };
+  } catch {
+    return { requestLogs: false };
+  }
+}
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/** csrfHeaders 对非安全方法带上 Cookie 会话的 CSRF token（仅内存）。 */
+function csrfHeaders(method: string | undefined): Record<string, string> {
+  const normalized = (method ?? "GET").toUpperCase();
+  if (SAFE_METHODS.has(normalized)) return {};
+  const csrf = getCSRFToken();
+  return csrf ? { "X-CSRF-Token": csrf } : {};
+}
+
+/** api 统一注入鉴权头、解析错误体；401 清 token 与 CSRF 并广播，由路由层跳登录页。 */
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
+  const csrf = csrfHeaders(init.method);
   let res: Response;
   try {
     res = await fetch(path, {
@@ -15,6 +47,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       headers: {
         "Content-Type": "application/json",
         ...(token ? { Authorization: "Bearer " + token } : {}),
+        ...csrf,
         ...init.headers,
       },
     });
@@ -24,6 +57,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   if (res.status === 401) {
     clearToken();
+    clearCSRFToken();
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     throw new UnauthorizedError();
   }
@@ -43,6 +77,7 @@ export async function downloadFile(path: string, filename: string) {
   });
   if (res.status === 401) {
     clearToken();
+    clearCSRFToken();
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     throw new UnauthorizedError();
   }

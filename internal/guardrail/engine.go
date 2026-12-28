@@ -110,6 +110,22 @@ type runSink interface {
 	Submit(r model.GuardrailRun)
 }
 
+// implKey 是 Kind 实例的复用键：类型 + 原始配置字节。
+//
+// 名称、启用状态、绑定关系以及 event_hooks/action/timeout/failure_mode/stream_mode
+// 等执行参数都不参与键：它们变化时快照条目本身会重建，无需新实例。
+type implKey struct {
+	kind   string
+	config string
+}
+
+// cachedImpl 保存一次打开并通过校验的 Kind 实例及其校验结论（nil 表示合法）。
+// 校验只依赖 kind 与配置，因此结论可以随实例一起复用，命中时无需重复解析配置。
+type cachedImpl struct {
+	impl        Kind
+	validateErr error
+}
+
 // Engine 是护栏执行引擎。
 type Engine struct {
 	store *model.Store
@@ -117,6 +133,11 @@ type Engine struct {
 
 	snapshot atomic.Pointer[snapshot] // 无锁读，写时整体替换
 	reloadMu sync.Mutex
+
+	// implCache 按 (kind, config) 复用 Kind 实例：后台 30 秒刷新重建快照条目时，
+	// 配置未变的护栏继续使用同一实现实例，避免重置 http 并发信号量、丢弃 keyword
+	// 规则编译缓存。只在 load（持 reloadMu）中读写；Deps 变化时整表淘汰。
+	implCache map[implKey]cachedImpl
 
 	// runs 是运行记录写入器；nil 表示不记录（管理面测试接口即如此）。
 	runs runSink
@@ -155,6 +176,9 @@ func (e *Engine) SetTokenVault(v tokenvault.Store) {
 	// 直接写 e.deps.TokenVault 会构成 data race。
 	e.reloadMu.Lock()
 	e.deps.TokenVault = v
+	// Deps 变化后旧实例可能仍持有旧依赖（如 keyword 的映射存储），整批淘汰，
+	// 由下一次 Reload 重新 Open。
+	e.implCache = nil
 	e.reloadMu.Unlock()
 }
 
@@ -956,8 +980,9 @@ func (e *Engine) load(ctx context.Context) (*snapshot, error) {
 	}
 
 	snap := newSnapshot()
+	nextImpls := make(map[implKey]cachedImpl, len(rows))
 	for i := range rows {
-		entry := e.buildEntry(&rows[i])
+		entry := e.buildEntry(&rows[i], nextImpls)
 		snap.byID[entry.id] = entry
 		snap.byName[entry.name] = entry
 		snap.runtime[entry.id] = entry.runtimeState()
@@ -970,6 +995,9 @@ func (e *Engine) load(ctx context.Context) (*snapshot, error) {
 		}
 	}
 	snap.attachBindings(bindings)
+	// 缓存跟随本次快照整体替换：已删除护栏的键与已变更配置的旧键自然淘汰，
+	// 缓存规模不超过当前护栏条数，不会随 Reload 次数增长。
+	e.implCache = nextImpls
 	return snap, nil
 }
 
@@ -978,7 +1006,7 @@ func (e *Engine) load(ctx context.Context) (*snapshot, error) {
 // 校验失败（未注册类型、配置非法、failure_mode 空或非法、event_hooks 非法）时
 // 条目仍然保留并标记 invalid：命中它的请求按 guardrail_unavailable 处理，
 // 不允许静默跳过（设计 §6.4、§安全要求 5）。
-func (e *Engine) buildEntry(g *model.Guardrail) *snapshotEntry {
+func (e *Engine) buildEntry(g *model.Guardrail, nextImpls map[implKey]cachedImpl) *snapshotEntry {
 	entry := &snapshotEntry{
 		id:         g.ID,
 		name:       g.Name,
@@ -1010,21 +1038,42 @@ func (e *Engine) buildEntry(g *model.Guardrail) *snapshotEntry {
 	entry.hooks = hooks
 	entry.effectiveStreamMode, entry.downgradeReason = effectiveStreamMode(entry.streamMode, g.Kind)
 
-	impl, err := Open(g.Kind, e.deps)
-	switch {
-	case err != nil:
-		entry.invalid = true
-		entry.lastError = err.Error()
-		return entry
-	case !json.Valid(entry.config):
-		entry.invalid = true
-		entry.lastError = "config is not valid JSON"
-		return entry
+	// (kind, config) 命中缓存时复用同一实例与校验结论：不调用构造器、不重复 Validate。
+	// 首次出现（或 Deps 刚变化）才 Open 并校验；未注册类型与非法 JSON 不缓存。
+	key := implKey{kind: g.Kind, config: string(entry.config)}
+	cached, ok := nextImpls[key]
+	if !ok {
+		cached, ok = e.implCache[key]
+		if ok {
+			nextImpls[key] = cached
+		}
 	}
-	entry.impl = impl
-	if err := impl.Validate(entry.config); err != nil {
-		entry.invalid = true
-		entry.lastError = err.Error()
+	if ok {
+		entry.impl = cached.impl
+		if cached.validateErr != nil {
+			entry.invalid = true
+			entry.lastError = cached.validateErr.Error()
+		}
+	} else {
+		impl, err := Open(g.Kind, e.deps)
+		switch {
+		case err != nil:
+			entry.invalid = true
+			entry.lastError = err.Error()
+			return entry
+		case !json.Valid(entry.config):
+			entry.invalid = true
+			entry.lastError = "config is not valid JSON"
+			return entry
+		}
+		entry.impl = impl
+		var validateErr error
+		if err := impl.Validate(entry.config); err != nil {
+			entry.invalid = true
+			entry.lastError = err.Error()
+			validateErr = err
+		}
+		nextImpls[key] = cachedImpl{impl: impl, validateErr: validateErr}
 	}
 	if eventErr != "" && entry.lastError == "" {
 		entry.invalid = true
@@ -1033,7 +1082,7 @@ func (e *Engine) buildEntry(g *model.Guardrail) *snapshotEntry {
 	// producesTokens 是配置级必要条件：实现 tokenizeCapable、配置含 tokenize 规则、
 	// 且 event_hooks 含 pre_call（只有 pre_call 产生令牌）。无效配置不置位。
 	if !entry.invalid {
-		if tc, ok := impl.(tokenizeCapable); ok && entry.allowsEvent(EventPreCall) && tc.HasTokenize(entry.config) {
+		if tc, ok := entry.impl.(tokenizeCapable); ok && entry.allowsEvent(EventPreCall) && tc.HasTokenize(entry.config) {
 			entry.producesTokens = true
 		}
 	}

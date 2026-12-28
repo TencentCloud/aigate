@@ -61,9 +61,9 @@ func TestRequestIDSharedAcrossMiddlewares(t *testing.T) {
 			events := &eventSink{}
 			var h http.Handler
 			if tc.callbackOuter {
-				h = callback.Middleware(requestlog.Middleware(inner, logs), events)
+				h = callback.Middleware(requestlog.Middleware(inner, logs, 1<<20), events)
 			} else {
-				h = requestlog.Middleware(callback.Middleware(inner, events), logs)
+				h = requestlog.Middleware(callback.Middleware(inner, events), logs, 1<<20)
 			}
 
 			rec := httptest.NewRecorder()

@@ -78,8 +78,8 @@ func newRoutingCacheEnv(t *testing.T, frequency string, withSnapshots bool) *rou
 	a.addPrice(t, cheap.ID, 100)
 	a.addPrice(t, chosen.ID, 10_000)
 	svc := a.mustCreateService(t, "svc", decider.ID)
-	a.addTarget(t, svc, cheap.ID, 0)
-	a.addTarget(t, svc, chosen.ID, 1)
+	a.addTieredTarget(t, svc, cheap.ID, 0, "simple")
+	a.addTieredTarget(t, svc, chosen.ID, 1, "complex")
 	if frequency != "" {
 		updated, err := a.store.UpdateServiceModel(ctx(), svc.ID, map[string]any{
 			"classification_frequency": frequency,
@@ -381,8 +381,16 @@ func TestRouteCacheDownInnerDecisionHit(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("set inner frequency: %v", err)
 	}
-	mustAddTarget(t, a.store, inner.ID, cheap.ID, 0)
-	mustAddTarget(t, a.store, inner.ID, chosen.ID, 1)
+	if err := a.store.CreateAIModelTarget(ctx(), &model.AIModelTarget{
+		RouterID: inner.ID, UpstreamID: cheap.ID, Priority: 0, Tier: "simple", Enabled: true,
+	}); err != nil {
+		t.Fatalf("create inner cheap target: %v", err)
+	}
+	if err := a.store.CreateAIModelTarget(ctx(), &model.AIModelTarget{
+		RouterID: inner.ID, UpstreamID: chosen.ID, Priority: 1, Tier: "complex", Enabled: true,
+	}); err != nil {
+		t.Fatalf("create inner chosen target: %v", err)
+	}
 
 	svc := a.mustCreateService(t, "svc", decider.ID)
 	a.addTarget(t, svc, inner.ID, 0)
@@ -526,7 +534,7 @@ func (m *snapshotStatesMetrics) ObserveLatency(context.Context, uint, routemetri
 func (m *snapshotStatesMetrics) Close() error { return nil }
 
 // countingUsageLimiter 是只实现 Snapshot 的限流桩：返回固定各 scope 已用量。
-// Reserve/Settle 均不会被路由路径调用（准入在解析之后才发生，此处仅满足接口）。
+// Reserve/Settle/Parallel 均不会被路由路径调用（准入在解析之后才发生，此处仅满足接口）。
 type countingUsageLimiter struct {
 	mu    sync.Mutex
 	usage map[string]int64
@@ -536,6 +544,15 @@ func (l *countingUsageLimiter) Reserve(context.Context, []ratelimit.Scope, int, 
 	return ratelimit.Decision{Allowed: true}, nil
 }
 func (l *countingUsageLimiter) Settle(context.Context, []ratelimit.Scope, int64) error { return nil }
+func (l *countingUsageLimiter) AcquireParallel(context.Context, []ratelimit.ParallelScope, string, time.Time) (ratelimit.ParallelDecision, error) {
+	return ratelimit.ParallelDecision{Allowed: true}, nil
+}
+func (l *countingUsageLimiter) RefreshParallel(context.Context, []ratelimit.ParallelScope, string, time.Time) error {
+	return nil
+}
+func (l *countingUsageLimiter) ReleaseParallel(context.Context, []ratelimit.ParallelScope, string) error {
+	return nil
+}
 func (l *countingUsageLimiter) Snapshot(context.Context, []ratelimit.Scope, time.Time) (map[string]int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

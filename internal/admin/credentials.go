@@ -33,6 +33,7 @@ type credentialResponse struct {
 	Enabled     bool               `json:"enabled"`
 	ModelRefs   int64              `json:"model_refs"`
 	MCPRefs     int64              `json:"mcp_refs"`
+	AgentRefs   int64              `json:"agent_refs"`
 	CreatedAt   time.Time          `json:"created_at"`
 	UpdatedAt   time.Time          `json:"updated_at"`
 }
@@ -90,6 +91,8 @@ func handleCreateCredential(store *model.Store) http.HandlerFunc {
 			writeInternalError(w, err)
 			return
 		}
+		setAudit(r, auditActionCreate, auditResourceCredential, c.ID, c.Name,
+			credentialCreateAuditChanges(c, len(req.Secrets) > 0)...)
 		// enabled 带 default 标签，显式 false 在 INSERT 时会被 GORM 跳过，创建后补一次定向更新。
 		if req.Enabled != nil && !*req.Enabled {
 			updated, err := store.UpdateCredential(r.Context(), c.ID, map[string]any{"enabled": false})
@@ -98,6 +101,8 @@ func handleCreateCredential(store *model.Store) http.HandlerFunc {
 				return
 			}
 			c = updated
+			setAudit(r, auditActionCreate, auditResourceCredential, c.ID, c.Name,
+				credentialCreateAuditChanges(c, len(req.Secrets) > 0)...)
 		}
 		writeCredentialResponse(w, r, store, http.StatusCreated, c)
 	}
@@ -115,6 +120,11 @@ func handleListCredentials(store *model.Store) http.HandlerFunc {
 			writeInternalError(w, err)
 			return
 		}
+		agentRefs, err := store.AgentCredentialRefCounts(r.Context())
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
 		out := make([]credentialResponse, 0, len(list))
 		for i := range list {
 			resp, err := toCredentialResponse(&list[i])
@@ -124,6 +134,7 @@ func handleListCredentials(store *model.Store) http.HandlerFunc {
 			}
 			resp.ModelRefs = modelRefs[list[i].ID]
 			resp.MCPRefs = mcpRefs[list[i].ID]
+			resp.AgentRefs = agentRefs[list[i].ID]
 			out = append(out, resp)
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"credentials": out})
@@ -216,11 +227,13 @@ func handleUpdateCredential(store *model.Store) http.HandlerFunc {
 			writeLookupError(w, err, "credential")
 			return
 		}
+		setAudit(r, auditActionUpdate, auditResourceCredential, c.ID, c.Name,
+			credentialUpdateAuditChanges(current, fields)...)
 		writeCredentialResponse(w, r, store, http.StatusOK, c)
 	}
 }
 
-// handleDeleteCredential 删除凭据；仍被 MCP 服务器或模型引用时拒绝（409），提示先解除引用。
+// handleDeleteCredential 删除凭据；仍被 MCP 服务器、模型或 Agent 引用时拒绝（409），提示先解除引用。
 func handleDeleteCredential(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, ok := httpx.ParseUintID(r, "id")
@@ -228,7 +241,8 @@ func handleDeleteCredential(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, "invalid credential id")
 			return
 		}
-		if _, err := store.GetCredentialByID(r.Context(), id); err != nil {
+		current, err := store.GetCredentialByID(r.Context(), id)
+		if err != nil {
 			writeLookupError(w, err, "credential")
 			return
 		}
@@ -242,20 +256,31 @@ func handleDeleteCredential(store *model.Store) http.HandlerFunc {
 				fmt.Sprintf("credential is referenced by %d mcp server(s); detach them before deleting", mcpRefs))
 			return
 		}
-		refs, err := store.CountCredentialRefs(r.Context(), id)
+		modelRefs, err := store.CountModelCredentialRefs(r.Context(), id)
 		if err != nil {
 			writeInternalError(w, err)
 			return
 		}
-		if refs > 0 {
+		if modelRefs > 0 {
 			httpx.WriteError(w, http.StatusConflict,
-				fmt.Sprintf("credential is referenced by %d model(s); detach them before deleting", refs))
+				fmt.Sprintf("credential is referenced by %d model(s); detach them before deleting", modelRefs))
+			return
+		}
+		agentRefs, err := store.CountAgentCredentialRefs(r.Context(), id)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		if agentRefs > 0 {
+			httpx.WriteError(w, http.StatusConflict,
+				fmt.Sprintf("credential is referenced by %d agent(s); detach them before deleting", agentRefs))
 			return
 		}
 		if err := store.DeleteCredential(r.Context(), id); err != nil {
 			writeInternalError(w, err)
 			return
 		}
+		setAudit(r, auditActionDelete, auditResourceCredential, current.ID, current.Name)
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}
 }
@@ -277,8 +302,14 @@ func writeCredentialResponse(w http.ResponseWriter, r *http.Request, store *mode
 		writeInternalError(w, err)
 		return
 	}
+	agentRefs, err := store.CountAgentCredentialRefs(r.Context(), c.ID)
+	if err != nil {
+		writeInternalError(w, err)
+		return
+	}
 	resp.ModelRefs = modelRefs
 	resp.MCPRefs = mcpRefs
+	resp.AgentRefs = agentRefs
 	httpx.WriteJSON(w, status, resp)
 }
 
@@ -356,4 +387,35 @@ func credentialExists(ctx context.Context, store *model.Store, id uint) (bool, e
 		return false, fmt.Errorf("lookup credential %d: %w", id, err)
 	}
 	return true, nil
+}
+
+// credentialCreateAuditChanges 描述新建凭据的字段；凭据明文永不进入审计。
+func credentialCreateAuditChanges(c *model.Credential, secretsSet bool) []auditChange {
+	changes := []auditChange{
+		{Field: "name", Before: nil, After: c.Name},
+		{Field: "description", Before: nil, After: c.Description},
+		{Field: "enabled", Before: nil, After: c.Enabled},
+	}
+	if secretsSet {
+		changes = append(changes, auditChange{Field: "secrets", Before: nil, After: "***"})
+	}
+	return changes
+}
+
+// credentialUpdateAuditChanges 只记录本次请求实际变更的字段；secrets 只记掩码。
+func credentialUpdateAuditChanges(before *model.Credential, fields map[string]any) []auditChange {
+	changes := make([]auditChange, 0, len(fields))
+	if v, ok := fields["name"].(string); ok && v != before.Name {
+		changes = append(changes, auditChange{Field: "name", Before: before.Name, After: v})
+	}
+	if v, ok := fields["description"].(string); ok && v != before.Description {
+		changes = append(changes, auditChange{Field: "description", Before: before.Description, After: v})
+	}
+	if v, ok := fields["enabled"].(bool); ok && v != before.Enabled {
+		changes = append(changes, auditChange{Field: "enabled", Before: before.Enabled, After: v})
+	}
+	if _, ok := fields["secrets_json"]; ok {
+		changes = append(changes, auditChange{Field: "secrets", Before: "***", After: "***"})
+	}
+	return changes
 }

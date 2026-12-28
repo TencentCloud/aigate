@@ -20,7 +20,7 @@ import (
 	"aigate/internal/client"
 )
 
-// mcpCommands 返回 mcp 资源（上游 MCP 服务器注册、连通性测试与工具目录）的 8 条命令，
+// mcpCommands 返回 mcp 资源（上游 MCP 服务器注册、连通性测试、工具目录与汇总）的 9 条命令，
 // 对应 /admin/mcp/servers* 管理面端点。
 func mcpCommands() map[string]Command {
 	return map[string]Command{
@@ -105,6 +105,16 @@ func mcpCommands() map[string]Command {
 					Method: http.MethodGet,
 					Path:   mcpServerPath(ctx) + "/tools",
 				})
+			},
+		},
+		"summary": {
+			Usage: "mcp summary --id <id> [--start <start>] [--end <end>]",
+			Run: func(ctx *Context, argv []string) int {
+				return execIDRequest(ctx, argv, client.Request{
+					Plane:  client.PlaneAdmin,
+					Method: http.MethodGet,
+					Path:   mcpServerPath(ctx) + "/summary",
+				}, "start", "end")
 			},
 		},
 	}

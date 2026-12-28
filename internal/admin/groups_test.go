@@ -16,7 +16,10 @@ package admin_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"aigate/internal/model"
 )
 
 // createGroup 经管理面创建分组并返回创建响应。
@@ -95,6 +98,91 @@ func createGroupExpect(
 	}
 	if got.TokenQuotaRules != wantRule {
 		t.Errorf("token_quota_rules want %q, got %q", wantRule, got.TokenQuotaRules)
+	}
+}
+
+// TestGroups_HierarchyLimits 覆盖分组 RPM/TPM/并发上限的创建、局部更新、列表/详情回显与负值拒绝。
+func TestGroups_HierarchyLimits(t *testing.T) {
+	srv, _, adminToken := newAdminServer(t)
+
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/user-groups", adminToken, map[string]any{
+		"name":                  "limited",
+		"rpm_limit":             30,
+		"tpm_limit":             30000,
+		"max_parallel_requests": 4,
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+	g := mustDecode[groupResp](t, body)
+	if g.RPMLimit != 30 || g.TPMLimit != 30000 || g.MaxParallelRequests != 4 {
+		t.Fatalf("create echo want (30, 30000, 4), got (%d, %d, %d)",
+			g.RPMLimit, g.TPMLimit, g.MaxParallelRequests)
+	}
+
+	// 未传字段默认 0（不限）。
+	status, body = doRequest(t, srv, http.MethodPost, "/admin/user-groups", adminToken, map[string]any{
+		"name": "plain",
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+	plain := mustDecode[groupResp](t, body)
+	if plain.RPMLimit != 0 || plain.TPMLimit != 0 || plain.MaxParallelRequests != 0 {
+		t.Errorf("default limits want 0/0/0, got (%d, %d, %d)",
+			plain.RPMLimit, plain.TPMLimit, plain.MaxParallelRequests)
+	}
+
+	t.Run("list echoes limits", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet, "/admin/user-groups", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		found := false
+		for _, item := range mustDecode[groupListResp](t, body).UserGroups {
+			if item.ID == g.ID {
+				found = true
+				if item.RPMLimit != 30 || item.TPMLimit != 30000 || item.MaxParallelRequests != 4 {
+					t.Errorf("list limits want (30, 30000, 4), got (%d, %d, %d)",
+						item.RPMLimit, item.TPMLimit, item.MaxParallelRequests)
+				}
+			}
+		}
+		if !found {
+			t.Error("list missing created group")
+		}
+	})
+
+	t.Run("partial update and zero clear", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPut, "/admin/user-groups/"+itoa(g.ID), adminToken,
+			map[string]any{"rpm_limit": 0, "tpm_limit": 120, "max_parallel_requests": 2})
+		assertStatus(t, status, http.StatusOK, body)
+		got := mustDecode[groupResp](t, body)
+		if got.RPMLimit != 0 || got.TPMLimit != 120 || got.MaxParallelRequests != 2 {
+			t.Errorf("update echo want (0, 120, 2), got (%d, %d, %d)",
+				got.RPMLimit, got.TPMLimit, got.MaxParallelRequests)
+		}
+		status, body = doRequest(t, srv, http.MethodPut, "/admin/user-groups/"+itoa(g.ID), adminToken,
+			map[string]any{"rpm_limit": 7})
+		assertStatus(t, status, http.StatusOK, body)
+		got = mustDecode[groupResp](t, body)
+		if got.RPMLimit != 7 || got.TPMLimit != 120 || got.MaxParallelRequests != 2 {
+			t.Errorf("partial update want (7, 120, 2), got (%d, %d, %d)",
+				got.RPMLimit, got.TPMLimit, got.MaxParallelRequests)
+		}
+	})
+
+	for _, field := range []string{"rpm_limit", "tpm_limit", "max_parallel_requests"} {
+		t.Run("create negative "+field, func(t *testing.T) {
+			status, body := doRequest(t, srv, http.MethodPost, "/admin/user-groups", adminToken,
+				map[string]any{"name": "bad-" + field, field: -1})
+			assertStatus(t, status, http.StatusBadRequest, body)
+			if msg := decodeError(t, body).Error.Message; !strings.Contains(msg, field) {
+				t.Errorf("error = %q, want containing %q", msg, field)
+			}
+		})
+		t.Run("update negative "+field, func(t *testing.T) {
+			status, body := doRequest(t, srv, http.MethodPut, "/admin/user-groups/"+itoa(g.ID), adminToken,
+				map[string]any{field: -1})
+			assertStatus(t, status, http.StatusBadRequest, body)
+			if msg := decodeError(t, body).Error.Message; !strings.Contains(msg, field) {
+				t.Errorf("error = %q, want containing %q", msg, field)
+			}
+		})
 	}
 }
 
@@ -193,6 +281,152 @@ func TestGroups_CRUD(t *testing.T) {
 	})
 }
 
+// TestGroups_ParentHierarchy 覆盖父字段的创建回显、局部更新语义、成环/父组存在性校验、
+// 删除保护与改父组的审计 diff。
+func TestGroups_ParentHierarchy(t *testing.T) {
+	srv, store, adminToken := newAdminServer(t)
+	root := createGroup(t, srv, adminToken, "root", nil)
+	if root.ParentGroupID != 0 {
+		t.Fatalf("omitted parent_group_id want 0, got %d", root.ParentGroupID)
+	}
+
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/user-groups", adminToken, map[string]any{
+		"name": "child", "parent_group_id": root.ID,
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+	child := mustDecode[groupResp](t, body)
+	if child.ParentGroupID != root.ID {
+		t.Fatalf("create echo parent_group_id want %d, got %d", root.ID, child.ParentGroupID)
+	}
+
+	status, body = doRequest(t, srv, http.MethodPost, "/admin/user-groups", adminToken, map[string]any{
+		"name": "grandchild", "parent_group_id": child.ID,
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+	grandchild := mustDecode[groupResp](t, body)
+
+	t.Run("list and get echo parent_group_id", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet, "/admin/user-groups", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		parents := map[uint]uint{}
+		for _, item := range mustDecode[groupListResp](t, body).UserGroups {
+			parents[item.ID] = item.ParentGroupID
+		}
+		if parents[root.ID] != 0 || parents[child.ID] != root.ID || parents[grandchild.ID] != child.ID {
+			t.Errorf("list parent_group_id mismatch: %+v", parents)
+		}
+		status, body = doRequest(t, srv, http.MethodGet, "/admin/user-groups/"+itoa(child.ID), adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[groupResp](t, body); got.ParentGroupID != root.ID {
+			t.Errorf("get parent_group_id want %d, got %d", root.ID, got.ParentGroupID)
+		}
+	})
+
+	t.Run("omitted parent keeps existing", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPut, "/admin/user-groups/"+itoa(child.ID), adminToken,
+			map[string]any{"name": "child-renamed"})
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[groupResp](t, body); got.ParentGroupID != root.ID {
+			t.Errorf("omitted parent should keep %d, got %d", root.ID, got.ParentGroupID)
+		}
+	})
+
+	other := createGroup(t, srv, adminToken, "other", nil)
+	t.Run("reparent and audit diff", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPut, "/admin/user-groups/"+itoa(child.ID), adminToken,
+			map[string]any{"parent_group_id": other.ID})
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[groupResp](t, body); got.ParentGroupID != other.ID {
+			t.Errorf("reparent want %d, got %d", other.ID, got.ParentGroupID)
+		}
+		rows := loadAuditRows(t, store, model.AdminAuditLogFilter{
+			Action:       "update",
+			ResourceType: "user_group",
+			ResourceID:   child.ID,
+		})
+		if len(rows) == 0 {
+			t.Fatal("missing update audit row for reparent")
+		}
+		change := auditChangeByField(t, decodeAuditChanges(t, rows[0]), "parent_group_id")
+		if uint(change["before"].(float64)) != root.ID || uint(change["after"].(float64)) != other.ID {
+			t.Errorf("parent_group_id audit change = %+v, want before=%d after=%d", change, root.ID, other.ID)
+		}
+	})
+
+	t.Run("self and descendant parent rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			parentID uint
+			wantMsg  string
+		}{
+			{"self", child.ID, "parent group must not be the group itself"},
+			{"descendant", grandchild.ID, "parent group must not be a descendant of the group"},
+		} {
+			status, body := doRequest(t, srv, http.MethodPut, "/admin/user-groups/"+itoa(child.ID), adminToken,
+				map[string]any{"parent_group_id": tc.parentID})
+			assertStatus(t, status, http.StatusBadRequest, body)
+			if msg := decodeError(t, body).Error.Message; msg != tc.wantMsg {
+				t.Errorf("%s error = %q, want %q", tc.name, msg, tc.wantMsg)
+			}
+		}
+	})
+
+	t.Run("unknown parent rejected", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPost, "/admin/user-groups", adminToken, map[string]any{
+			"name": "orphan", "parent_group_id": 999999,
+		})
+		assertStatus(t, status, http.StatusBadRequest, body)
+		if msg := decodeError(t, body).Error.Message; msg != "parent group not found" {
+			t.Errorf("create error = %q, want parent group not found", msg)
+		}
+		status, body = doRequest(t, srv, http.MethodPut, "/admin/user-groups/"+itoa(other.ID), adminToken,
+			map[string]any{"parent_group_id": 999999})
+		assertStatus(t, status, http.StatusBadRequest, body)
+		if msg := decodeError(t, body).Error.Message; msg != "parent group not found" {
+			t.Errorf("update error = %q, want parent group not found", msg)
+		}
+	})
+
+	t.Run("explicit zero clears to root", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPut, "/admin/user-groups/"+itoa(child.ID), adminToken,
+			map[string]any{"parent_group_id": 0})
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[groupResp](t, body); got.ParentGroupID != 0 {
+			t.Errorf("clear parent want 0, got %d", got.ParentGroupID)
+		}
+	})
+
+	t.Run("soft-deleted parent not found", func(t *testing.T) {
+		temp := createGroup(t, srv, adminToken, "temp", nil)
+		status, body := doRequest(t, srv, http.MethodDelete, "/admin/user-groups/"+itoa(temp.ID), adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		status, body = doRequest(t, srv, http.MethodPost, "/admin/user-groups", adminToken, map[string]any{
+			"name": "child-of-deleted", "parent_group_id": temp.ID,
+		})
+		assertStatus(t, status, http.StatusBadRequest, body)
+		if msg := decodeError(t, body).Error.Message; msg != "parent group not found" {
+			t.Errorf("deleted parent error = %q, want parent group not found", msg)
+		}
+	})
+
+	t.Run("delete protected while child exists", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPut, "/admin/user-groups/"+itoa(child.ID), adminToken,
+			map[string]any{"parent_group_id": other.ID})
+		assertStatus(t, status, http.StatusOK, body)
+		status, body = doRequest(t, srv, http.MethodDelete, "/admin/user-groups/"+itoa(other.ID), adminToken, nil)
+		assertStatus(t, status, http.StatusBadRequest, body)
+		if msg := decodeError(t, body).Error.Message; msg != "group has child groups" {
+			t.Errorf("delete parent error = %q, want group has child groups", msg)
+		}
+		status, body = doRequest(t, srv, http.MethodDelete, "/admin/user-groups/"+itoa(grandchild.ID), adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		status, body = doRequest(t, srv, http.MethodDelete, "/admin/user-groups/"+itoa(child.ID), adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		status, body = doRequest(t, srv, http.MethodDelete, "/admin/user-groups/"+itoa(other.ID), adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+	})
+}
+
 // TestDeleteGroup_DoesNotCascadeUsers 断言删除分组只删分组本身：
 // 引用它的用户 group_id 保留为悬空值，用户不被级联删除。
 func TestDeleteGroup_DoesNotCascadeUsers(t *testing.T) {
@@ -200,7 +434,9 @@ func TestDeleteGroup_DoesNotCascadeUsers(t *testing.T) {
 	g := createGroup(t, srv, adminToken, "team-a", `[{"mode":"day","limit":1000}]`)
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/users", adminToken, map[string]any{
-		"name":     "alice",
+		"username": "alice",
+		"email":    "alice@example.com",
+		"password": "secret123",
 		"group_id": g.ID,
 	})
 	assertStatus(t, status, http.StatusCreated, body)

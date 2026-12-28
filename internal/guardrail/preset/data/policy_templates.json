@@ -71,12 +71,17 @@
               "pattern_type": "prebuilt",
               "pattern_name": "generic_api_key",
               "action": "BLOCK"
+            },
+            {
+              "pattern_type": "prebuilt",
+              "pattern_name": "sk_api_key",
+              "action": "BLOCK"
             }
           ],
           "pattern_redaction_format": "[{pattern_name}_REDACTED]"
         },
         "guardrail_info": {
-          "description": "Blocks requests containing API keys and credentials (AWS, GitHub, Slack)"
+          "description": "Blocks requests containing API keys and credentials (AWS, GitHub, Slack, sk- prefixed)"
         }
       },
       {

@@ -451,6 +451,55 @@ func runtimeResponse(eng *guardrail.Engine, id uint) dto.GuardrailRuntimeRespons
 	}
 }
 
+// guardrailAuditChanges 返回护栏行的字段级审计差异；before 为 nil 表示新建（记录全部关键字段）。
+func guardrailAuditChanges(before, after *model.Guardrail) []auditChange {
+	if after == nil {
+		return nil
+	}
+	if before == nil {
+		return []auditChange{
+			{Field: "name", After: after.Name},
+			{Field: "kind", After: after.Kind},
+			{Field: "enabled", After: after.Enabled},
+			{Field: "event_hooks", After: after.EventHooks},
+			{Field: "action", After: after.Action},
+			{Field: "failure_mode", After: after.FailureMode},
+			{Field: "stream_mode", After: after.StreamMode},
+			{Field: "timeout_ms", After: after.TimeoutMS},
+			{Field: "config", After: after.Config},
+		}
+	}
+	changes := make([]auditChange, 0, 9)
+	if before.Name != after.Name {
+		changes = append(changes, auditChange{Field: "name", Before: before.Name, After: after.Name})
+	}
+	if before.Kind != after.Kind {
+		changes = append(changes, auditChange{Field: "kind", Before: before.Kind, After: after.Kind})
+	}
+	if before.Enabled != after.Enabled {
+		changes = append(changes, auditChange{Field: "enabled", Before: before.Enabled, After: after.Enabled})
+	}
+	if before.EventHooks != after.EventHooks {
+		changes = append(changes, auditChange{Field: "event_hooks", Before: before.EventHooks, After: after.EventHooks})
+	}
+	if before.Action != after.Action {
+		changes = append(changes, auditChange{Field: "action", Before: before.Action, After: after.Action})
+	}
+	if before.FailureMode != after.FailureMode {
+		changes = append(changes, auditChange{Field: "failure_mode", Before: before.FailureMode, After: after.FailureMode})
+	}
+	if before.StreamMode != after.StreamMode {
+		changes = append(changes, auditChange{Field: "stream_mode", Before: before.StreamMode, After: after.StreamMode})
+	}
+	if before.TimeoutMS != after.TimeoutMS {
+		changes = append(changes, auditChange{Field: "timeout_ms", Before: before.TimeoutMS, After: after.TimeoutMS})
+	}
+	if before.Config != after.Config {
+		changes = append(changes, auditChange{Field: "config", Before: before.Config, After: after.Config})
+	}
+	return changes
+}
+
 // writeGuardrailResponse 取回绑定与运行态后写出单条护栏响应。
 func writeGuardrailResponse(w http.ResponseWriter, status int, ctx context.Context, store *model.Store, eng *guardrail.Engine, g *model.Guardrail) {
 	bindings, err := store.ListGuardrailBindings(ctx, g.ID)
@@ -532,6 +581,7 @@ func handleCreateGuardrail(store *model.Store, eng *guardrail.Engine) http.Handl
 				return
 			}
 		}
+		setAudit(r, auditActionCreate, auditResourceGuardrail, g.ID, g.Name, guardrailAuditChanges(nil, g)...)
 		if !reloadGuardrails(w, r, eng) {
 			return
 		}
@@ -597,6 +647,8 @@ func handleUpdateGuardrail(store *model.Store, eng *guardrail.Engine) http.Handl
 			writeInternalError(w, err)
 			return
 		}
+		// 行已落库即记账：后续绑定替换失败或引擎重载失败也不回滚本次审计。
+		setAudit(r, auditActionUpdate, auditResourceGuardrail, id, g.Name, guardrailAuditChanges(current, g)...)
 		if req.Bindings != nil {
 			if err := replaceGuardrailBindings(r.Context(), store, id, *req.Bindings); err != nil {
 				// 护栏行已落库，绑定替换失败只是部分失败：先让本实例快照跟上 DB
@@ -629,7 +681,8 @@ func handleDeleteGuardrail(store *model.Store, eng *guardrail.Engine) http.Handl
 			httpx.WriteError(w, http.StatusBadRequest, "invalid guardrail id")
 			return
 		}
-		if _, err := store.GetGuardrail(r.Context(), id); err != nil {
+		current, err := store.GetGuardrail(r.Context(), id)
+		if err != nil {
 			if writeNotFoundGuardrail(w, err) {
 				return
 			}
@@ -640,6 +693,7 @@ func handleDeleteGuardrail(store *model.Store, eng *guardrail.Engine) http.Handl
 			writeInternalError(w, err)
 			return
 		}
+		setAudit(r, auditActionDelete, auditResourceGuardrail, id, current.Name)
 		if !reloadGuardrails(w, r, eng) {
 			return
 		}
@@ -695,7 +749,8 @@ func handlePutGuardrailBindings(store *model.Store, eng *guardrail.Engine) http.
 			httpx.WriteError(w, http.StatusBadRequest, "invalid guardrail id")
 			return
 		}
-		if _, err := store.GetGuardrail(r.Context(), id); err != nil {
+		current, err := store.GetGuardrail(r.Context(), id)
+		if err != nil {
 			if writeNotFoundGuardrail(w, err) {
 				return
 			}
@@ -717,6 +772,8 @@ func handlePutGuardrailBindings(store *model.Store, eng *guardrail.Engine) http.
 			writeMutationError(w, err)
 			return
 		}
+		setAudit(r, auditActionUpdate, auditResourceGuardrailBinding, id, current.Name,
+			auditChange{Field: "bindings", Before: nil, After: len(*req.Bindings)})
 		if !reloadGuardrails(w, r, eng) {
 			return
 		}
@@ -952,6 +1009,10 @@ func handleInstantiateGuardrailTemplate(store *model.Store, eng *guardrail.Engin
 			writeTemplateError(w, err)
 			return
 		}
+		setAudit(r, auditActionInstantiate, auditResourceGuardrailTemplate, 0, r.PathValue("id"),
+			auditChange{Field: "created", Before: nil, After: len(result.Created)},
+			auditChange{Field: "skipped", Before: nil, After: len(result.Skipped)},
+			auditChange{Field: "created_names", Before: nil, After: result.Created})
 		if !reloadGuardrails(w, r, eng) {
 			return
 		}

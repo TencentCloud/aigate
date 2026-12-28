@@ -150,7 +150,7 @@ func TestResolveAPIKeyForModel_Branches(t *testing.T) {
 		plainModel := mustModelWithCredential(t, store, "m-bad-key", 0)
 
 		// 更换主密钥：凭据密文不可解必须显式报错；未引用凭据的模型不再读模型 api_key。
-		if err := crypto.Configure(otherMasterKey); err != nil {
+		if err := crypto.Configure(otherMasterKey, ""); err != nil {
 			t.Fatalf("configure other master key: %v", err)
 		}
 		if got, err := model.ResolveAPIKeyForModel(ctx, store, withCred); err == nil {
@@ -173,12 +173,12 @@ func TestCreateProviderModelHasNoSecretColumn(t *testing.T) {
 	withMasterKey(t, testMasterKey)
 
 	m := &model.AIModel{
-		Provider:     "test-provider",
-		ModelID:      "no-secret-model",
-		URL:          "https://upstream.test/v1",
-		ProtocolType: model.ModelTypeOpenAI,
-		QuotaDay:     -1,
-		Enabled:      true,
+		Provider:  "test-provider",
+		ModelID:   "no-secret-model",
+		URL:       "https://upstream.test/v1",
+		Protocols: []string{model.ModelTypeOpenAI},
+		QuotaDay:  -1,
+		Enabled:   true,
 	}
 	if err := store.CreateProviderModel(ctx, m); err != nil {
 		t.Fatalf("CreateProviderModel: %v", err)

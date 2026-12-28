@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -41,39 +43,46 @@ type keyResponse = dto.KeyResponse
 type bindingRequest = dto.BindingRequest
 
 type keyCreateRequest struct {
-	Name            string           `json:"name"`
-	UserID          uint             `json:"user_id"`
-	GroupID         uint             `json:"group_id"`
-	MaxTokens       int              `json:"max_tokens"`
-	RPMLimit        int              `json:"rpm_limit"`         // 0 = 不限
-	TPMLimit        int              `json:"tpm_limit"`         // 0 = 不限
-	ModelRPMLimit   map[string]int   `json:"model_rpm_limit"`   // 下游名 → 上限；可空/缺省
-	ModelTPMLimit   map[string]int   `json:"model_tpm_limit"`   // 下游名 → 上限；可空/缺省
-	TokenQuotaRules *string          `json:"token_quota_rules"` // 可选：密钥级周期配额（空串 = 不限制）
-	ExpiresAt       *string          `json:"expires_at"`        // 可选，RFC3339；缺省/null = 永不过期
-	Bindings        []bindingRequest `json:"bindings"`
+	Name                string           `json:"name"`
+	UserID              uint             `json:"user_id"`
+	GroupID             uint             `json:"group_id"`
+	MaxTokens           int              `json:"max_tokens"`
+	RPMLimit            int              `json:"rpm_limit"`             // 0 = 不限
+	TPMLimit            int              `json:"tpm_limit"`             // 0 = 不限
+	MaxParallelRequests int              `json:"max_parallel_requests"` // 0 = 不限
+	ModelRPMLimit       map[string]int   `json:"model_rpm_limit"`       // 下游名 → 上限；可空/缺省
+	ModelTPMLimit       map[string]int   `json:"model_tpm_limit"`       // 下游名 → 上限；可空/缺省
+	TokenQuotaRules     *string          `json:"token_quota_rules"`     // 可选：密钥级周期配额（空串 = 不限制）
+	ExpiresAt           *string          `json:"expires_at"`            // 可选，RFC3339；缺省/null = 永不过期
+	Bindings            []bindingRequest `json:"bindings"`
 }
 
 // keyUpdateRequest 是局部更新请求：指针字段用于区分「未传」与「零值」；
-// bindings、mcp_servers 为指针，非 nil 时整体替换（含空数组 → 清空）；
+// bindings、mcp_servers、agents 为指针，非 nil 时整体替换（含空数组 → 清空）；
 // model_rpm_limit / model_tpm_limit 非 nil 时按指标整体替换；
 // expires_at 为 RawMessage：缺省 = 不变，显式 null = 清除。
 type keyUpdateRequest struct {
-	Name            *string                  `json:"name"`
-	MaxTokens       *int                     `json:"max_tokens"`
-	RPMLimit        *int                     `json:"rpm_limit"`
-	TPMLimit        *int                     `json:"tpm_limit"`
-	ModelRPMLimit   *map[string]int          `json:"model_rpm_limit"`
-	ModelTPMLimit   *map[string]int          `json:"model_tpm_limit"`
-	TokenQuotaRules *string                  `json:"token_quota_rules"`
-	Enabled         *bool                    `json:"enabled"`
-	ExpiresAt       json.RawMessage          `json:"expires_at"`
-	Bindings        *[]bindingRequest        `json:"bindings"`
-	MCPServers      *[]dto.KeyMCPServerGrant `json:"mcp_servers"`
+	Name                *string                  `json:"name"`
+	MaxTokens           *int                     `json:"max_tokens"`
+	RPMLimit            *int                     `json:"rpm_limit"`
+	TPMLimit            *int                     `json:"tpm_limit"`
+	MaxParallelRequests *int                     `json:"max_parallel_requests"`
+	ModelRPMLimit       *map[string]int          `json:"model_rpm_limit"`
+	ModelTPMLimit       *map[string]int          `json:"model_tpm_limit"`
+	TokenQuotaRules     *string                  `json:"token_quota_rules"`
+	Enabled             *bool                    `json:"enabled"`
+	ExpiresAt           json.RawMessage          `json:"expires_at"`
+	Bindings            *[]bindingRequest        `json:"bindings"`
+	MCPServers          *[]dto.KeyMCPServerGrant `json:"mcp_servers"`
+	Agents              *[]dto.KeyAgentGrant     `json:"agents"`
 }
 
 func handleCreateKey(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := requestScope(w, r)
+		if !ok {
+			return
+		}
 		var req keyCreateRequest
 		if err := httpx.DecodeJSON(r, &req); err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, err.Error())
@@ -86,6 +95,10 @@ func handleCreateKey(store *model.Store) http.HandlerFunc {
 		}
 		if req.TPMLimit < 0 {
 			httpx.WriteError(w, http.StatusBadRequest, "tpm_limit must not be negative")
+			return
+		}
+		if req.MaxParallelRequests < 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "max_parallel_requests must not be negative")
 			return
 		}
 		rpm, msg, err := resolveModelRateLimitMaps(r.Context(), store, req.ModelRPMLimit, "model_rpm_limit")
@@ -114,19 +127,45 @@ func handleCreateKey(store *model.Store) http.HandlerFunc {
 		}
 		rules := ""
 		if req.TokenQuotaRules != nil {
-			normalized, err := normalizeKeyRules(*req.TokenQuotaRules)
+			unit, err := currentQuotaUnit(r.Context(), store)
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			normalized, err := normalizeOptionalRules(*req.TokenQuotaRules, unit)
 			if err != nil {
 				httpx.WriteError(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			rules = normalized
 		}
-		if _, err := store.GetUserByID(r.Context(), req.UserID); err != nil {
+		owner, err := store.GetUserByID(r.Context(), req.UserID)
+		if err != nil {
 			if model.IsNotFound(err) {
 				httpx.WriteError(w, http.StatusBadRequest, "user_id does not exist")
 				return
 			}
 			writeInternalError(w, err)
+			return
+		}
+		// 受限角色只能为授权子树内的项目建 Key，且 Key 的分组快照必须与项目一致。
+		if !scope.all {
+			if !scopeAllowsProject(scope, owner) {
+				httpx.WriteError(w, http.StatusForbidden, "insufficient permission")
+				return
+			}
+			if req.GroupID != owner.GroupID {
+				httpx.WriteError(w, http.StatusBadRequest, "group_id must match the project's group_id")
+				return
+			}
+		}
+		if msg, err := validateKeyBindingModelScope(
+			r.Context(), store, owner.ID, req.GroupID, dto.ToServiceModelIDs(req.Bindings),
+		); err != nil {
+			writeInternalError(w, err)
+			return
+		} else if msg != "" {
+			httpx.WriteError(w, http.StatusBadRequest, msg)
 			return
 		}
 
@@ -136,17 +175,18 @@ func handleCreateKey(store *model.Store) http.HandlerFunc {
 			return
 		}
 		key := &model.APIKey{
-			Name:             req.Name,
-			UserID:           req.UserID,
-			GroupID:          req.GroupID,
-			ProxyTokenHash:   hash,
-			ProxyTokenPrefix: prefix,
-			MaxTokens:        req.MaxTokens,
-			RPMLimit:         req.RPMLimit,
-			TPMLimit:         req.TPMLimit,
-			TokenQuotaRules:  rules,
-			Enabled:          true,
-			ExpiresAt:        expiresAt,
+			Name:                req.Name,
+			UserID:              req.UserID,
+			GroupID:             req.GroupID,
+			ProxyTokenHash:      hash,
+			ProxyTokenPrefix:    prefix,
+			MaxTokens:           req.MaxTokens,
+			RPMLimit:            req.RPMLimit,
+			TPMLimit:            req.TPMLimit,
+			MaxParallelRequests: req.MaxParallelRequests,
+			TokenQuotaRules:     rules,
+			Enabled:             true,
+			ExpiresAt:           expiresAt,
 		}
 		// 绑定、限流行与密钥行在同一事务：绑定非法（未知/重复/0 与正 ID 混用）不得留下孤儿密钥。
 		if err := store.CreateAPIKeyWithServiceModelsAndRateLimits(
@@ -155,6 +195,20 @@ func handleCreateKey(store *model.Store) http.HandlerFunc {
 			writeMutationError(w, err)
 			return
 		}
+		setAudit(r, auditActionCreate, auditResourceAPIKey, key.ID, key.Name,
+			auditChange{Field: "name", Before: nil, After: key.Name},
+			auditChange{Field: "user_id", Before: nil, After: key.UserID},
+			auditChange{Field: "group_id", Before: nil, After: key.GroupID},
+			auditChange{Field: "max_tokens", Before: nil, After: key.MaxTokens},
+			auditChange{Field: "rpm_limit", Before: nil, After: key.RPMLimit},
+			auditChange{Field: "tpm_limit", Before: nil, After: key.TPMLimit},
+			auditChange{Field: "max_parallel_requests", Before: nil, After: key.MaxParallelRequests},
+			auditChange{Field: "token_quota_rules", Before: nil, After: key.TokenQuotaRules},
+			auditChange{Field: "enabled", Before: nil, After: key.Enabled},
+			auditChange{Field: "expires_at", Before: nil, After: key.ExpiresAt},
+			auditChange{Field: "bindings", Before: nil, After: dto.ToServiceModelIDs(req.Bindings)},
+			auditChange{Field: "model_rate_limits", Before: nil, After: modelRateLimitAuditRows(rateLimitRows)},
+		)
 		resp, err := dto.BuildKeyResponse(r.Context(), store, key)
 		if err != nil {
 			writeInternalError(w, err)
@@ -167,10 +221,28 @@ func handleCreateKey(store *model.Store) http.HandlerFunc {
 
 func handleListKeys(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := requestScope(w, r)
+		if !ok {
+			return
+		}
 		keys, err := store.ListAPIKeys(r.Context())
 		if err != nil {
 			writeInternalError(w, err)
 			return
+		}
+		if !scope.all {
+			ownerIDs, err := scopedKeyOwnerIDs(r.Context(), store, scope)
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			filtered := make([]model.APIKey, 0, len(keys))
+			for i := range keys {
+				if _, ok := ownerIDs[keys[i].UserID]; ok {
+					filtered = append(filtered, keys[i])
+				}
+			}
+			keys = filtered
 		}
 		out, err := dto.ListKeyResponses(r.Context(), store, keys)
 		if err != nil {
@@ -183,6 +255,10 @@ func handleListKeys(store *model.Store) http.HandlerFunc {
 
 func handleGetKey(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := requestScope(w, r)
+		if !ok {
+			return
+		}
 		id, ok := httpx.ParseUintID(r, "id")
 		if !ok {
 			httpx.WriteError(w, http.StatusBadRequest, "invalid key id")
@@ -191,6 +267,9 @@ func handleGetKey(store *model.Store) http.HandlerFunc {
 		key, err := store.GetAPIKeyByID(r.Context(), id)
 		if err != nil {
 			writeLookupError(w, err, "key")
+			return
+		}
+		if !requireKeyAccess(w, r, store, scope, key) {
 			return
 		}
 		resp, err := dto.BuildKeyResponse(r.Context(), store, key)
@@ -204,6 +283,10 @@ func handleGetKey(store *model.Store) http.HandlerFunc {
 
 func handleUpdateKey(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := requestScope(w, r)
+		if !ok {
+			return
+		}
 		id, ok := httpx.ParseUintID(r, "id")
 		if !ok {
 			httpx.WriteError(w, http.StatusBadRequest, "invalid key id")
@@ -214,9 +297,18 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 			writeLookupError(w, err, "key")
 			return
 		}
+		if !requireKeyAccess(w, r, store, scope, before) {
+			return
+		}
 		var req keyUpdateRequest
 		if err := httpx.DecodeJSON(r, &req); err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// 全局 MCP 服务器与 Agent 授权只由系统管理员维护：部门管理员即使能管理
+		// 目标 Key，也不能借 Key 更新接口自行扩权。
+		if !scope.all && (req.MCPServers != nil || req.Agents != nil) {
+			httpx.WriteError(w, http.StatusForbidden, "group_admin cannot update mcp_servers or agents")
 			return
 		}
 		// 所有校验/解析先完成，再执行任何写操作：参数错误返回时不得留下半更新。
@@ -241,8 +333,20 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 			}
 			fields["tpm_limit"] = *req.TPMLimit
 		}
+		if req.MaxParallelRequests != nil {
+			if *req.MaxParallelRequests < 0 {
+				httpx.WriteError(w, http.StatusBadRequest, "max_parallel_requests must not be negative")
+				return
+			}
+			fields["max_parallel_requests"] = *req.MaxParallelRequests
+		}
 		if req.TokenQuotaRules != nil {
-			normalized, err := normalizeKeyRules(*req.TokenQuotaRules)
+			unit, err := currentQuotaUnit(r.Context(), store)
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			normalized, err := normalizeOptionalRules(*req.TokenQuotaRules, unit)
 			if err != nil {
 				httpx.WriteError(w, http.StatusBadRequest, err.Error())
 				return
@@ -284,8 +388,27 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 				return
 			}
 		}
+		var agentGrants []model.APIKeyAgent
+		if req.Agents != nil {
+			var err error
+			agentGrants, err = dto.ToKeyAgents(*req.Agents)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			known, err := keyAgentsExist(r.Context(), store, agentGrants)
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			if !known {
+				httpx.WriteError(w, http.StatusBadRequest, "agent not found")
+				return
+			}
+		}
 		// 按模型限流：按指标整体替换，先在内存算出最终行集（校验失败不发生任何写）。
 		var rateLimitRows []model.APIKeyModelRateLimit
+		var beforeRateLimits []model.APIKeyModelRateLimit
 		rateLimitsProvided := req.ModelRPMLimit != nil || req.ModelTPMLimit != nil
 		if rateLimitsProvided {
 			existing, err := store.ListAPIKeyModelRateLimits(r.Context(), id)
@@ -293,6 +416,7 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 				writeInternalError(w, err)
 				return
 			}
+			beforeRateLimits = existing
 			var rpm, tpm map[uint]int
 			if req.ModelRPMLimit != nil {
 				resolved, msg, err := resolveModelRateLimitMaps(
@@ -327,31 +451,110 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 			)
 		}
 		// 绑定、MCP 授权与限流行各自单事务，最后更新标量字段。
+		// 每次写入成功后立即落一次审计（后一次覆盖前一次），中途失败时此前已生效的写入仍有记录。
+		changes := make([]auditChange, 0, 4)
+		var bindingIDs []uint
+		if req.Bindings != nil {
+			bindingIDs = dto.ToServiceModelIDs(*req.Bindings)
+			if msg, err := validateKeyBindingModelScope(
+				r.Context(), store, before.UserID, before.GroupID, bindingIDs,
+			); err != nil {
+				writeInternalError(w, err)
+				return
+			} else if msg != "" {
+				httpx.WriteError(w, http.StatusBadRequest, msg)
+				return
+			}
+		}
+		var beforeBindings []uint
+		if req.Bindings != nil {
+			rows, err := store.ListKeyServiceModels(r.Context(), id, false)
+			if err == nil {
+				beforeBindings = make([]uint, 0, len(rows))
+				for i := range rows {
+					beforeBindings = append(beforeBindings, rows[i].ID)
+				}
+			}
+			if beforeBindings == nil {
+				beforeBindings = []uint{}
+			}
+		}
+		var beforeGrants []model.APIKeyMCPServer
+		if req.MCPServers != nil {
+			if rows, err := store.ListKeyMCPServers(r.Context(), id); err == nil {
+				beforeGrants = rows
+			}
+		}
+		var beforeAgentGrants []model.APIKeyAgent
+		if req.Agents != nil {
+			if rows, err := store.ListKeyAgents(r.Context(), id); err == nil {
+				beforeAgentGrants = rows
+			}
+		}
 		if req.Bindings != nil {
 			if err := store.ReplaceKeyServiceModels(
-				r.Context(), id, dto.ToServiceModelIDs(*req.Bindings),
+				r.Context(), id, bindingIDs,
 			); err != nil {
 				writeMutationError(w, err)
 				return
 			}
+			afterBindings := bindingIDs
+			if !reflect.DeepEqual(beforeBindings, afterBindings) {
+				changes = append(changes, auditChange{
+					Field: "bindings", Before: beforeBindings, After: afterBindings,
+				})
+			}
+			setAudit(r, auditActionUpdate, auditResourceAPIKey, id, before.Name, changes...)
 		}
 		if req.MCPServers != nil {
 			if err := store.ReplaceKeyMCPServers(r.Context(), id, grants); err != nil {
 				writeMutationError(w, err)
 				return
 			}
+			beforeGrantsAudit := keyMCPGrantAuditRows(beforeGrants)
+			afterGrantsAudit := keyMCPGrantAuditRows(grants)
+			if !reflect.DeepEqual(beforeGrantsAudit, afterGrantsAudit) {
+				changes = append(changes, auditChange{
+					Field: "mcp_servers", Before: beforeGrantsAudit, After: afterGrantsAudit,
+				})
+			}
+			setAudit(r, auditActionUpdate, auditResourceAPIKey, id, before.Name, changes...)
+		}
+		if req.Agents != nil {
+			if err := store.ReplaceKeyAgents(r.Context(), id, agentGrants); err != nil {
+				writeMutationError(w, err)
+				return
+			}
+			beforeAgentsAudit := keyAgentAuditRows(beforeAgentGrants)
+			afterAgentsAudit := keyAgentAuditRows(agentGrants)
+			if !reflect.DeepEqual(beforeAgentsAudit, afterAgentsAudit) {
+				changes = append(changes, auditChange{
+					Field: "agents", Before: beforeAgentsAudit, After: afterAgentsAudit,
+				})
+			}
+			setAudit(r, auditActionUpdate, auditResourceAPIKey, id, before.Name, changes...)
 		}
 		if rateLimitsProvided {
 			if err := store.ReplaceAPIKeyModelRateLimits(r.Context(), id, rateLimitRows); err != nil {
 				writeMutationError(w, err)
 				return
 			}
+			beforeAudit := modelRateLimitAuditRows(beforeRateLimits)
+			afterAudit := modelRateLimitAuditRows(rateLimitRows)
+			if !reflect.DeepEqual(beforeAudit, afterAudit) {
+				changes = append(changes, auditChange{
+					Field: "model_rate_limits", Before: beforeAudit, After: afterAudit,
+				})
+			}
+			setAudit(r, auditActionUpdate, auditResourceAPIKey, id, before.Name, changes...)
 		}
 		key, err := store.UpdateAPIKey(r.Context(), id, fields)
 		if err != nil {
 			writeLookupError(w, err, "key")
 			return
 		}
+		changes = append(changes, keyScalarAuditChanges(before, fields)...)
+		setAudit(r, auditActionUpdate, auditResourceAPIKey, key.ID, key.Name, changes...)
 		resp, err := dto.BuildKeyResponse(r.Context(), store, key)
 		if err != nil {
 			writeInternalError(w, err)
@@ -367,6 +570,10 @@ func handleUpdateKey(store *model.Store) http.HandlerFunc {
 
 func handleDeleteKey(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := requestScope(w, r)
+		if !ok {
+			return
+		}
 		id, ok := httpx.ParseUintID(r, "id")
 		if !ok {
 			httpx.WriteError(w, http.StatusBadRequest, "invalid key id")
@@ -377,10 +584,14 @@ func handleDeleteKey(store *model.Store) http.HandlerFunc {
 			writeLookupError(w, err, "key")
 			return
 		}
+		if !requireKeyAccess(w, r, store, scope, key) {
+			return
+		}
 		if err := store.DeleteAPIKey(r.Context(), id); err != nil {
 			writeInternalError(w, err)
 			return
 		}
+		setAudit(r, auditActionDelete, auditResourceAPIKey, key.ID, key.Name)
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 		emitKeyDisabled(key, keyDisabledReasonDeleted)
 	}
@@ -388,6 +599,10 @@ func handleDeleteKey(store *model.Store) http.HandlerFunc {
 
 func handleRotateKey(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := requestScope(w, r)
+		if !ok {
+			return
+		}
 		id, ok := httpx.ParseUintID(r, "id")
 		if !ok {
 			httpx.WriteError(w, http.StatusBadRequest, "invalid key id")
@@ -398,11 +613,16 @@ func handleRotateKey(store *model.Store) http.HandlerFunc {
 			writeLookupError(w, err, "key")
 			return
 		}
+		if !requireKeyAccess(w, r, store, scope, key) {
+			return
+		}
 		plain, displayPrefix, err := store.RotateAPIKey(r.Context(), id)
 		if err != nil {
 			writeInternalError(w, err)
 			return
 		}
+		// 轮换只记录动作，绝不写入新旧明文 token。
+		setAudit(r, auditActionRotate, auditResourceAPIKey, key.ID, key.Name)
 		key.ProxyTokenPrefix = displayPrefix
 		resp, err := dto.BuildKeyResponse(r.Context(), store, key)
 		if err != nil {
@@ -423,6 +643,84 @@ func emitKeyDisabled(k *model.APIKey, reason string) {
 		"user_id": k.UserID,
 		"reason":  reason,
 	})
+}
+
+// keyAccessAllowed 判断当前角色能否管理目标密钥：系统管理员不受限，
+// 受限角色仅覆盖属主为授权作用域内项目的密钥。
+func keyAccessAllowed(ctx context.Context, store *model.Store, scope adminScope, key *model.APIKey) (bool, error) {
+	if scope.all {
+		return true, nil
+	}
+	owner, err := store.GetUserByID(ctx, key.UserID)
+	if err != nil {
+		if model.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return scopeAllowsKey(scope, key, owner), nil
+}
+
+// requireKeyAccess 校验目标密钥的管理权限；不在作用域内统一按 key not found 响应。
+func requireKeyAccess(
+	w http.ResponseWriter,
+	r *http.Request,
+	store *model.Store,
+	scope adminScope,
+	key *model.APIKey,
+) bool {
+	allowed, err := keyAccessAllowed(r.Context(), store, scope, key)
+	if err != nil {
+		writeInternalError(w, err)
+		return false
+	}
+	if !allowed {
+		httpx.WriteError(w, http.StatusNotFound, "key not found")
+		return false
+	}
+	return true
+}
+
+// scopedKeyOwnerIDs 返回作用域内可管理密钥的项目属主 ID 集合。
+func scopedKeyOwnerIDs(ctx context.Context, store *model.Store, scope adminScope) (map[uint]struct{}, error) {
+	projects, err := store.ListUsersByType(ctx, model.UserTypeProject)
+	if err != nil {
+		return nil, err
+	}
+	ids := make(map[uint]struct{}, len(projects))
+	for i := range projects {
+		if scopeAllowsProject(scope, &projects[i]) {
+			ids[projects[i].ID] = struct{}{}
+		}
+	}
+	return ids, nil
+}
+
+// validateKeyBindingModelScope 校验密钥绑定不超出属主的有效允许模型集合：
+// 未配置任何白名单时不限制；wildcard 0 跳过校验（运行时仍按白名单过滤）。
+// 返回英文提示文案（空串 = 通过）与存储错误。
+func validateKeyBindingModelScope(
+	ctx context.Context,
+	store *model.Store,
+	ownerID, groupID uint,
+	bindings []uint,
+) (string, error) {
+	allowed, restricted, err := store.EffectiveAllowedModelIDs(ctx, ownerID, groupID)
+	if err != nil {
+		return "", err
+	}
+	if !restricted {
+		return "", nil
+	}
+	for _, id := range bindings {
+		if id == 0 {
+			continue
+		}
+		if _, ok := allowed[id]; !ok {
+			return fmt.Sprintf("model %d not available for this user", id), nil
+		}
+	}
+	return "", nil
 }
 
 // parseCreateExpiresAt 解析创建请求的 expires_at（可选，RFC3339；空串视为未设置）。
@@ -476,14 +774,35 @@ func keyMCPServersExist(ctx context.Context, store *model.Store, grants []model.
 	return true, nil
 }
 
-// normalizeKeyRules 规范化密钥级配额文本：
+// keyAgentsExist 校验授权引用的 Agent 都存在，避免写入幽灵授权行。
+func keyAgentsExist(ctx context.Context, store *model.Store, grants []model.APIKeyAgent) (bool, error) {
+	if len(grants) == 0 {
+		return true, nil
+	}
+	rows, err := store.ListAgents(ctx, false)
+	if err != nil {
+		return false, err
+	}
+	known := make(map[uint]struct{}, len(rows))
+	for i := range rows {
+		known[rows[i].ID] = struct{}{}
+	}
+	for i := range grants {
+		if _, ok := known[grants[i].AgentID]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// normalizeOptionalRules 规范化可选的周期配额文本（密钥级 / 用户级）：
 //   - 空串（或仅空白）= 清除/未配置，原样返回空串（检查时不限制）；
 //   - 其余非空值必须是合法 JSON 数组，并经配额规则校验与规范化后返回。
-func normalizeKeyRules(raw string) (string, error) {
+func normalizeOptionalRules(raw, unit string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return "", nil
 	}
-	return normalizeRulesJSON("token_quota_rules", raw)
+	return normalizeRulesJSON("token_quota_rules", raw, unit)
 }
 
 // resolveModelRateLimitMaps 把「下游名 → 上限」解析成「service_model_id → 上限」：
@@ -549,6 +868,103 @@ func mergeModelRateLimitRows(
 			continue
 		}
 		out = append(out, row)
+	}
+	return out
+}
+
+// keyScalarAuditChanges 比较密钥标量字段的更新前后值，只记录实际变化项。
+func keyScalarAuditChanges(before *model.APIKey, fields map[string]any) []auditChange {
+	changes := make([]auditChange, 0, len(fields))
+	if v, ok := fields["name"].(string); ok && v != before.Name {
+		changes = append(changes, auditChange{Field: "name", Before: before.Name, After: v})
+	}
+	if v, ok := fields["max_tokens"].(int); ok && v != before.MaxTokens {
+		changes = append(changes, auditChange{Field: "max_tokens", Before: before.MaxTokens, After: v})
+	}
+	if v, ok := fields["rpm_limit"].(int); ok && v != before.RPMLimit {
+		changes = append(changes, auditChange{Field: "rpm_limit", Before: before.RPMLimit, After: v})
+	}
+	if v, ok := fields["tpm_limit"].(int); ok && v != before.TPMLimit {
+		changes = append(changes, auditChange{Field: "tpm_limit", Before: before.TPMLimit, After: v})
+	}
+	if v, ok := fields["max_parallel_requests"].(int); ok && v != before.MaxParallelRequests {
+		changes = append(changes, auditChange{Field: "max_parallel_requests", Before: before.MaxParallelRequests, After: v})
+	}
+	if v, ok := fields["token_quota_rules"].(string); ok && v != before.TokenQuotaRules {
+		changes = append(changes, auditChange{
+			Field: "token_quota_rules", Before: before.TokenQuotaRules, After: v,
+		})
+	}
+	if v, ok := fields["enabled"].(bool); ok && v != before.Enabled {
+		changes = append(changes, auditChange{Field: "enabled", Before: before.Enabled, After: v})
+	}
+	if _, ok := fields["expires_at"]; ok {
+		changed := false
+		switch v := fields["expires_at"].(type) {
+		case *time.Time:
+			changed = before.ExpiresAt == nil || !before.ExpiresAt.Equal(*v)
+		case nil:
+			changed = before.ExpiresAt != nil
+		}
+		if changed {
+			changes = append(changes, auditChange{
+				Field: "expires_at", Before: before.ExpiresAt, After: fields["expires_at"],
+			})
+		}
+	}
+	return changes
+}
+
+// keyMCPGrantAuditRows 把密钥级 MCP 授权整理成稳定排序的审计摘要。
+func keyMCPGrantAuditRows(rows []model.APIKeyMCPServer) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for i := range rows {
+		out = append(out, map[string]any{
+			"server_id":     rows[i].MCPServerID,
+			"allowed_tools": jsonListAuditValue(rows[i].AllowedTools),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i]["server_id"].(uint) < out[j]["server_id"].(uint)
+	})
+	return out
+}
+
+// keyAgentAuditRows 把密钥级 Agent 授权整理成稳定排序的审计行 ID 列表。
+func keyAgentAuditRows(rows []model.APIKeyAgent) []uint {
+	out := make([]uint, 0, len(rows))
+	for i := range rows {
+		out = append(out, rows[i].AgentID)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// jsonListAuditValue 将落库的 JSON 数组文本转回数组；空串或非法文本统一呈现为空数组。
+func jsonListAuditValue(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return []string{}
+	}
+	return out
+}
+
+// modelRateLimitAuditRows 把按模型限流行整理成稳定排序的审计摘要。
+func modelRateLimitAuditRows(rows []model.APIKeyModelRateLimit) []map[string]any {
+	sorted := append([]model.APIKeyModelRateLimit(nil), rows...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ServiceModelID < sorted[j].ServiceModelID
+	})
+	out := make([]map[string]any, 0, len(sorted))
+	for _, row := range sorted {
+		out = append(out, map[string]any{
+			"service_model_id": row.ServiceModelID,
+			"rpm_limit":        row.RPMLimit,
+			"tpm_limit":        row.TPMLimit,
+		})
 	}
 	return out
 }

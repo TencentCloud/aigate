@@ -31,12 +31,12 @@ func TestResolveUpstreamByIDRejectsDownstream(t *testing.T) {
 
 	down := mustCreateServiceModel(t, store, "downstream-reject")
 
-	if _, err := store.ResolveUpstreamByID(ctx, down.ID); !errors.Is(err, model.ErrNotUpstreamModel) {
+	if _, err := store.ResolveUpstreamByID(ctx, down.ID, ""); !errors.Is(err, model.ErrNotUpstreamModel) {
 		t.Fatalf("ResolveUpstreamByID(down %d) error = %v, want ErrNotUpstreamModel", down.ID, err)
 	}
 
 	// 不存在的 ID 也不得成功。
-	if _, err := store.ResolveUpstreamByID(ctx, 999999); err == nil {
+	if _, err := store.ResolveUpstreamByID(ctx, 999999, ""); err == nil {
 		t.Fatal("ResolveUpstreamByID(missing) 应返回错误")
 	}
 
@@ -47,7 +47,7 @@ func TestResolveUpstreamByIDRejectsDownstream(t *testing.T) {
 	if err := store.CreateProviderModel(ctx, up); err != nil {
 		t.Fatalf("create provider model: %v", err)
 	}
-	res, err := store.ResolveUpstreamByID(ctx, up.ID)
+	res, err := store.ResolveUpstreamByID(ctx, up.ID, "")
 	if err != nil {
 		t.Fatalf("ResolveUpstreamByID(up %d): %v", up.ID, err)
 	}

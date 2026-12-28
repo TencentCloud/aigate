@@ -52,8 +52,9 @@
 
 ## Langfuse 实现配置
 
-两个 Langfuse 实现共用同一份配置解析：配置是一个 JSON 对象，`{}`（或空值）表示「用实现
-默认值」；`DisallowUnknownFields`，拼错的键是启动错误，不做静默归一。
+两个 Langfuse 实现共用同一份配置解析：配置是一个 JSON 对象；可选键缺省取下面的默认值，
+`public_key` 与 `secret_key` 必填（因此 `{}` 会启动失败）。`DisallowUnknownFields`，拼错的键
+是启动错误，不做静默归一。
 
 ```json
 {
@@ -150,8 +151,8 @@ aigate -callback=langfuse -callback-config-file=/etc/aigate/callback.json
 
 **模型名口径。** `model`（`ModelResolved`）是实际服务请求的**上游** `model_id`——与计费和 Langfuse
 共用的记账口径；未解析出上游时回退到 `model_requested`。`metadata.model_requested` 是请求体里
-解析出的**下游服务模型名**（与数据面响应体回显一致）。两者刻意不同：回调报上游名，面向客户端的
-响应报下游名。
+解析出的**原始模型名**——客户端发来的下游服务模型名，可能是全局别名；数据面响应体回显规范名。
+因此回调的 `model` 报上游名，别名请求的 `model_requested` 也与响应里的规范名不同。
 
 `metadata.attempts` 是**模型级尝试次数（fallback 循环轮次）**，由三个 fallback 循环在每次
 上游尝试开始时累计，**不是物理请求数**：L1 重试（连接失败、`429`、`5xx`、`529` 的自动重试）
@@ -188,8 +189,8 @@ Basic auth（`public_key` / `secret_key`）、`Content-Type: application/json`�
 | `langfuse.observation.metadata` | 字段与省略规则同上文 `metadata` 行（含网关 `request_id`）的 JSON 字符串 |
 
 **traceId 归一**：OTLP 要求 32 位 hex 的 `traceId`。默认取网关请求 id（本身即 32 hex）；
-客户端自定义 `X-Langfuse-Trace-Id` 且不是 32 位 hex 时，经 **sha256 派生**（取前 16 字节的
-hex）作为 `traceId`，此时 `traceId` 既不等于客户端传入值，也不等于网关请求 id。网关
+客户端自定义 `X-Langfuse-Trace-Id` 且不是 32 位 hex、或为全零 32 位 hex 时，经 **sha256 派生**
+（取前 16 字节的 hex）作为 `traceId`，此时 `traceId` 既不等于客户端传入值，也不等于网关请求 id。网关
 `request_id` 始终在 `langfuse.observation.metadata` 里，按请求对账请用该字段；`session.id`
 仍取 `X-Langfuse-Session-Id`。
 
@@ -219,10 +220,15 @@ aigate -callback=langfuse_otel -callback-config-file=/etc/aigate/callback.json
 
 ## 限制与风险
 
-- **内容默认外发**：`log_content=true`（默认）把 prompt/补全全文推给 Langfuse；`log_content=false`
-  时 `input` / `output` 均为 `redacted-by-aigate`，错误文案同样脱敏为 `redacted-by-aigate`
+- **内容默认外发**：`log_content=true`（默认）把 prompt/补全正文推给 Langfuse（keyword 护栏
+  命中的 PII 片段先掩码，见下）；`log_content=false` 时 `input` / `output` 均为
+  `redacted-by-aigate`，错误文案同样脱敏为 `redacted-by-aigate`
   （`langfuse` 写在 `statusMessage`，`langfuse_otel` 写在 `langfuse.observation.status_message`）；
   模型参数与 metadata 仍按原样上报。凭据放 `-callback-config-file`（0600）。
+- **护栏命中的 PII 在采集前先掩码**：请求/响应正文里的 keyword 护栏命中片段在中间件拼装事件前
+  替换为掩码片段（`ab****om`；≤4 个字符整体变为 `****`），因此原文与可逆令牌都不会外发；
+  未被任何护栏规则命中的 PII 在 `log_content=true` 时仍按原文外发，`log_content=false` 时全部
+  内容替换为 `redacted-by-aigate`。
 - **脱敏边界明确**：`log_content=false` 时 `user.id`（请求体 `user` / Anthropic
   `metadata.user_id`）、`session.id`（`X-Langfuse-Session-Id` 头）与 `model.parameters`
   （`langfuse.observation.model.parameters`）里的 `stop` / `stop_sequences` 仍按原样上报；

@@ -14,6 +14,7 @@
 package proxy_test
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/model"
 	"aigate/internal/proxy"
 )
@@ -364,6 +366,38 @@ func responsesTextOf(resp map[string]any) string {
 	return text
 }
 
+// assertResponsesEnvelope 断言响应体带有官方 Response required 字段与基本类型。
+func assertResponsesEnvelope(t *testing.T, label string, resp map[string]any) {
+	t.Helper()
+	for _, field := range []string{
+		"id", "object", "access_programs", "created_at", "error", "incomplete_details",
+		"instructions", "model", "tools", "tool_choice", "metadata",
+		"parallel_tool_calls", "temperature", "top_p", "status", "output",
+	} {
+		if _, ok := resp[field]; !ok {
+			t.Fatalf("%s: response missing required field %q: %v", label, field, resp)
+		}
+	}
+	if _, ok := resp["created_at"].(float64); !ok {
+		t.Fatalf("%s: created_at type = %T, want number", label, resp["created_at"])
+	}
+	if _, ok := resp["tools"].([]any); !ok {
+		t.Fatalf("%s: tools type = %T, want array", label, resp["tools"])
+	}
+	if _, ok := resp["metadata"].(map[string]any); !ok {
+		t.Fatalf("%s: metadata type = %T, want object", label, resp["metadata"])
+	}
+	if _, ok := resp["parallel_tool_calls"].(bool); !ok {
+		t.Fatalf("%s: parallel_tool_calls type = %T, want bool", label, resp["parallel_tool_calls"])
+	}
+	if _, ok := resp["output"].([]any); !ok {
+		t.Fatalf("%s: output type = %T, want array", label, resp["output"])
+	}
+	if _, ok := resp["status"].(string); !ok {
+		t.Fatalf("%s: status type = %T, want string", label, resp["status"])
+	}
+}
+
 // setupBackground 建模型与两把密钥（本人 / 他人），返回本人在用的 token 与他人 token。
 func setupBackground(t *testing.T, e *env) (string, string) {
 	t.Helper()
@@ -511,6 +545,208 @@ func TestResponseBackground_ReturnsQueued(t *testing.T) {
 	waitTerminalTracked(t, e, token, id, tr)
 	if !tr.has(model.ResponseStateStatusQueued) {
 		t.Fatalf("status sequence %v must contain queued (state machine starts at queued)", tr.snapshot())
+	}
+}
+
+// TestResponseBackground_QueuedBodyMeetsContract：background 同步回包（及此刻 GET 的同一份
+// queued 快照）必须满足官方 Response required 字段，created_at 是创建时刻而不是旧的 created。
+func TestResponseBackground_QueuedBodyMeetsContract(t *testing.T) {
+	gate := newBackgroundGate()
+	e := newEnv(t, respondChatGate(gate, responsesOKChatBody))
+	t.Cleanup(gate.closeGate)
+	token, _ := setupBackground(t, e)
+
+	before := time.Now().Unix()
+	resp := e.postResponses(t, token, `{"model":"mock-a","background":true,"instructions":"be brief",`+
+		`"temperature":0.4,"metadata":{"tag":"bg"},"input":"hi queued"}`)
+	assertStatus(t, resp, http.StatusOK)
+	out := decodeResponsesBody(t, readBody(t, resp))
+
+	assertResponsesEnvelope(t, "queued", out)
+	if _, ok := out["created"]; ok {
+		t.Fatalf("queued response must not carry legacy created field: %v", out)
+	}
+	if got, _ := out["status"].(string); got != model.ResponseStateStatusQueued {
+		t.Fatalf("status = %q, want queued", got)
+	}
+	if got, _ := out["created_at"].(float64); int64(got) < before || int64(got) > time.Now().Unix()+1 {
+		t.Fatalf("created_at = %v, want creation timestamp near %d", out["created_at"], before)
+	}
+	if out["instructions"] != "be brief" || out["temperature"] != 0.4 {
+		t.Fatalf("echo fields missing on queued response: %v", out)
+	}
+	if meta, ok := out["metadata"].(map[string]any); !ok || meta["tag"] != "bg" {
+		t.Fatalf("metadata = %v, want {tag:bg}", out["metadata"])
+	}
+	if store, ok := out["store"].(bool); !ok || !store {
+		t.Fatalf("store = %v, want true", out["store"])
+	}
+
+	// queued 快照已包含全部 required 字段，GET 输出应与 POST 回包逐字节一致。
+	if got := readBody(t, e.getResponse(t, token, out["id"].(string))); got != mustJSON(t, out) {
+		t.Fatalf("GET right after POST = %q, want byte-identical queued body", got)
+	}
+	gate.release_()
+	waitResponseStatus(t, e, token, out["id"].(string), model.ResponseStateStatusCompleted)
+}
+
+// mustJSON 把响应对象重新编码，用于与 GET 回包做字节级比较。
+func mustJSON(t *testing.T, v map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal response: %v", err)
+	}
+	return string(raw)
+}
+
+// TestResponseBackground_TerminalBodiesNormalized：conversion 与 passthrough 两条后台终态路径
+// 落库的 body 与 GET 输出都满足契约，且 output item id 在归一化后生成。
+func TestResponseBackground_TerminalBodiesNormalized(t *testing.T) {
+	t.Run("conversion", func(t *testing.T) {
+		e := newEnv(t, respondConstantJSON(http.StatusOK, responsesOKChatBody))
+		m := mustCreateProviderModel(t, e.store, newProviderModel("mock-a", e.upstream.URL))
+		_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+		id, _ := postBackground(t, e, token, "hello background")
+		out := waitResponseStatus(t, e, token, id, model.ResponseStateStatusCompleted)
+		assertResponsesEnvelope(t, "conversion terminal", out)
+		if _, ok := out["created"]; ok {
+			t.Fatalf("terminal response must not carry legacy created field: %v", out)
+		}
+
+		row, ok := storedResponse(t, e, id)
+		if !ok {
+			t.Fatalf("stored row missing for %q", id)
+		}
+		stored := decodeResponsesBody(t, string(row.ResponseBody))
+		assertResponsesEnvelope(t, "conversion stored", stored)
+	})
+
+	t.Run("passthrough", func(t *testing.T) {
+		e := newEnv(t, respondConstantJSON(http.StatusOK, okResponsesBody))
+		m := mustCreateProviderModel(t, e.store, newResponsesProviderModel("mock-responses", e.upstream.URL))
+		_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+		resp := e.postResponses(t, token, `{"model":"mock-responses","input":"native background","background":true}`)
+		assertStatus(t, resp, http.StatusOK)
+		id, _ := decodeResponsesBody(t, readBody(t, resp))["id"].(string)
+		out := waitResponseStatus(t, e, token, id, model.ResponseStateStatusCompleted)
+		assertResponsesEnvelope(t, "passthrough terminal", out)
+		output, ok := out["output"].([]any)
+		if !ok || len(output) == 0 {
+			t.Fatalf("output = %v, want an item", out["output"])
+		}
+		item, _ := output[0].(map[string]any)
+		if item["id"] != id+"_msg" {
+			t.Fatalf("output item id = %v, want %s_msg", item["id"], id)
+		}
+
+		row, ok := storedResponse(t, e, id)
+		if !ok {
+			t.Fatalf("stored row missing for %q", id)
+		}
+		stored := decodeResponsesBody(t, string(row.ResponseBody))
+		assertResponsesEnvelope(t, "passthrough stored", stored)
+	})
+}
+
+// TestResponseBackground_GetNormalizesLegacyRowWithoutWrite：历史缺字段行在 GET 输出中补齐
+// required 字段，但不回写数据库。
+func TestResponseBackground_GetNormalizesLegacyRowWithoutWrite(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, responsesOKChatBody))
+	token, _ := setupBackground(t, e)
+
+	const legacy = `{"id":"resp_legacy000000000000000000000000","object":"response","status":"completed",` +
+		`"output":[],"usage":null}`
+	row := &model.ResponseState{
+		ID:           "resp_legacy000000000000000000000000",
+		OwnerUserID:  e.user.ID,
+		Status:       model.ResponseStateStatusCompleted,
+		ResponseBody: []byte(legacy),
+	}
+	if err := e.store.CreateResponseState(ctx(), row); err != nil {
+		t.Fatalf("seed legacy response state: %v", err)
+	}
+
+	out := decodeResponsesBody(t, readBody(t, e.getResponse(t, token, row.ID)))
+	assertResponsesEnvelope(t, "legacy GET", out)
+	if out["id"] != row.ID || out["status"] != model.ResponseStateStatusCompleted {
+		t.Fatalf("legacy GET overwrote known fields: %v", out)
+	}
+
+	after, ok := storedResponse(t, e, row.ID)
+	if !ok {
+		t.Fatalf("legacy row disappeared")
+	}
+	if string(after.ResponseBody) != legacy {
+		t.Fatalf("GET mutated stored response_body:\n got=%s\nwant=%s", after.ResponseBody, legacy)
+	}
+}
+
+// TestResponseBackground_CancelResponseMeetsContract：取消回包与后续 GET 的 status 一致，
+// required 字段齐全，store 保持 true。
+func TestResponseBackground_CancelResponseMeetsContract(t *testing.T) {
+	gate := newBackgroundGate()
+	e := newEnv(t, respondChatGate(gate, responsesOKChatBody))
+	t.Cleanup(gate.closeGate)
+	token, _ := setupBackground(t, e)
+
+	id, _ := postBackground(t, e, token, "cancel contract")
+	gate.waitEntered(t, "background task")
+	waitAnyStatus(t, e, token, id,
+		[]string{model.ResponseStateStatusInProgress, model.ResponseStateStatusQueued})
+
+	cancelResp := e.cancelResponse(t, token, id)
+	assertStatus(t, cancelResp, http.StatusOK)
+	cancelRaw := readBody(t, cancelResp)
+	cancelled := decodeResponsesBody(t, cancelRaw)
+	assertResponsesEnvelope(t, "cancel", cancelled)
+	if cancelled["status"] != model.ResponseStateStatusCancelled {
+		t.Fatalf("cancel status = %v, want cancelled", cancelled["status"])
+	}
+	if store, ok := cancelled["store"].(bool); !ok || !store {
+		t.Fatalf("cancel store = %v, want true", cancelled["store"])
+	}
+
+	got := decodeResponsesBody(t, readBody(t, e.getResponse(t, token, id)))
+	assertResponsesEnvelope(t, "GET after cancel", got)
+	if got["status"] != model.ResponseStateStatusCancelled || got["store"] != true {
+		t.Fatalf("GET after cancel = status %v store %v, want cancelled/true", got["status"], got["store"])
+	}
+	gate.release_()
+}
+
+// TestResponseBackground_FailedBodyMeetsContract：后台失败 body 的 error 同时带有
+// message / code / param，且类型符合契约（code/param 可为 null 或 string）。
+func TestResponseBackground_FailedBodyMeetsContract(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusInternalServerError, `{"error":{"message":"boom"}}`))
+	token, _ := setupBackground(t, e)
+
+	id, _ := postBackground(t, e, token, "upstream down")
+	out := waitResponseStatus(t, e, token, id, model.ResponseStateStatusFailed)
+	assertResponsesEnvelope(t, "failed", out)
+
+	errObj, ok := out["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("failed error = %v, want object", out["error"])
+	}
+	if msg, ok := errObj["message"].(string); !ok || msg == "" {
+		t.Fatalf("failed error.message = %v, want non-empty string", errObj["message"])
+	}
+	if _, ok := errObj["type"].(string); !ok {
+		t.Fatalf("failed error.type = %v, want string", errObj["type"])
+	}
+	for _, field := range []string{"code", "param"} {
+		v, exists := errObj[field]
+		if !exists {
+			t.Fatalf("failed error missing %q: %v", field, errObj)
+		}
+		if v != nil {
+			if _, ok := v.(string); !ok {
+				t.Fatalf("failed error.%s = %v (%T), want string or null", field, v, v)
+			}
+		}
 	}
 }
 
@@ -927,9 +1163,7 @@ func TestResponseBackground_PreflightRejectionHasNoRow(t *testing.T) {
 // 未超过后台超时的在途行与已完成的旧行都不受影响。
 func TestResponseBackground_StaleInProgressMarkedFailed(t *testing.T) {
 	store, _ := newTestStore(t)
-	usage := proxy.NewUsageWriter(store, 0, nil)
-	usage.Start()
-	t.Cleanup(func() { usage.Stop(t.Context()) })
+	usage := accounting.NewRecorder(store, nil)
 
 	now := time.Now().UTC()
 	seed := func(id, status string, age time.Duration) {
@@ -1290,5 +1524,75 @@ func TestResponsesIngress_StreamingErrorStillLogsUsage(t *testing.T) {
 	}
 	if row.APIKeyID == 0 {
 		t.Fatalf("usage row must be attributed to the calling key, got %+v", row)
+	}
+}
+
+// TestResponseBackgroundRecordsRawUserAgent 覆盖后台任务脱离请求链后仍能恢复原始 User-Agent：
+// 快照里的 UA 经 runResponseBackground 挂回后台 ctx，最终由 UsageWriter 落进观察列表。
+func TestResponseBackgroundRecordsRawUserAgent(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, responsesOKChatBody))
+	token, _ := setupBackground(t, e)
+	const ua = "BgClient/7.3 (raw)"
+
+	resp := postResponsesWithUserAgent(t, e, token,
+		`{"model":"mock-a","input":"hi background","background":true}`, ua)
+	assertStatus(t, resp, http.StatusOK)
+	id, _ := decodeResponsesBody(t, readBody(t, resp))["id"].(string)
+	if id == "" {
+		t.Fatal("background response has no id")
+	}
+	waitResponseStatus(t, e, token, id, model.ResponseStateStatusCompleted)
+	e.stopUsage()
+	e.drainUsageOutbox(t)
+
+	rows, err := e.store.ListAgentUASamples(ctx())
+	if err != nil {
+		t.Fatalf("list agent ua samples: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("agent_ua_samples 行数 = %d, want 1: %+v", len(rows), rows)
+	}
+	if rows[0].UserAgent != ua || rows[0].RequestCount != 1 {
+		t.Fatalf("agent_ua_samples[0] = %+v, want user_agent=%q request_count=1", rows[0], ua)
+	}
+}
+
+// TestResponseBackground_CopiesTurnAndRequestID：后台任务脱离请求链后，用量行仍须带上
+// 后台提交时的轮次归属（header 来源与原始轮次 ID）以及请求日志行 ID。
+func TestResponseBackground_CopiesTurnAndRequestID(t *testing.T) {
+	logs := &logEntries{}
+	e := newEnv(t, respondConstantJSON(http.StatusOK, responsesOKChatBody), requestLogMiddleware(logs))
+	m := mustCreateProviderModel(t, e.store, newProviderModel("mock-a", e.upstream.URL))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+	req, err := http.NewRequest(http.MethodPost, e.server.URL+responsesPath,
+		strings.NewReader(`{"model":"mock-a","input":"hi","background":true}`))
+	if err != nil {
+		t.Fatalf("build background responses request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Conversation-Request-ID", "bg-turn-1")
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatalf("do background responses request: %v", err)
+	}
+	assertStatus(t, resp, http.StatusOK)
+	out := decodeResponsesBody(t, readBody(t, resp))
+	id, _ := out["id"].(string)
+	waitResponseStatus(t, e, token, id, model.ResponseStateStatusCompleted)
+
+	row := responsesLatestUsage(t, e)
+	if row.TurnSource != "header" {
+		t.Fatalf("TurnSource = %q, want header", row.TurnSource)
+	}
+	if row.TurnID != "bg-turn-1" {
+		t.Fatalf("TurnID = %q, want bg-turn-1", row.TurnID)
+	}
+	if len(row.TurnKey) == 0 {
+		t.Fatal("TurnKey is empty, want a non-empty turn key")
+	}
+	if row.RequestID == "" || row.RequestID != logs.last(t).ID {
+		t.Fatalf("RequestID = %q, want request log entry id %q", row.RequestID, logs.last(t).ID)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,15 +32,15 @@ import (
 // modelResponse 是模型的对外表示：绝不包含 api_key。
 type modelResponse struct {
 	ID uint `json:"id"`
-	// Kind 是资源种类（up / down），所有模型响应共用 kindOf；协议值输出在 protocol_type。
-	Kind         string `json:"kind"`
-	Provider     string `json:"provider"`
-	ModelID      string `json:"model_id"`
-	ModelName    string `json:"model_name"`
-	URL          string `json:"url"`
-	CredentialID uint   `json:"credential_id"`
-	ProtocolType string `json:"protocol_type"`
-	// Mode 是只读模型类型（chat / embedding / decisions），由 ProtocolType 派生；
+	// Kind 是资源种类（up / down），所有模型响应共用 kindOf；协议集合输出在 protocol_types。
+	Kind          string   `json:"kind"`
+	Provider      string   `json:"provider"`
+	ModelID       string   `json:"model_id"`
+	ModelName     string   `json:"model_name"`
+	URL           string   `json:"url"`
+	CredentialID  uint     `json:"credential_id"`
+	ProtocolTypes []string `json:"protocol_types"`
+	// Mode 是只读模型类型（chat / embedding / rerank / decisions / image），由 ProtocolTypes 派生；
 	// 与 GET /v1/models 的 mode 同源同值。
 	Mode              string            `json:"mode"`
 	BillingMode       string            `json:"billing_mode"`
@@ -82,7 +83,7 @@ type modelCreateRequest struct {
 	ModelName         string           `json:"model_name"`
 	URL               string           `json:"url"`
 	CredentialID      *uint            `json:"credential_id"`
-	ModelType         string           `json:"model_type"`
+	ProtocolTypes     []string         `json:"protocol_types"`
 	BillingMode       string           `json:"billing_mode"`
 	CustomHTTPHeaders *json.RawMessage `json:"custom_http_headers"`
 	QuotaDay          *int             `json:"quota_day"`
@@ -106,7 +107,7 @@ type modelUpdateRequest struct {
 	ModelName         *string          `json:"model_name"`
 	URL               *string          `json:"url"`
 	CredentialID      *uint            `json:"credential_id"`
-	ModelType         *string          `json:"model_type"`
+	ProtocolTypes     *[]string        `json:"protocol_types"`
 	BillingMode       *string          `json:"billing_mode"`
 	CustomHTTPHeaders *json.RawMessage `json:"custom_http_headers"`
 	QuotaDay          *int             `json:"quota_day"`
@@ -141,13 +142,17 @@ func buildModelFromCreateRequest(req *modelCreateRequest) (*model.AIModel, map[s
 	if !ok {
 		return nil, nil, "currency must be a 3-letter ISO 4217 code"
 	}
-	billingMode, msg := resolveBillingMode(req.ModelType, req.BillingMode)
+	protocols, msg := normalizeModelProtocols(req.ProtocolTypes)
+	if msg != "" {
+		return nil, nil, msg
+	}
+	billingMode, msg := resolveBillingMode(protocols[0], req.BillingMode)
 	if msg != "" {
 		return nil, nil, msg
 	}
 	m := &model.AIModel{
 		Provider: req.Provider, ModelID: req.ModelID, ModelName: req.ModelName,
-		URL: req.URL, ProtocolType: req.ModelType, BillingMode: billingMode,
+		URL: req.URL, Protocols: protocols, BillingMode: billingMode,
 		CustomHTTPHeaders: headers, CompatOptions: compat,
 		QuotaDay: -1, Enabled: true, Currency: currency,
 		RPMLimit:          0,
@@ -217,6 +222,9 @@ func handleCreateModel(store *model.Store, src *billing.StoreSource) http.Handle
 		}
 		// 新模型的计价配置即刻对数据面生效（没有自动失效钩子）。
 		invalidateModel(src, m.ID)
+		// 审计：记录新建模型的关键可配置字段。
+		setAudit(r, auditActionCreate, auditResourceProviderModel, m.ID, providerModelAuditName(m),
+			providerModelCreateAuditChanges(m)...)
 		httpx.WriteJSON(w, http.StatusCreated, toModelResponse(m))
 	}
 }
@@ -287,7 +295,7 @@ func handleUpdateModel(store *model.Store, src *billing.StoreSource) http.Handle
 		// 判据用 CountManualProviderModelTargets（手工关联边）而不是密钥绑定数：密钥只绑定下游名，
 		// 从不直接引用上游，`/admin/keys` 的写路径根本不产生可计数的上游绑定行——
 		// 按密钥绑定数判断会让这道防御在生产上永远为 0（看起来有校验，实际不生效）。
-		if req.ModelType != nil && provider.ProtocolFamily(*req.ModelType) != provider.ProtocolFamily(before.ProtocolType) {
+		if req.ProtocolTypes != nil && modelProtocolFamily(*req.ProtocolTypes) != modelProtocolFamily(before.Protocols) {
 			targets, err := store.CountManualProviderModelTargets(r.Context(), id)
 			if err != nil {
 				writeInternalError(w, err)
@@ -295,7 +303,7 @@ func handleUpdateModel(store *model.Store, src *billing.StoreSource) http.Handle
 			}
 			if targets > 0 {
 				httpx.WriteError(w, http.StatusBadRequest,
-					fmt.Sprintf("upstream model is a target of %d service model(s); detach it before changing model_type family",
+					fmt.Sprintf("upstream model is a target of %d service model(s); detach it before changing protocol_types family",
 						targets))
 				return
 			}
@@ -345,6 +353,9 @@ func handleUpdateModel(store *model.Store, src *billing.StoreSource) http.Handle
 		}
 		// 任何字段变更都失效该模型的计价缓存（幂等：未改计价字段时只是多读一次库）。
 		invalidateModel(src, id)
+		// 审计：只记录更新前后实际发生变化的字段。
+		setAudit(r, auditActionUpdate, auditResourceProviderModel, m.ID, providerModelAuditName(m),
+			providerModelUpdateAuditChanges(before, m)...)
 		resp, err := toModelResponseWithPrice(r, store, m)
 		if err != nil {
 			writeInternalError(w, err)
@@ -365,7 +376,8 @@ func handleDeleteModel(store *model.Store, src *billing.StoreSource, eng *guardr
 			httpx.WriteError(w, http.StatusBadRequest, "invalid model id")
 			return
 		}
-		if _, err := store.GetProviderModel(r.Context(), id); err != nil {
+		target, err := store.GetProviderModel(r.Context(), id)
+		if err != nil {
 			writeLookupError(w, err, "model")
 			return
 		}
@@ -382,6 +394,8 @@ func handleDeleteModel(store *model.Store, src *billing.StoreSource, eng *guardr
 		}
 		// 价目快照随模型同事务删除，计价缓存没有自动失效钩子。
 		invalidateModel(src, id)
+		// 审计：使用删除前读取到的实体标识；删除类 changes 为空数组。
+		setAudit(r, auditActionDelete, auditResourceProviderModel, target.ID, providerModelAuditName(target))
 		if !reloadGuardrails(w, r, eng) {
 			return
 		}
@@ -407,8 +421,8 @@ func toModelResponse(m *model.AIModel) modelResponse {
 		ModelName:         m.ModelName,
 		URL:               m.URL,
 		CredentialID:      m.CredentialID,
-		ProtocolType:      m.ProtocolType,
-		Mode:              provider.ModeForProtocol(m.ProtocolType),
+		ProtocolTypes:     []string(m.Protocols),
+		Mode:              provider.ModeForProtocols([]string(m.Protocols)),
 		BillingMode:       billingModeOrDefault(m.BillingMode),
 		CustomHTTPHeaders: m.GetCustomHTTPHeaders(),
 		QuotaDay:          m.QuotaDay,
@@ -461,6 +475,25 @@ func toModelResponsesWithPrice(r *http.Request, store *model.Store, rows []model
 	return out, nil
 }
 
+// normalizeModelProtocols 校验并规范化协议集合，返回 400 错误文案（空串表示通过）。
+func normalizeModelProtocols(protocols []string) (model.ProtocolList, string) {
+	normalized, err := model.NormalizeProtocols(protocols)
+	if err != nil {
+		return nil, "protocol_types must be one of: " + modelTypeList() + " (" + err.Error() + ")"
+	}
+	return normalized, ""
+}
+
+// modelProtocolFamily 返回协议集合所属协议族；空集合按 chat 处理（与 provider 侧兜底一致）。
+func modelProtocolFamily(protocols []string) string {
+	for _, p := range protocols {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			return provider.ProtocolFamily(trimmed)
+		}
+	}
+	return provider.FamilyChat
+}
+
 // validateModelCreate 校验模型创建请求的纯字段约束，返回错误消息（空串表示通过）。
 // 依赖存储的校验（凭据存在性等）留在 handler 内执行。
 func validateModelCreate(req *modelCreateRequest) string {
@@ -470,8 +503,8 @@ func validateModelCreate(req *modelCreateRequest) string {
 	if strings.TrimSpace(req.URL) == "" {
 		return "url is required"
 	}
-	if !validModelType(req.ModelType) {
-		return "model_type must be one of: " + modelTypeList()
+	if _, msg := normalizeModelProtocols(req.ProtocolTypes); msg != "" {
+		return msg
 	}
 	if req.ContextWindow != nil && *req.ContextWindow < 0 {
 		return "context_window must not be negative"
@@ -496,6 +529,11 @@ func validateModelCreate(req *modelCreateRequest) string {
 // validateModelUpdate 校验模型更新请求的纯字段约束，返回错误消息（空串表示通过）。
 // 与既有状态相关的约束（跨族变更、凭据存在性）留在 handler 内执行。
 func validateModelUpdate(req *modelUpdateRequest) string {
+	if req.ProtocolTypes != nil {
+		if _, msg := normalizeModelProtocols(*req.ProtocolTypes); msg != "" {
+			return msg
+		}
+	}
 	if req.ContextWindow != nil && *req.ContextWindow < 0 {
 		return "context_window must not be negative"
 	}
@@ -537,12 +575,13 @@ func modelUpdateFields(req *modelUpdateRequest) (map[string]any, string) {
 		}
 		fields["url"] = *req.URL
 	}
-	if req.ModelType != nil {
-		if !validModelType(*req.ModelType) {
-			return nil, "model_type must be one of: " + modelTypeList()
+	if req.ProtocolTypes != nil {
+		protocols, msg := normalizeModelProtocols(*req.ProtocolTypes)
+		if msg != "" {
+			return nil, msg
 		}
-		// 请求体 model_type 是协议值，落库列改名为 protocol_type（与 ai_model 列名一致）。
-		fields["protocol_type"] = *req.ModelType
+		// 协议集合落库为 JSON 文本（GORM 更新 map 不会走自定义类型的 Value）。
+		fields["protocol_type"] = protocols.JSON()
 	}
 	if req.BillingMode != nil {
 		if !model.ValidBillingMode(*req.BillingMode) {
@@ -598,18 +637,18 @@ func validModelType(t string) bool {
 	switch t {
 	case model.ModelTypeOpenAI, model.ModelTypeAnthropic, model.ModelTypeResponses,
 		model.ModelTypeDecisions, model.ModelTypeSystemOne, model.ModelTypeGemini,
-		model.ModelTypeEmbeddings, model.ModelTypeImages:
+		model.ModelTypeEmbeddings, model.ModelTypeImages, model.ModelTypeRerank:
 		return true
 	default:
 		return false
 	}
 }
 
-// modelTypeList 是 model_type 合法取值的文案（四处错误消息共用）。
+// modelTypeList 是协议合法取值的文案（discover 的 model_type 与 protocol_types 校验共用）。
 func modelTypeList() string {
 	return model.ModelTypeOpenAI + ", " + model.ModelTypeAnthropic + ", " + model.ModelTypeResponses +
 		", " + model.ModelTypeDecisions + ", " + model.ModelTypeSystemOne + ", " + model.ModelTypeGemini +
-		", " + model.ModelTypeEmbeddings + " or " + model.ModelTypeImages
+		", " + model.ModelTypeEmbeddings + ", " + model.ModelTypeImages + " or " + model.ModelTypeRerank
 }
 
 // billingModeOrDefault 把空值按 per_token 回显（加列前的存量行没有该字段）。
@@ -628,11 +667,11 @@ func IsDecisionModelType(t string) bool {
 
 // resolveBillingMode 决定创建模型时的计费口径：
 //   - 显式给出：必须是合法值；
-//   - 未给出：决策（输出通常免费）、嵌入与生图模型默认 input_only，其余默认 per_token。
+//   - 未给出：决策（输出通常免费）、嵌入、生图与重排模型默认 input_only，其余默认 per_token。
 func resolveBillingMode(modelType, requested string) (string, string) {
 	if requested == "" {
 		if IsDecisionModelType(modelType) || modelType == model.ModelTypeEmbeddings ||
-			modelType == model.ModelTypeImages {
+			modelType == model.ModelTypeImages || modelType == model.ModelTypeRerank {
 			return model.BillingModeInputOnly, ""
 		}
 		return model.BillingModePerToken, ""
@@ -704,4 +743,113 @@ func writeLookupError(w http.ResponseWriter, err error, name string) {
 		return
 	}
 	writeInternalError(w, err)
+}
+
+// providerModelAuditName 返回上游模型的审计标识：优先展示名，其次 provider/model_id。
+func providerModelAuditName(m *model.AIModel) string {
+	if m == nil {
+		return ""
+	}
+	if m.ModelName != "" {
+		return m.ModelName
+	}
+	return m.Provider + "/" + m.ModelID
+}
+
+// providerModelGroupAuditName 返回模型组的审计标识：provider/model_id。
+func providerModelGroupAuditName(m *model.AIModel) string {
+	if m == nil {
+		return ""
+	}
+	return m.Provider + "/" + m.ModelID
+}
+
+// providerModelCreateAuditChanges 描述新建上游模型的初始可配置字段（Before 恒为 nil）。
+func providerModelCreateAuditChanges(m *model.AIModel) []auditChange {
+	changes := []auditChange{
+		{Field: "provider", Before: nil, After: m.Provider},
+		{Field: "model_id", Before: nil, After: m.ModelID},
+		{Field: "model_name", Before: nil, After: m.ModelName},
+		{Field: "url", Before: nil, After: m.URL},
+		{Field: "credential_id", Before: nil, After: m.CredentialID},
+		{Field: "protocol_types", Before: nil, After: []string(m.Protocols)},
+		{Field: "billing_mode", Before: nil, After: m.BillingMode},
+		{Field: "quota_day", Before: nil, After: m.QuotaDay},
+		{Field: "rpm_limit", Before: nil, After: m.RPMLimit},
+		{Field: "tpm_limit", Before: nil, After: m.TPMLimit},
+		{Field: "enabled", Before: nil, After: m.Enabled},
+		{Field: "currency", Before: nil, After: m.Currency},
+		{Field: "enable_peak_pricing", Before: nil, After: m.EnablePeakPricing},
+		{Field: "use_upstream_cost", Before: nil, After: m.UseUpstreamCost},
+		{Field: "context_window", Before: nil, After: m.ContextWindow},
+		{Field: "max_output_tokens", Before: nil, After: m.MaxOutputTokens},
+		{Field: "supports_image", Before: nil, After: m.SupportsImage},
+		{Field: "effort_levels", Before: nil, After: model.SplitEffortLevels(m.EffortLevels)},
+	}
+	if m.CompatOptions != "" && m.CompatOptions != "{}" {
+		changes = append(changes, auditChange{Field: "compat_options", Before: nil, After: m.CompatOptions})
+	}
+	if m.CustomHTTPHeaders != "" && m.CustomHTTPHeaders != "{}" {
+		changes = append(changes, auditChange{Field: "custom_http_headers", Before: nil, After: m.CustomHTTPHeaders})
+	}
+	return changes
+}
+
+// providerModelUpdateAuditChanges 只记录更新前后实际发生变化的模型字段。
+func providerModelUpdateAuditChanges(before, after *model.AIModel) []auditChange {
+	if before == nil || after == nil {
+		return nil
+	}
+	changes := make([]auditChange, 0, 8)
+	add := func(field string, b, a any, changed bool) {
+		if changed {
+			changes = append(changes, auditChange{Field: field, Before: b, After: a})
+		}
+	}
+	add("provider", before.Provider, after.Provider, before.Provider != after.Provider)
+	add("model_id", before.ModelID, after.ModelID, before.ModelID != after.ModelID)
+	add("model_name", before.ModelName, after.ModelName, before.ModelName != after.ModelName)
+	add("url", before.URL, after.URL, before.URL != after.URL)
+	add("credential_id", before.CredentialID, after.CredentialID, before.CredentialID != after.CredentialID)
+	add("protocol_types", []string(before.Protocols), []string(after.Protocols),
+		!slices.Equal(before.Protocols, after.Protocols))
+	add("billing_mode", before.BillingMode, after.BillingMode, before.BillingMode != after.BillingMode)
+	add("quota_day", before.QuotaDay, after.QuotaDay, before.QuotaDay != after.QuotaDay)
+	add("rpm_limit", before.RPMLimit, after.RPMLimit, before.RPMLimit != after.RPMLimit)
+	add("tpm_limit", before.TPMLimit, after.TPMLimit, before.TPMLimit != after.TPMLimit)
+	add("enabled", before.Enabled, after.Enabled, before.Enabled != after.Enabled)
+	add("currency", before.Currency, after.Currency, before.Currency != after.Currency)
+	add("enable_peak_pricing", before.EnablePeakPricing, after.EnablePeakPricing,
+		before.EnablePeakPricing != after.EnablePeakPricing)
+	add("use_upstream_cost", before.UseUpstreamCost, after.UseUpstreamCost,
+		before.UseUpstreamCost != after.UseUpstreamCost)
+	add("context_window", before.ContextWindow, after.ContextWindow, before.ContextWindow != after.ContextWindow)
+	add("max_output_tokens", before.MaxOutputTokens, after.MaxOutputTokens,
+		before.MaxOutputTokens != after.MaxOutputTokens)
+	add("supports_image", before.SupportsImage, after.SupportsImage, before.SupportsImage != after.SupportsImage)
+	effortBefore := model.SplitEffortLevels(before.EffortLevels)
+	effortAfter := model.SplitEffortLevels(after.EffortLevels)
+	add("effort_levels", effortBefore, effortAfter, !slices.Equal(effortBefore, effortAfter))
+	add("compat_options", before.CompatOptions, after.CompatOptions,
+		before.CompatOptions != after.CompatOptions)
+	add("custom_http_headers", before.CustomHTTPHeaders, after.CustomHTTPHeaders,
+		before.CustomHTTPHeaders != after.CustomHTTPHeaders)
+	return changes
+}
+
+// providerModelGroupUpdateAuditChanges 只比较组级字段：PUT /admin/provider-model-groups/{id}
+// 允许路径使用组内任意变体行，而变体行的 url/credential_id/enabled 与代表行天然不同，
+// 若按整行对比，仅改 model_name 的请求也会记录虚假的变体字段差异。
+func providerModelGroupUpdateAuditChanges(before, after *model.AIModel) []auditChange {
+	changes := providerModelUpdateAuditChanges(before, after)
+	out := make([]auditChange, 0, len(changes))
+	for _, change := range changes {
+		switch change.Field {
+		case "url", "credential_id", "enabled":
+			continue
+		default:
+			out = append(out, change)
+		}
+	}
+	return out
 }

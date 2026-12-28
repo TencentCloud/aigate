@@ -101,8 +101,8 @@ export function DecisionConfig({
               </Field>
             </div>
             <Button
-              variant="ghost"
-              className="mt-1 text-red-600"
+              variant="danger-ghost"
+              className="mt-1"
               onClick={() => onChange({ ...config, checks: checks.filter((_, i) => i !== index) })}
             >
               {t("guardrail.binding.remove")}

@@ -19,6 +19,7 @@ package requestlog
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -29,12 +30,17 @@ import (
 
 	"aigate/internal/httpx"
 	"aigate/internal/model"
+	"aigate/internal/piimask"
 )
 
 // recordingSink 记录 Submit 收到的每一条 Entry。
 type recordingSink struct {
 	entries []Entry
 }
+
+// testMaxRequestBodyBytes 是本文件多数用例使用的请求正文采集上限（1 MiB 历史默认值）；
+// 跟随 -max-request-body-mb 的行为单独用更大上限验证。
+const testMaxRequestBodyBytes = 1 << 20
 
 func (s *recordingSink) Submit(e Entry) {
 	s.entries = append(s.entries, e)
@@ -54,6 +60,12 @@ func singleEntry(t *testing.T, s *recordingSink) Entry {
 // newCaptureRequest 构造一条命中拦截路径的 POST 请求。
 func newCaptureRequest(path string, body []byte) *http.Request {
 	return httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+}
+
+func TestRerankPathNotCaptured(t *testing.T) {
+	if shouldCapture(newCaptureRequest("/v1/rerank", []byte(`{}`))) {
+		t.Fatal("/v1/rerank must not be captured by request logs")
+	}
 }
 
 func isHex32(s string) bool {
@@ -78,7 +90,7 @@ func TestCapture_BodyRestored(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		})
 		req := newCaptureRequest("/v1/chat/completions", body)
-		Middleware(next, sink).ServeHTTP(httptest.NewRecorder(), req)
+		Middleware(next, sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
 
 		if readErr != nil {
 			t.Fatalf("handler 读取请求体失败：%v", readErr)
@@ -106,7 +118,7 @@ func TestCapture_BodyRestored(t *testing.T) {
 			}
 		})
 		req := newCaptureRequest("/v1/chat/completions", body)
-		Middleware(next, sink).ServeHTTP(httptest.NewRecorder(), req)
+		Middleware(next, sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
 
 		if !errors.Is(readErr, httpx.ErrBodyTooLarge) {
 			t.Errorf("handler 仍应得到 ErrBodyTooLarge（413 语义不变），实得 %v", readErr)
@@ -134,7 +146,7 @@ func TestCapture_ExactlyMaxBodyBytes(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	req := newCaptureRequest("/v1/chat/completions", body)
-	Middleware(next, sink).ServeHTTP(httptest.NewRecorder(), req)
+	Middleware(next, sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
 
 	if readErr != nil {
 		t.Fatalf("恰好 1 MiB 不应触发 413，实得 %v", readErr)
@@ -148,6 +160,73 @@ func TestCapture_ExactlyMaxBodyBytes(t *testing.T) {
 	}
 	if len(e.RequestBody) != 1<<20 {
 		t.Errorf("RequestBody 长度应为 1 MiB，实得 %d", len(e.RequestBody))
+	}
+}
+
+// TestCapture_RequestBodyFollowsConfiguredLimit：请求正文上限跟随数据面上限（可大于 1 MiB），
+// 被接受的请求体须完整入库并可解析出 model / stream。
+func TestCapture_RequestBodyFollowsConfiguredLimit(t *testing.T) {
+	limit := int64(4 << 20)
+	body := []byte(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"` +
+		strings.Repeat("x", 2<<20) + `"}]}`)
+	var (
+		got     []byte
+		readErr error
+	)
+	sink := &recordingSink{}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, readErr = httpx.ReadBodyLimit(r, limit)
+		w.WriteHeader(http.StatusOK)
+	})
+	req := newCaptureRequest("/v1/chat/completions", body)
+	Middleware(next, sink, limit).ServeHTTP(httptest.NewRecorder(), req)
+
+	if readErr != nil {
+		t.Fatalf("handler 应完整读到 2 MiB 请求体，实得 %v", readErr)
+	}
+	if !bytes.Equal(got, body) {
+		t.Error("handler 读到的 body 与原始不一致")
+	}
+	e := singleEntry(t, sink)
+	if e.Truncated {
+		t.Error("未超过配置上限的请求不应标记 truncated")
+	}
+	if e.RequestBody != string(body) {
+		t.Errorf("RequestBody 应完整保留，实得 %d 字节 / 期望 %d 字节", len(e.RequestBody), len(body))
+	}
+	if e.Model != "gpt-4o" {
+		t.Errorf("完整请求体应能解析出 model，实得 %q", e.Model)
+	}
+	if !e.Stream {
+		t.Error("完整请求体应能解析出 stream=true")
+	}
+}
+
+// TestCapture_MaskedShrinkKeepsTruncatedFlag：请求体超过上限时，即便掩码把正文缩短到上限以内，
+// 也必须标记 truncated，不能把已被丢弃的尾部误判为完整。
+func TestCapture_MaskedShrinkKeepsTruncatedFlag(t *testing.T) {
+	const limit = 64
+	secret := strings.Repeat("s", 50)
+	body := `{"x":"` + secret + `"}` + strings.Repeat("p", 100)
+	sink := &recordingSink{}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rec := piimask.RecorderFrom(r.Context()); rec != nil {
+			rec.Record(secret)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	req := newCaptureRequest("/v1/chat/completions", []byte(body))
+	Middleware(next, sink, limit).ServeHTTP(httptest.NewRecorder(), req)
+
+	e := singleEntry(t, sink)
+	if !e.Truncated {
+		t.Error("超过采集上限的请求应保持 truncated=true")
+	}
+	if len(e.RequestBody) > limit {
+		t.Errorf("RequestBody 不应超过上限 %d，实得 %d", limit, len(e.RequestBody))
+	}
+	if strings.Contains(e.RequestBody, secret) {
+		t.Error("掩码后的正文不应包含原文")
 	}
 }
 
@@ -175,7 +254,7 @@ func TestCapture_ResponseWriter(t *testing.T) {
 		})
 		req := newCaptureRequest("/v1/messages", []byte(`{}`))
 		rec := httptest.NewRecorder()
-		Middleware(next, &sink).ServeHTTP(rec, req)
+		Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(rec, req)
 
 		if !sawFlusher {
 			t.Error("包装器应实现 http.Flusher")
@@ -206,7 +285,7 @@ func TestCapture_ResponseWriter(t *testing.T) {
 			_, _ = w.Write(big)
 		})
 		req := newCaptureRequest("/v1/responses", []byte(`{}`))
-		Middleware(next, &sink).ServeHTTP(httptest.NewRecorder(), req)
+		Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
 
 		e := singleEntry(t, &sink)
 		if !e.Truncated {
@@ -225,7 +304,7 @@ func TestCapture_ResponseWriter(t *testing.T) {
 			_, _ = w.Write(nil) // 恰好达上限后的空写入不应改变截断状态
 		})
 		req := newCaptureRequest("/v1/systemone", []byte(`{}`))
-		Middleware(next, &sink).ServeHTTP(httptest.NewRecorder(), req)
+		Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
 
 		e := singleEntry(t, &sink)
 		if e.Truncated {
@@ -265,7 +344,7 @@ func TestCapture_WriteErrorStillSubmits(t *testing.T) {
 	})
 	base := &errorOnSecondWriter{ResponseRecorder: httptest.NewRecorder()}
 	req := newCaptureRequest("/v1/chat/completions", []byte(`{}`))
-	Middleware(next, &sink).ServeHTTP(base, req)
+	Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(base, req)
 
 	if !errors.Is(gotErr, errWriteBoom) {
 		t.Errorf("第二次 Write 的错误应透传给调用方，实得 %v", gotErr)
@@ -291,7 +370,7 @@ func TestCapture_RequestIDHeader(t *testing.T) {
 	})
 	req := newCaptureRequest("/v1/responses", []byte(`{}`))
 	rec := httptest.NewRecorder()
-	Middleware(next, &sink).ServeHTTP(rec, req)
+	Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(rec, req)
 
 	if seenInNext == "" {
 		t.Fatal("X-AIGate-Request-Id 应在调用 next.ServeHTTP 之前设置")
@@ -305,6 +384,43 @@ func TestCapture_RequestIDHeader(t *testing.T) {
 	}
 	if !isHex32(e.ID) {
 		t.Errorf("请求 ID 应为 16 字节（32 位）hex，实得 %q", e.ID)
+	}
+}
+
+// TestCapture_RequestIDInjectedIntoContext：采集路径下请求 ID 必须注入请求上下文，
+// 且与 Entry.ID、响应头一致，供数据面用量行关联。
+func TestCapture_RequestIDInjectedIntoContext(t *testing.T) {
+	var got string
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = RequestIDFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	})
+	sink := &recordingSink{}
+	rec := httptest.NewRecorder()
+	Middleware(next, sink, testMaxRequestBodyBytes).ServeHTTP(rec, newCaptureRequest("/v1/chat/completions", []byte(`{}`)))
+	e := singleEntry(t, sink)
+	if got == "" || got != e.ID || got != rec.Header().Get(RequestIDHeader) {
+		t.Fatalf("context id = %q, entry = %q, header = %q", got, e.ID, rec.Header().Get(RequestIDHeader))
+	}
+	if RequestIDFromContext(context.Background()) != "" {
+		t.Fatal("missing context id must be empty")
+	}
+}
+
+// TestCapture_RequestIDNotInjectedOnUncapturedPath：非采集路径直通，上下文不注入请求 ID。
+func TestCapture_RequestIDNotInjectedOnUncapturedPath(t *testing.T) {
+	got := "unset"
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = RequestIDFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	})
+	sink := &recordingSink{}
+	Middleware(next, sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), newCaptureRequest("/v1/rerank", []byte(`{}`)))
+	if got != "" {
+		t.Fatalf("uncaptured path context id = %q, want empty", got)
+	}
+	if len(sink.entries) != 0 {
+		t.Fatalf("uncaptured path submitted %d entries, want 0", len(sink.entries))
 	}
 }
 
@@ -343,7 +459,7 @@ func TestCapture_HeaderAllowlist(t *testing.T) {
 	req.Header.Set("Transfer-Encoding", "chunked")
 	req.Header.Set("Connection", "keep-alive")
 
-	Middleware(next, &sink).ServeHTTP(httptest.NewRecorder(), req)
+	Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
 	e := singleEntry(t, &sink)
 	reqLower := strings.ToLower(e.RequestHeaders)
 	respLower := strings.ToLower(e.ResponseHeaders)
@@ -379,7 +495,7 @@ func TestCapture_BothCredentialHeaders(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", "sk-a")
 	req.Header.Set("Authorization", "Bearer sk-b")
-	Middleware(next, &sink).ServeHTTP(httptest.NewRecorder(), req)
+	Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
 
 	e := singleEntry(t, &sink)
 	if want := model.HashToken("sk-a"); e.APIKeyHash != want {
@@ -432,7 +548,7 @@ func TestCapture_NonInferencePassthrough(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, nil)
 			req.Body = tb
 			rec := httptest.NewRecorder()
-			Middleware(next, &sink).ServeHTTP(rec, req)
+			Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(rec, req)
 
 			if tb.reads != 0 {
 				t.Errorf("直通路由不应读 body，实际读 %d 次", tb.reads)
@@ -464,7 +580,7 @@ func TestCapture_LatencyAndError(t *testing.T) {
 				w.WriteHeader(tc.status)
 			})
 			req := newCaptureRequest("/v1/decisions", []byte(`{}`))
-			Middleware(next, &sink).ServeHTTP(httptest.NewRecorder(), req)
+			Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
 
 			e := singleEntry(t, &sink)
 			if e.StatusCode != tc.status {
@@ -491,7 +607,7 @@ func TestCapture_ModelAndStream(t *testing.T) {
 	})
 	body := []byte(`{"model":"gpt-4o","stream":true,"messages":[]}`)
 	req := newCaptureRequest("/v1/chat/completions", body)
-	Middleware(next, &sink).ServeHTTP(httptest.NewRecorder(), req)
+	Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
 
 	e := singleEntry(t, &sink)
 	if e.Model != "gpt-4o" {
@@ -508,6 +624,25 @@ func TestCapture_ModelAndStream(t *testing.T) {
 	}
 	if e.CreatedAt.IsZero() {
 		t.Error("CreatedAt 应被赋值")
+	}
+}
+
+// TestCapture_TTFT：流式请求首次写出数据时记录首字耗时。
+func TestCapture_TTFT(t *testing.T) {
+	var sink recordingSink
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: first\n\n"))
+	})
+	req := newCaptureRequest("/v1/chat/completions", []byte(`{"model":"gpt-4o","stream":true}`))
+	Middleware(next, &sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(), req)
+
+	e := singleEntry(t, &sink)
+	if !e.Stream {
+		t.Fatal("Stream = false, want true")
+	}
+	if e.TTFTMS <= 0 {
+		t.Fatalf("TTFTMS = %d, want positive", e.TTFTMS)
 	}
 }
 
@@ -528,7 +663,7 @@ func TestCapture_ReusesPresetRequestID(t *testing.T) {
 			sink := &recordingSink{}
 			h := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte(`{}`))
-			}), sink)
+			}), sink, testMaxRequestBodyBytes)
 
 			req := newCaptureRequest("/v1/chat/completions", []byte(`{}`))
 			rec := httptest.NewRecorder()
@@ -567,4 +702,37 @@ func TestNewRequestID(t *testing.T) {
 	if first == second {
 		t.Fatalf("两次 NewRequestID() 返回相同值 %q", first)
 	}
+}
+
+func TestCapture_ProviderModelID(t *testing.T) {
+	t.Run("zero when handler never records", func(t *testing.T) {
+		sink := &recordingSink{}
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		Middleware(next, sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(),
+			newCaptureRequest("/v1/chat/completions", []byte(`{"model":"gpt-4"}`)))
+		if got := singleEntry(t, sink).ProviderModelID; got != 0 {
+			t.Fatalf("ProviderModelID = %d, want 0", got)
+		}
+	})
+
+	t.Run("records selected model and child context inherits it", func(t *testing.T) {
+		sink := &recordingSink{}
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			child, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			RecordProviderModel(child, 42)
+			w.WriteHeader(http.StatusOK)
+		})
+		Middleware(next, sink, testMaxRequestBodyBytes).ServeHTTP(httptest.NewRecorder(),
+			newCaptureRequest("/v1/chat/completions", []byte(`{"model":"gpt-4"}`)))
+		if got := singleEntry(t, sink).ProviderModelID; got != 42 {
+			t.Fatalf("ProviderModelID = %d, want 42", got)
+		}
+	})
+
+	t.Run("outside middleware is no-op", func(t *testing.T) {
+		RecordProviderModel(context.Background(), 7)
+	})
 }

@@ -278,7 +278,7 @@ func TestResolvedCarriesRateLimits(t *testing.T) {
 		t.Fatalf("CreateProviderModel: %v", err)
 	}
 
-	resolved, err := store.ResolveUpstreamByID(ctx, up.ID)
+	resolved, err := store.ResolveUpstreamByID(ctx, up.ID, "")
 	if err != nil {
 		t.Fatalf("ResolveUpstreamByID: %v", err)
 	}
@@ -287,8 +287,9 @@ func TestResolvedCarriesRateLimits(t *testing.T) {
 	}
 
 	svc := mustCreateServiceModel(t, store, "limited-downstream")
-	key, _ := mustCreateAPIKey(t, store, 1, svc.ID)
-	mustCreateRouteTarget(t, store, svc.ID, up.ID, model.RouterScopeGlobal, 0, 1, true)
+	owner := mustCreateUser(t, store, "limited-owner")
+	key, _ := mustCreateAPIKey(t, store, owner.ID, svc.ID)
+	mustCreateRouteTarget(t, store, svc.ID, up.ID, 1, true)
 	_, candidates, err := store.LookupServiceModel(ctx, key, svc.NameKey)
 	if err != nil {
 		t.Fatalf("LookupServiceModel: %v", err)

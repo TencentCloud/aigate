@@ -27,6 +27,8 @@ import (
 	"testing"
 
 	"aigate/internal/admin"
+	"aigate/internal/agentgw"
+	"aigate/internal/agentua"
 	"aigate/internal/billing"
 	"aigate/internal/httpx"
 	"aigate/internal/model"
@@ -66,7 +68,7 @@ func newTestBillingServer(t *testing.T) (*httptest.Server, *model.Store, *billin
 	store := newTestStore(t)
 	src := billing.NewStoreSource(store)
 	mux := http.NewServeMux()
-	admin.Register(mux, store, src, nil, nil, nil)
+	admin.Register(mux, store, src, nil, nil, nil, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv, store, src
@@ -80,14 +82,28 @@ func newAdminServer(t *testing.T) (*httptest.Server, *model.Store, string) {
 	return srv, store, token
 }
 
+// newAgentAdminServer 装配带 Agent 网关的管理面服务（Agent 管理路由需要 agw 非 nil），
+// 并预置一个管理员用户。
+func newAgentAdminServer(t *testing.T) (*httptest.Server, *model.Store, string) {
+	t.Helper()
+	store := newTestStore(t)
+	src := billing.NewStoreSource(store)
+	mux := http.NewServeMux()
+	admin.Register(mux, store, src, nil, nil, nil, agentgw.NewGateway(store), nil, nil)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() { srv.Close() })
+	_, token := seedAdmin(t, store)
+	return srv, store, token
+}
+
 // seedUser 直接经 model 层写入用户并返回其 ID 与明文 token（用于造鉴权前置）。
 func seedUser(t *testing.T, store *model.Store, name, role string, enabled bool) (uint, string) {
 	t.Helper()
-	plain, hash, prefix, err := model.GenerateToken(model.TokenPrefixAccess)
+	plain, hash, _, err := model.GenerateToken(model.TokenPrefixAccess)
 	if err != nil {
 		t.Fatalf("generate user token: %v", err)
 	}
-	u := &model.User{Username: name, Role: role, APITokenHash: hash, APITokenPrefix: prefix, Enabled: true}
+	u := &model.User{Username: name, Role: role, APITokenHash: hash, Enabled: true}
 	if err := store.CreateUser(context.Background(), u); err != nil {
 		t.Fatalf("create user: %v", err)
 	}
@@ -198,7 +214,7 @@ type modelResp struct {
 	ModelID           string            `json:"model_id"`
 	ModelName         string            `json:"model_name"`
 	URL               string            `json:"url"`
-	ModelType         string            `json:"protocol_type"`
+	ProtocolTypes     []string          `json:"protocol_types"`
 	Mode              string            `json:"mode"`
 	CustomHTTPHeaders map[string]string `json:"custom_http_headers"`
 	CompatOptions     map[string]any    `json:"compat_options"`
@@ -216,6 +232,14 @@ type modelResp struct {
 	UpdatedAt         string            `json:"updated_at"`
 }
 
+// firstProtocol 返回单协议响应中的协议值；多协议用例直接断言 ProtocolTypes。
+func (m modelResp) firstProtocol() string {
+	if len(m.ProtocolTypes) == 0 {
+		return ""
+	}
+	return m.ProtocolTypes[0]
+}
+
 type modelListResp struct {
 	Models []modelResp `json:"models"`
 }
@@ -230,24 +254,25 @@ type bindingResp struct {
 }
 
 type keyResp struct {
-	ID               uint           `json:"id"`
-	Name             string         `json:"name"`
-	UserID           uint           `json:"user_id"`
-	GroupID          uint           `json:"group_id"`
-	ProxyTokenPrefix string         `json:"proxy_token_prefix"`
-	MaxTokens        int            `json:"max_tokens"`
-	RPMLimit         int            `json:"rpm_limit"`
-	TPMLimit         int            `json:"tpm_limit"`
-	ModelRPMLimit    map[string]int `json:"model_rpm_limit"`
-	ModelTPMLimit    map[string]int `json:"model_tpm_limit"`
-	TokenQuotaRules  string         `json:"token_quota_rules"`
-	Enabled          bool           `json:"enabled"`
-	ExpiresAt        *string        `json:"expires_at"`
-	ExpiredAt        *string        `json:"expired_at"`
-	CreatedAt        string         `json:"created_at"`
-	UpdatedAt        string         `json:"updated_at"`
-	Bindings         []bindingResp  `json:"bindings"`
-	Token            string         `json:"token"`
+	ID                  uint           `json:"id"`
+	Name                string         `json:"name"`
+	UserID              uint           `json:"user_id"`
+	GroupID             uint           `json:"group_id"`
+	ProxyTokenPrefix    string         `json:"proxy_token_prefix"`
+	MaxTokens           int            `json:"max_tokens"`
+	RPMLimit            int            `json:"rpm_limit"`
+	TPMLimit            int            `json:"tpm_limit"`
+	MaxParallelRequests int            `json:"max_parallel_requests"`
+	ModelRPMLimit       map[string]int `json:"model_rpm_limit"`
+	ModelTPMLimit       map[string]int `json:"model_tpm_limit"`
+	TokenQuotaRules     string         `json:"token_quota_rules"`
+	Enabled             bool           `json:"enabled"`
+	ExpiresAt           *string        `json:"expires_at"`
+	ExpiredAt           *string        `json:"expired_at"`
+	CreatedAt           string         `json:"created_at"`
+	UpdatedAt           string         `json:"updated_at"`
+	Bindings            []bindingResp  `json:"bindings"`
+	Token               string         `json:"token"`
 }
 
 type keyListResp struct {
@@ -255,15 +280,22 @@ type keyListResp struct {
 }
 
 type userResp struct {
-	ID             uint   `json:"id"`
-	Username       string `json:"username"`
-	Role           string `json:"role"`
-	GroupID        uint   `json:"group_id"`
-	APITokenPrefix string `json:"api_token_prefix"`
-	Enabled        bool   `json:"enabled"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
-	Token          string `json:"token"`
+	ID                  uint   `json:"id"`
+	Username            string `json:"username"`
+	DisplayName         string `json:"display_name"`
+	Type                string `json:"type"`
+	Role                string `json:"role"`
+	GroupID             uint   `json:"group_id"`
+	Email               string `json:"email"`
+	HasPassword         bool   `json:"has_password"`
+	Enabled             bool   `json:"enabled"`
+	TokenQuotaRules     string `json:"token_quota_rules"`
+	RPMLimit            int    `json:"rpm_limit"`
+	TPMLimit            int    `json:"tpm_limit"`
+	MaxParallelRequests int    `json:"max_parallel_requests"`
+	AllowedModelIDs     []uint `json:"allowed_model_ids"`
+	CreatedAt           string `json:"created_at"`
+	UpdatedAt           string `json:"updated_at"`
 }
 
 type userListResp struct {
@@ -271,18 +303,40 @@ type userListResp struct {
 }
 
 type settingsResp struct {
-	DefaultTokenQuotaRules string `json:"default_token_quota_rules"`
-	GlobalTokenQuotaRules  string `json:"global_token_quota_rules"`
-	GlobalQuotaScope       string `json:"global_quota_scope"`
+	DefaultTokenQuotaRules    string         `json:"default_token_quota_rules"`
+	GlobalTokenQuotaRules     string         `json:"global_token_quota_rules"`
+	GlobalQuotaScope          string         `json:"global_quota_scope"`
+	GlobalRPMLimit            int            `json:"global_rpm_limit"`
+	GlobalTPMLimit            int            `json:"global_tpm_limit"`
+	GlobalMaxParallelRequests int            `json:"global_max_parallel_requests"`
+	AgentUARules              []agentua.Rule `json:"agent_ua_rules"`
+	SMTPHost                  string         `json:"smtp_host"`
+	SMTPPort                  int            `json:"smtp_port"`
+	SMTPUsername              string         `json:"smtp_username"`
+	SMTPPasswordSet           bool           `json:"smtp_password_set"`
+	SMTPFrom                  string         `json:"smtp_from"`
+	SMTPSecurity              string         `json:"smtp_security"`
+	PublicBaseURL             string         `json:"public_base_url"`
 }
 
 type groupResp struct {
-	ID                    uint   `json:"id"`
-	Name                  string `json:"name"`
-	TokenQuotaRules       string `json:"token_quota_rules"`
-	GlobalTokenQuotaRules string `json:"global_token_quota_rules"`
-	CreatedAt             string `json:"created_at"`
-	UpdatedAt             string `json:"updated_at"`
+	ID                     uint   `json:"id"`
+	Name                   string `json:"name"`
+	ParentGroupID          uint   `json:"parent_group_id"`
+	TokenQuotaRules        string `json:"token_quota_rules"`
+	GlobalTokenQuotaRules  string `json:"global_token_quota_rules"`
+	RPMLimit               int    `json:"rpm_limit"`
+	TPMLimit               int    `json:"tpm_limit"`
+	MaxParallelRequests    int    `json:"max_parallel_requests"`
+	AllowedModelIDs        []uint `json:"allowed_model_ids"`
+	AllowedModelIDsCap     []uint `json:"allowed_model_ids_cap"`
+	MemberTokenQuotaCap    string `json:"member_token_quota_cap"`
+	SharedTokenQuotaCap    string `json:"shared_token_quota_cap"`
+	RPMLimitCap            int    `json:"rpm_limit_cap"`
+	TPMLimitCap            int    `json:"tpm_limit_cap"`
+	MaxParallelRequestsCap int    `json:"max_parallel_requests_cap"`
+	CreatedAt              string `json:"created_at"`
+	UpdatedAt              string `json:"updated_at"`
 }
 
 type groupListResp struct {
@@ -324,6 +378,7 @@ type usageLogResp struct {
 	ServiceModelID         uint   `json:"service_model_id"`
 	Model                  string `json:"model"`
 	Provider               string `json:"provider"`
+	Agent                  string `json:"agent"`
 	PromptTokens           int    `json:"prompt_tokens"`
 	CompletionTokens       int    `json:"completion_tokens"`
 	TotalTokens            int    `json:"total_tokens"`
@@ -356,18 +411,18 @@ type okResp struct {
 func createModel(t *testing.T, srv *httptest.Server, adminToken, modelID, modelType string) uint {
 	t.Helper()
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider":   "mock",
-		"model_id":   modelID,
-		"model_name": modelID,
-		"url":        "https://upstream.example/v1",
-		"model_type": modelType,
+		"provider":       "mock",
+		"model_id":       modelID,
+		"model_name":     modelID,
+		"url":            "https://upstream.example/v1",
+		"protocol_types": []string{modelType},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	return mustDecode[modelResp](t, body).ID
 }
 
 // createServiceModel 经管理面创建下游模型（名字默认取上游 model_id），
-// 并按给定顺序把上游模型加成 global 关联边（priority = 下标）。
+// 并按给定顺序把上游模型加成关联边（priority = 下标）。
 func createServiceModel(
 	t *testing.T, srv *httptest.Server, adminToken, name string, providerModelIDs ...uint,
 ) serviceModelResp {
@@ -375,7 +430,7 @@ func createServiceModel(
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/service-models", adminToken, map[string]any{
 		"name":                  name,
 		"routing_strategy":      "decision",
-		"routing_strategy_args": `{"decision_model_id":1}`,
+		"routing_strategy_args": `{"decision_model_id":1,"tiers":[{"id":"simple","name":"SIMPLE"}],"fallback_tier":"simple"}`,
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	svc := mustDecode[serviceModelResp](t, body)
@@ -384,6 +439,7 @@ func createServiceModel(
 			"/admin/service-models/"+itoa(svc.ID)+"/targets", adminToken, map[string]any{
 				"provider_model_id": providerID,
 				"priority":          i,
+				"tier":              "simple",
 			})
 		assertStatus(t, status, http.StatusCreated, body)
 	}

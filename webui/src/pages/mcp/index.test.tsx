@@ -13,6 +13,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setLang } from "@/i18n";
 import { api } from "@/lib/api";
+import { MeContext } from "@/components/MeContext";
 
 import { MCPPage } from "./index";
 import { KeysPage } from "@/pages/keys";
@@ -119,9 +120,11 @@ function renderPage(Component: () => JSX.Element) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-        <Component />
-      </MemoryRouter>
+      <MeContext.Provider value={{ id: 1, username: "admin", role: "admin", group_id: 0, group_name: "" }}>
+        <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+          <Component />
+        </MemoryRouter>
+      </MeContext.Provider>
     </QueryClientProvider>,
   );
 }
@@ -152,6 +155,20 @@ describe("MCPPage", () => {
       expect(screen.getByTestId("mcp-tools-2").textContent).toBe("1");
     });
     expect(catalogPaths.every((path) => vi.mocked(api).mock.calls.some(([called]) => called === path))).toBe(true);
+  });
+
+  it("links each MCP server name to its summary page", async () => {
+    renderPage(MCPPage);
+    const link = await screen.findByRole("link", { name: "github" });
+    expect(link.getAttribute("href")).toBe("/mcp/1");
+  });
+
+  it("shows the downstream MCP endpoint URL agents should connect to", async () => {
+    renderPage(MCPPage);
+
+    expect(await screen.findByText("Agent MCP URL")).toBeTruthy();
+    const endpoint = screen.getByTestId("mcp-client-url");
+    expect(endpoint.textContent).toBe(`${window.location.origin}/mcp`);
   });
 
   it("toggles the enabled state with a PUT", async () => {
@@ -200,6 +217,26 @@ describe("MCPPage", () => {
     expect(await screen.findByText(/Connected in 12 ms/)).toBeTruthy();
   });
 
+  it("submits auth_mode bearer with a credential from the vault", async () => {
+    renderPage(MCPPage);
+
+    fireEvent.click(screen.getByRole("button", { name: "New MCP server" }));
+    const drawer = await screen.findByRole("dialog", { name: "New MCP server" });
+    fireEvent.change(within(drawer).getByLabelText("Name"), { target: { value: "github" } });
+    fireEvent.change(within(drawer).getByLabelText("URL"), { target: { value: "https://api.githubcopilot.com/mcp/" } });
+    fireEvent.change(within(drawer).getByLabelText("Auth mode"), { target: { value: "bearer" } });
+    const credential = await within(drawer).findByLabelText("Credential");
+    fireEvent.change(credential, { target: { value: "7" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      const call = vi.mocked(api).mock.calls.find(([path, init]) => path === "/admin/mcp/servers" && init?.method === "POST");
+      const body = JSON.parse(String(call?.[1]?.body)) as { auth_mode: string; credential_id: number };
+      expect(body.auth_mode).toBe("bearer");
+      expect(body.credential_id).toBe(7);
+    });
+  });
+
   it("tests a saved server through /admin/mcp/servers/{id}/test", async () => {
     renderPage(MCPPage);
 
@@ -209,6 +246,47 @@ describe("MCPPage", () => {
 
     await waitFor(() => {
       expect(api).toHaveBeenCalledWith("/admin/mcp/servers/1/test", { method: "POST" });
+    });
+  });
+
+  it("shows the full upstream catalog even when the saved allowlist hides tools", async () => {
+    renderPage(MCPPage);
+
+    fireEvent.click((await screen.findAllByRole("button", { name: "Edit" }))[0]);
+    const drawer = await screen.findByRole("dialog", { name: "Edit MCP server" });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Fetch tool catalog" }));
+
+    expect(await within(drawer).findByLabelText("delete_repo allowlist")).toBeTruthy();
+    expect(within(drawer).getByLabelText("create_issue allowlist")).toBeTruthy();
+    expect(within(drawer).getByLabelText("list_repos allowlist")).toBeTruthy();
+  });
+
+  it("fills either list for every fetched tool with one click", async () => {
+    renderPage(MCPPage);
+
+    fireEvent.click((await screen.findAllByRole("button", { name: "Edit" }))[0]);
+    const drawer = await screen.findByRole("dialog", { name: "Edit MCP server" });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Fetch tool catalog" }));
+    await within(drawer).findByLabelText("delete_repo allowlist");
+    const allowlist = within(drawer).getByRole("textbox", { name: /^Tool allowlist/ }) as HTMLInputElement;
+    const denylist = within(drawer).getByRole("textbox", { name: /^Tool denylist/ }) as HTMLInputElement;
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Allow all" }));
+    expect(allowlist.value).toBe("create_issue, delete_repo, list_repos");
+    expect(denylist.value).toBe("");
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Deny all" }));
+    expect(allowlist.value).toBe("");
+    expect(denylist.value).toBe("create_issue, delete_repo, list_repos");
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      const call = vi.mocked(api).mock.calls.find(
+        ([path, init]) => path === "/admin/mcp/servers/1" && init?.method === "PUT",
+      );
+      const body = JSON.parse(String(call?.[1]?.body)) as { tool_allowlist: string[]; tool_denylist: string[] };
+      expect(body.tool_allowlist).toEqual([]);
+      expect(body.tool_denylist).toEqual(["create_issue", "delete_repo", "list_repos"]);
     });
   });
 

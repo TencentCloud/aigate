@@ -4,7 +4,7 @@ import { createCredentialInDialog, login } from "./helpers";
 
 test("fetched model capabilities are shown and saved", async ({ page }) => {
   await login(page);
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   await page.getByRole("button", { name: "New provider" }).click();
   await page.getByLabel("Provider", { exact: true }).fill("metadata-provider");
   await page.getByLabel("Endpoint").fill("http://127.0.0.1:19090/v1");

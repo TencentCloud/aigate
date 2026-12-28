@@ -160,7 +160,7 @@ describe("guardrail pages", () => {
     expect(await screen.findByText("invalid regex")).toBeTruthy();
     expect(screen.getByTestId("runtime-downgrade")).toBeTruthy();
     expect(screen.getByTestId("runtime-downgrade").textContent).toContain("observe");
-    expect(screen.getAllByText("Requesters cannot disable guardrails through metadata; this switch is the only way.").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("This switch is the single control for enabling or disabling guardrails.").length).toBeGreaterThan(0);
   });
 
   it("reads the runs wrapper key (not items) and sends filters", async () => {

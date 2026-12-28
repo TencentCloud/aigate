@@ -260,7 +260,7 @@ func TestE2E_DataPlane_AnthropicIngress(t *testing.T) {
 		}
 	})
 
-	t.Run("6. /v1/messages usage is persisted asynchronously", func(t *testing.T) {
+	t.Run("6. /v1/messages usage is booked synchronously", func(t *testing.T) {
 		db := openE2EDB(t, dsn)
 		waitFor(t, "database reachable", usagePollTimeout, db.Ping)
 
@@ -356,7 +356,7 @@ func TestE2E_DataPlane_ImageGeneration(t *testing.T) {
 		}
 	})
 
-	t.Run("3. the image usage is persisted asynchronously", func(t *testing.T) {
+	t.Run("3. the image usage is booked synchronously", func(t *testing.T) {
 		db := openE2EDB(t, dsn)
 		waitFor(t, "database reachable", usagePollTimeout, db.Ping)
 
@@ -931,6 +931,7 @@ func m5CreateUserAndKey(t *testing.T, baseURL, adminAuth, username string, servi
 
 	status, body := doRequest(t, http.MethodPost, baseURL+"/admin/users", adminAuth, mustJSON(t, map[string]any{
 		"username": username, "role": "user",
+		"email": username + "@e2e.test", "password": e2eUserPassword,
 	}))
 	if status != http.StatusCreated {
 		t.Fatalf("POST /admin/users(%s) expected 201, got %d, response: %s", username, status, body)

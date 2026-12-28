@@ -40,6 +40,7 @@ func (usageBasedStrategy) usesRuntimeMetrics() {}
 func (usageBasedStrategy) Describe() StrategyDescriptor {
 	return StrategyDescriptor{
 		Name:        strategyUsageBased,
+		Category:    StrategyCategorySimple,
 		Title:       "Usage based",
 		Description: "Picks the candidate with the lowest TPM usage in the current 1-minute window; ties are broken at random.",
 	}

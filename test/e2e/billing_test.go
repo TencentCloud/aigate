@@ -61,6 +61,11 @@ const (
 	costQuotaOutputNanos   int64 = 1_000_000_000_000
 	costQuotaVendorNanos   int64 = mockCompletionTokens * costQuotaOutputNanos / 1_000_000
 	costQuotaPlatformNanos int64 = costQuotaVendorNanos * rateCNYToUSDMicros / 1_000_000
+	// costQuotaEstimatePlatformNanos 是该请求的准入估算金额：默认输出预留 1024 token 按同一
+	// 输出单价与汇率折算（1024 × 1000 元/百万 × 0.14 ≈ 0.143 USD 纳元）。准入按
+	// 「已入账 + 在途预占 + 本次估算 <= 上限」判定，因此拒绝可能发生在已入账金额尚未达到
+	// 1 USD 时。
+	costQuotaEstimatePlatformNanos int64 = 1024 * costQuotaOutputNanos / 1_000_000 * rateCNYToUSDMicros / 1_000_000
 	// maxCostQuotaAttempts 是配额用例的请求上限：超出仍未 429 即判定失败，避免无界循环。
 	maxCostQuotaAttempts = 40
 )
@@ -86,7 +91,8 @@ type billingCosts struct {
 	CompletionTokens  int64
 }
 
-// waitForKeyUsageCosts 等待某把密钥出现 n 条用量明细（异步落库），返回它们按主键倒序的金额。
+// waitForKeyUsageCosts 等待某把密钥出现 n 条用量明细（账本在成功终态前同步落库；保留轮询以等待读写观测一致），
+// 返回它们按主键倒序的金额。
 // 金额一起读，保证「行数已达 n」与「金额已算完」是同一个快照。
 func waitForKeyUsageCosts(t *testing.T, db *sql.DB, apiKeyID int64, n int) []billingCosts {
 	t.Helper()
@@ -129,6 +135,15 @@ func setPlatformCurrency(t *testing.T, baseURL, currency string) {
 	adminCLI(t, requireEnv(t, envCLIBinKey), baseURL, nil,
 		"settings", "update", "--data", "@"+cliDataFile(t, "settings.json", map[string]any{
 			"platform_currency": currency,
+		}))
+}
+
+// setQuotaUnit 经 aigatectl 设置全局预算计量单位。
+func setQuotaUnit(t *testing.T, baseURL, unit string) {
+	t.Helper()
+	adminCLI(t, requireEnv(t, envCLIBinKey), baseURL, nil,
+		"settings", "update", "--data", "@"+cliDataFile(t, "quota-unit-settings.json", map[string]any{
+			"quota_unit": unit,
 		}))
 }
 
@@ -238,6 +253,20 @@ func TestE2E_BillingCostLoop(t *testing.T) {
 
 	t.Run("3. daily_usage_summaries agrees for the same dimension", func(t *testing.T) {
 		// 日聚合是 UpsertDailyUsage 的累加结果；密钥是本次新建的，所以它的行只有上面这一笔。
+		// 账本同步落库，日聚合经 outbox 异步投影；这里等日聚合行出现后再断言金额。
+		waitFor(t, "daily_usage_summaries row for the billed request", usagePollTimeout, func() error {
+			var rowsCount int
+			if err := db.QueryRow(
+				`SELECT COUNT(*) FROM daily_usage_summaries WHERE api_key_id = ? AND provider_model_id = ?`,
+				costQuotaKeyID, costModelID,
+			).Scan(&rowsCount); err != nil {
+				return err
+			}
+			if rowsCount != 1 {
+				return fmt.Errorf("currently %d rows for this key/model, want 1", rowsCount)
+			}
+			return nil
+		})
 		var (
 			vendor    int64
 			platform  int64
@@ -406,6 +435,11 @@ func TestE2E_BillingCostLoop(t *testing.T) {
 	})
 
 	t.Run("7. a key-level month cost quota of 1 USD rejects with unit=cost", func(t *testing.T) {
+		// 该密钥的预算规则以金额（unit=cost）计量，先切换全局预算计量单位；
+		// 前面步骤没有写入任何预算规则，因此切换守卫允许。全局 quota_unit 是库级设置，
+		// test/e2e/run.sh 会把本用例放到独立数据库轮次运行，不与其它用例的 token 规则共用同一个库。
+		setQuotaUnit(t, gw.baseURL, "cost")
+
 		// 第 2 步那个模型单笔只记 280_000 纳元，攒满 1 USD 要上千次请求；
 		// 这里专门建一个高价模型，让十几次请求就跨过 1 USD（汇率复用第 1 步的 CNY→USD）。
 		quotaModelID, quotaServiceModelID, quotaDownstreamName := newBillingDownstream(
@@ -436,9 +470,8 @@ func TestE2E_BillingCostLoop(t *testing.T) {
 		}
 		costQuotaKeyID = created.ID
 
-		// 配额读的是「已落库」的金额明细，而落库是异步的：每发一笔都先等它落库再发下一笔，
-		// 否则请求跑在落库前面，窗口长期小于 1 USD，永远等不到 429。
-		// 这一步也因此断言了「金额配额按入库金额生效」这一时序语义。
+		// 配额准入读取已入账账本金额与在途预占；每发一笔后仍等其账本行出现再发下一笔，
+		// 让「已入账金额累加超过 1 USD 后触发 429」这一语义清晰可断言。
 		var rejected bool
 		for i := 1; i <= maxCostQuotaAttempts; i++ {
 			status, body := postChatCompletion(t, gw.baseURL, created.Token, map[string]any{
@@ -488,31 +521,40 @@ func TestE2E_BillingCostLoop(t *testing.T) {
 		).Scan(&used); err != nil {
 			t.Fatalf("sum the cost quota window: %v", err)
 		}
-		// 该密钥每笔记 costQuotaPlatformNanos（0.07 USD）：被拒之前窗口里必然已攒到 1 USD 以上。
-		// 这也证明配额比较的是折算后的结算金额，而不是 token 数（500 token 远谈不上任何 token 限额）。
-		if used < wantCostQuotaWindowNanos {
-			t.Errorf("the cost quota window sees %d platform nanos, want >= %d (1 USD): "+
-				"the key was rejected on converted amounts, not on tokens", used, wantCostQuotaWindowNanos)
+		// 该密钥每笔记 costQuotaPlatformNanos（0.07 USD）。准入按「已入账 + 本次估算」判定，
+		// 所以拒绝可能发生在已入账金额尚未达到 1 USD 时：此时两者的和必须已经超过上限，
+		// 证明配额比较的是折算后的结算金额，而不是 token 数。
+		if used <= 0 {
+			t.Errorf("the cost quota window sees %d platform nanos, want > 0", used)
+		}
+		if used+costQuotaEstimatePlatformNanos <= wantCostQuotaWindowNanos {
+			t.Errorf("the cost quota window sees %d platform nanos + admission estimate %d <= limit %d (1 USD): "+
+				"the key was rejected on converted amounts, not on tokens",
+				used, costQuotaEstimatePlatformNanos, wantCostQuotaWindowNanos)
 		}
 
-		// 交叉核对：该密钥「计入配额」的明细行数与日聚合累计的请求数一致
-		// （两表由同一次记账写入；count_toward_quota = 0 的行只留明细、不进日聚合）。
-		// 记账是异步的，末尾几笔可能尚未消费完，故允许日聚合略少于明细；
-		// 反过来（日聚合大于明细）则说明重复累加，必须报错。
-		var logs, requests int64
-		if err := db.QueryRow(
-			`SELECT COUNT(*) FROM llm_usage_logs WHERE api_key_id = ? AND count_toward_quota = 1`, costQuotaKeyID).
-			Scan(&logs); err != nil {
-			t.Fatalf("count llm_usage_logs: %v", err)
-		}
-		if err := db.QueryRow(`SELECT COALESCE(SUM(request_count), 0) FROM daily_usage_summaries WHERE api_key_id = ?`,
-			costQuotaKeyID).Scan(&requests); err != nil {
-			t.Fatalf("sum daily_usage_summaries.request_count: %v", err)
-		}
-		if logs < 2 || requests > logs || logs-requests > 3 {
-			t.Errorf("daily_usage_summaries request_count = %d, want it to match the %d quota-counted usage rows "+
-				"(async writer may lag by a few rows)", requests, logs)
-		}
+		// 交叉核对：该密钥「计入配额」的明细行数与日聚合累计的请求数最终一致
+		// （count_toward_quota = 0 的行只留明细、不进日聚合）。账本同步写入，日聚合经
+		// outbox 异步投影，因此等投影追平后再断言精确相等；日聚合大于明细则说明重复累加。
+		waitFor(t, "daily_usage_summaries catches up with the ledger", usagePollTimeout, func() error {
+			var logs, requests int64
+			if err := db.QueryRow(
+				`SELECT COUNT(*) FROM llm_usage_logs WHERE api_key_id = ? AND count_toward_quota = 1`, costQuotaKeyID).
+				Scan(&logs); err != nil {
+				return fmt.Errorf("count llm_usage_logs: %w", err)
+			}
+			if err := db.QueryRow(`SELECT COALESCE(SUM(request_count), 0) FROM daily_usage_summaries WHERE api_key_id = ?`,
+				costQuotaKeyID).Scan(&requests); err != nil {
+				return fmt.Errorf("sum daily_usage_summaries.request_count: %w", err)
+			}
+			if logs < 2 {
+				return fmt.Errorf("only %d quota-counted usage rows", logs)
+			}
+			if requests != logs {
+				return fmt.Errorf("daily_usage_summaries request_count = %d, want %d (quota-counted usage rows)", requests, logs)
+			}
+			return nil
+		})
 	})
 
 }
@@ -682,30 +724,30 @@ func TestE2E_Billing_ModelCapabilitiesInModelList(t *testing.T) {
 	// 两个上游（下游名各自一条边），能力声明分别挂在两个下游名上。
 	richProviderID := createModel(t, gw.baseURL, adminToken, map[string]any{
 		"provider": "mock", "model_id": "cap-rich-upstream", "model_name": "cap-rich-upstream",
-		"url": openAIMock.URL() + "/v1", "model_type": "openai-completions", "quota_day": -1, "enabled": true,
+		"url": openAIMock.URL() + "/v1", "protocol_types": []string{"openai-completions"}, "quota_day": -1, "enabled": true,
 	})
 	bareProviderID := createModel(t, gw.baseURL, adminToken, map[string]any{
 		"provider": "mock", "model_id": "cap-bare-upstream", "model_name": "cap-bare-upstream",
-		"url": openAIMock.URL() + "/v1", "model_type": "openai-completions", "quota_day": -1, "enabled": true,
+		"url": openAIMock.URL() + "/v1", "protocol_types": []string{"openai-completions"}, "quota_day": -1, "enabled": true,
 	})
 
 	// 配了能力的下游名（effort 故意乱序给出，服务端应按阶梯归一化）。
 	richName := uniqueServiceModelName("cap-rich")
 	richID := createServiceModel(t, gw.baseURL, richName, "decision",
-		map[string]any{"decision_model_id": richProviderID},
+		decisionTierArgs(richProviderID),
 		map[string]any{
 			"context_window":    200000,
 			"max_output_tokens": 64000,
 			"supports_image":    true,
 			"effort_levels":     []string{"medium", "low", "high"},
 		})
-	createTarget(t, gw.baseURL, richID, richProviderID, "global", 0)
+	createTarget(t, gw.baseURL, richID, richProviderID, 0)
 
 	// 一项能力都没配的下游名：用于钉住「未声明」的下发形状。
 	bareName := uniqueServiceModelName("cap-bare")
 	bareID := createServiceModel(t, gw.baseURL, bareName, "decision",
-		map[string]any{"decision_model_id": bareProviderID}, nil)
-	createTarget(t, gw.baseURL, bareID, bareProviderID, "global", 0)
+		decisionTierArgs(bareProviderID), nil)
+	createTarget(t, gw.baseURL, bareID, bareProviderID, 0)
 
 	// 管理面往返：effort 由服务端按阶梯升序归一化，而不是照抄入参顺序。
 	status, raw := adminJSON(t, gw.baseURL, http.MethodGet, fmt.Sprintf("/admin/service-models/%d", richID), nil)

@@ -16,6 +16,7 @@ package admin
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"aigate/internal/httpx"
@@ -27,17 +28,26 @@ import (
 // requestLogRow 是请求日志列表行的对外表示（显式 snake_case 字段名，不含正文与头列）。
 // requestlog.Row 是插件契约里的普通结构体、没有 json tag，故此处单独定义 DTO 逐一映射（R26）。
 type requestLogRow struct {
-	ID         string    `json:"id"`
-	CreatedAt  time.Time `json:"created_at"`
-	Method     string    `json:"method"`
-	Path       string    `json:"path"`
-	Model      string    `json:"model"`
-	APIKeyHash string    `json:"api_key_hash"`
-	StatusCode int       `json:"status_code"`
-	LatencyMS  int       `json:"latency_ms"`
-	Stream     bool      `json:"stream"`
-	Error      string    `json:"error"`
-	Truncated  bool      `json:"truncated"`
+	ID                    string    `json:"id"`
+	CreatedAt             time.Time `json:"created_at"`
+	Method                string    `json:"method"`
+	Path                  string    `json:"path"`
+	Model                 string    `json:"model"`
+	ProviderModelID       uint      `json:"provider_model_id"`
+	APIKeyHash            string    `json:"api_key_hash"`
+	Username              string    `json:"username"`
+	KeyName               string    `json:"key_name"`
+	PromptTokens          int64     `json:"prompt_tokens"`
+	CompletionTokens      int64     `json:"completion_tokens"`
+	PromptCacheReadTokens int64     `json:"prompt_cache_read_tokens"`
+	CostPlatformNanos     string    `json:"cost_platform_nanos"`
+	Provider              string    `json:"provider"`
+	TTFTMS                int       `json:"ttft_ms"`
+	StatusCode            int       `json:"status_code"`
+	LatencyMS             int       `json:"latency_ms"`
+	Stream                bool      `json:"stream"`
+	Error                 string    `json:"error"`
+	Truncated             bool      `json:"truncated"`
 }
 
 // requestLogDetail 在列表行之上补出两个正文列与两个头列，供详情接口返回完整 Entry。
@@ -60,17 +70,19 @@ type requestLogListResponse struct {
 // toRequestLogRow 把插件契约行映射为对外 DTO。
 func toRequestLogRow(r *requestlog.Row) requestLogRow {
 	return requestLogRow{
-		ID:         r.ID,
-		CreatedAt:  r.CreatedAt,
-		Method:     r.Method,
-		Path:       r.Path,
-		Model:      r.Model,
-		APIKeyHash: r.APIKeyHash,
-		StatusCode: r.StatusCode,
-		LatencyMS:  r.LatencyMS,
-		Stream:     r.Stream,
-		Error:      r.Error,
-		Truncated:  r.Truncated,
+		ID:              r.ID,
+		CreatedAt:       r.CreatedAt,
+		Method:          r.Method,
+		Path:            r.Path,
+		Model:           r.Model,
+		ProviderModelID: r.ProviderModelID,
+		APIKeyHash:      r.APIKeyHash,
+		StatusCode:      r.StatusCode,
+		LatencyMS:       r.LatencyMS,
+		TTFTMS:          r.TTFTMS,
+		Stream:          r.Stream,
+		Error:           r.Error,
+		Truncated:       r.Truncated,
 	}
 }
 
@@ -78,22 +90,91 @@ func toRequestLogRow(r *requestlog.Row) requestLogRow {
 func toRequestLogDetail(e *requestlog.Entry) requestLogDetail {
 	return requestLogDetail{
 		requestLogRow: requestLogRow{
-			ID:         e.ID,
-			CreatedAt:  e.CreatedAt,
-			Method:     e.Method,
-			Path:       e.Path,
-			Model:      e.Model,
-			APIKeyHash: e.APIKeyHash,
-			StatusCode: e.StatusCode,
-			LatencyMS:  e.LatencyMS,
-			Stream:     e.Stream,
-			Error:      e.Error,
-			Truncated:  e.Truncated,
+			ID:              e.ID,
+			CreatedAt:       e.CreatedAt,
+			Method:          e.Method,
+			Path:            e.Path,
+			Model:           e.Model,
+			ProviderModelID: e.ProviderModelID,
+			APIKeyHash:      e.APIKeyHash,
+			StatusCode:      e.StatusCode,
+			LatencyMS:       e.LatencyMS,
+			TTFTMS:          e.TTFTMS,
+			Stream:          e.Stream,
+			Error:           e.Error,
+			Truncated:       e.Truncated,
 		},
 		RequestBody:     e.RequestBody,
 		ResponseBody:    e.ResponseBody,
 		RequestHeaders:  e.RequestHeaders,
 		ResponseHeaders: e.ResponseHeaders,
+	}
+}
+
+// enrichRequestLogRows 用当前密钥与用户列表补齐列表行的密钥名与所属用户名；
+// 密钥已删除或轮换导致 hash 失配时保持空串，不因解析失败而丢掉日志行。
+func enrichRequestLogRows(rows []requestLogRow, keys []model.APIKey, users []model.User) {
+	keyByHash := make(map[string]*model.APIKey, len(keys))
+	for i := range keys {
+		keyByHash[keys[i].ProxyTokenHash] = &keys[i]
+	}
+	userByID := make(map[uint]string, len(users))
+	for i := range users {
+		userByID[users[i].ID] = users[i].Username
+	}
+	for i := range rows {
+		key, ok := keyByHash[rows[i].APIKeyHash]
+		if !ok {
+			continue
+		}
+		rows[i].KeyName = key.Name
+		rows[i].Username = userByID[key.UserID]
+	}
+}
+
+// matchUsageLogs 按请求日志的完成时间与耗时做最近匹配，补齐 token、费用与服务商。
+func matchUsageLogs(rows []requestLogRow, usages []model.LLMUsageLog) {
+	if len(rows) == 0 || len(usages) == 0 {
+		return
+	}
+	for i := range rows {
+		best := -1
+		bestDelta := time.Duration(1<<63 - 1)
+		for j := range usages {
+			u := &usages[j]
+			if u.StatusCode != 0 && u.StatusCode != rows[i].StatusCode {
+				continue
+			}
+			if u.Latency != 0 && rows[i].LatencyMS != 0 {
+				diff := u.Latency - rows[i].LatencyMS
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff > 5 {
+					continue
+				}
+			}
+			delta := u.CreatedAt.Sub(rows[i].CreatedAt)
+			if delta < 0 {
+				delta = -delta
+			}
+			if delta > 200*time.Millisecond {
+				continue
+			}
+			if delta < bestDelta {
+				bestDelta = delta
+				best = j
+			}
+		}
+		if best < 0 {
+			continue
+		}
+		u := &usages[best]
+		rows[i].PromptTokens = int64(u.PromptTokens)
+		rows[i].CompletionTokens = int64(u.CompletionTokens)
+		rows[i].PromptCacheReadTokens = int64(u.PromptCacheReadTokens)
+		rows[i].CostPlatformNanos = strconv.FormatInt(u.CostPlatformNanos, 10)
+		rows[i].Provider = u.Provider
 	}
 }
 
@@ -106,18 +187,19 @@ func handleRequestLogs(store *model.Store, logs requestlog.Reader) http.HandlerF
 			return
 		}
 		q := requestlog.Query{
-			Start:        f.Start,
-			End:          f.End,
-			APIKeyHash:   f.APIKeyHash,
-			Model:        f.Model,
-			Path:         f.Path,
-			StatusCode:   f.StatusCode,
-			Stream:       f.Stream,
-			MinLatencyMS: f.MinLatencyMS,
-			MaxLatencyMS: f.MaxLatencyMS,
-			Q:            f.Q,
-			Page:         f.Page,
-			PageSize:     f.PageSize,
+			Start:           f.Start,
+			End:             f.End,
+			APIKeyHash:      f.APIKeyHash,
+			Model:           f.Model,
+			ProviderModelID: f.ProviderModelID,
+			Path:            f.Path,
+			StatusCode:      f.StatusCode,
+			Stream:          f.Stream,
+			MinLatencyMS:    f.MinLatencyMS,
+			MaxLatencyMS:    f.MaxLatencyMS,
+			Q:               f.Q,
+			Page:            f.Page,
+			PageSize:        f.PageSize,
 		}
 		// api_key_id 优先：经 model 层把密钥 ID 翻译成采集时的 proxy_token_hash；
 		// 与 api_key_hash 同时给出时以 id 的翻译结果为准。
@@ -141,6 +223,35 @@ func handleRequestLogs(store *model.Store, logs requestlog.Reader) http.HandlerF
 		rows := make([]requestLogRow, 0, len(page.Rows))
 		for i := range page.Rows {
 			rows = append(rows, toRequestLogRow(&page.Rows[i]))
+		}
+		keys, err := store.ListAPIKeys(r.Context())
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		users, err := store.ListUsers(r.Context())
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		enrichRequestLogRows(rows, keys, users)
+		if len(rows) > 0 {
+			from := rows[0].CreatedAt
+			to := rows[0].CreatedAt
+			for _, row := range rows[1:] {
+				if row.CreatedAt.Before(from) {
+					from = row.CreatedAt
+				}
+				if row.CreatedAt.After(to) {
+					to = row.CreatedAt
+				}
+			}
+			usages, err := store.ListUsageLogsInWindow(r.Context(), from.Add(-time.Second), to.Add(time.Second))
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			matchUsageLogs(rows, usages)
 		}
 		// 分页回显取解析后已归一化的值（与 handleUsageLogs 一致），不依赖 Reader 是否填写 Page.Page/PageSize。
 		httpx.WriteJSON(w, http.StatusOK, requestLogListResponse{

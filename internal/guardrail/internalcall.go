@@ -16,12 +16,12 @@ package guardrail
 // 本文件实现裁判 / 决策模型 / 模板 llm_enrichment 共用的「内部直连调用」：
 // 不经过数据面 handler、鉴权、配额与日志，避免递归与副作用（设计 §前置调研结论 2/9/10）。
 //
-// 两步取数必须分开：GetProviderModel 返回 *model.AIModel，用来做 Enabled / ProtocolType 校验；
+// 两步取数必须分开：GetProviderModel 返回 *model.AIModel，用来做 Enabled / Protocols 校验；
 // ResolveUpstreamByID 才返回 *model.Resolved，其 APIKey 已由
 // ResolveAPIKeyForModel 解析凭据引用，可直接传给 provider 直连调用（设计 §总体架构）。
 // 只调其中一个会漏掉校验或拿到空 key。
 //
-// 类型校验读 ProtocolType（协议值）而不是 ModelType（up/down 种类）：
+// 类型校验读 Protocols（协议集合）而不是 ModelType（up/down 种类）：
 // 合并 ai_model 后 ModelType 是种类列，拿它判决策协议永远不会命中。
 //
 // 维度（设计裁决 37/38）：这里的 model_id 是**站点级上游** provider model 直连，
@@ -50,13 +50,13 @@ func ResolveChatModel(ctx context.Context, store *model.Store, modelID uint) (*m
 	if err != nil {
 		return nil, err
 	}
-	// 非 chat 族（决策 / 嵌入 / 生图）一律拒绝：生图模型被配成 llm_judge 的 chat 模型
+	// 非 chat 族（决策 / 嵌入 / 生图 / 重排）一律拒绝：生图模型被配成 llm_judge 的 chat 模型
 	// 后会静默发 /chat/completions，必须在这里挡住。
-	if provider.ProtocolFamily(m.ProtocolType) != provider.FamilyChat {
+	if !provider.HasProtocolFamily(m.Protocols, provider.FamilyChat) {
 		return nil, fmt.Errorf("%w: model %d has protocol %q, expected a chat model protocol",
-			ErrInvalidConfig, modelID, m.ProtocolType)
+			ErrInvalidConfig, modelID, m.Protocols)
 	}
-	return resolveProviderModel(ctx, store, modelID)
+	return resolveProviderModel(ctx, store, modelID, model.ModelTypeOpenAI)
 }
 
 // ResolveDecisionModel 解析并校验供 decision_model 护栏使用的决策协议模型。
@@ -66,11 +66,11 @@ func ResolveDecisionModel(ctx context.Context, store *model.Store, modelID uint)
 	if err != nil {
 		return nil, err
 	}
-	if !provider.IsDecisionModelType(m.ProtocolType) {
+	if !provider.HasProtocolFamily(m.Protocols, provider.FamilyDecision) {
 		return nil, fmt.Errorf("%w: model %d has protocol %q, expected a decision model protocol",
-			ErrInvalidConfig, modelID, m.ProtocolType)
+			ErrInvalidConfig, modelID, m.Protocols)
 	}
-	return resolveProviderModel(ctx, store, modelID)
+	return resolveProviderModel(ctx, store, modelID, "")
 }
 
 // CallChatModel 用已解析的模型直连发起一次非流式 chat 调用，返回首条回复文本。
@@ -138,8 +138,8 @@ func checkedProviderModel(ctx context.Context, store *model.Store, modelID uint)
 // 凭据不可用（禁用/不存在/首条 header 密钥为空/解密失败）原样上抛：
 // 内部直连没有候选集，不套用「顺延下一候选」，由各护栏按 failure_mode 处理
 // （设计裁决 38）。
-func resolveProviderModel(ctx context.Context, store *model.Store, modelID uint) (*model.Resolved, error) {
-	r, err := store.ResolveUpstreamByID(ctx, modelID)
+func resolveProviderModel(ctx context.Context, store *model.Store, modelID uint, desiredProtocol string) (*model.Resolved, error) {
+	r, err := store.ResolveUpstreamByID(ctx, modelID, desiredProtocol)
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolve provider model %d: %v", ErrGuardrailUnavailable, modelID, err)
 	}

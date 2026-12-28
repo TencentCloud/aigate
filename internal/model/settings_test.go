@@ -41,6 +41,9 @@ func TestGetSettings_AutoCreatesDefaultsOnce(t *testing.T) {
 	if st.GlobalQuotaScope != "site" {
 		t.Fatalf("GlobalQuotaScope = %q, want %q", st.GlobalQuotaScope, "site")
 	}
+	if st.QuotaUnit != model.QuotaUnitToken {
+		t.Fatalf("QuotaUnit = %q, want %q", st.QuotaUnit, model.QuotaUnitToken)
+	}
 
 	// 再次读取不应新建第二行。
 	again, err := store.GetSettings(ctx)
@@ -99,6 +102,143 @@ func TestUpdateSettings_Persists(t *testing.T) {
 	}
 	if n := countRows(t, db, &model.Setting{}, ""); n != 1 {
 		t.Fatalf("settings rows = %d, want 1", n)
+	}
+}
+
+// FinOps 成本告警四字段经 UpdateSettings map key 写入后落库持久。
+func TestUpdateSettingsFinOpsFields(t *testing.T) {
+	store, dsn := newTestStoreAt(t)
+	db := openReadDB(t, dsn)
+	ctx := testCtx()
+
+	if _, err := store.GetSettings(ctx); err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	updated, err := store.UpdateSettings(ctx, map[string]any{
+		"cost_alert_enabled":          false,
+		"cost_burn_threshold_percent": 80,
+		"cost_spike_multiplier":       3.5,
+		"cost_spike_min_amount":       int64(2),
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	if updated.CostAlertEnabled ||
+		updated.CostBurnThresholdPercent != 80 ||
+		updated.CostSpikeMultiplier != 3.5 ||
+		updated.CostSpikeMinAmount != 2 {
+		t.Fatalf("UpdateSettings returned = %+v, want disabled/80/3.5/2", updated)
+	}
+
+	var row model.Setting
+	if err := db.First(&row, 1).Error; err != nil {
+		t.Fatalf("read settings row: %v", err)
+	}
+	if row.CostAlertEnabled ||
+		row.CostBurnThresholdPercent != 80 ||
+		row.CostSpikeMultiplier != 3.5 ||
+		row.CostSpikeMinAmount != 2 {
+		t.Fatalf("persisted settings = %+v, want disabled/80/3.5/2", row)
+	}
+}
+
+// agent_ua_rules 经 UpdateSettings 写入后落库持久（用另一条连接回读验证）。
+func TestSettingsAgentUARulesRoundTrip(t *testing.T) {
+	store, dsn := newTestStoreAt(t)
+	db := openReadDB(t, dsn)
+	ctx := testCtx()
+
+	if _, err := store.GetSettings(ctx); err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+
+	const raw = `[{"pattern":"^(codex)"}]`
+	updated, err := store.UpdateSettings(ctx, map[string]any{"agent_ua_rules": raw})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	if updated.AgentUARules != raw {
+		t.Fatalf("returned AgentUARules = %q, want %q", updated.AgentUARules, raw)
+	}
+
+	reread, err := store.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings(after update): %v", err)
+	}
+	if reread.AgentUARules != raw {
+		t.Fatalf("GetSettings AgentUARules = %q, want %q", reread.AgentUARules, raw)
+	}
+
+	// 另一条连接直接读表行，确认落库。
+	var row model.Setting
+	if err := db.First(&row, 1).Error; err != nil {
+		t.Fatalf("read settings row: %v", err)
+	}
+	if row.AgentUARules != raw {
+		t.Fatalf("persisted AgentUARules = %q, want %q", row.AgentUARules, raw)
+	}
+}
+
+// SeedAgentUARules 仅在 agent_ua_rules 为空串时写入初始规则；已有值（含 "[]"）不再覆盖。
+func TestSeedAgentUARulesOnlyWhenEmpty(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+
+	st, err := store.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	if st.AgentUARules != "" {
+		t.Fatalf("new settings AgentUARules = %q, want empty", st.AgentUARules)
+	}
+
+	const seeded = `[{"pattern":"^(x)"}]`
+	ok, err := store.SeedAgentUARules(ctx, seeded)
+	if err != nil {
+		t.Fatalf("SeedAgentUARules: %v", err)
+	}
+	if !ok {
+		t.Fatalf("SeedAgentUARules wrote = false, want true on empty column")
+	}
+	got, err := store.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings(after seed): %v", err)
+	}
+	if got.AgentUARules != seeded {
+		t.Fatalf("AgentUARules after seed = %q, want %q", got.AgentUARules, seeded)
+	}
+
+	ok, err = store.SeedAgentUARules(ctx, `[{"pattern":"^(y)"}]`)
+	if err != nil {
+		t.Fatalf("SeedAgentUARules(second): %v", err)
+	}
+	if ok {
+		t.Fatalf("SeedAgentUARules(second) wrote = true, want false when already set")
+	}
+	got, err = store.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings(after second seed): %v", err)
+	}
+	if got.AgentUARules != seeded {
+		t.Fatalf("AgentUARules after second seed = %q, want %q", got.AgentUARules, seeded)
+	}
+
+	if _, err := store.UpdateSettings(ctx, map[string]any{"agent_ua_rules": "[]"}); err != nil {
+		t.Fatalf("UpdateSettings(clear): %v", err)
+	}
+	ok, err = store.SeedAgentUARules(ctx, `[{"pattern":"^(z)"}]`)
+	if err != nil {
+		t.Fatalf("SeedAgentUARules(after clear): %v", err)
+	}
+	if ok {
+		t.Fatalf("SeedAgentUARules(after clear) wrote = true, want false for explicit \"[]\"")
+	}
+	got, err = store.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSettings(after clear seed): %v", err)
+	}
+	if got.AgentUARules != "[]" {
+		t.Fatalf("AgentUARules after clear seed = %q, want %q", got.AgentUARules, "[]")
 	}
 }
 

@@ -103,13 +103,13 @@ func TestE2E_CLI_ClosedLoop(t *testing.T) {
 	// 2. provider-models create --data @file：解析 id，并直连数据库断言 ai_model 落库。
 	t.Run("2. provider-models create and the row exists in ai_model", func(t *testing.T) {
 		file := cliDataFile(t, "model.json", map[string]any{
-			"provider":   "mock",
-			"model_id":   cliModelID,
-			"model_name": cliModelID,
-			"url":        mock.URL() + "/v1",
-			"model_type": "openai-completions",
-			"quota_day":  -1,
-			"enabled":    true,
+			"provider":       "mock",
+			"model_id":       cliModelID,
+			"model_name":     cliModelID,
+			"url":            mock.URL() + "/v1",
+			"protocol_types": []string{"openai-completions"},
+			"quota_day":      -1,
+			"enabled":        true,
 		})
 		code, out, errOut := runCLI(t, cliBin, gw.baseURL, creds, "provider-models", "create", "--data", "@"+file)
 		var created createModelResponse
@@ -130,8 +130,8 @@ func TestE2E_CLI_ClosedLoop(t *testing.T) {
 		// 数据面请求的是下游名：CLI 建完上游后，再经 CLI 建下游名与关联边。
 		downstreamName = uniqueServiceModelName(cliModelID)
 		serviceModelID = createServiceModel(t, gw.baseURL, downstreamName, "decision",
-			map[string]any{"decision_model_id": modelRowID}, nil)
-		createTarget(t, gw.baseURL, serviceModelID, modelRowID, "global", 0)
+			decisionTierArgs(modelRowID), nil)
+		createTarget(t, gw.baseURL, serviceModelID, modelRowID, 0)
 	})
 
 	// 3. provider-models list / get 都能看到刚创建的模型。
@@ -154,11 +154,14 @@ func TestE2E_CLI_ClosedLoop(t *testing.T) {
 		}
 	})
 
-	// 4. users create 返回一次性 gk- 访问 token（服务端没有 users get）。
-	t.Run("4. users create returns a one-time gk- token", func(t *testing.T) {
+	// 4. users create 不再返回 token；用户本人登录后经 POST /api/user/token 生成 gk- token。
+	t.Run("4. users create returns no token and the user self-issues one", func(t *testing.T) {
+		const email = "cli-closedloop-user@e2e.test"
 		file := cliDataFile(t, "user.json", map[string]any{
 			"username": "cli-closedloop-user",
 			"role":     "user",
+			"email":    email,
+			"password": e2eUserPassword,
 		})
 		code, out, errOut := runCLI(t, cliBin, gw.baseURL, creds, "users", "create", "--data", "@"+file)
 		var created struct {
@@ -166,14 +169,21 @@ func TestE2E_CLI_ClosedLoop(t *testing.T) {
 			Token string `json:"token"`
 		}
 		cliOK(t, "users create", code, out, errOut, &created)
-		if created.ID == 0 || !strings.HasPrefix(created.Token, "gk-") {
-			t.Fatalf("users create should return id and a gk- token, got %+v (stdout=%q)", created, out)
+		if created.ID == 0 {
+			t.Fatalf("users create should return an id, got %+v (stdout=%q)", created, out)
 		}
-		userRowID, userTok = created.ID, created.Token
+		if created.Token != "" {
+			t.Fatalf("users create must not return a token, got %+v (stdout=%q)", created, out)
+		}
+		userRowID = created.ID
+		userTok = issueUserToken(t, gw.baseURL, email, e2eUserPassword)
+		if !strings.HasPrefix(userTok, "gk-") {
+			t.Fatalf("issued user token should start with gk-, got %q", userTok)
+		}
 		creds.secrets = append(creds.secrets, userTok)
 	})
 
-	// 5. keys create 把该模型与该用户绑定，返回一次性 sk- 数据面凭据。
+	// 5. keys create 把该模型与该用户绑定，返回一次性 sk-ag- 数据面凭据。
 	t.Run("5. keys create binds the model and the user", func(t *testing.T) {
 		file := cliDataFile(t, "key.json", map[string]any{
 			"name":    "cli-closedloop-key",
@@ -185,8 +195,8 @@ func TestE2E_CLI_ClosedLoop(t *testing.T) {
 		code, out, errOut := runCLI(t, cliBin, gw.baseURL, creds, "keys", "create", "--data", "@"+file)
 		var created createKeyResponse
 		cliOK(t, "keys create", code, out, errOut, &created)
-		if created.ID == 0 || !strings.HasPrefix(created.Token, "sk-") {
-			t.Fatalf("keys create should return id and an sk- token, got %+v (stdout=%q)", created, out)
+		if created.ID == 0 || !strings.HasPrefix(created.Token, "sk-ag-") {
+			t.Fatalf("keys create should return id and an sk-ag- token, got %+v (stdout=%q)", created, out)
 		}
 		if len(created.Bindings) != 1 || created.Bindings[0].ServiceModelID != serviceModelID {
 			t.Errorf("keys create should bind service_model_id=%d, got %+v", serviceModelID, created.Bindings)
@@ -199,8 +209,8 @@ func TestE2E_CLI_ClosedLoop(t *testing.T) {
 		creds.secrets = append(creds.secrets, keyTok)
 	})
 
-	// 6. 关键断言：CLI 签发的 sk- 凭据真的能驱动数据面，且用量落到 MySQL。
-	t.Run("6. the CLI-issued sk- token drives the data plane and usage lands in MySQL", func(t *testing.T) {
+	// 6. 关键断言：CLI 签发的 sk-ag- 凭据真的能驱动数据面，且用量落到 MySQL。
+	t.Run("6. the CLI-issued sk-ag- token drives the data plane and usage lands in MySQL", func(t *testing.T) {
 		status, body := postChatCompletion(t, gw.baseURL, keyTok, map[string]any{
 			"model":    downstreamName,
 			"messages": []map[string]string{{"role": "user", "content": "hi"}},
@@ -273,15 +283,15 @@ func TestE2E_CLI_ClosedLoop(t *testing.T) {
 	})
 
 	// 8. keys rotate 换发新凭据后，旧 sk- 凭据被数据面拒绝（401）。
-	t.Run("8. keys rotate invalidates the old sk- token on the data plane", func(t *testing.T) {
+	t.Run("8. keys rotate invalidates the old sk-ag- token on the data plane", func(t *testing.T) {
 		code, out, errOut := runCLI(t, cliBin, gw.baseURL, creds, "keys", "rotate", "--id", strconv.FormatInt(keyRowID, 10))
 		var rotated struct {
 			ID    int64  `json:"id"`
 			Token string `json:"token"`
 		}
 		cliOK(t, "keys rotate", code, out, errOut, &rotated)
-		if rotated.ID != keyRowID || !strings.HasPrefix(rotated.Token, "sk-") || rotated.Token == keyTok {
-			t.Fatalf("keys rotate should return a fresh sk- token, got %+v", rotated)
+		if rotated.ID != keyRowID || !strings.HasPrefix(rotated.Token, "sk-ag-") || rotated.Token == keyTok {
+			t.Fatalf("keys rotate should return a fresh sk-ag- token, got %+v", rotated)
 		}
 		creds.secrets = append(creds.secrets, rotated.Token)
 
@@ -290,7 +300,7 @@ func TestE2E_CLI_ClosedLoop(t *testing.T) {
 			"messages": []map[string]string{{"role": "user", "content": "hi"}},
 		})
 		if status != http.StatusUnauthorized {
-			t.Fatalf("the rotated-away sk- token expected 401 on the data plane, got %d, response: %s", status, body)
+			t.Fatalf("the rotated-away sk-ag- token expected 401 on the data plane, got %d, response: %s", status, body)
 		}
 	})
 }
@@ -348,13 +358,13 @@ func TestE2E_CLI_SpecialSemantics(t *testing.T) {
 
 	t.Run("connectivity ok=false is still HTTP 200 -> exit 0 with body verbatim", func(t *testing.T) {
 		file := cliDataFile(t, "down-model.json", map[string]any{
-			"provider":   "mock",
-			"model_id":   "cli-down-model",
-			"model_name": "cli-down-model",
-			"url":        "http://127.0.0.1:1/v1",
-			"model_type": "openai-completions",
-			"quota_day":  -1,
-			"enabled":    true,
+			"provider":       "mock",
+			"model_id":       "cli-down-model",
+			"model_name":     "cli-down-model",
+			"url":            "http://127.0.0.1:1/v1",
+			"protocol_types": []string{"openai-completions"},
+			"quota_day":      -1,
+			"enabled":        true,
 		})
 		code, out, errOut := runCLI(t, cliBin, gw.baseURL, admin, "provider-models", "create", "--data", "@"+file)
 		var created createModelResponse

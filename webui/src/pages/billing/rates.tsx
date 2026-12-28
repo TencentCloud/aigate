@@ -96,7 +96,7 @@ export function CurrencyRatePage() {
       </div>
 
       {sameCurrency ? (
-        <p className="text-sm text-amber-600">{t("rates.sameCurrency")}</p>
+        <p className="text-sm text-amber-700">{t("rates.sameCurrency")}</p>
       ) : query.isError ? (
         <QueryError error={query.error} onRetry={() => void query.refetch()} />
       ) : query.isLoading ? (
@@ -104,28 +104,28 @@ export function CurrencyRatePage() {
       ) : rates.length === 0 ? (
         <EmptyState title={t("rates.empty")} description={t("rates.emptyHint")} />
       ) : (
-        <div className="overflow-x-auto rounded-xl border border-line bg-surface">
+        <div className="overflow-x-auto rounded-2xl border border-line bg-surface shadow-card">
           <table className="w-full text-sm">
-            <thead className="bg-surface-muted text-xs uppercase tracking-wide text-slate-500">
+            <thead className="bg-surface-muted text-left text-xs font-medium text-slate-500">
               <tr>
-                <th className="px-4 py-2 text-left">{t("rates.pair")}</th>
-                <th className="px-4 py-2 text-left">{t("rates.rate")}</th>
-                <th className="px-4 py-2 text-left">{t("rates.effectiveAt")}</th>
-                <th className="px-4 py-2 text-right">{t("common.actions")}</th>
+                <th scope="col" className="px-4 py-2.5 text-left">{t("rates.pair")}</th>
+                <th scope="col" className="px-4 py-2.5 text-left">{t("rates.rate")}</th>
+                <th scope="col" className="px-4 py-2.5 text-left">{t("rates.effectiveAt")}</th>
+                <th scope="col" className="px-4 py-2.5 text-right">{t("common.actions")}</th>
               </tr>
             </thead>
             <tbody data-testid="rate-list">
               {rates.map((rate) => (
                 <tr key={rate.id} className="border-t border-line">
-                  <td className="px-4 py-2 font-mono text-xs">
+                  <td className="px-4 py-2.5 font-mono text-xs">
                     {rate.from_currency} → {rate.to_currency}
                   </td>
-                  <td className="px-4 py-2 font-medium" data-testid="rate-value">
+                  <td className="px-4 py-2.5 font-medium" data-testid="rate-value">
                     {microsToInput(rate.rate_micros)}
                   </td>
-                  <td className="px-4 py-2 text-xs text-slate-600">{formatDateTime(rate.effective_at)}</td>
-                  <td className="px-4 py-2 text-right">
-                    <Button variant="ghost" className="text-red-600" onClick={() => setDeleting(rate)} disabled={busy}>
+                  <td className="px-4 py-2.5 text-xs text-slate-600">{formatDateTime(rate.effective_at)}</td>
+                  <td className="px-4 py-2.5 text-right">
+                    <Button variant="danger-ghost" onClick={() => setDeleting(rate)} disabled={busy}>
                       {t("common.delete")}
                     </Button>
                   </td>

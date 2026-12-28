@@ -124,7 +124,7 @@ func TestIntegration_EndToEnd(t *testing.T) {
 		}
 	})
 
-	handler := requestlog.Middleware(mux, writer)
+	handler := requestlog.Middleware(mux, writer, 1<<20)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 

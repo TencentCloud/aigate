@@ -27,15 +27,19 @@ import (
 	"sync"
 	"time"
 
+	"aigate/internal/agentcontext"
+	"aigate/internal/agentua"
 	"aigate/internal/callback"
 	"aigate/internal/event"
 	"aigate/internal/guardrail"
 	"aigate/internal/guardrail/preset"
 	"aigate/internal/httpx"
+	"aigate/internal/metrics"
 	"aigate/internal/model"
 	"aigate/internal/provider"
 	"aigate/internal/quota"
 	"aigate/internal/ratelimit"
+	"aigate/internal/requestlog"
 	"aigate/internal/routecache"
 	"aigate/internal/routemetrics"
 )
@@ -52,6 +56,8 @@ const (
 	KindEmbedding
 	// KindImage 覆盖 /v1/images/generations：只保留生图协议模型。
 	KindImage
+	// KindRerank 覆盖 /v1/rerank：只保留重排协议模型。
+	KindRerank
 )
 
 // maxRoutingDepth 是 down 候选递归解析的深度上限：超过它返回 ErrRoutingDepth（400）。
@@ -60,11 +66,24 @@ const maxRoutingDepth = 4
 // errRoutingConfig 表示下游行引用了未知路由策略（映射 400 routing strategy is not available）。
 var errRoutingConfig = errors.New(msgRoutingConfig)
 
+// UsageRecorder 是数据面的同步记账入口：计价、写入用量账本与 outbox、结算预占都在
+// Record 内完成；*accounting.Recorder 满足该接口。
+type UsageRecorder interface {
+	Record(ctx context.Context, entry *model.LLMUsageLog, reservations []*quota.Reservation) error
+}
+
 // Handler 数据面处理器。
 type Handler struct {
 	store               *model.Store
-	usage               *UsageWriter
+	usage               UsageRecorder
 	quotaExceededStatus int // 配额超限状态码（429 或 403，默认 429）
+	// quotaFailOpen 控制配额预占基础设施失败时是否放行（默认 false：fail-closed 返回 503）。
+	// 装配阶段由 SetQuotaFailOpen 设置，运行期只读，故不需要加锁。
+	quotaFailOpen bool
+	// quotaCostEstimator 在准入前把估算 token 折算为平台结算币种纳元；nil 时命中 cost 规则
+	// 按 fail-closed 返回错误（由 quotaFailOpen 决定响应或放行）。
+	// 装配阶段由 SetQuotaCostEstimator 设置，运行期只读，故不需要加锁。
+	quotaCostEstimator quota.CostEstimator
 
 	// allowResponseStorage 是 Responses 站点级存储开关（-allow-response-storage，默认 true）。
 	// false 时所有请求按 store:false 处理、显式 store:true 与有状态字段一律 400。
@@ -108,6 +127,14 @@ type Handler struct {
 	// 装配阶段由 SetGuardrailEngine 设置，运行期只读（引擎自身并发安全），故不需要加锁。
 	guardrails *guardrail.Engine
 
+	// agentContext 按 Agent 身份改写提示词上下文；nil 表示未装配，入口跳过改写。
+	// 装配阶段由 SetAgentContextEngine 设置，运行期只读（引擎自身并发安全），故不需要加锁。
+	agentContext *agentcontext.Engine
+
+	// agentUA 按配置规则解析 User-Agent 得到 Agent 标识；nil 表示不解析，Agent 恒为空。
+	// 装配阶段由 SetAgentUAEngine 设置，运行期只读（引擎自身并发安全），故不需要加锁。
+	agentUA *agentua.Engine
+
 	// rateLimiter 是限流引擎；nil 表示本次部署未启用限流，入口的准入与预留步骤全部跳过。
 	// 装配阶段由 SetRateLimiter 设置，运行期只读（引擎自身并发安全），故不需要加锁。
 	rateLimiter ratelimit.Limiter
@@ -116,6 +143,10 @@ type Handler struct {
 	// RuntimeAware 策略仍会看到零值快照（不阻断请求）。
 	// 装配阶段由 SetRouterMetrics 设置，运行期只读（实现自身并发安全），故不需要加锁。
 	routerMetrics routemetrics.Metrics
+
+	// metricsObserver 是数据面指标观测器；nil 表示未装配，埋点为空操作。
+	// 装配阶段由 SetMetricsObserver 设置，运行期只读（实现只做内存原子操作），故不需要加锁。
+	metricsObserver metrics.Observer
 
 	// routeCache 是路由决策缓存（按下游服务模型 + 会话记住上次选中的候选）；
 	// nil 表示未装配，行为等价 every_request（每次请求重新判定，不读写缓存）。
@@ -138,6 +169,16 @@ func (h *Handler) SetGuardrailEngine(eng *guardrail.Engine) {
 	_ = preset.Names()
 }
 
+// SetAgentContextEngine 装配 Agent 上下文策略引擎；传入 nil 表示关闭提示词改写。
+func (h *Handler) SetAgentContextEngine(eng *agentcontext.Engine) {
+	h.agentContext = eng
+}
+
+// SetAgentUAEngine 装配 User-Agent 规范化规则引擎；传入 nil 表示不解析，Agent 恒为空。
+func (h *Handler) SetAgentUAEngine(eng *agentua.Engine) {
+	h.agentUA = eng
+}
+
 // SetMaxRequestBodyBytes 设置数据面请求体上限（字节）；n <= 0 时恢复默认 httpx.MaxBodyBytes。
 // 只影响 /v1/* 数据面入口，管理面与用户面仍使用 1 MiB 上限。
 func (h *Handler) SetMaxRequestBodyBytes(n int64) {
@@ -158,10 +199,28 @@ func (h *Handler) SetRouterMetrics(m routemetrics.Metrics) {
 	h.routerMetrics = m
 }
 
+// SetMetricsObserver 装配数据面指标观测器；传入 nil 表示不观测上游尝试指标。
+// 装配阶段调用，运行期只读，故不需要加锁。
+func (h *Handler) SetMetricsObserver(o metrics.Observer) {
+	h.metricsObserver = o
+}
+
 // SetRouteCache 装配路由决策缓存（按分类频率复用上次决策）；传入 nil 表示未启用，
 // 行为等价 every_request。装配阶段调用，运行期只读，故不需要加锁。
 func (h *Handler) SetRouteCache(c routecache.Cache) {
 	h.routeCache = c
+}
+
+// SetQuotaFailOpen 配置配额预占基础设施失败时是否放行（默认 false = fail-closed）。
+// 装配阶段调用，运行期只读，故不需要加锁。
+func (h *Handler) SetQuotaFailOpen(open bool) {
+	h.quotaFailOpen = open
+}
+
+// SetQuotaCostEstimator 装配配额预占的 cost 估算器；nil 表示未装配（cost 规则 fail-closed）。
+// 装配阶段调用，运行期只读，故不需要加锁。
+func (h *Handler) SetQuotaCostEstimator(e quota.CostEstimator) {
+	h.quotaCostEstimator = e
 }
 
 // fetchRuntime 为 RuntimeAware 策略合并候选运行态快照：routemetrics 的
@@ -222,7 +281,7 @@ func (h *Handler) readRequestBody(r *http.Request) ([]byte, error) {
 //
 // Responses 存储默认开启（与 -allow-response-storage 的默认值一致）；
 // 站点关闭存储与保留期清理分别由 SetResponseStorage / StartResponseRetention 装配。
-func NewHandler(store *model.Store, usage *UsageWriter, quotaExceededStatus int) *Handler {
+func NewHandler(store *model.Store, usage UsageRecorder, quotaExceededStatus int) *Handler {
 	if quotaExceededStatus != 429 && quotaExceededStatus != 403 {
 		quotaExceededStatus = http.StatusTooManyRequests
 	}
@@ -240,27 +299,40 @@ func NewHandler(store *model.Store, usage *UsageWriter, quotaExceededStatus int)
 // Responses 的四条路由：创建 + 三个生命周期端点（design §5.6）。生命周期端点必须带 {id}，
 // 与 POST /v1/responses 是不同模式，互不影响（Ruling 3：后加的路由只追加，不重写本函数）。
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /v1/chat/completions", h.handleChatCompletions)
-	mux.HandleFunc("POST /v1/messages", h.handleAnthropicMessages)
-	mux.HandleFunc("POST /v1/responses", h.handleResponses)
-	mux.HandleFunc("GET /v1/responses/{id}", h.handleGetResponse)
-	mux.HandleFunc("DELETE /v1/responses/{id}", h.handleDeleteResponse)
-	mux.HandleFunc("POST /v1/responses/{id}/cancel", h.handleCancelResponse)
+	mux.HandleFunc("POST /v1/chat/completions", h.withGroupTreeCache(h.withRequestAgent(h.handleChatCompletions)))
+	mux.HandleFunc("POST /v1/messages", h.withGroupTreeCache(h.withRequestAgent(h.handleAnthropicMessages)))
+	mux.HandleFunc("POST /v1/responses", h.withGroupTreeCache(h.withRequestAgent(h.handleResponses)))
+	mux.HandleFunc("GET /v1/responses/{id}", h.withGroupTreeCache(h.handleGetResponse))
+	mux.HandleFunc("DELETE /v1/responses/{id}", h.withGroupTreeCache(h.handleDeleteResponse))
+	mux.HandleFunc("POST /v1/responses/{id}/cancel", h.withGroupTreeCache(h.handleCancelResponse))
 	// 决策模型入口（spec §7.2）：两个协议各一条，外加无版本别名以适配
 	// TypeSafe SDK（base_url 只写 origin）与 OpenAI SDK（base_url 含 /v1）两种配置习惯。
-	mux.HandleFunc("POST /v1/decisions", h.handleDecisions)
-	mux.HandleFunc("POST /decisions", h.handleDecisions)
-	mux.HandleFunc("POST /v1/systemone", h.handleSystemOne)
-	mux.HandleFunc("POST /systemone", h.handleSystemOne)
-	mux.HandleFunc("GET /v1/models", h.handleModels)
+	mux.HandleFunc("POST /v1/decisions", h.withGroupTreeCache(h.withRequestAgent(h.handleDecisions)))
+	mux.HandleFunc("POST /decisions", h.withGroupTreeCache(h.withRequestAgent(h.handleDecisions)))
+	mux.HandleFunc("POST /v1/systemone", h.withGroupTreeCache(h.withRequestAgent(h.handleSystemOne)))
+	mux.HandleFunc("POST /systemone", h.withGroupTreeCache(h.withRequestAgent(h.handleSystemOne)))
+	mux.HandleFunc("GET /v1/models", h.withGroupTreeCache(h.handleModels))
 	// 嵌入入口：只接受 openai-embeddings 协议模型。
-	mux.HandleFunc("POST /v1/embeddings", h.handleEmbeddings)
+	mux.HandleFunc("POST /v1/embeddings", h.withGroupTreeCache(h.withRequestAgent(h.handleEmbeddings)))
 	// 生图入口：只接受 openai-images 协议模型。
-	mux.HandleFunc("POST /v1/images/generations", h.handleImages)
+	mux.HandleFunc("POST /v1/images/generations", h.withGroupTreeCache(h.withRequestAgent(h.handleImages)))
+	// 重排入口：只接受 cohere-rerank 协议模型。
+	mux.HandleFunc("POST /v1/rerank", h.withGroupTreeCache(h.withRequestAgent(h.handleRerank)))
+}
+
+// withGroupTreeCache 挂载请求级组树懒加载缓存，使配额检查与限流共享同一次组树加载；
+// 加载失败由使用方告警并按无组继承继续，不阻断请求。
+func (h *Handler) withGroupTreeCache(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		next(w, r.WithContext(model.WithGroupTreeCache(r.Context(), h.store)))
+	}
 }
 
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(withEndpoint(r.Context(), "/v1/chat/completions"))
 	start := time.Now()
+	// 尾帧门：SSE 成功终态只由记账结果释放；非 SSE 直通无影响。
+	w, r = withTerminalGate(w, r)
 
 	// 1. 密钥鉴权（哈希查询）。
 	key := h.authKey(w, r)
@@ -283,13 +355,34 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		httpx.WriteError(w, http.StatusBadRequest, msgInvalidJSON)
 		return
 	}
+	// 轮次判定：基于刚解析的原始请求体，早于 Agent 改写与转发 body 重写；resolve 阶段
+	// 不再覆盖，避免轮次键哈希到网关注入或改写后的内容。
+	recordTurnInfo(r.Context(), r, key.ID, KindChat, reqBody)
+	// Agent 上下文改写：一期提示词注入与二期禁用裁剪都在模型解析、配额与护栏 pre_call
+	// 之前完成，保证转发内容与护栏检查看到的是同一份已处理 body；空请求保护只看裁剪结果。
+	agent := agentFromContext(r.Context())
+	h.agentContext.ApplyPrompt(agent, agentcontext.RouteChat, reqBody)
+	if h.agentContext.ApplyFilter(agent, agentcontext.RouteChat, reqBody) &&
+		agentcontext.EmptyRequest(agentcontext.RouteChat, reqBody) {
+		httpx.WriteError(w, http.StatusBadRequest, msgAgentContextEmptyRequest)
+		return
+	}
 
-	// 3. 模型解析 → 配额检查 → max_tokens 强制 → body 重写（与 /v1/messages 共用）。
-	resolved, modifiedBody, ok := h.prepareForward(w, r, key, reqBody, KindChat)
+	// 3. 模型解析 → max_tokens 强制 → body 重写（与 /v1/messages 共用）。
+	resolved, modifiedBody, ok := h.prepareForward(w, r, key, reqBody, KindChat, model.ModelTypeOpenAI)
 	if !ok {
 		return
 	}
 	isStreaming, _ := reqBody["stream"].(bool)
+
+	// 配额准入（预占）：body 收敛之后、密钥限流准入与护栏 pre_call 之前。
+	// 成功后把预占句柄挂到请求 ctx 供记账结算；未结算的预占由 defer 全额释放。
+	qst, ok := h.admitQuota(w, r, key, resolved, reqBody, KindChat)
+	if !ok {
+		return
+	}
+	r = r.WithContext(withQuotaState(r.Context(), qst))
+	defer qst.refundUnsettled()
 
 	// 密钥限流准入（设计 §5.4a）：用 prepareForward 收敛后的 reqBody 计算 TPM 预留，
 	// 排在护栏 pre_call 之前；超限已写出 429，直接返回。
@@ -313,14 +406,21 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	//    由 Commit 统一跑 post_call 并下发（设计 §响应侧接入点 不变式 1）。
 	if h.guardrails == nil {
 		// 未启用护栏：writer 原样透传，行为与接入前逐字一致。
-		h.forwardChatWithFallback(w, r, key, resolved, reqBody, modifiedBody, isStreaming, start, KindChat)
+		h.forwardChatWithFallback(w, r, key, resolved, reqBody, modifiedBody, isStreaming, start, KindChat, model.ModelTypeOpenAI)
 		return
 	}
 	sink := newGuardrailSink(w, h.guardrails, pre.meta)
 	sink.ctx = r.Context()
 	sink.SetDetokenizer(h.guardrails.DetokenizerFor(r.Context(), pre.meta, pre.producedTokens))
-	h.forwardChatWithFallback(sink, r, key, resolved, reqBody, modifiedBody, isStreaming, start, KindChat)
-	_ = sink.Commit(newChatResponseSurface)
+	h.forwardChatWithFallback(sink, r, key, resolved, reqBody, modifiedBody, isStreaming, start, KindChat, model.ModelTypeOpenAI)
+	if err := sink.Commit(newChatResponseSurface); err != nil && errors.Is(err, errQuotaUnavailable) {
+		if isStreaming {
+			// 流式已无法改写状态码：尾帧门已 abort 成功终态，这里只记录。
+			slog.Warn("deferred usage accounting failed on stream", "error", err)
+		} else {
+			h.writeUsageRecordError(w, r, err)
+		}
+	}
 }
 
 // forwardChatWithFallback 把 chat 请求交给 provider 管线，并在**首字节写出之前**按
@@ -338,9 +438,15 @@ func (h *Handler) forwardChatWithFallback(
 	isStreaming bool,
 	start time.Time,
 	kind IngressKind,
+	desiredProtocol string,
 ) {
 	ctx := r.Context()
-	chain := h.fallbackChainFor(ctx, key, primary, reqBody, kind)
+	chain, ferr := h.fallbackChainFor(ctx, key, primary, reqBody, kind, desiredProtocol)
+	if ferr != nil {
+		// fallback 链解析中的路由判定记账失败：转发前按入口协议返回 503。
+		h.writeUsageRecordError(w, r, ferr)
+		return
+	}
 	tried := map[uint]bool{}
 	sel := &fallbackSelection{}
 	st := rateLimitStateFromContext(ctx)
@@ -348,11 +454,22 @@ func (h *Handler) forwardChatWithFallback(
 	if st != nil {
 		reserved = st.reserve()
 	}
+	quotaTarget := attemptQuotaTarget{primary: primary, estimate: reserveTokenEstimateFor(kind, reqBody)}
 
 	for attempt := 0; ; attempt++ {
 		// 候选选择处同时占用上游桶；被限流跳过的候选也已标记进 tried（预检与失败语义一致）。
-		target := h.nextAttemptTarget(ctx, chain, tried, sel, reserved)
+		target, quotaErr := h.nextAttemptTarget(ctx, chain, tried, sel, reserved, quotaTarget)
+		if quotaErr != nil {
+			// 降级目标的模型日预占基础设施失败：按入口协议 503 立即终止。
+			h.writeUsageRecordError(w, r, quotaErr)
+			return
+		}
 		if target == nil {
+			// 一次尝试都没发出、且曾因模型日配额跳过候选：配额响应优先于限流 429。
+			if !sel.attempted && sel.quotaSkipped {
+				h.writeIngressQuotaExceeded(w, r, key, primary, sel.quotaStatus)
+				return
+			}
 			// 一次尝试都没发出、且至少跳过过一个满的上游桶：回 429 而非既有 502。
 			if !sel.attempted && sel.rateLimited {
 				h.writeRateLimitExceeded(w, r, msgUpstreamRateLimit, sel.effectiveRetryAfter())
@@ -366,6 +483,8 @@ func (h *Handler) forwardChatWithFallback(
 		sel.attempted = true
 		// 每次上游尝试开始时计数：失败尝试通常不经过记账点，只能在这里计入。
 		callback.ObserveAttempt(ctx)
+		// 记录本次尝试的目标模型，供请求日志落库（后写覆盖先写）。
+		requestlog.RecordProviderModel(ctx, target.ProviderModelID)
 		// 响应头必须在首字节之前写：流式路线开始写 SSE 之后就没有机会再改了。
 		setFallbackHeader(w, primary, target)
 
@@ -402,7 +521,13 @@ func (h *Handler) forwardChatWithFallback(
 			h.observeAttempt(target, outcome)
 			if outcome.err != nil && !wrote {
 				abortGuardrailSink(w, outcome.err)
-				httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+				if statusErr := deferredClientStatusError(outcome.err); statusErr != nil {
+					// 非重试 4xx：保留上游状态码与错误体，并像未启用 fallback 的路径一样记账。
+					h.logUsageDeferred(ctx, w, key, target, nil, statusErr.StatusCode, start)
+					writeUpstreamStatusError(w, statusErr)
+				} else {
+					httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+				}
 			}
 			// 上游流中途失败且已写出字节：内层按 committed 语义收尾，缓冲内容
 			// 必须丢弃，Commit 不再跑 After（§5.4）。
@@ -430,10 +555,34 @@ func (h *Handler) forwardChatWithFallback(
 			// 记账完整性：上游已回包但响应体读取中断（截断）时，这次请求确实被消耗掉了，必须落库。
 			// 完全无响应（连接/DNS 失败）没有任何计费依据，不记。
 			if isUpstreamBodyReadError(outcome.err) {
-				h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start)
+				if lerr := h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start); lerr != nil {
+					abortGuardrailSink(w, outcome.err)
+					h.writeUsageRecordError(w, r, lerr)
+					return
+				}
 			}
 			abortGuardrailSink(w, outcome.err)
 			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+			return
+		}
+		// 护栏启用时把记账推迟到 sink.Commit：post_call 可能把结论改成 block（400），
+		// 而 token 已经在上游消耗，用量行必须记最终状态码（设计 §5.1、§5.7）。
+		if _, ok := w.(*guardrailSink); ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(statusCode)
+			// 回显下游名（设计 §7）：模型名换成客户端请求的那个下游名，
+			// 其余字节保持与上游逐字一致。
+			_, _ = w.Write(rewriteJSONModelField(result.Body, primary.ServiceModelName))
+			// 降级循环写出非 2xx 时以错误收尾：Abort 保留内层错误响应、令 Commit 直接放行。
+			if statusCode >= http.StatusBadRequest {
+				abortGuardrailSink(w, nil)
+			}
+			h.logUsageDeferred(ctx, w, key, target, result.Usage, statusCode, start)
+			return
+		}
+		// 非流式：先同步记账成功再写响应状态与响应体；失败返回 503 且不泄漏上游响应体。
+		if lerr := h.logUsage(ctx, key, target, result.Usage, statusCode, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -441,13 +590,6 @@ func (h *Handler) forwardChatWithFallback(
 		// 回显下游名（设计 §7）：模型名换成客户端请求的那个下游名，
 		// 其余字节保持与上游逐字一致。
 		_, _ = w.Write(rewriteJSONModelField(result.Body, primary.ServiceModelName))
-		// 降级循环写出非 2xx 时以错误收尾：Abort 保留内层错误响应、令 Commit 直接放行。
-		if statusCode >= http.StatusBadRequest {
-			abortGuardrailSink(w, nil)
-		}
-		// 护栏启用时把记账推迟到 sink.Commit：post_call 可能把结论改成 block（400），
-		// 而 token 已经在上游消耗，用量行必须记最终状态码（设计 §5.1、§5.7）。
-		h.logUsageDeferred(ctx, w, key, target, result.Usage, statusCode, start)
 		return
 	}
 }
@@ -494,8 +636,14 @@ func (h *Handler) chatStreamAttempt(
 	if err != nil {
 		failure := classifyUpstreamError(ctx, statusCode, err)
 		if sw.wrote {
-			// 已经写出过内容：只能收尾，不能换模型。
+			// 已经写出过内容：只能收尾，不能换模型；本轮上游已产生消耗，必须按失败记账，
+			// 失败终态不得在无记账时释放（尾帧门只在记账成功时放行成功终态）。
 			slog.Error("upstream stream error after output", "error", err, "model", target.ModelID)
+			var usage *provider.Usage
+			if result != nil {
+				usage = result.Usage
+			}
+			h.logUsageDeferred(ctx, w, key, target, usage, http.StatusBadGateway, start)
 			return attemptOutcome{committed: true, failure: &failure, err: err}, true
 		}
 		slog.Error("upstream stream error", "error", err, "model", target.ModelID)
@@ -543,22 +691,28 @@ func (h *Handler) chatAttempt(
 }
 
 // fallbackChainFor 组装本次请求的 fallback 候选链；未开启 fallback 时只含 primary。
+// 链解析途中发生记账基础设施失败（errQuotaUnavailable）时返回 error，调用方必须中止请求。
 func (h *Handler) fallbackChainFor(
 	ctx context.Context,
 	key *model.APIKey,
 	primary *model.Resolved,
 	reqBody map[string]any,
 	kind IngressKind,
-) fallbackChain {
+	desiredProtocol string,
+) (fallbackChain, error) {
 	if !fallbackEnabled(primary) {
-		return fallbackChain{targets: []*model.Resolved{primary}}
+		return fallbackChain{targets: []*model.Resolved{primary}}, nil
 	}
-	chain := buildFallbackChain(primary, h.resolveFallbacks(ctx, key, primary, reqBody, kind), estimateInputTokens(reqBody))
+	targets, err := h.resolveFallbacks(ctx, key, primary, reqBody, kind, desiredProtocol)
+	if err != nil {
+		return fallbackChain{}, err
+	}
+	chain := buildFallbackChain(primary, targets, estimateInputTokens(reqBody))
 	for _, skipped := range chain.skipped {
 		slog.Info("fallback candidate skipped",
 			"model", skipped.resolved.ModelID, "reason", skipped.reason)
 	}
-	return chain
+	return chain, nil
 }
 
 // rewriteBodyForTarget 按目标模型重新收敛输出预算并改写 model 字段。
@@ -586,7 +740,8 @@ func isUpstreamBodyReadError(err error) bool {
 	return errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-// prepareForward 完成「模型解析 → 配额检查 → max_tokens 强制 → body 重写」；
+// prepareForward 完成「模型解析 → max_tokens 强制 → body 重写」（配额准入由调用方在
+// body 定型后经 admitQuota 完成）；
 // 失败时已写出错误响应并返回 ok=false。
 //
 // 返回的 body 是「model 替换为上游原始 ID、max_tokens 已施加密钥上限」后的请求体字节。
@@ -597,15 +752,16 @@ func (h *Handler) prepareForward(
 	key *model.APIKey,
 	reqBody map[string]any,
 	kind IngressKind,
+	desiredProtocol string,
 ) (resolved *model.Resolved, body []byte, ok bool) {
-	// 解析模型 + 配额检查。
-	res, ok := h.resolveAndCheckQuota(w, r, key, reqBody, kind)
+	// 解析模型与路由（配额准入在 body 定型后由调用方调用 admitQuota 完成）。
+	res, ok := h.resolveAndCheckQuota(w, r, key, reqBody, kind, desiredProtocol)
 	if !ok {
 		return nil, nil, false
 	}
 
 	// 协议守卫：chat 系入口只接受 chat 族模型。GetProvider 对未知类型会兜底到 chat，
-	// 决策 / 嵌入 / 生图模型若漏到这里会被当成 chat 发给上游（静默错发），
+	// 决策 / 嵌入 / 生图 / 重排模型若漏到这里会被当成 chat 发给上游（静默错发），
 	// 因此在分派前按协议族拒绝（生图模型与决策模型复用同一文案风格）。
 	if provider.ProtocolFamily(res.ModelType) != provider.FamilyChat {
 		h.writeIngressError(w, r, http.StatusBadRequest, fmt.Sprintf(msgDecisionOnChatRoute, res.ModelType))
@@ -626,23 +782,28 @@ func (h *Handler) prepareForward(
 	return res, modifiedBody, true
 }
 
-// resolveAndCheckQuota 只完成 prepareForward 的前半段：「模型解析 → 配额检查」；
+// resolveAndCheckQuota 只完成 prepareForward 的前半段：模型解析与路由
+// （配额准入已移至 admitQuota，在 body 定型之后调用）；
 // 不做 max_tokens 压制与 body 重写。失败时已写出错误响应并返回 ok=false。
 //
-// 拆成两段是为了让调用方能「只做解析与配额、不碰请求体」：Responses 入口用它拿 resolved
+// 拆成两段是为了让调用方能「只做解析、不碰请求体」：Responses 入口用它拿 resolved
 // 再按 ModelType 分派，避免把 Responses 形态 body 交给 prepareForward 的改写步骤
 // （那会二次压制并掩盖 §5.4.1 第 4 步）。每条路径对它的调用恰好一次。
 //
 // 七步链：取下游名与候选 → 按入口 kind 过滤 → 取策略 → 跑策略（守住兜底不变量）→
-// 装配 Resolved（凭据不可用顺延下一候选）→ 配额检查 → 响应头回告选中的上游 model_id。
+// 装配 Resolved（凭据不可用顺延下一候选）→ 响应头回告选中的上游 model_id。
+// 历史命名保留：CheckQuota 已不在此执行（调用方在 body 定型后调用 admitQuota）。
 func (h *Handler) resolveAndCheckQuota(
 	w http.ResponseWriter,
 	r *http.Request,
 	key *model.APIKey,
 	reqBody map[string]any,
 	kind IngressKind,
+	desiredProtocol string,
 ) (*model.Resolved, bool) {
 	ctx := r.Context()
+	// chat 系入口已在原始请求体阶段记录；此处只对非 chat 入口补记录（先到先得，不覆盖）。
+	recordTurnInfo(ctx, r, key.ID, kind, reqBody)
 	svc, _, err := h.store.LookupServiceModel(ctx, key, extractRequestedModel(reqBody))
 	if err != nil {
 		switch {
@@ -661,7 +822,7 @@ func (h *Handler) resolveAndCheckQuota(
 		return nil, false
 	}
 
-	res, _, rerr := h.resolveRouter(ctx, r, key, reqBody, kind, svc, 0, map[uint]bool{svc.ID: true})
+	res, _, rerr := h.resolveRouter(ctx, r, key, reqBody, kind, desiredProtocol, svc, 0, map[uint]bool{svc.ID: true})
 	if rerr != nil {
 		switch {
 		case errors.Is(rerr, model.ErrNoUsableTarget):
@@ -672,6 +833,10 @@ func (h *Handler) resolveAndCheckQuota(
 			h.writeIngressError(w, r, http.StatusBadRequest, msgRoutingLoop)
 		case errors.Is(rerr, model.ErrRoutingDepth):
 			h.writeIngressError(w, r, http.StatusBadRequest, msgRoutingDepth)
+		case errors.Is(rerr, errQuotaUnavailable):
+			// 路由判定调用的同步记账失败：基础设施错误按 503 失败，不能继续处理请求。
+			slog.Error("record routing usage failed", "error", rerr, "key_id", key.ID)
+			h.writeIngressError(w, r, http.StatusServiceUnavailable, msgQuotaUnavailable)
 		default:
 			slog.Error("resolve routing candidate failed", "error", rerr, "key_id", key.ID)
 			h.writeIngressError(w, r, http.StatusInternalServerError, msgInternalError)
@@ -687,7 +852,7 @@ func (h *Handler) resolveAndCheckQuota(
 	// 响应头只回告实际选中的上游 model_id（下游名由响应体的 model 字段回显）。
 	w.Header().Set(autoRoutedHeader, res.ModelID)
 
-	return res, h.checkQuota(w, r, key, res)
+	return res, true
 }
 
 // resolveRouter 递归解析一个 router（down 行）：
@@ -706,19 +871,13 @@ func (h *Handler) resolveRouter(
 	key *model.APIKey,
 	reqBody map[string]any,
 	kind IngressKind,
+	desiredProtocol string,
 	router *model.AIModel,
 	depth int,
 	path map[uint]bool,
 ) (*model.Resolved, autoCause, error) {
-	// 递归跳转（depth>0）只看 global 作用域：递归到的 down 候选不经过密钥绑定校验，
-	// 按请求密钥匹配 key/user 级边会绕过「密钥必须绑定该下游」的权限口径（见 MatchGlobalTargets）。
-	var pool []model.Candidate
-	var err error
-	if depth > 0 {
-		pool, err = h.store.MatchGlobalTargets(ctx, router.ID)
-	} else {
-		pool, err = h.store.MatchTargets(ctx, router.ID, key)
-	}
+	ctx = withRouteGuard(ctx, path, depth)
+	pool, err := h.store.MatchTargets(ctx, router.ID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -732,18 +891,28 @@ func (h *Handler) resolveRouter(
 			"error", err, "service_model_id", router.ID, "strategy", router.RoutingStrategy)
 		return nil, "", errRoutingConfig
 	}
-	shape := requestShape(reqBody)
+	shape := requestShapeForKind(reqBody, kind)
 	// 运行态策略的 TPM 预过滤必须与准入/强制使用同一预留量：这里用实际的密钥、密钥模型
 	// 限流与全部候选 TPM 上限计算（只有 RuntimeAware 策略会读取 Request.TPMReserveTokens）。
 	if strategyUsesRuntime(strategy) {
-		shape.TPMReserveTokens = int(h.routingTPMReserve(ctx, key, router.ID, candidates, reqBody, kind))
+		if key == nil {
+			// 判定调用没有用户密钥：只按候选上游的 TPM 上限计算预留。
+			shape.TPMReserveTokens = int(reserveTokensFor(kind, reqBody,
+				reserveTokenLimits(0, 0, rateLimitHierarchy{}, nil, candidates)...))
+		} else {
+			shape.TPMReserveTokens = int(h.routingTPMReserve(ctx, key, router.ID, candidates, reqBody, kind))
+		}
 	}
-	chosen, result, _ := h.decideRoute(ctx, r, key, router, candidates, strategy, shape, reqBody, kind)
+	chosen, result, _, derr := h.decideRoute(ctx, r, key, router, candidates, strategy, shape, reqBody, kind)
+	if derr != nil {
+		// 判定调用记账失败等错误：直接向上返回，由调用方区分路由错误与 503 记账错误。
+		return nil, "", derr
+	}
 
 	// 顺延顺序为「选中目标优先 + 候选集其余按 (priority, upstream_id)」。
 	// down 候选与 up 候选在同一条候选集内比较时，用 candidateKey 判等（down 的键是 down:<id>）。
 	order := candidateOrder(candidates, chosen)
-	res, innerCause, rerr := h.resolveCandidateOrder(ctx, r, key, reqBody, kind, router, depth, path, order)
+	res, innerCause, rerr := h.resolveCandidateOrder(ctx, r, key, reqBody, kind, desiredProtocol, router, depth, path, order)
 	if rerr != nil {
 		return nil, "", rerr
 	}
@@ -755,6 +924,7 @@ func (h *Handler) resolveRouter(
 	}
 	res.ServiceModelID = router.ID
 	res.ServiceModelName = router.Name
+	res.RoutePath = append([]uint{router.ID}, res.RoutePath...)
 	// 候选集只登记最外层 router 的候选：内层候选集属于递归下来的那个 down 模型，
 	// 不能覆盖掉外层 fallback / 限流预留使用的候选集。
 	if depth == 0 {
@@ -762,7 +932,7 @@ func (h *Handler) resolveRouter(
 	}
 
 	slog.Debug("service model routing decision",
-		"key_id", key.ID, "service_model_id", router.ID, "provider_model_id", res.ProviderModelID,
+		"key_id", keyLogID(key), "service_model_id", router.ID, "provider_model_id", res.ProviderModelID,
 		"cause", result.Cause, "down_cause", string(innerCause), "model", res.ModelID, "depth", depth)
 	return res, autoCause(result.Cause), nil
 }
@@ -781,7 +951,7 @@ func candidateOrder(candidates []model.Candidate, chosen model.Candidate) []mode
 }
 
 // resolveCandidateOrder 沿顺延顺序装配目标：up 候选经 ResolveUpstreamByID；down 候选先查环与
-// 深度守卫，再以该 down 行为 router 递归解析（只看 global 作用域），返回最终 up 目标。
+// 深度守卫，再以该 down 行为 router 递归解析，返回最终 up 目标。
 // 凭据不可用或子路由无可解析目标时顺延下一候选；环、超深与加载失败直接返回错误。
 // innerCause 是递归层的判定原因（仅 down 候选命中时非空），不覆盖调用方本层策略的 cause。
 func (h *Handler) resolveCandidateOrder(
@@ -790,11 +960,13 @@ func (h *Handler) resolveCandidateOrder(
 	key *model.APIKey,
 	reqBody map[string]any,
 	kind IngressKind,
+	desiredProtocol string,
 	router *model.AIModel,
 	depth int,
 	path map[uint]bool,
 	order []model.Candidate,
 ) (*model.Resolved, autoCause, error) {
+	skippedNoTarget := false
 	for _, c := range order {
 		if c.IsDownstream {
 			if path[c.DownstreamID] {
@@ -814,19 +986,22 @@ func (h *Handler) resolveCandidateOrder(
 				next[id] = true
 			}
 			next[down.ID] = true
-			subRes, subCause, rerr := h.resolveRouter(ctx, r, key, reqBody, kind, down, depth+1, next)
+			subRes, subCause, rerr := h.resolveRouter(ctx, r, key, reqBody, kind, desiredProtocol, down, depth+1, next)
 			if rerr == nil {
 				return subRes, subCause, nil
 			}
 			if errors.Is(rerr, model.ErrCredentialUnavailable) || errors.Is(rerr, model.ErrNoUsableTarget) {
 				// 子 down 候选无可解析目标（全部禁用/被过滤）与凭据不可用同口径：跳过它看外层下一候选。
+				if errors.Is(rerr, model.ErrNoUsableTarget) {
+					skippedNoTarget = true
+				}
 				slog.Warn("downstream candidate unresolvable, advancing to next candidate",
 					"error", rerr, "service_model_id", router.ID, "downstream_id", c.DownstreamID)
 				continue
 			}
 			return nil, "", rerr
 		}
-		candidateRes, rerr := h.store.ResolveUpstreamByID(ctx, c.ProviderModelID)
+		candidateRes, rerr := h.store.ResolveUpstreamByID(ctx, c.ProviderModelID, desiredProtocol)
 		if rerr == nil {
 			return candidateRes, "", nil
 		}
@@ -839,24 +1014,52 @@ func (h *Handler) resolveCandidateOrder(
 			"error", rerr, "service_model_id", router.ID, "provider_model_id", c.ProviderModelID)
 		return nil, "", rerr
 	}
+	if skippedNoTarget {
+		slog.Warn("all routing candidates have no usable target or credential",
+			"service_model_id", router.ID, "key_id", keyLogID(key))
+		return nil, "", model.ErrNoUsableTarget
+	}
 	slog.Error("all routing candidates have unavailable credentials",
-		"service_model_id", router.ID, "key_id", key.ID)
+		"service_model_id", router.ID, "key_id", keyLogID(key))
 	return nil, "", model.ErrCredentialUnavailable
 }
 
-// checkQuota 做配额检查；超限时已写出错误响应并返回 false。
-func (h *Handler) checkQuota(
-	w http.ResponseWriter,
-	r *http.Request,
-	key *model.APIKey,
-	res *model.Resolved,
-) bool {
-	// 配额检查（全局 → 模型日配额 → 用户 → 密钥；首个超限即拒绝，带 Retry-After）。
-	if st := quota.CheckRequest(r.Context(), h.store, key, res, time.Now()); st.Exceeded {
-		h.writeIngressQuotaExceeded(w, r, key, res, st)
-		return false
+// keyLogID 返回日志用密钥 ID；判定调用没有用户密钥时记 0。
+func keyLogID(key *model.APIKey) uint {
+	if key == nil {
+		return 0
 	}
-	return true
+	return key.ID
+}
+
+// softAlertEventData 组装软预算告警事件的数据载荷；window_end 仅在窗口存在时携带。
+func softAlertEventData(a quota.SoftAlert) map[string]any {
+	data := map[string]any{
+		"scope":        a.Scope,
+		"scope_id":     a.ScopeID,
+		"rule_index":   a.RuleIndex,
+		"mode":         a.Mode,
+		"unit":         a.Unit,
+		"used":         a.Used,
+		"soft_limit":   a.SoftLimit,
+		"limit":        a.Limit,
+		"window_start": a.WindowStart,
+	}
+	if a.WindowEnd != nil {
+		data["window_end"] = *a.WindowEnd
+	}
+	return data
+}
+
+// emitQuotaSoftAlerts 逐条发出 quota.soft_exceeded 事件；无告警时不产生事件。
+func emitQuotaSoftAlerts(alerts []quota.SoftAlert, key *model.APIKey) {
+	for _, a := range alerts {
+		data := softAlertEventData(a)
+		if key != nil {
+			data["api_key_id"] = key.ID
+		}
+		event.Emit(event.TypeQuotaSoftExceeded, data)
+	}
 }
 
 // modelEntry 组装 /v1/models 里的一个模型项。
@@ -962,10 +1165,17 @@ func modelAliases(id string, m model.AIModel, mode string) map[string]any {
 	return aliases
 }
 
-// handleModels 列出该密钥绑定的下游模型，通配密钥列出全部已启用名称（不再注入 auto 伪模型）。
+// handleModels 列出该密钥可见的下游模型：绑定（通配密钥为全部已启用名称）再与分组 / 成员的
+// 有效允许模型集合取交集（不再注入 auto 伪模型）。
 func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	key := h.authKey(w, r)
 	if key == nil {
+		return
+	}
+	allowed, restricted, err := h.store.EffectiveAllowedModelIDs(r.Context(), key.UserID, key.GroupID)
+	if err != nil {
+		slog.Error("resolve allowed models failed", "error", err, "key_id", key.ID)
+		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}
 	all, err := h.store.HasAllModelsBinding(r.Context(), key.ID)
@@ -996,6 +1206,15 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if restricted {
+		visible := make([]model.AIModel, 0, len(infos))
+		for _, m := range infos {
+			if _, ok := allowed[m.ID]; ok {
+				visible = append(visible, m)
+			}
+		}
+		infos = visible
+	}
 	// 下游行不保存上游协议，mode 由候选上游（up 行）的协议族推导；一次批量查询避免 N+1。
 	ids := make([]uint, 0, len(infos))
 	for _, m := range infos {
@@ -1015,7 +1234,13 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 		if m.Name == "" {
 			continue
 		}
-		data = append(data, modelEntry(m.Name, created, m, provider.ModeForProtocols(protocols[m.ID])))
+		mode := provider.ModeForProtocols(protocols[m.ID])
+		data = append(data, modelEntry(m.Name, created, m, mode))
+		// 别名作为独立模型项下发：id 取别名原文，其余字段与规范名条目一致。
+		// 追加在可见性/启用状态过滤后的同一循环里，避免另行引入可见性语义。
+		for _, alias := range model.ParseServiceModelAliases(m.Aliases) {
+			data = append(data, modelEntry(alias, created, m, mode))
+		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
@@ -1033,15 +1258,7 @@ func (h *Handler) writeQuotaExceeded(
 	resolved *model.Resolved,
 	st quota.Status,
 ) {
-	msg := msgUserQuotaExceeded
-	switch st.Kind {
-	case "global":
-		msg = msgGlobalQuotaExceeded
-	case "model":
-		msg = msgModelQuotaExceeded
-	case "key":
-		msg = msgKeyQuotaExceeded
-	}
+	msg := quotaExceededMessage(st)
 	unit := st.Unit
 	if unit == "" {
 		unit = quota.UnitToken
@@ -1053,6 +1270,22 @@ func (h *Handler) writeQuotaExceeded(
 		Currency: st.Currency,
 	})
 	emitQuotaExceeded(key, resolved, st)
+}
+
+// quotaExceededMessage 按命中的配额维度给出对外英文文案。
+func quotaExceededMessage(st quota.Status) string {
+	switch st.Kind {
+	case "global":
+		return msgGlobalQuotaExceeded
+	case "group":
+		return msgGroupQuotaExceeded
+	case "model":
+		return msgModelQuotaExceeded
+	case "key":
+		return msgKeyQuotaExceeded
+	default:
+		return msgUserQuotaExceeded
+	}
 }
 
 // emitQuotaExceeded 发出 quota.exceeded 事件。
@@ -1091,16 +1324,16 @@ func retryAfterSeconds(d time.Duration) int {
 func (h *Handler) authKey(w http.ResponseWriter, r *http.Request) *model.APIKey {
 	token := extractBearerToken(r)
 	if token == "" {
-		httpx.WriteError(w, http.StatusUnauthorized, msgMissingAPIKey)
+		h.writeIngressError(w, r, http.StatusUnauthorized, msgMissingAPIKey)
 		return nil
 	}
 	key, err := h.store.GetAPIKeyByTokenHash(r.Context(), model.HashToken(token))
 	if err != nil || !key.Enabled {
-		httpx.WriteError(w, http.StatusUnauthorized, msgInvalidAPIKey)
+		h.writeIngressError(w, r, http.StatusUnauthorized, msgInvalidAPIKey)
 		return nil
 	}
 	if rejectExpiredKey(r.Context(), h.store, key, time.Now()) {
-		httpx.WriteError(w, http.StatusUnauthorized, msgInvalidAPIKey)
+		h.writeIngressError(w, r, http.StatusUnauthorized, msgInvalidAPIKey)
 		return nil
 	}
 	return key
@@ -1123,8 +1356,15 @@ func (s *streamWriter) Flush() {
 	s.flusher.Flush()
 }
 
-// logUsage 投递用量日志（异步、不阻塞）并发出 request.completed 事件。
-// 事件 data 的 usage 与用量记账口径一致（流式路径同样在流结束后调用本函数）。
+// usageRecordTimeout 是一次记账事务的独立超时：记账必须脱离请求/后台的取消继续完成
+// （客户端断开、后台 cancel、超时都可能发生在上游已产生 token 之后），但仍需有界，
+// 避免存储异常时无限期挂住请求或后台 goroutine。
+const usageRecordTimeout = 5 * time.Second
+
+// logUsage 同步记录一条用量（计价、账本、outbox 与预占结算都在 h.usage.Record 内完成），
+// Record 成功后才发出 callback 与 request.completed 事件；失败返回错误且不发事件。
+// 非流式调用方必须在写响应前调用，失败按入口协议返回 503。
+// 流式路径同样在流结束后调用本函数：成功终态由尾帧门在记账成功后释放。
 func (h *Handler) logUsage(
 	ctx context.Context,
 	key *model.APIKey,
@@ -1132,7 +1372,45 @@ func (h *Handler) logUsage(
 	usage *provider.Usage,
 	statusCode int,
 	start time.Time,
-) {
+) error {
+	return h.logUsageWithGate(ctx, key, resolved, usage, statusCode, start, true)
+}
+
+// logUsageWithGate 是 logUsage 的实现；manageGate 为 false 时由调用方（护栏延迟记账的
+// flushPendingUsage）在全部回调成功后统一操作尾帧门，避免多回调提前释放。
+// 记账成功才释放成功终态；成功终态记账失败丢弃尾部；非 2xx 错误结算失败保留错误终态。
+func (h *Handler) logUsageWithGate(
+	ctx context.Context,
+	key *model.APIKey,
+	resolved *model.Resolved,
+	usage *provider.Usage,
+	statusCode int,
+	start time.Time,
+	manageGate bool,
+) error {
+	finishGate := func(ok bool) {
+		if !manageGate {
+			return
+		}
+		g := terminalGateFromContext(ctx)
+		if g == nil {
+			return
+		}
+		success := isSuccessStatus(statusCode)
+		if ok && success {
+			// 2xx 记账成功：成功回调（如 response_states 落库）先执行，再放行成功终态。
+			g.AccountingSuccess()
+			return
+		}
+		if !ok && success {
+			// 成功终态记账失败：丢弃扣住的成功终态。
+			g.Abort()
+			return
+		}
+		// 非 2xx 结果：记账成功或失败都放出错误响应/错误终态，但不执行成功回调。
+		g.Release()
+	}
+
 	// 限流结算（设计 §5.4d）：入口把租约挂在 ctx 上，正常记账点按真实 usage 结算一次；
 	// 未到这里的提前返回由入口 defer 全额退回。logUsageDeferred 也汇入本函数。
 	if st := rateLimitStateFromContext(ctx); st != nil {
@@ -1143,29 +1421,67 @@ func (h *Handler) logUsage(
 		st.settle(resolved.ProviderModelID, actual)
 	}
 
-	entry := model.LLMUsageLog{
-		APIKeyID:        key.ID,
-		UserID:          key.UserID,
-		GroupID:         key.GroupID,
-		ProviderModelID: resolved.ProviderModelID,
-		ServiceModelID:  resolved.ServiceModelID,
-		Model:           resolved.ModelID,
-		Provider:        resolved.Provider,
-		StatusCode:      statusCode,
-		Latency:         int(time.Since(start).Milliseconds()),
-		CreatedAt:       time.Now().UTC(),
+	// 下游对外名与 event.TypeRequestCompleted 的回显口径一致；空则回退上游 model_id。
+	modelName := resolved.ServiceModelName
+	if modelName == "" {
+		modelName = resolved.ModelID
 	}
+
+	entry := model.LLMUsageLog{
+		APIKeyID:         key.ID,
+		UserID:           key.UserID,
+		GroupID:          key.GroupID,
+		ProviderModelID:  resolved.ProviderModelID,
+		ServiceModelID:   resolved.ServiceModelID,
+		Model:            resolved.ModelID,
+		ServiceModelName: modelName,
+		Provider:         resolved.Provider,
+		Endpoint:         endpointFromContext(ctx),
+		Agent:            agentFromContext(ctx),
+		RawUserAgent:     rawUserAgentFromContext(ctx),
+		StatusCode:       statusCode,
+		Latency:          int(time.Since(start).Milliseconds()),
+		// 时间戳取请求开始（准入）时刻的 UTC，而不是记账时刻。
+		CreatedAt: start.UTC(),
+	}
+	ti := turnInfoFromContext(ctx)
+	entry.TurnKey, entry.TurnSource, entry.TurnID = ti.Key, ti.Source, ti.TurnID
+	entry.RequestID = requestlog.RequestIDFromContext(ctx)
 	if usage != nil {
 		entry.PromptTokens = usage.PromptTokens
 		entry.CompletionTokens = usage.CompletionTokens
 		entry.TotalTokens = usage.TotalTokens
 		entry.PromptCacheReadTokens = usage.PromptCacheReadTokens
 		entry.PromptCacheWriteTokens = usage.PromptCacheWriteTokens
-		// 上游自报成本只做传输：由 UsageWriter 消费时按 use_upstream_cost 决定是否采信，不落库。
+		// 上游自报成本只做传输：由记账入口按 use_upstream_cost 决定是否采信，不落库。
 		entry.ReportedCost = usage.ReportedCost
 	}
-	// 普通请求一律计入配额；auto 路由的决策调用另走 logAutoUsage 显式置 false。
+	// 普通请求一律计入配额；auto 路由的决策调用另走 logRoutingCall 显式置 false。
 	entry.SetCountTowardQuota(true)
+
+	if h.usage != nil {
+		qs := quotaStateFromContext(ctx)
+		var reservations []*quota.Reservation
+		if qs != nil {
+			reservations = qs.allReservations()
+		}
+		// 记账必须脱离请求/后台 ctx 的取消：账本、outbox 与预占结算同属一个事务，
+		// 若沿用已取消的 ctx，客户端断开、后台 cancel 或超时会让已消耗的 token
+		// 丢失且预占被入口 defer 误按 released 退回（配额欠计）。
+		// 只对 Record 使用脱离取消且有独立超时的 ctx，保留 ctx values（quotaState 等）；
+		// 限流结算、尾帧门、markSettled、callback/event 仍用原 ctx，不改变其余语义；
+		// 真实 DB 失败仍返回错误并按 503/fail-closed 处理。
+		recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), usageRecordTimeout)
+		recordErr := h.usage.Record(recordCtx, &entry, reservations)
+		cancelRecord()
+		if recordErr != nil {
+			finishGate(false)
+			return wrapQuotaUnavailable(recordErr)
+		}
+		if qs != nil {
+			qs.markSettled()
+		}
+	}
 
 	var cbUsage *callback.Usage
 	if usage != nil {
@@ -1188,13 +1504,7 @@ func (h *Handler) logUsage(
 		LatencyMS:     entry.Latency,
 	})
 
-	h.usage.Submit(entry)
-
 	// webhook 事件按回显口径用下游名，上游 model_id 只留给响应头与回调（裁决 38）。
-	modelName := resolved.ServiceModelName
-	if modelName == "" {
-		modelName = resolved.ModelID
-	}
 	event.Emit(event.TypeRequestCompleted, map[string]any{
 		"api_key_id":  key.ID,
 		"user_id":     key.UserID,
@@ -1211,6 +1521,46 @@ func (h *Handler) logUsage(
 			"prompt_cache_write_tokens": entry.PromptCacheWriteTokens,
 		},
 	})
+	finishGate(true)
+	return nil
+}
+
+// writeUsageRecordError 写出记账失败响应：统一 503 与 msgQuotaUnavailable，
+// 按当前入口协议包装（Anthropic / Responses / 统一 OpenAI 错误体）。
+// 调用方必须在写出任何成功响应之前调用；失败响应不泄漏上游响应体。
+func (h *Handler) writeUsageRecordError(w http.ResponseWriter, r *http.Request, err error) {
+	slog.Error("record usage failed", "error", err)
+	h.writeIngressError(w, r, http.StatusServiceUnavailable, msgQuotaUnavailable)
+}
+
+// respondAfterUsage 在非流式响应写出前完成记账，再由 write 写出响应：
+//   - 未启用护栏：先同步 Record，失败写出 503 且不写响应，返回 false；
+//   - 护栏 sink：先写 sink 缓冲，再经 logUsageDeferred 交付响应侧日志副本并把核算推迟到
+//     Commit 按最终状态码记账；Commit 在写客户端前完成记账与 503 判定。
+//
+// write 负责设置响应头、状态码与响应体。
+func (h *Handler) respondAfterUsage(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	key *model.APIKey,
+	resolved *model.Resolved,
+	usage *provider.Usage,
+	statusCode int,
+	start time.Time,
+	write func(),
+) bool {
+	if sink, ok := w.(*guardrailSink); ok && sink.eng != nil {
+		write()
+		h.logUsageDeferred(ctx, w, key, resolved, usage, statusCode, start)
+		return true
+	}
+	if err := h.logUsage(ctx, key, resolved, usage, statusCode, start); err != nil {
+		h.writeUsageRecordError(w, r, err)
+		return false
+	}
+	write()
+	return true
 }
 
 // extractBearerToken 从 Authorization 头提取 Bearer token。

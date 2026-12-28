@@ -80,10 +80,30 @@ func seedServiceModelViaAPI(t *testing.T, srv *httptest.Server, adminToken, name
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/service-models", adminToken, map[string]any{
 		"name":                  name,
 		"routing_strategy":      "decision",
-		"routing_strategy_args": `{"decision_model_id":1}`,
+		"routing_strategy_args": `{"decision_model_id":1,"tiers":[{"id":"simple","name":"SIMPLE"}],"fallback_tier":"simple"}`,
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	return mustDecode[idResp](t, body).ID
+}
+
+// seedGroupWithAllowedModels 写入带允许模型列表的分组并返回其 ID。
+func seedGroupWithAllowedModels(t *testing.T, store *model.Store, name string, ids ...uint) uint {
+	t.Helper()
+	g := &model.Group{Name: name, AllowedModelIDs: model.ModelIDList(ids)}
+	if err := store.CreateGroup(context.Background(), g); err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	return g.ID
+}
+
+// setUserAllowedModels 经 model 层写入用户的允许模型列表。
+func setUserAllowedModels(t *testing.T, store *model.Store, userID uint, ids ...uint) {
+	t.Helper()
+	if _, err := store.UpdateUser(context.Background(), userID, map[string]any{
+		"allowed_model_ids": model.ModelIDList(ids),
+	}); err != nil {
+		t.Fatalf("set user allowed models: %v", err)
+	}
 }
 
 // seedAdminKeyForUser 经管理面为该用户建一把绑定指定下游模型的密钥
@@ -194,34 +214,58 @@ func TestUserKeys_CreateAndList(t *testing.T) {
 	})
 }
 
-// TestUserKeys_ModelScopeRejections 覆盖模型范围收敛：无任何获批模型 → 400；引用集合外模型 → 400。
+// TestUserKeys_ModelScopeRejections 覆盖自助绑定的模型范围：
+// 组与成员均无白名单时放行任意现存下游模型；存在白名单时绑定必须落在有效交集内。
 func TestUserKeys_ModelScopeRejections(t *testing.T) {
 	srv, store := newTestServer(t)
 	_, adminToken := seedUser(t, store, "root", model.RoleAdmin, 0, true)
-	uid, userToken := seedUser(t, store, "u1", model.RoleUser, 0, true)
 	m1 := seedServiceModelViaAPI(t, srv, adminToken, "uk-m1")
 	m2 := seedServiceModelViaAPI(t, srv, adminToken, "uk-m2")
 
-	t.Run("no approved models", func(t *testing.T) {
-		status, body := createSelfKey(t, srv, userToken, m1)
-		assertStatus(t, status, http.StatusBadRequest, body)
-		if msg := mustDecode[errBodyResp](t, body).Error.Message; !strings.Contains(msg, "no available models") {
-			t.Errorf("400 message should tell to contact an admin, got %q", msg)
-		}
+	t.Run("unrestricted user may bind any existing model", func(t *testing.T) {
+		_, token := seedUser(t, store, "u-unrestricted", model.RoleUser, 0, true)
+		status, body := createSelfKey(t, srv, token, m1, m2)
+		assertStatus(t, status, http.StatusCreated, body)
 	})
 
-	t.Run("reference model outside allowed set", func(t *testing.T) {
-		seedAdminKeyForUser(t, srv, adminToken, uid, m1) // 获批集合 = {m1}
+	t.Run("group whitelist narrows binding", func(t *testing.T) {
+		groupID := seedGroupWithAllowedModels(t, store, "dept-scope", m1)
+		_, token := seedUser(t, store, "u-group", model.RoleUser, groupID, true)
 
-		status, body := createSelfKey(t, srv, userToken, m2)
+		status, body := createSelfKey(t, srv, token, m2)
 		assertStatus(t, status, http.StatusBadRequest, body)
-		if msg := mustDecode[errBodyResp](t, body).Error.Message; !strings.Contains(msg, "model not available") {
+		if msg := mustDecode[errBodyResp](t, body).Error.Message; msg != "model not available for this user" {
 			t.Errorf("400 message should say model unavailable, got %q", msg)
 		}
 
-		// 获批模型仍可创建；失败的那次未落库。
-		status, body = createSelfKey(t, srv, userToken, m1)
+		// 范围内模型仍可创建；失败的那次未落库。
+		status, body = createSelfKey(t, srv, token, m1)
 		assertStatus(t, status, http.StatusCreated, body)
+	})
+
+	t.Run("member whitelist narrows group whitelist", func(t *testing.T) {
+		groupID := seedGroupWithAllowedModels(t, store, "dept-member", m1, m2)
+		uid, token := seedUser(t, store, "u-member", model.RoleUser, groupID, true)
+		setUserAllowedModels(t, store, uid, m2)
+
+		status, body := createSelfKey(t, srv, token, m1)
+		assertStatus(t, status, http.StatusBadRequest, body)
+		status, body = createSelfKey(t, srv, token, m2)
+		assertStatus(t, status, http.StatusCreated, body)
+	})
+
+	t.Run("empty intersection reports no available models", func(t *testing.T) {
+		groupID := seedGroupWithAllowedModels(t, store, "dept-empty", m1)
+		uid, token := seedUser(t, store, "u-empty", model.RoleUser, groupID, true)
+		setUserAllowedModels(t, store, uid, m2)
+
+		for _, ids := range [][]uint{{m1}, nil} {
+			status, body := createSelfKey(t, srv, token, ids...)
+			assertStatus(t, status, http.StatusBadRequest, body)
+			if msg := mustDecode[errBodyResp](t, body).Error.Message; msg != "no available models, please contact an administrator" {
+				t.Errorf("error = %q, want no available models, please contact an administrator", msg)
+			}
+		}
 	})
 }
 
@@ -327,8 +371,7 @@ func TestUserKeys_UpdateRotateDelete(t *testing.T) {
 	m1 := seedServiceModelViaAPI(t, srv, adminToken, "uk-m1")
 	m2 := seedServiceModelViaAPI(t, srv, adminToken, "uk-m2")
 	m3 := seedServiceModelViaAPI(t, srv, adminToken, "uk-m3")
-	seedAdminKeyForUser(t, srv, adminToken, uid, m1)
-	seedAdminKeyForUser(t, srv, adminToken, uid, m2) // 获批集合 = {m1, m2}
+	setUserAllowedModels(t, store, uid, m1, m2) // 有效允许集合 = {m1, m2}
 
 	status, body := createSelfKey(t, srv, userToken, m1)
 	assertStatus(t, status, http.StatusCreated, body)
@@ -512,47 +555,42 @@ func TestUserKeyBindingsUseServiceModelIDs(t *testing.T) {
 	assertStatus(t, status, http.StatusForbidden, body)
 }
 
-// TestUserModelScopeFromServiceModels 钉住「用户可绑定的模型集合 = 该用户名下所有
-// 已有密钥绑定的下游模型并集」：两把各自只绑一个下游模型的既有密钥，能让用户自建
-// 密钥同时绑定两者；集合外的下游模型仍被拒。
-func TestUserModelScopeFromServiceModels(t *testing.T) {
+// TestUserModelScopeFromAllowedModels 钉住「用户可绑定的模型 = 分组白名单 ∩ 成员白名单」：
+// 既有密钥绑定不再扩张可绑定集合，只有有效交集内的模型才可绑定。
+func TestUserModelScopeFromAllowedModels(t *testing.T) {
 	srv, store := newTestServer(t)
 	_, adminToken := seedUser(t, store, "root", model.RoleAdmin, 0, true)
-	uid, userToken := seedUser(t, store, "u1", model.RoleUser, 0, true)
 	m1 := seedServiceModelViaAPI(t, srv, adminToken, "uk-m1")
 	m2 := seedServiceModelViaAPI(t, srv, adminToken, "uk-m2")
-	m3 := seedServiceModelViaAPI(t, srv, adminToken, "uk-m3")
-	seedAdminKeyForUser(t, srv, adminToken, uid, m1)
-	seedAdminKeyForUser(t, srv, adminToken, uid, m2) // 并集 = {m1, m2}，没有任何一把同时绑两者
+	groupID := seedGroupWithAllowedModels(t, store, "dept-scope", m1, m2)
+	uid, userToken := seedUser(t, store, "u1", model.RoleUser, groupID, true)
+	seedAdminKeyForUser(t, srv, adminToken, uid, m1) // 既有绑定不扩大可绑定范围
+	setUserAllowedModels(t, store, uid, m2)          // 有效交集 = {m2}
 
-	status, body := createSelfKey(t, srv, userToken, m1, m2)
-	assertStatus(t, status, http.StatusCreated, body)
-	got := mustDecode[userKeyResp](t, body)
-	if len(got.Bindings) != 2 {
-		t.Fatalf("self key should bind the union {m1,m2}, got %+v", got.Bindings)
-	}
-	seen := map[uint]bool{}
-	for _, b := range got.Bindings {
-		seen[b.ServiceModelID] = true
-	}
-	if !seen[m1] || !seen[m2] {
-		t.Fatalf("bindings = %+v, want m1=%d and m2=%d", got.Bindings, m1, m2)
-	}
-
-	status, body = createSelfKey(t, srv, userToken, m3)
+	status, body := createSelfKey(t, srv, userToken, m1)
 	assertStatus(t, status, http.StatusBadRequest, body)
+	if msg := mustDecode[errBodyResp](t, body).Error.Message; msg != "model not available for this user" {
+		t.Fatalf("error = %q, want model not available for this user", msg)
+	}
+
+	status, body = createSelfKey(t, srv, userToken, m2)
+	assertStatus(t, status, http.StatusCreated, body)
+	if got := mustDecode[userKeyResp](t, body); len(got.Bindings) != 1 || got.Bindings[0].ServiceModelID != m2 {
+		t.Fatalf("bindings = %+v, want [%d]", got.Bindings, m2)
+	}
 }
 
-// TestUserKeyWildcardDoesNotExpandScope 钉住用户级范围裁决 B：管理员建的通配密钥
-// 只在响应中只读回显 0 项，不扩散自助可绑定的模型并集；空绑定集合也不得静默提权。
+// TestUserKeyWildcardDoesNotExpandScope 钉住：管理员建的通配密钥只在响应中只读回显 0 项，
+// 不改变分组/成员白名单；空绑定集合也不得越过白名单。
 func TestUserKeyWildcardDoesNotExpandScope(t *testing.T) {
 	srv, store := newTestServer(t)
 	_, adminToken := seedUser(t, store, "root", model.RoleAdmin, 0, true)
-	uid, userToken := seedUser(t, store, "u1", model.RoleUser, 0, true)
 	m1 := seedServiceModelViaAPI(t, srv, adminToken, "uk-wild-m1")
 	m2 := seedServiceModelViaAPI(t, srv, adminToken, "uk-wild-m2")
+	groupID := seedGroupWithAllowedModels(t, store, "dept-wild", m1)
+	uid, userToken := seedUser(t, store, "u1", model.RoleUser, groupID, true)
 	wildcard := seedAdminKeyForUser(t, srv, adminToken, uid, 0) // 通配哨兵
-	seedAdminKeyForUser(t, srv, adminToken, uid, m1)            // 显式绑定并集 = {m1}
+	seedAdminKeyForUser(t, srv, adminToken, uid, m1)
 
 	status, body := doRequest(t, srv, http.MethodGet, "/api/user/keys", userToken, nil)
 	assertStatus(t, status, http.StatusOK, body)
@@ -589,13 +627,16 @@ func TestUserKeyWildcardDoesNotExpandScope(t *testing.T) {
 	}
 }
 
-// TestUserKeyNoAvailableModelsUnchanged 覆盖「用户只有一把通配密钥」时自助建密钥
-// 仍明确返回无可用模型，而不是因通配哨兵被误当作获批范围而放行。
+// TestUserKeyNoAvailableModelsUnchanged 覆盖「用户只有一把通配密钥」且分组/成员白名单
+// 无交集时，自助建密钥仍明确返回无可用模型，而不是因通配哨兵被误当作范围而放行。
 func TestUserKeyNoAvailableModelsUnchanged(t *testing.T) {
 	srv, store := newTestServer(t)
 	_, adminToken := seedUser(t, store, "root", model.RoleAdmin, 0, true)
-	uid, userToken := seedUser(t, store, "u1", model.RoleUser, 0, true)
 	m1 := seedServiceModelViaAPI(t, srv, adminToken, "uk-only-wild-m1")
+	m2 := seedServiceModelViaAPI(t, srv, adminToken, "uk-only-wild-m2")
+	groupID := seedGroupWithAllowedModels(t, store, "dept-empty", m1)
+	uid, userToken := seedUser(t, store, "u1", model.RoleUser, groupID, true)
+	setUserAllowedModels(t, store, uid, m2) // 与分组白名单无交集
 	seedAdminKeyForUser(t, srv, adminToken, uid, 0)
 
 	for _, tc := range []struct {

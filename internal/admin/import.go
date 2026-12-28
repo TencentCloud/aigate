@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"aigate/internal/httpx"
 	"aigate/internal/model"
@@ -41,6 +42,9 @@ const (
 	// autoServiceModelSkipMessage 是自动 ensure 遇到同名手工路由实例时的 details 文案
 	// （按 skipped 告警，不计入 errors）。
 	autoServiceModelSkipMessage = "auto service model skipped: name key already taken"
+
+	// derivedTargetSkipMessage 是导入的 targets 条目指向派生策略路由时的 skipped 文案。
+	derivedTargetSkipMessage = "candidate targets are derived from keyword rules"
 )
 
 // importRequest 是 `POST /admin/import` 的请求体（五段业务实体 + 分组 + 用户）。
@@ -66,11 +70,13 @@ type importGroup struct {
 }
 
 // importUser 是待导入的用户；group 按名字引用（可指向库中已有分组）。
-// 导入不返回用户访问 token：api_token 哈希随机生成且明文丢弃，需要时用 rotate 换发。
+// 导入的用户不设置邮箱与密码（也不生成访问 token）；管理员需先通过
+// PUT /admin/users/{id} 设置登录凭据，之后本人才能登录并自助创建 token。
 type importUser struct {
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	Group    string `json:"group"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+	Group       string `json:"group"`
 }
 
 // importCredential 是待导入的上游凭据；name 为幂等键。
@@ -86,14 +92,14 @@ type importCredential struct {
 // (provider, model_id) 为幂等键，credential 按凭据**名**引用（可指向库中已有凭据）。
 // 上游密钥只经凭据引用，模型行本身不再保存任何密钥。
 type importProviderModel struct {
-	Provider   string `json:"provider"`
-	ModelID    string `json:"model_id"`
-	ModelName  string `json:"model_name"`
-	URL        string `json:"url"`
-	Credential string `json:"credential"`
-	ModelType  string `json:"model_type"`
-	QuotaDay   *int   `json:"quota_day"`
-	Enabled    *bool  `json:"enabled"`
+	Provider      string   `json:"provider"`
+	ModelID       string   `json:"model_id"`
+	ModelName     string   `json:"model_name"`
+	URL           string   `json:"url"`
+	Credential    string   `json:"credential"`
+	ProtocolTypes []string `json:"protocol_types"`
+	QuotaDay      *int     `json:"quota_day"`
+	Enabled       *bool    `json:"enabled"`
 	// 以下四项为可选能力声明（与 POST /admin/provider-models 同一校验口径）；省略表示不配置。
 	ContextWindow   *int      `json:"context_window"`
 	MaxOutputTokens *int      `json:"max_output_tokens"`
@@ -116,17 +122,17 @@ type importServiceModel struct {
 	MaxOutputTokens         *int      `json:"max_output_tokens"`
 	SupportsImage           *bool     `json:"supports_image"`
 	EffortLevels            *[]string `json:"effort_levels"`
+	Aliases                 []string  `json:"aliases"`
 }
 
-// importTarget 是待导入的关联边；四元组 (service_model, provider, model_id, scope, scope_id)
+// importTarget 是待导入的关联边；三元组 (service_model, provider, model_id)
 // 为幂等键（service_model 按下游名引用、上游按 (provider, model_id) 引用）。
 type importTarget struct {
 	ServiceModel string `json:"service_model"`
 	Provider     string `json:"provider"`
 	ModelID      string `json:"model_id"`
-	Scope        string `json:"scope"`
-	ScopeID      uint   `json:"scope_id"`
 	Priority     int    `json:"priority"`
+	Tier         string `json:"tier"`
 	Enabled      *bool  `json:"enabled"`
 }
 
@@ -170,20 +176,24 @@ type importRun struct {
 	ctx    context.Context
 	store  *model.Store
 	dryRun bool
+	// quotaUnit 是本次导入开始时的全局预算计量单位（已按缺省回退 token），
+	// 导入的分组规则统一按该单位校验。
+	quotaUnit string
 
 	summary importSummary
 	details []importDetail
 
-	groupIDs          map[string]uint          // 分组名 → ID
-	userIDs           map[string]uint          // 用户名 → ID
-	credentialIDs     map[string]uint          // 凭据名 → ID
-	providerModelIDs  map[string]uint          // provider/model_id → ID（上游模型幂等键）
-	providerModelKeys map[uint]string          // ID → provider/model_id（关联边幂等键的反查表）
-	serviceModelIDs   map[string]uint          // name_key → ID（下游名幂等键与引用解析表）
-	targetKeys        map[string]struct{}      // 关联边四元组
-	keyHashes         map[string]struct{}      // 密钥 token 哈希
-	autoServiceModels map[string]model.AIModel // auto_key → 既有自动路由实例（dry-run 预览）
-	newProviderGroups []importNewProviderGroup // 本次新建的上游模型组（延迟 ensure）
+	groupIDs             map[string]uint          // 分组名 → ID
+	userIDs              map[string]uint          // 用户名 → ID
+	credentialIDs        map[string]uint          // 凭据名 → ID
+	providerModelIDs     map[string]uint          // provider/model_id → ID（上游模型幂等键）
+	providerModelKeys    map[uint]string          // ID → provider/model_id（关联边幂等键的反查表）
+	serviceModelIDs      map[string]uint          // name_key → ID（下游名幂等键与引用解析表）
+	targetKeys           map[string]struct{}      // 关联边幂等键
+	derivedServiceModels map[string]struct{}      // 本次由策略规则派生候选边的下游名 name_key
+	keyHashes            map[string]struct{}      // 密钥 token 哈希
+	autoServiceModels    map[string]model.AIModel // auto_key → 既有自动路由实例（dry-run 预览）
+	newProviderGroups    []importNewProviderGroup // 本次新建的上游模型组（延迟 ensure）
 }
 
 // importNewProviderGroup 记录本次导入新建的上游模型组：显式 service-models / targets
@@ -192,6 +202,43 @@ type importNewProviderGroup struct {
 	provider    string
 	modelID     string
 	providerKey string // importProviderModelKey(provider, modelID)
+}
+
+// importPlannedServiceModel 记录 dry-run 已计划但尚未落库的下游模型名与别名。
+type importPlannedServiceModel struct {
+	nameKey string
+	aliases []string
+}
+
+// importServiceModelConflict 构造与 model 层同口径的冲突错误（哨兵后缀由
+// cleanServiceModelConflict 清洗），让 payload 内部冲突与真实导入的明细文案一致。
+func importServiceModelConflict(format string, args ...any) error {
+	return fmt.Errorf("%s: %w", fmt.Sprintf(format, args...), model.ErrServiceModelConflict)
+}
+
+// plannedServiceModelAliasConflicts 对本次 dry-run 已计划的行做与
+// checkServiceModelAliasConflictsTx 同口径的命名空间校验：规范名撞已计划别名、
+// 别名撞自身规范名/已计划规范名/已计划别名。
+func plannedServiceModelAliasConflicts(
+	planned []importPlannedServiceModel, nameKey string, aliases []string,
+) error {
+	names := make(map[string]bool, len(planned))
+	existing := make(map[string]bool)
+	for _, row := range planned {
+		names[row.nameKey] = true
+		for _, alias := range row.aliases {
+			existing[model.NormalizeServiceModelName(alias)] = true
+		}
+	}
+	if existing[nameKey] {
+		return importServiceModelConflict("name %q conflicts with an existing alias", nameKey)
+	}
+	for _, alias := range aliases {
+		if key := model.NormalizeServiceModelName(alias); key == nameKey || names[key] || existing[key] {
+			return importServiceModelConflict("alias %q conflicts with an existing service model or alias", alias)
+		}
+	}
+	return nil
 }
 
 // handleImport 实现 `POST /admin/import`：一次性导入存量（分组/用户/凭据/上下游模型与边/密钥）。
@@ -217,7 +264,7 @@ func handleImport(store *model.Store) http.HandlerFunc {
 		run.importUsers(req.Users)
 		run.importCredentials(req.Credentials)
 		run.importProviderModels(req.ProviderModels)
-		run.importServiceModels(req.ServiceModels)
+		run.importServiceModels(req.ServiceModels, req.Targets)
 		run.importTargets(req.Targets)
 		run.importAutoServiceModels()
 		run.importKeys(req.Keys)
@@ -225,6 +272,22 @@ func handleImport(store *model.Store) http.HandlerFunc {
 		details := run.details
 		if details == nil {
 			details = []importDetail{}
+		}
+		if req.DryRun {
+			// 预演只返回计划，不写库，也不落审计行。
+			skipAudit(r)
+		} else {
+			refs, truncated := importAuditCreatedRefs(run.details)
+			changes := []auditChange{
+				{Field: "created", Before: nil, After: run.summary.Created},
+				{Field: "skipped", Before: nil, After: run.summary.Skipped},
+				{Field: "errors", Before: nil, After: run.summary.Errors},
+				{Field: "created_refs", Before: nil, After: refs},
+			}
+			if truncated {
+				changes = append(changes, auditChange{Field: "created_refs_truncated", Before: nil, After: true})
+			}
+			setAudit(r, auditActionImport, auditResourceImport, 0, "import", changes...)
 		}
 		httpx.WriteJSON(w, http.StatusOK, importResponse{
 			DryRun:  req.DryRun,
@@ -234,22 +297,52 @@ func handleImport(store *model.Store) http.HandlerFunc {
 	}
 }
 
+// maxImportAuditRefs 是审计 changes 中新建实体标识列表的长度上限。
+const maxImportAuditRefs = 50
+
+// importAuditCreatedRefs 提取本次真实新建的实体标识（kind:ref），超限截断并由调用方标注。
+func importAuditCreatedRefs(details []importDetail) ([]string, bool) {
+	refs := make([]string, 0, len(details))
+	truncated := false
+	for _, detail := range details {
+		if detail.Action != importActionCreated {
+			continue
+		}
+		if len(refs) >= maxImportAuditRefs {
+			truncated = true
+			break
+		}
+		ref := detail.Ref
+		if detail.Kind != "" {
+			ref = detail.Kind + ":" + ref
+		}
+		refs = append(refs, truncateAuditField(ref))
+	}
+	return refs, truncated
+}
+
 // newImportRun 预载既有实体的幂等键（分组名 / 用户名 / 凭据名 / provider+model_id /
-// name_key / 关联边四元组 / token 哈希）。
+// name_key / 关联边幂等键 / token 哈希）。
 func newImportRun(ctx context.Context, store *model.Store, dryRun bool) (*importRun, error) {
+	quotaUnit, err := currentQuotaUnit(ctx, store)
+	if err != nil {
+		return nil, err
+	}
 	run := &importRun{
-		ctx:               ctx,
-		store:             store,
-		dryRun:            dryRun,
-		groupIDs:          map[string]uint{},
-		userIDs:           map[string]uint{},
-		credentialIDs:     map[string]uint{},
-		providerModelIDs:  map[string]uint{},
-		providerModelKeys: map[uint]string{},
-		serviceModelIDs:   map[string]uint{},
-		targetKeys:        map[string]struct{}{},
-		keyHashes:         map[string]struct{}{},
-		autoServiceModels: map[string]model.AIModel{},
+		ctx:                  ctx,
+		store:                store,
+		dryRun:               dryRun,
+		quotaUnit:            quotaUnit,
+		groupIDs:             map[string]uint{},
+		userIDs:              map[string]uint{},
+		credentialIDs:        map[string]uint{},
+		providerModelIDs:     map[string]uint{},
+		providerModelKeys:    map[uint]string{},
+		serviceModelIDs:      map[string]uint{},
+		targetKeys:           map[string]struct{}{},
+		derivedServiceModels: map[string]struct{}{},
+		keyHashes:            map[string]struct{}{},
+		autoServiceModels:    map[string]model.AIModel{},
 	}
 
 	groups, err := store.ListGroups(ctx)
@@ -292,6 +385,9 @@ func newImportRun(ctx context.Context, store *model.Store, dryRun bool) (*import
 	}
 	for i := range serviceModels {
 		run.serviceModelIDs[serviceModels[i].NameKey] = serviceModels[i].ID
+		if routeDerivesCandidates(ctx, serviceModels[i].RoutingStrategy, serviceModels[i].RoutingStrategyArgs) {
+			run.derivedServiceModels[serviceModels[i].NameKey] = struct{}{}
+		}
 		if serviceModels[i].AutoKey != nil {
 			run.autoServiceModels[*serviceModels[i].AutoKey] = serviceModels[i]
 		}
@@ -306,7 +402,7 @@ func newImportRun(ctx context.Context, store *model.Store, dryRun bool) (*import
 				providerKey = fmt.Sprintf("id:%d", edges[j].UpstreamID)
 			}
 			run.targetKeys[importTargetKey(
-				serviceModels[i].NameKey, providerKey, edges[j].Scope, edges[j].ScopeID,
+				serviceModels[i].NameKey, providerKey,
 			)] = struct{}{}
 		}
 	}
@@ -347,7 +443,7 @@ func (r *importRun) importGroups(items []importGroup) {
 			r.record(importKindGroup, name, importActionSkipped, "group already exists")
 			continue
 		}
-		rules, err := normalizeGroupRules(item.TokenQuotaRules)
+		rules, err := normalizeGroupRules(item.TokenQuotaRules, r.quotaUnit)
 		if err != nil {
 			r.record(importKindGroup, name, importActionError, err.Error())
 			continue
@@ -383,7 +479,7 @@ func (r *importRun) importUsers(items []importUser) {
 			role = model.RoleUser
 		}
 		if !validRole(role) {
-			r.record(importKindUser, name, importActionError, "role must be admin or user")
+			r.record(importKindUser, name, importActionError, invalidRoleMessage)
 			continue
 		}
 		groupID, ok := r.resolveGroup(item.Group)
@@ -396,19 +492,12 @@ func (r *importRun) importUsers(items []importUser) {
 			r.record(importKindUser, name, importActionCreated, "")
 			continue
 		}
-		// 明文 token 生成后立即丢弃：既保证 token 哈希唯一索引不冲突，也不对外泄露。
-		_, hash, prefix, err := model.GenerateToken(model.TokenPrefixAccess)
-		if err != nil {
-			r.record(importKindUser, name, importActionError, err.Error())
-			continue
-		}
 		u := &model.User{
-			Username:       name,
-			Role:           role,
-			GroupID:        groupID,
-			APITokenHash:   hash,
-			APITokenPrefix: prefix,
-			Enabled:        true,
+			Username:    name,
+			DisplayName: strings.TrimSpace(item.DisplayName),
+			Role:        role,
+			GroupID:     groupID,
+			Enabled:     true,
 		}
 		if err := r.store.CreateUser(r.ctx, u); err != nil {
 			r.record(importKindUser, name, importActionError, err.Error())
@@ -482,9 +571,14 @@ func (r *importRun) importProviderModels(items []importProviderModel) {
 			r.record(importKindProviderModel, ref, importActionSkipped, "model already exists")
 			continue
 		}
-		// 复用模型创建的纯字段校验（url / model_type / 能力声明 / effort_levels 同口径）。
+		// 复用模型创建的纯字段校验（url / protocol_types / 能力声明 / effort_levels 同口径）。
+		protocols, protocolMsg := normalizeModelProtocols(item.ProtocolTypes)
+		if protocolMsg != "" {
+			r.record(importKindProviderModel, ref, importActionError, protocolMsg)
+			continue
+		}
 		if msg := validateModelCreate(&modelCreateRequest{
-			ModelID: modelID, URL: item.URL, ModelType: item.ModelType,
+			ModelID: modelID, URL: item.URL, ProtocolTypes: item.ProtocolTypes,
 			ContextWindow: item.ContextWindow, MaxOutputTokens: item.MaxOutputTokens,
 			EffortLevels: item.EffortLevels,
 		}); msg != "" {
@@ -502,7 +596,7 @@ func (r *importRun) importProviderModels(items []importProviderModel) {
 				"credential not found: "+strings.TrimSpace(item.Credential))
 			continue
 		}
-		billingMode, msg := resolveBillingMode(item.ModelType, "")
+		billingMode, msg := resolveBillingMode(protocols[0], "")
 		if msg != "" {
 			r.record(importKindProviderModel, ref, importActionError, msg)
 			continue
@@ -514,7 +608,7 @@ func (r *importRun) importProviderModels(items []importProviderModel) {
 			ModelName:     item.ModelName,
 			URL:           item.URL,
 			CredentialID:  credentialID,
-			ProtocolType:  item.ModelType,
+			Protocols:     protocols,
 			BillingMode:   billingMode,
 			CompatOptions: compat,
 			QuotaDay:      -1,
@@ -602,7 +696,7 @@ func (r *importRun) ensureAutoServiceModel(g importNewProviderGroup) {
 	if nameKey == "" {
 		nameKey = model.NormalizeServiceModelName(svc.Name)
 	}
-	targetRef := importTargetRef(svc.Name, importModelRef(g.provider, g.modelID), model.RouterScopeGlobal, 0)
+	targetRef := importTargetRef(svc.Name, importModelRef(g.provider, g.modelID))
 	for range res.CreatedTargets {
 		r.recordAutoTarget(nameKey, g.providerKey, targetRef)
 	}
@@ -651,7 +745,7 @@ func (r *importRun) previewAutoServiceModel(g importNewProviderGroup) {
 	if res.Created || res.ServiceModel != nil {
 		r.recordAutoTarget(
 			svcNameKey, g.providerKey,
-			importTargetRef(svcName, importModelRef(g.provider, g.modelID), model.RouterScopeGlobal, 0),
+			importTargetRef(svcName, importModelRef(g.provider, g.modelID)),
 		)
 	}
 }
@@ -668,10 +762,10 @@ func (r *importRun) recordAutoServiceModel(svc *model.AIModel, created bool) {
 	}
 }
 
-// recordAutoTarget 记录自动候选边（预演/真实均以 created 计入计划或结果），并更新四元组表。
+// recordAutoTarget 记录自动候选边（预演/真实均以 created 计入计划或结果），并更新幂等键表。
 // providerModelID 身份统一用模型组的 (provider, model_id)（组内变体共享同一身份）。
 func (r *importRun) recordAutoTarget(nameKey, providerKey, ref string) {
-	key := importTargetKey(nameKey, providerKey, model.RouterScopeGlobal, 0)
+	key := importTargetKey(nameKey, providerKey)
 	if _, exists := r.targetKeys[key]; exists {
 		return
 	}
@@ -679,7 +773,45 @@ func (r *importRun) recordAutoTarget(nameKey, providerKey, ref string) {
 	r.record(importKindTarget, ref, importActionCreated, "")
 }
 
-func (r *importRun) importServiceModels(items []importServiceModel) {
+// importPlannedTargets 按下游名归一化键索引本次导入请求声明的关联边，
+// 供保存路由时按「最终目标集合」校验层级引用与默认模型（dry-run 与真实执行共用）。
+func (r *importRun) importPlannedTargets(
+	items []importServiceModel, targets []importTarget,
+) map[string][]model.AIModelTarget {
+	names := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		names[model.NormalizeServiceModelName(strings.TrimSpace(item.Name))] = struct{}{}
+	}
+	out := make(map[string][]model.AIModelTarget)
+	for _, item := range targets {
+		nameKey := model.NormalizeServiceModelName(strings.TrimSpace(item.ServiceModel))
+		if _, ok := names[nameKey]; !ok {
+			continue
+		}
+		enabled := true
+		if item.Enabled != nil {
+			enabled = *item.Enabled
+		}
+		providerKey := importProviderModelKey(strings.TrimSpace(item.Provider), strings.TrimSpace(item.ModelID))
+		upstreamID, ok := r.providerModelIDs[providerKey]
+		if !ok {
+			// 上游引用缺失的边会在 target 条目上单独报错，不参与路由聚合校验。
+			continue
+		}
+		out[nameKey] = append(out[nameKey], model.AIModelTarget{
+			// 关联边尚未落库，ID 以 0 占位；校验文案里的 id 仅用于定位。
+			UpstreamID: upstreamID,
+			Tier:       strings.TrimSpace(item.Tier),
+			Enabled:    enabled,
+		})
+	}
+	return out
+}
+
+func (r *importRun) importServiceModels(items []importServiceModel, targets []importTarget) {
+	plannedTargets := r.importPlannedTargets(items, targets)
+	// dry-run 已计划的行：与库内既有命名空间同样参与本次 payload 的冲突校验。
+	var planned []importPlannedServiceModel
 	for _, item := range items {
 		name := strings.TrimSpace(item.Name)
 		nameKey := model.NormalizeServiceModelName(name)
@@ -700,6 +832,7 @@ func (r *importRun) importServiceModels(items []importServiceModel) {
 			RoutingStrategy:         strings.TrimSpace(item.RoutingStrategy),
 			RoutingStrategyArgs:     item.RoutingStrategyArgs,
 			ClassificationFrequency: strings.TrimSpace(item.ClassificationFrequency),
+			Aliases:                 model.EncodeServiceModelAliases(item.Aliases),
 		}
 		if item.Enabled != nil {
 			m.Enabled = *item.Enabled
@@ -725,47 +858,98 @@ func (r *importRun) importServiceModels(items []importServiceModel) {
 			r.record(importKindServiceModel, name, importActionError, msg)
 			continue
 		}
+		derivedIDs, derived, deriveMsg, err := deriveStrategyTargets(
+			r.ctx, r.store, 0, m.RoutingStrategy, m.RoutingStrategyArgs)
+		if err != nil {
+			r.record(importKindServiceModel, name, importActionError, err.Error())
+			continue
+		}
+		if deriveMsg != "" {
+			r.record(importKindServiceModel, name, importActionError, deriveMsg)
+			continue
+		}
+		// 配置了 tiers 的决策路由：按最终目标集合校验层级引用与默认模型。
+		if msg := validateDecisionRouteTargetsList(m.RoutingStrategyArgs, plannedTargets[nameKey]); msg != "" {
+			r.record(importKindServiceModel, name, importActionError, msg)
+			continue
+		}
 		if r.dryRun {
+			aliases := model.ParseServiceModelAliases(m.Aliases)
+			if err := r.store.CheckServiceModelAliasConflicts(r.ctx, 0, nameKey, aliases); err != nil {
+				r.record(importKindServiceModel, name, importActionError, cleanServiceModelConflict(err))
+				continue
+			}
+			if err := plannedServiceModelAliasConflicts(planned, nameKey, aliases); err != nil {
+				r.record(importKindServiceModel, name, importActionError, cleanServiceModelConflict(err))
+				continue
+			}
 			r.serviceModelIDs[nameKey] = 0
+			if derived {
+				r.derivedServiceModels[nameKey] = struct{}{}
+			}
+			planned = append(planned, importPlannedServiceModel{nameKey: nameKey, aliases: aliases})
 			r.record(importKindServiceModel, name, importActionCreated, "")
 			continue
 		}
 		if err := r.store.CreateServiceModel(r.ctx, m); err != nil {
-			r.record(importKindServiceModel, name, importActionError, err.Error())
+			r.record(importKindServiceModel, name, importActionError, cleanServiceModelConflict(err))
 			continue
+		}
+		if derived {
+			if err := r.store.SyncAIModelTargets(r.ctx, m.ID, derivedIDs); err != nil {
+				r.record(importKindServiceModel, name, importActionError, err.Error())
+				continue
+			}
+			r.derivedServiceModels[nameKey] = struct{}{}
 		}
 		r.serviceModelIDs[nameKey] = m.ID
 		r.record(importKindServiceModel, name, importActionCreated, "")
 	}
 }
 
+// routeDerivesCandidates 报告一个服务模型的策略配置是否属于派生策略（候选边由规则派生）。
+// 导入时据此识别既有的 keyword 路由，其显式 targets 条目一律记为 skipped。
+// 策略能力未装配（仅测试环境可能）或策略未知时视为非派生。
+func routeDerivesCandidates(ctx context.Context, strategy, args string) bool {
+	if routerStrategies == nil {
+		return false
+	}
+	_, derived, err := routerStrategies.DeriveTargets(ctx, strategy, args)
+	return err == nil && derived
+}
+
 func (r *importRun) importTargets(items []importTarget) {
 	for _, item := range items {
 		serviceName := strings.TrimSpace(item.ServiceModel)
 		nameKey := model.NormalizeServiceModelName(serviceName)
+		provider := strings.TrimSpace(item.Provider)
+		modelID := strings.TrimSpace(item.ModelID)
+		providerRef := importModelRef(provider, modelID)
+		ref := importTargetRef(serviceName, providerRef)
 		serviceModelID, ok := r.serviceModelIDs[nameKey]
 		if !ok {
 			r.record(importKindTarget, serviceName, importActionError,
 				"service model not found: "+serviceName)
 			continue
 		}
-		provider := strings.TrimSpace(item.Provider)
-		modelID := strings.TrimSpace(item.ModelID)
-		providerRef := importModelRef(provider, modelID)
+		// 派生策略路由的目标由规则决定：先于上游存在性校验跳过，即使该上游不存在也不报错。
+		if _, derived := r.derivedServiceModels[nameKey]; derived {
+			r.record(importKindTarget, ref, importActionSkipped, derivedTargetSkipMessage)
+			continue
+		}
 		providerKey := importProviderModelKey(provider, modelID)
 		providerModelID, ok := r.providerModelIDs[providerKey]
 		if !ok {
-			r.record(importKindTarget, serviceName+"→"+providerRef, importActionError,
+			r.record(importKindTarget, ref, importActionError,
 				"provider model not found: "+providerRef)
 			continue
 		}
-		scope, scopeID, err := model.NormalizeRouterScope(item.Scope, item.ScopeID)
-		if err != nil {
-			r.record(importKindTarget, serviceName+"→"+providerRef, importActionError, err.Error())
+		tier := strings.TrimSpace(item.Tier)
+		if utf8.RuneCountInString(tier) > maxTargetTierLength {
+			r.record(importKindTarget, ref, importActionError, targetTierTooLongMsg)
 			continue
 		}
-		ref := importTargetRef(serviceName, providerRef, scope, scopeID)
-		key := importTargetKey(nameKey, providerKey, scope, scopeID)
+		key := importTargetKey(nameKey, providerKey)
 		if _, exists := r.targetKeys[key]; exists {
 			r.record(importKindTarget, ref, importActionSkipped, "target already exists")
 			continue
@@ -778,16 +962,15 @@ func (r *importRun) importTargets(items []importTarget) {
 		edge := &model.AIModelTarget{
 			RouterID:   serviceModelID,
 			UpstreamID: providerModelID,
-			Scope:      scope,
-			ScopeID:    scopeID,
 			Priority:   item.Priority,
+			Tier:       tier,
 			Enabled:    true,
 		}
 		if item.Enabled != nil {
 			edge.Enabled = *item.Enabled
 		}
 		if err := r.store.CreateAIModelTarget(r.ctx, edge); err != nil {
-			// 回滚预登记：落库失败的行不应让后续同四元组被误判为已存在。
+			// 回滚预登记：落库失败的行不应让后续同幂等键被误判为已存在。
 			delete(r.targetKeys, key)
 			r.record(importKindTarget, ref, importActionError, err.Error())
 			continue
@@ -910,20 +1093,17 @@ func importProviderModelKey(provider, modelID string) string {
 	return provider + "\x00" + modelID
 }
 
-// importTargetKey 是关联边四元组的幂等键（下游 name_key + 上游 (provider, model_id) + 作用域）。
+// importTargetKey 是关联边的幂等键（下游 name_key + 上游 (provider, model_id)）。
 //
 // 刻意用上游的**身份**而不是数值 ID：dry_run 下本次新建的上游行还没有 ID（占位 0），
 // 用 ID 会把「同一下游名指向两个不同上游」的两条边误判为同一条。
-func importTargetKey(nameKey, providerKey, scope string, scopeID uint) string {
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%d", nameKey, providerKey, scope, scopeID)
+func importTargetKey(nameKey, providerKey string) string {
+	return fmt.Sprintf("%s\x00%s", nameKey, providerKey)
 }
 
 // importTargetRef 是人类可读的关联边标识（用于 details.ref）。
-func importTargetRef(serviceName, providerRef, scope string, scopeID uint) string {
-	if scope == model.RouterScopeGlobal {
-		return serviceName + "→" + providerRef
-	}
-	return fmt.Sprintf("%s→%s@%s:%d", serviceName, providerRef, scope, scopeID)
+func importTargetRef(serviceName, providerRef string) string {
+	return serviceName + "→" + providerRef
 }
 
 // importModelRef 是人类可读的上游模型标识（用于 details.ref）。

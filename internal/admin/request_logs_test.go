@@ -75,7 +75,7 @@ func newRequestLogServer(t *testing.T) (*httptest.Server, *model.Store, string, 
 	store := newTestStore(t)
 	fake := &fakeReader{}
 	mux := http.NewServeMux()
-	admin.Register(mux, store, billing.NewStoreSource(store), fake, nil, nil)
+	admin.Register(mux, store, billing.NewStoreSource(store), fake, nil, nil, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	_, token := seedAdmin(t, store)
@@ -87,17 +87,26 @@ func newRequestLogServer(t *testing.T) (*httptest.Server, *model.Store, string, 
 // ---------------------------------------------------------------------------
 
 type requestLogRowResp struct {
-	ID         string `json:"id"`
-	CreatedAt  string `json:"created_at"`
-	Method     string `json:"method"`
-	Path       string `json:"path"`
-	Model      string `json:"model"`
-	APIKeyHash string `json:"api_key_hash"`
-	StatusCode int    `json:"status_code"`
-	LatencyMS  int    `json:"latency_ms"`
-	Stream     bool   `json:"stream"`
-	Error      string `json:"error"`
-	Truncated  bool   `json:"truncated"`
+	ID                    string `json:"id"`
+	CreatedAt             string `json:"created_at"`
+	Method                string `json:"method"`
+	Path                  string `json:"path"`
+	Model                 string `json:"model"`
+	ProviderModelID       uint   `json:"provider_model_id"`
+	APIKeyHash            string `json:"api_key_hash"`
+	Username              string `json:"username"`
+	KeyName               string `json:"key_name"`
+	PromptTokens          int64  `json:"prompt_tokens"`
+	CompletionTokens      int64  `json:"completion_tokens"`
+	PromptCacheReadTokens int64  `json:"prompt_cache_read_tokens"`
+	CostPlatformNanos     string `json:"cost_platform_nanos"`
+	Provider              string `json:"provider"`
+	TTFTMS                int    `json:"ttft_ms"`
+	StatusCode            int    `json:"status_code"`
+	LatencyMS             int    `json:"latency_ms"`
+	Stream                bool   `json:"stream"`
+	Error                 string `json:"error"`
+	Truncated             bool   `json:"truncated"`
 }
 
 type requestLogDetailResp struct {
@@ -139,7 +148,7 @@ func TestRequestLogs_RequiresAdmin(t *testing.T) {
 func TestRequestLogs_NoReaderNotRegistered(t *testing.T) {
 	store := newTestStore(t)
 	mux := http.NewServeMux()
-	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil)
+	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	_, token := seedAdmin(t, store)
@@ -180,7 +189,7 @@ func TestRequestLogs_Pagination(t *testing.T) {
 	}
 }
 
-// TestRequestLogs_FilterMapping 验证 13 个筛选参数全部映射到 requestlog.Query（R25）。
+// TestRequestLogs_FilterMapping 验证 14 个筛选参数全部映射到 requestlog.Query（R25）。
 // api_key_id 指向一个真实密钥，其 hash 与 api_key_hash 参数取同一值，使两者效果在 Query 中同时可见。
 func TestRequestLogs_FilterMapping(t *testing.T) {
 	srv, store, token, fake := newRequestLogServer(t)
@@ -193,6 +202,7 @@ func TestRequestLogs_FilterMapping(t *testing.T) {
 	path := "/admin/request-logs?start=2026-11-25T10:00:00Z&end=2026-11-25T11:00:00Z" +
 		"&api_key_id=" + itoa(key.ID) +
 		"&api_key_hash=" + keyHash +
+		"&provider_model_id=42" +
 		"&model=gpt-4o&path=/v1/chat/completions&status_code=429&stream=true" +
 		"&min_latency_ms=100&max_latency_ms=500&q=timeout&page=3&page_size=20"
 	status, body := doRequest(t, srv, http.MethodGet, path, token, nil)
@@ -212,6 +222,9 @@ func TestRequestLogs_FilterMapping(t *testing.T) {
 	}
 	if q.Model != "gpt-4o" {
 		t.Errorf("model = %q, want gpt-4o", q.Model)
+	}
+	if q.ProviderModelID != 42 {
+		t.Errorf("provider_model_id = %d, want 42", q.ProviderModelID)
 	}
 	if q.Path != "/v1/chat/completions" {
 		t.Errorf("path = %q, want /v1/chat/completions", q.Path)
@@ -287,6 +300,7 @@ func TestRequestLogs_Detail(t *testing.T) {
 		Method:          "POST",
 		Path:            "/v1/chat/completions",
 		Model:           "gpt-4o",
+		ProviderModelID: 42,
 		APIKeyHash:      "deadbeef",
 		StatusCode:      200,
 		LatencyMS:       42,
@@ -305,6 +319,9 @@ func TestRequestLogs_Detail(t *testing.T) {
 	if detail.ID != "abc123" || detail.Method != "POST" || detail.StatusCode != 200 || !detail.Stream || !detail.Truncated {
 		t.Fatalf("detail metadata = %+v", detail.requestLogRowResp)
 	}
+	if detail.ProviderModelID != 42 {
+		t.Fatalf("detail.ProviderModelID = %d, want 42", detail.ProviderModelID)
+	}
 	if detail.RequestBody != `{"prompt":"hi"}` || detail.ResponseBody != `{"answer":"yo"}` {
 		t.Fatalf("bodies = %q / %q", detail.RequestBody, detail.ResponseBody)
 	}
@@ -317,8 +334,9 @@ func TestRequestLogs_Detail(t *testing.T) {
 		t.Fatalf("decode detail keys: %v", err)
 	}
 	for _, k := range []string{
-		"id", "created_at", "method", "path", "model", "api_key_hash", "status_code",
-		"latency_ms", "stream", "error", "truncated",
+		"id", "created_at", "method", "path", "model", "provider_model_id", "api_key_hash", "username", "key_name", "status_code",
+		"latency_ms", "ttft_ms", "prompt_tokens", "completion_tokens", "prompt_cache_read_tokens",
+		"cost_platform_nanos", "provider", "stream", "error", "truncated",
 		"request_body", "response_body", "request_headers", "response_headers",
 	} {
 		if _, ok := keys[k]; !ok {
@@ -391,5 +409,68 @@ func TestRequestLogs_ReaderErrors(t *testing.T) {
 	}
 	if strings.Contains(string(body), "db exploded") {
 		t.Fatalf("internal error detail must not leak, body: %s", body)
+	}
+}
+
+// TestRequestLogs_ListEnrichesKeyAndUser 验证列表行按 api_key_hash 解析出密钥名与所属用户名。
+func TestRequestLogs_ListEnrichesKeyAndUser(t *testing.T) {
+	srv, store, token, fake := newRequestLogServer(t)
+	ownerID, _ := seedUser(t, store, "alice", model.RoleUser, true)
+	key := &model.APIKey{Name: "prod-key", UserID: ownerID, ProxyTokenHash: "hash-a"}
+	if err := store.CreateAPIKeyWithServiceModels(context.Background(), key, nil); err != nil {
+		t.Fatalf("create api key: %v", err)
+	}
+	fake.page.Rows = []requestlog.Row{
+		{ID: "one", APIKeyHash: "hash-a", ProviderModelID: 7, StatusCode: 200},
+		{ID: "two", APIKeyHash: "missing-hash", StatusCode: 500},
+	}
+
+	status, body := doRequest(t, srv, http.MethodGet, "/admin/request-logs", token, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	resp := mustDecode[requestLogsResp](t, body)
+	if len(resp.Logs) != 2 {
+		t.Fatalf("logs len = %d, want 2", len(resp.Logs))
+	}
+	if resp.Logs[0].KeyName != "prod-key" || resp.Logs[0].Username != "alice" {
+		t.Fatalf("first row = %+v, want key name prod-key and username alice", resp.Logs[0])
+	}
+	if resp.Logs[0].ProviderModelID != 7 {
+		t.Fatalf("first row provider_model_id = %d, want 7", resp.Logs[0].ProviderModelID)
+	}
+	if resp.Logs[1].KeyName != "" || resp.Logs[1].Username != "" {
+		t.Fatalf("unmatched row should have empty names: %+v", resp.Logs[1])
+	}
+}
+
+// TestRequestLogs_ListMatchesUsage 验证 Token、费用与服务商按时间/耗时从用量日志补齐。
+func TestRequestLogs_ListMatchesUsage(t *testing.T) {
+	srv, store, token, fake := newRequestLogServer(t)
+	created := time.Date(2026, 12, 21, 9, 57, 3, 0, time.UTC)
+	if err := store.InsertUsageLog(context.Background(), &model.LLMUsageLog{
+		APIKeyID: 1, UserID: 1, ProviderModelID: 1, ServiceModelID: 1,
+		Model: "deepseek-flash", Provider: "hai",
+		PromptTokens: 109, CompletionTokens: 245, PromptCacheReadTokens: 65536,
+		StatusCode: 200, Latency: 1000, CostPlatformNanos: 1234, CreatedAt: created,
+	}); err != nil {
+		t.Fatalf("insert usage: %v", err)
+	}
+	fake.page.Rows = []requestlog.Row{
+		{ID: "match", CreatedAt: created.Add(10 * time.Millisecond), StatusCode: 200, LatencyMS: 1000, Stream: true},
+		{ID: "missing", CreatedAt: created.Add(2 * time.Second), StatusCode: 400, LatencyMS: 10},
+	}
+
+	status, body := doRequest(t, srv, http.MethodGet, "/admin/request-logs", token, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	resp := mustDecode[requestLogsResp](t, body)
+	if len(resp.Logs) != 2 {
+		t.Fatalf("logs len = %d, want 2", len(resp.Logs))
+	}
+	matched := resp.Logs[0]
+	if matched.PromptTokens != 109 || matched.CompletionTokens != 245 || matched.PromptCacheReadTokens != 65536 ||
+		matched.CostPlatformNanos != "1234" || matched.Provider != "hai" {
+		t.Fatalf("matched row = %+v, want usage fields", matched)
+	}
+	if resp.Logs[1].Provider != "" || resp.Logs[1].CostPlatformNanos != "" {
+		t.Fatalf("unmatched row should have empty usage fields: %+v", resp.Logs[1])
 	}
 }

@@ -36,7 +36,7 @@ export function ErrorBoundary({ children }: { children: ReactNode }) {
       fallback={() => (
         <div className="rounded-xl border border-red-200 bg-red-50 p-6" role="alert">
           <p className="text-sm font-medium text-red-700">{t("error.title")}</p>
-          <p className="mt-1 text-sm text-red-600">{t("error.hint")}</p>
+          <p className="mt-1 text-sm text-red-700 dark:text-red-400">{t("error.hint")}</p>
           <Button className="mt-3" onClick={() => window.location.reload()}>
             {t("error.reload")}
           </Button>

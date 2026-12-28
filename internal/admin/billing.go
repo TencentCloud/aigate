@@ -14,6 +14,7 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,9 +32,9 @@ import (
 // 管理面的计费数据：模型价目快照、计费日历、汇率与平台结算币种。
 //
 // 三张快照表都是「按 effective_at / 日期追加」的不可变集合，数据面把它们缓存在
-// billing.StoreSource 里。缓存没有任何自动失效钩子，因此**每个写操作成功后必须调用
-// 对应的 Invalidate* 方法**（见各 handler 内的 invalidate* 辅助），否则新价目/新汇率/
-// 新日历要等到进程重启才对已运行的数据面可见——那段时间里所有请求都在按旧数据记账。
+// billing.StoreSource 里。缓存只有有限 TTL 兜底（多副本最多 30 秒收敛），因此**每个
+// 写操作成功后必须调用对应的 Invalidate* 方法**（见各 handler 内的 invalidate* 辅助），
+// 让本副本立即生效，否则本副本在 TTL 内仍会按旧数据记账。
 //
 // validatePeakHours 在写入前把时段校验到「可评估或为空」：无法评估的时段会让数据面
 // fail-closed 取高峰价，等于系统性多收钱，故在写入口直接拒绝；数据面的 fail-closed
@@ -280,6 +281,9 @@ func handleCreateModelPrice(store *model.Store, src *billing.StoreSource) http.H
 			return
 		}
 		invalidateModel(src, id)
+		// 审计：记录新建价目快照的关键字段。
+		setAudit(r, auditActionCreate, auditResourceProviderModelPrice, p.ID,
+			priceAuditName(providerModelAuditName(m), p.EffectiveAt), priceCreateAuditChanges(p, rates)...)
 		httpx.WriteJSON(w, http.StatusCreated, toPriceResponse(model.PriceSnapshot{Price: *p, Rates: rates}, 0))
 	}
 }
@@ -347,6 +351,9 @@ func handleDeleteModelPrice(store *model.Store, src *billing.StoreSource) http.H
 			return
 		}
 		invalidateModel(src, owner.ProviderModelID)
+		// 审计：删除类 changes 为空数组，标识取删除前的模型与生效时间。
+		setAudit(r, auditActionDelete, auditResourceProviderModelPrice, id,
+			priceAuditNameForModel(r.Context(), store, owner.ProviderModelID, owner.EffectiveAt))
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}
 }
@@ -404,11 +411,12 @@ func handleCorrectModelPrice(store *model.Store, src *billing.StoreSource) http.
 			writeInternalError(w, err)
 			return
 		}
-		owner, err := store.GetProviderModelPrice(r.Context(), id)
+		ownerSnap, err := store.GetProviderModelPriceSnapshot(r.Context(), id)
 		if err != nil {
 			writeLookupError(w, err, "price")
 			return
 		}
+		owner := ownerSnap.Price
 		res, err := billing.CorrectPrice(r.Context(), store, id, billing.PriceCorrection{
 			PeakHours: peakHours,
 			Base: billing.BasePrice{
@@ -432,6 +440,10 @@ func handleCorrectModelPrice(store *model.Store, src *billing.StoreSource) http.
 			return
 		}
 		invalidateModel(src, owner.ProviderModelID)
+		// 审计：记录纠错前后实际变化的价格字段。
+		setAudit(r, auditActionCorrect, auditResourceProviderModelPrice, id,
+			priceAuditNameForModel(r.Context(), store, owner.ProviderModelID, owner.EffectiveAt),
+			priceCorrectionAuditChanges(ownerSnap, peakHours, base, rates)...)
 		resynced, err := billing.ResyncPriceUsage(r.Context(), store, id, res.PeakHoursChanged)
 		if err != nil {
 			slog.Warn("resync price usage after correction failed", "price_id", id, "error", err)
@@ -608,6 +620,7 @@ func handleListBillingCalendar(store *model.Store) http.HandlerFunc {
 			}
 			month = v
 		}
+		// 起止边界直接构造为日期标签（UTC 午夜），Store 按标签存取，不再按业务时区二次换算。
 		from := time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
 		to := time.Date(year, time.December, 31, 0, 0, 0, 0, time.UTC)
 		if month != 0 {
@@ -669,6 +682,8 @@ func handleUpsertBillingCalendar(store *model.Store, src *billing.StoreSource) h
 			return
 		}
 		invalidateCalendar(src)
+		setAudit(r, auditActionUpdate, auditResourceBillingCalendar, 0, calendarAuditName(days),
+			auditChange{Field: "days", Before: nil, After: calendarDaysAuditValue(days)})
 		out := make([]calendarDayResponse, 0, len(days))
 		for _, d := range days {
 			out = append(out, calendarDayResponse{
@@ -694,13 +709,15 @@ func handleDeleteBillingCalendarDay(store *model.Store, src *billing.StoreSource
 			return
 		}
 		invalidateCalendar(src)
+		setAudit(r, auditActionDelete, auditResourceBillingCalendar, 0, date.Format(dateLayout))
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}
 }
 
-// parseDateLabel 解析 YYYY-MM-DD 为业务时区的日期标签（当日 00:00 的 UTC 表示）。
+// parseDateLabel 解析 YYYY-MM-DD 为日期标签（该日历日对应的 UTC 午夜）。
+// 日历表按标签直接存取，不得再按业务时区换算（负偏移时区会整体前移一天）。
 func parseDateLabel(raw string) (time.Time, bool) {
-	d, err := time.Parse(dateLayout, strings.TrimSpace(raw))
+	d, err := model.ParseDateLabel(strings.TrimSpace(raw))
 	if err != nil {
 		return time.Time{}, false
 	}
@@ -811,6 +828,11 @@ func handleCreateCurrencyRate(store *model.Store, src *billing.StoreSource) http
 			return
 		}
 		invalidateRates(src)
+		setAudit(r, auditActionCreate, auditResourceCurrencyRate, rate.ID, currencyRateAuditName(rate),
+			auditChange{Field: "from_currency", Before: nil, After: rate.FromCurrency},
+			auditChange{Field: "to_currency", Before: nil, After: rate.ToCurrency},
+			auditChange{Field: "effective_at", Before: nil, After: rate.EffectiveAt.UTC().Format(time.RFC3339)},
+			auditChange{Field: "rate_micros", Before: nil, After: rate.RateMicros})
 		httpx.WriteJSON(w, http.StatusCreated, toRateResponse(rate))
 	}
 }
@@ -823,11 +845,21 @@ func handleDeleteCurrencyRate(store *model.Store, src *billing.StoreSource) http
 			httpx.WriteError(w, http.StatusBadRequest, "invalid rate id")
 			return
 		}
+		rate, err := store.GetCurrencyRate(r.Context(), id)
+		if err != nil && !model.IsNotFound(err) {
+			writeInternalError(w, err)
+			return
+		}
 		if err := store.DeleteCurrencyRate(r.Context(), id); err != nil {
 			writeInternalError(w, err)
 			return
 		}
 		invalidateRates(src)
+		name := fmt.Sprintf("currency_rate#%d", id)
+		if rate != nil {
+			name = currencyRateAuditName(rate)
+		}
+		setAudit(r, auditActionDelete, auditResourceCurrencyRate, id, name)
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}
 }
@@ -842,6 +874,177 @@ func toRateResponse(c *model.CurrencyRate) rateResponse {
 		RateMicros:   c.RateMicros,
 		CreatedAt:    c.CreatedAt.UTC().Format(time.RFC3339),
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 审计字段差异
+// ---------------------------------------------------------------------------
+
+// priceAuditName 返回价目行的审计标识（模型标识@生效时间）。
+func priceAuditName(modelLabel string, effectiveAt time.Time) string {
+	stamp := effectiveAt.UTC().Format(time.RFC3339)
+	if strings.TrimSpace(modelLabel) == "" {
+		return stamp
+	}
+	return modelLabel + "@" + stamp
+}
+
+// priceAuditNameForModel 用模型名拼价目标识；读模型失败时回退到模型 ID。
+func priceAuditNameForModel(ctx context.Context, store *model.Store, providerModelID uint, effectiveAt time.Time) string {
+	label := fmt.Sprintf("provider_model#%d", providerModelID)
+	if pm, err := store.GetProviderModel(ctx, providerModelID); err == nil {
+		label = providerModelAuditName(pm)
+	}
+	return priceAuditName(label, effectiveAt)
+}
+
+// priceBaseAuditValue 把基础价转为可读的 JSON 原生数值对象。
+func priceBaseAuditValue(base priceBase) map[string]any {
+	return map[string]any{
+		"input_nanos":       base.InputNanos,
+		"output_nanos":      base.OutputNanos,
+		"cache_read_nanos":  base.CacheReadNanos,
+		"cache_write_nanos": base.CacheWriteNanos,
+	}
+}
+
+// sortedPriceRates 返回按（组件、时段、档位）排序的费率副本，保证审计值稳定。
+func sortedPriceRates(rates []model.AIModelPriceRate) []model.AIModelPriceRate {
+	out := make([]model.AIModelPriceRate, len(rates))
+	copy(out, rates)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Component != out[j].Component {
+			return out[i].Component < out[j].Component
+		}
+		if out[i].Period != out[j].Period {
+			return out[i].Period < out[j].Period
+		}
+		return out[i].ContextMinTokens < out[j].ContextMinTokens
+	})
+	return out
+}
+
+// priceRatesAuditValue 把费率行转为 JSON 数组（每行一个对象）。
+func priceRatesAuditValue(rates []model.AIModelPriceRate) []map[string]any {
+	sorted := sortedPriceRates(rates)
+	out := make([]map[string]any, 0, len(sorted))
+	for _, rate := range sorted {
+		out = append(out, map[string]any{
+			"component":          rate.Component,
+			"period":             rate.Period,
+			"context_min_tokens": rate.ContextMinTokens,
+			"amount_nanos":       rate.AmountNanos,
+		})
+	}
+	return out
+}
+
+// samePriceRates 比较两份费率行的业务字段（忽略持久化主键）。
+func samePriceRates(a, b []model.AIModelPriceRate) bool {
+	sa, sb := sortedPriceRates(a), sortedPriceRates(b)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for i := range sa {
+		if sa[i].Component != sb[i].Component ||
+			sa[i].Period != sb[i].Period ||
+			sa[i].ContextMinTokens != sb[i].ContextMinTokens ||
+			sa[i].AmountNanos != sb[i].AmountNanos {
+			return false
+		}
+	}
+	return true
+}
+
+// priceCreateAuditChanges 描述新建价目快照的字段（Before 恒为 nil）。
+func priceCreateAuditChanges(p *model.AIModelPrice, rates []model.AIModelPriceRate) []auditChange {
+	changes := make([]auditChange, 0, 6)
+	if p.ProviderModelID != 0 {
+		changes = append(changes, auditChange{Field: "provider_model_id", Before: nil, After: p.ProviderModelID})
+	}
+	changes = append(changes,
+		auditChange{Field: "effective_at", Before: nil, After: p.EffectiveAt.UTC().Format(time.RFC3339)},
+		auditChange{Field: "currency", Before: nil, After: p.Currency},
+		auditChange{Field: "peak_hours", Before: nil, After: p.PeakHours},
+		auditChange{Field: "base", Before: nil, After: priceBaseAuditValue(priceBase{
+			InputNanos:      p.BaseInputNanos,
+			OutputNanos:     p.BaseOutputNanos,
+			CacheReadNanos:  p.BaseCacheReadNanos,
+			CacheWriteNanos: p.BaseCacheWriteNanos,
+		})},
+		auditChange{Field: "rates", Before: nil, After: priceRatesAuditValue(rates)},
+	)
+	return changes
+}
+
+// priceCorrectionAuditChanges 只记录纠错前后实际变化的字段。
+func priceCorrectionAuditChanges(
+	before model.PriceSnapshot,
+	peakHours string,
+	base priceBase,
+	rates []model.AIModelPriceRate,
+) []auditChange {
+	changes := make([]auditChange, 0, 3)
+	if before.Price.PeakHours != peakHours {
+		changes = append(changes, auditChange{Field: "peak_hours", Before: before.Price.PeakHours, After: peakHours})
+	}
+	beforeBase := priceBase{
+		InputNanos:      before.Price.BaseInputNanos,
+		OutputNanos:     before.Price.BaseOutputNanos,
+		CacheReadNanos:  before.Price.BaseCacheReadNanos,
+		CacheWriteNanos: before.Price.BaseCacheWriteNanos,
+	}
+	if beforeBase != base {
+		changes = append(changes, auditChange{
+			Field: "base", Before: priceBaseAuditValue(beforeBase), After: priceBaseAuditValue(base),
+		})
+	}
+	if !samePriceRates(before.Rates, rates) {
+		changes = append(changes, auditChange{
+			Field: "rates", Before: priceRatesAuditValue(before.Rates), After: priceRatesAuditValue(rates),
+		})
+	}
+	return changes
+}
+
+// calendarAuditName 把传入的日历日期拼成审计标识，超长时截断以适配列宽。
+func calendarAuditName(days []model.BillingCalendarDay) string {
+	labels := make([]string, 0, len(days))
+	for _, day := range days {
+		labels = append(labels, day.Date.Format(dateLayout))
+	}
+	return truncateAuditField(strings.Join(labels, ","))
+}
+
+// calendarDaysAuditValue 把传入日历列表转为 JSON 数组。
+func calendarDaysAuditValue(days []model.BillingCalendarDay) []map[string]any {
+	out := make([]map[string]any, 0, len(days))
+	for _, day := range days {
+		out = append(out, map[string]any{
+			"date":       day.Date.Format(dateLayout),
+			"is_workday": day.IsWorkday,
+			"note":       day.Note,
+		})
+	}
+	return out
+}
+
+// truncateAuditField 将字符串按 rune 截断到 255 字符以内。
+func truncateAuditField(value string) string {
+	const maxAuditFieldRunes = 255
+	runes := []rune(value)
+	if len(runes) <= maxAuditFieldRunes {
+		return value
+	}
+	return string(runes[:maxAuditFieldRunes-3]) + "..."
+}
+
+// currencyRateAuditName 返回汇率行的审计标识：from/to@生效时间。
+func currencyRateAuditName(rate *model.CurrencyRate) string {
+	if rate == nil {
+		return ""
+	}
+	return rate.FromCurrency + "/" + rate.ToCurrency + "@" + rate.EffectiveAt.UTC().Format(time.RFC3339)
 }
 
 // ---------------------------------------------------------------------------

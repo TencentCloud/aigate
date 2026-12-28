@@ -21,7 +21,10 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -36,6 +39,58 @@ const decisionQuestionName = "auto"
 // autoRoutedHeader 在路由生效时携带实际使用的上游模型名。
 const autoRoutedHeader = "X-AIGate-Routed-Model"
 
+// routeGuard 是判定调用递归解析时的守卫：path 记录评估链上已进入的服务模型，
+// depth 是当前下钻深度。
+type routeGuard struct {
+	path  map[uint]bool
+	depth int
+}
+
+type routeGuardKey struct{}
+
+// withRouteGuard 把守卫写入 context；复制 path 避免共享 map 被修改。
+func withRouteGuard(ctx context.Context, path map[uint]bool, depth int) context.Context {
+	copied := make(map[uint]bool, len(path))
+	for id := range path {
+		copied[id] = true
+	}
+	return context.WithValue(ctx, routeGuardKey{}, routeGuard{path: copied, depth: depth})
+}
+
+// routeGuardFrom 读取 context 中的守卫；缺失时返回空守卫。
+func routeGuardFrom(ctx context.Context) routeGuard {
+	guard, _ := ctx.Value(routeGuardKey{}).(routeGuard)
+	return guard
+}
+
+// addNode 返回把 id 加入路径后的守卫副本（深度不变，由调用方按需递增）。
+func (g routeGuard) addNode(id uint) routeGuard {
+	next := make(map[uint]bool, len(g.path)+1)
+	for existing := range g.path {
+		next[existing] = true
+	}
+	if id != 0 {
+		next[id] = true
+	}
+	return routeGuard{path: next, depth: g.depth}
+}
+
+// judgeProtocolError 按协议族返回既有的协议不匹配文案。
+func judgeProtocolError(family string) error {
+	if family == provider.FamilyChat {
+		return errRoutingChatProtocol
+	}
+	return errDecisionModelProtocol
+}
+
+// judgeDisabledError 按协议族返回既有的停用文案。
+func judgeDisabledError(family string) error {
+	if family == provider.FamilyChat {
+		return errRoutingChatDisabled
+	}
+	return errDecisionModelDisabled
+}
+
 // autoCause 是一次路由的判定原因，用于日志与排障。
 //
 // 多跳递归（down 候选 → 子路由 → … → up）时，路由器层报告的 cause 始终是最外层 hop 的
@@ -45,8 +100,12 @@ type autoCause string
 
 const (
 	causeSingleCandidate autoCause = "single_candidate"
-	causeShortCircuit    autoCause = "short_circuit"
 	causeLLMClassifier   autoCause = "llm_classifier"
+	// causeTierFallback 是判定模型给出未知/空层级，或所选层级模型池为空时，
+	// 回退到配置的 fallback_tier 并在其模型池内比价选中的判定原因。
+	causeTierFallback autoCause = "tier_fallback"
+	// causeDefaultModel 是判定失败或回退层级也不可用时，取配置的默认模型的判定原因。
+	causeDefaultModel autoCause = "default_model"
 	// causeFirstCandidate 是「策略未给出可用结论，按不变量取候选集首个」的判定原因。
 	// 旧值 fallback_primary 是 primary/fallback 时代的对外契约值：那个语义（回退到 primary）
 	// 已随旧结构删除，继续沿用它会让预览与日志指向一个不存在的概念。
@@ -63,6 +122,7 @@ func (h *Handler) strategyDeps() StrategyDeps {
 	return StrategyDeps{
 		Prices:  h.autoPrices,
 		Decide:  h,
+		Chat:    h,
 		Breaker: h,
 	}
 }
@@ -83,11 +143,14 @@ func jsonRaw(s string) []byte {
 // 文案按设计评审口径（MUST 逐字一致）：`decision model is not a decision-protocol model`。
 var errDecisionModelProtocol = errors.New("decision model is not a decision-protocol model")
 
+// errDecisionModelDisabled 表示配置的 decision_model_id 指向已停用的模型行（up 或 down）。
+var errDecisionModelDisabled = errors.New("decision model is disabled")
+
 // Decide 实现 DecisionCaller：按下游模型隔离熔断，调用决策模型并把选项作为 choice 题下发。
 //
-// 决策调用是一次真实的上游消耗：成本照记，但不计入用户配额（见 logDecisionCall）。
-// decision_model_id 指向 ai_model 行（up 决策协议行；down 行不支持——down 行没有协议值，
-// 递归解析到最终 up 需要候选集与策略，超出决策调用「站点级直连」的契约），
+// 决策调用是一次真实的上游消耗：成本照记，但不计入用户配额（见 logRoutingCall）。
+// decision_model_id 指向 ai_model 行：up 行直连（协议族必须匹配），down 行按自身策略
+// 递归解析到匹配协议族的叶子 up 行。
 // 指向非决策协议行时必须返回明确的协议错误，而不是让 GetDecisionProvider 的泛化错误漏出去。
 func (h *Handler) Decide(
 	ctx context.Context,
@@ -96,16 +159,15 @@ func (h *Handler) Decide(
 	options []DecisionOption,
 	timeout time.Duration,
 ) (string, error) {
-	// 先按 ID 读任意 ai_model 行做协议校验：down 行没有 protocol_type，直接按协议报错。
-	m, err := h.store.GetAIModelByID(ctx, decisionModelID)
-	if err != nil {
-		return "", err
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	probeBody := map[string]any{
+		"messages": []any{
+			map[string]any{"role": "user", "content": state},
+		},
 	}
-	if !m.IsUp() || !provider.IsDecisionModelType(m.ProtocolType) {
-		return "", errDecisionModelProtocol
-	}
-	// 上游密钥只经 credential_id 实时解密（ResolveAPIKeyForModel），不回退模型自带 key。
-	res, err := h.store.ResolveUpstreamByID(ctx, decisionModelID)
+	res, err := h.resolveJudgeModel(cctx, serviceModelID, decisionModelID,
+		provider.FamilyDecision, "", probeBody)
 	if err != nil {
 		return "", err
 	}
@@ -129,8 +191,6 @@ func (h *Handler) Decide(
 		}},
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	start := time.Now()
 
 	// 自定义头传 nil：extractCustomHeaders 的契约是「把入站请求确实带着的头回传给上游」，
@@ -145,14 +205,18 @@ func (h *Handler) Decide(
 	}
 	outcome = attemptHealthOutcome(status, derr, derr == nil, cctx)
 	if derr != nil || result == nil || result.StatusCode != 200 {
-		h.logDecisionCall(res, nil, status, start, serviceModelID)
+		if lerr := h.logRoutingCall(cctx, res, nil, status, start, serviceModelID); lerr != nil {
+			return "", lerr
+		}
 		if derr != nil {
 			return "", derr
 		}
 		return "", errDecisionFailed
 	}
 
-	h.logDecisionCall(res, usageOf(result.Resp), result.StatusCode, start, serviceModelID)
+	if lerr := h.logRoutingCall(cctx, res, usageOf(result.Resp), result.StatusCode, start, serviceModelID); lerr != nil {
+		return "", lerr
+	}
 	choice := firstChoice(result.Resp)
 	if choice == "" {
 		return "", errDecisionFailed
@@ -160,19 +224,242 @@ func (h *Handler) Decide(
 	return choice, nil
 }
 
-// logDecisionCall 记一笔路由决策调用：记账但不占用户配额。
-func (h *Handler) logDecisionCall(
+// ---------------------------------------------------------------------------
+// ChatCaller 实现：调用路由判定用的 chat 模型
+// ---------------------------------------------------------------------------
+
+// errRoutingChatProtocol 表示传入的模型 ID 指向的行无法解析到 chat 协议模型。
+// 文案按设计口径（MUST 逐字一致）：`routing model is not a chat-protocol model`。
+var errRoutingChatProtocol = errors.New("routing model is not a chat-protocol model")
+
+// errRoutingChatDisabled 表示传入的模型 ID 指向已停用的模型行（up 或 down）。
+var errRoutingChatDisabled = errors.New("routing chat model is disabled")
+
+// errRoutingChatFailed 表示路由 chat 调用未返回可用的回复内容（无 choices / 空内容）。
+var errRoutingChatFailed = errors.New("routing chat model gave no usable content")
+
+// routeChatErrorBodyLimit 是路由 chat 错误上下文里保留的上游响应体上限（字节）。
+// 仅取前缀片段用于排障，避免把上游大响应体原样带进错误文案。
+const routeChatErrorBodyLimit = 512
+
+// newRouteChatStatusError 把非 200 响应包成仓库既有的 *provider.UpstreamStatusError：
+// 带状态码与截断后的上游响应体片段（errors.As 可识别，attemptHealthOutcome 同样识别该类型）。
+func newRouteChatStatusError(status int, body []byte) error {
+	if len(body) > routeChatErrorBodyLimit {
+		body = body[:routeChatErrorBodyLimit]
+	}
+	// 唯一消费者 selectCandidate 只记 err.Error()（不含 Body），这里补一条结构化告警带出截断片段，
+	// 让运维能定位判定模型的上游故障原因；错误类型与文案保持原样。
+	slog.Warn("routing chat model returned an error response", "status", status, "upstream_body", string(body))
+	return &provider.UpstreamStatusError{StatusCode: status, Body: append([]byte(nil), body...)}
+}
+
+// routeChatRequest 是路由内部 chat 调用的固定请求体：system + user 两条消息、JSON 对象输出、
+// temperature=0。不写 model（由 provider 层注入）。
+type routeChatRequest struct {
+	Messages []routeChatMessage `json:"messages"`
+	// ResponseFormat 对齐 OpenAI 兼容的 response_format 字段。
+	ResponseFormat struct {
+		Type string `json:"type"`
+	} `json:"response_format"`
+	Temperature int `json:"temperature"`
+}
+
+// routeChatMessage 是 routeChatRequest 里的一条消息。
+type routeChatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// RouteChat 实现 ChatCaller：调用路由判定用的 chat 模型，返回首条回复文本。
+//
+// 与 Decide 平行：chat 调用是一次真实的上游消耗：成本照记，但不计入用户配额（见 logRoutingCall）。
+// 判定模型指向 ai_model 行：up 行直连（协议族必须匹配），down 行按自身策略递归解析到
+// 匹配协议族的叶子 up 行。
+func (h *Handler) RouteChat(
+	ctx context.Context,
+	serviceModelID, modelID uint,
+	systemPrompt, userPrompt string,
+	timeout time.Duration,
+) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	probeBody := map[string]any{
+		"messages": []any{
+			map[string]any{"role": "system", "content": systemPrompt},
+			map[string]any{"role": "user", "content": userPrompt},
+		},
+	}
+	// 上游密钥只经 credential_id 实时解密（ResolveAPIKeyForModel），不回退模型自带 key。
+	// 路由 chat 调用的请求体是 chat 形状，按 chat 期望协议选择多协议上游。
+	res, err := h.resolveJudgeModel(cctx, serviceModelID, modelID,
+		provider.FamilyChat, model.ModelTypeOpenAI, probeBody)
+	if err != nil {
+		return "", err
+	}
+	providerImpl := provider.GetProvider(res.ModelType)
+
+	reqBody := buildRouteChatRequest(systemPrompt, userPrompt)
+
+	start := time.Now()
+
+	// 自定义头传 nil：extractCustomHeaders 的契约是「把入站请求确实带着的头回传给上游」，
+	// 用于多租户隔离；路由的 chat 调用没有对应的入站请求，硬塞配置值会绕过该契约。
+	am := h.beginAttemptMetrics(cctx, res, false)
+	outcome := routemetrics.OutcomeFailure
+	defer func() { am.finish(outcome) }()
+	result, status, cerr := providerImpl.ChatCompletion(cctx, res.APIKey, res.URL, res.ModelID, reqBody, nil)
+	if cerr != nil || result == nil || status != 200 {
+		// 非 200 / 传输错误 / 无结果：记 usage=nil 的一行，再按健康口径归类结果。
+		outcome = attemptHealthOutcome(status, cerr, cerr == nil, cctx)
+		if lerr := h.logRoutingCall(cctx, res, nil, status, start, serviceModelID); lerr != nil {
+			return "", lerr
+		}
+		if cerr != nil {
+			return "", cerr
+		}
+		body := []byte(nil)
+		if result != nil {
+			body = result.Body
+		}
+		return "", newRouteChatStatusError(status, body)
+	}
+
+	// 先记账再解析：200 且带 usage 的响应即使没有可用 choices 也要计费。
+	if lerr := h.logRoutingCall(cctx, res, result.Usage, status, start, serviceModelID); lerr != nil {
+		return "", lerr
+	}
+	content, contentErr := routeChatContent(result.Body)
+	// 200 但无可用内容（无 choices / 空 content / 非 JSON）不算一次健康成功：
+	// 以 contentErr == nil 作为「响应完整且可用」的完成判据，避免把坏响应记成 Success。
+	outcome = attemptHealthOutcome(status, contentErr, contentErr == nil, cctx)
+	if contentErr != nil {
+		return "", contentErr
+	}
+	return content, nil
+}
+
+// resolveJudgeModel 解析判定模型 ID 指向的目标：up 行保持直连（启用与协议族校验），
+// down 行按该服务模型自己的 routing_strategy 递归解析到匹配协议族的叶子 up 行。
+// 判定调用没有用户密钥，解析链从 ctx 读取守卫路径与深度。
+func (h *Handler) resolveJudgeModel(
+	ctx context.Context,
+	requestingModelID, modelID uint,
+	family, desiredProtocol string,
+	probeBody map[string]any,
+) (*model.Resolved, error) {
+	guard := routeGuardFrom(ctx)
+	if requestingModelID != 0 {
+		guard = guard.addNode(requestingModelID)
+	}
+	m, err := h.store.GetAIModelByID(ctx, modelID)
+	if err != nil {
+		return nil, err
+	}
+	if m.IsUp() {
+		// up 行沿用既有错误优先级：先协议族，再启用状态。
+		if !provider.HasProtocolFamily(m.Protocols, family) {
+			return nil, judgeProtocolError(family)
+		}
+		if !m.Enabled {
+			return nil, judgeDisabledError(family)
+		}
+		// 上游密钥只经 credential_id 实时解密（ResolveAPIKeyForModel），不回退模型自带 key。
+		res, rerr := h.store.ResolveUpstreamByID(ctx, modelID, desiredProtocol)
+		if rerr != nil {
+			return nil, rerr
+		}
+		// 多协议 up 行在期望协议为空（决策判定）时可能选中非要求族的协议，这里再确认一次。
+		if provider.ProtocolFamily(res.ModelType) != family {
+			return nil, judgeProtocolError(family)
+		}
+		return res, nil
+	}
+	if !m.IsDown() {
+		return nil, judgeProtocolError(family)
+	}
+	if !m.Enabled {
+		return nil, judgeDisabledError(family)
+	}
+	if guard.path[modelID] {
+		return nil, model.ErrRoutingLoop
+	}
+	if guard.depth+1 > maxRoutingDepth {
+		return nil, model.ErrRoutingDepth
+	}
+	next := guard.addNode(modelID)
+	next.depth = guard.depth + 1
+	kind := KindChat
+	if family == provider.FamilyDecision {
+		kind = KindDecision
+	}
+	res, _, rerr := h.resolveRouter(
+		withRouteGuard(ctx, next.path, next.depth),
+		nil, nil, probeBody, kind, desiredProtocol, m, next.depth, next.path,
+	)
+	if rerr != nil {
+		return nil, rerr
+	}
+	return res, nil
+}
+
+// buildRouteChatRequest 组装路由 chat 调用的固定请求体。
+func buildRouteChatRequest(systemPrompt, userPrompt string) []byte {
+	req := routeChatRequest{
+		Messages: []routeChatMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: userPrompt},
+		},
+		Temperature: 0,
+	}
+	req.ResponseFormat.Type = "json_object"
+	body, err := json.Marshal(req)
+	if err != nil {
+		// 结构体只含基本类型，编码不可能失败；兜底返回空字节串让 provider 报解码错误。
+		return nil
+	}
+	return body
+}
+
+// routeChatContent 取出 OpenAI 兼容 chat 响应体里首条回复的文本。
+// provider 的各实现（含 Anthropic / Gemini / Responses）在 200 时都会转成该形状。
+func routeChatContent(body []byte) (string, error) {
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", fmt.Errorf("decode routing chat response: %w", err)
+	}
+	if len(parsed.Choices) == 0 {
+		return "", fmt.Errorf("%w: response has no choices", errRoutingChatFailed)
+	}
+	content := parsed.Choices[0].Message.Content
+	if content == "" {
+		return "", fmt.Errorf("%w: response content is empty", errRoutingChatFailed)
+	}
+	return content, nil
+}
+
+// logRoutingCall 记一笔路由内部调用（决策模型 / 大模型判定）：同步记账但不占用户配额，
+// 返回记账错误（已包上 errQuotaUnavailable 哨兵），由路由策略调用链向上传导，
+// 让所属请求以 503 失败而不是继续发送成功响应。
+func (h *Handler) logRoutingCall(
+	ctx context.Context,
 	deciderModel *model.Resolved,
 	usage *provider.Usage,
 	statusCode int,
 	start time.Time,
 	serviceModelID uint,
-) {
+) error {
 	if h.usage == nil {
-		return
+		return nil
 	}
 	entry := model.LLMUsageLog{
-		// 上游维度记决策模型自己（价目与成本按它算）；
+		// 上游维度记判定模型自己（价目与成本按它算）；
 		// 归属维度记本次请求命中的下游名，供按下游名聚合路由开销。
 		ProviderModelID: deciderModel.ProviderModelID,
 		ServiceModelID:  serviceModelID,
@@ -180,8 +467,12 @@ func (h *Handler) logDecisionCall(
 		Provider:        deciderModel.Provider,
 		StatusCode:      statusCode,
 		Latency:         int(time.Since(start).Milliseconds()),
-		CreatedAt:       time.Now().UTC(),
+		// 时间戳取判定调用发起（准入）时刻的 UTC，而不是记账时刻。
+		CreatedAt: start.UTC(),
 	}
+	// 继承当前请求的轮次归属；内部调用没有对应请求日志，不写 RequestID。
+	ti := turnInfoFromContext(ctx)
+	entry.TurnKey, entry.TurnSource, entry.TurnID = ti.Key, ti.Source, ti.TurnID
 	if usage != nil {
 		entry.PromptTokens = usage.PromptTokens
 		entry.CompletionTokens = usage.CompletionTokens
@@ -197,7 +488,14 @@ func (h *Handler) logDecisionCall(
 	}
 	// 网关内部开销：记账但不占用户配额。
 	entry.SetCountTowardQuota(false)
-	h.usage.Submit(entry)
+	// 记账上下文不复用判定调用的 cctx：判定超时/取消时这次上游消耗仍然必须入账，
+	// 不能用已过期的 ctx 导致落账失败（失败才按 503 传播）。
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+	if err := h.usage.Record(actx, &entry, nil); err != nil {
+		return wrapQuotaUnavailable(err)
+	}
+	return nil
 }
 
 // usageOf 取出决策响应里的用量（可能为 nil）。

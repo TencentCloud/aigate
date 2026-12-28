@@ -146,7 +146,7 @@ func probeFailure(start time.Time, err error) ProbeResult {
 	case "timeout":
 		message = "upstream mcp server timed out"
 	case "unauthorized":
-		message = "upstream credential unavailable"
+		message = "upstream rejected credential"
 	}
 	return ProbeResult{LatencyMS: probeLatencyMS(start), ErrorKind: outcome, Message: message}
 }

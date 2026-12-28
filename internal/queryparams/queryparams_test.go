@@ -278,23 +278,24 @@ func TestParseRequestLogFilter_RFC3339(t *testing.T) {
 	}
 }
 
-// TestParseRequestLogFilter_AllFields 覆盖全部 13 个参数（R25）：逐一映射到对应字段，
+// TestParseRequestLogFilter_AllFields 覆盖全部 14 个参数（R25）：逐一映射到对应字段，
 // 含 stream=false（非 nil 且为 false）、字符串 trim、分页复用 ParsePagination。
 func TestParseRequestLogFilter_AllFields(t *testing.T) {
 	f, err := queryparams.ParseRequestLogFilter(newFilterReq(url.Values{
-		"start":          {"2026-11-01"},
-		"end":            {"2026-11-30"},
-		"api_key_id":     {"7"},
-		"api_key_hash":   {"  hash-abc  "},
-		"model":          {"  gpt-4o  "},
-		"path":           {"  /v1/chat/completions  "},
-		"status_code":    {"429"},
-		"stream":         {"false"},
-		"min_latency_ms": {"100"},
-		"max_latency_ms": {"900"},
-		"q":              {"  timeout  "},
-		"page":           {"2"},
-		"page_size":      {"10"},
+		"start":             {"2026-11-01"},
+		"end":               {"2026-11-30"},
+		"api_key_id":        {"7"},
+		"provider_model_id": {"42"},
+		"api_key_hash":      {"  hash-abc  "},
+		"model":             {"  gpt-4o  "},
+		"path":              {"  /v1/chat/completions  "},
+		"status_code":       {"429"},
+		"stream":            {"false"},
+		"min_latency_ms":    {"100"},
+		"max_latency_ms":    {"900"},
+		"q":                 {"  timeout  "},
+		"page":              {"2"},
+		"page_size":         {"10"},
 	}))
 	if err != nil {
 		t.Fatalf("ParseRequestLogFilter: %v", err)
@@ -307,6 +308,9 @@ func TestParseRequestLogFilter_AllFields(t *testing.T) {
 	}
 	if f.APIKeyID != 7 {
 		t.Errorf("APIKeyID = %d, want 7", f.APIKeyID)
+	}
+	if f.ProviderModelID != 42 {
+		t.Errorf("ProviderModelID = %d, want 42", f.ProviderModelID)
 	}
 	if f.APIKeyHash != "hash-abc" {
 		t.Errorf("APIKeyHash = %q, want trimmed %q", f.APIKeyHash, "hash-abc")
@@ -349,6 +353,8 @@ func TestParseRequestLogFilter_Invalid(t *testing.T) {
 		{name: "invalid end date", values: url.Values{"end": {"not-a-date"}}, want: "invalid end"},
 		{name: "invalid rfc3339 start", values: url.Values{"start": {"2026-11-25T99:99:99Z"}}, want: "invalid start"},
 		{name: "invalid api_key_id", values: url.Values{"api_key_id": {"abc"}}, want: "invalid api_key_id"},
+		{name: "invalid provider_model_id", values: url.Values{"provider_model_id": {"abc"}}, want: "invalid provider_model_id"},
+		{name: "negative provider_model_id", values: url.Values{"provider_model_id": {"-1"}}, want: "invalid provider_model_id"},
 		{name: "invalid status_code", values: url.Values{"status_code": {"abc"}}, want: "invalid status_code"},
 		{name: "negative status_code", values: url.Values{"status_code": {"-1"}}, want: "invalid status_code"},
 		{name: "invalid min_latency_ms", values: url.Values{"min_latency_ms": {"abc"}}, want: "invalid min_latency_ms"},
@@ -457,4 +463,57 @@ func TestParseRequestLogFilter_DefaultsAndGuards(t *testing.T) {
 			t.Errorf("End = %v, want RFC3339 2026-11-25 12:00 UTC (exclusive, no +1 day)", f.End)
 		}
 	})
+}
+
+// TestParseTimeRange 覆盖可复用时间区间解析：空串不限制、日期按业务时区且 end 含当日、
+// RFC3339 原样转 UTC、非法边界与倒序区间返回对应英文错误。
+func TestParseTimeRange(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	prev := model.BusinessLocation()
+	model.SetLocation(loc)
+	t.Cleanup(func() { model.SetLocation(prev) })
+	req := func(query string) *http.Request {
+		return httptest.NewRequest(http.MethodGet, "/?x=1&"+query, nil)
+	}
+
+	start, end, err := queryparams.ParseTimeRange(req(""))
+	if err != nil || start != nil || end != nil {
+		t.Fatalf("empty = (%v, %v, %v)", start, end, err)
+	}
+
+	start, end, err = queryparams.ParseTimeRange(req("start=2026-11-25&end=2026-11-25"))
+	if err != nil || start == nil || end == nil {
+		t.Fatalf("date range = (%v, %v, %v)", start, end, err)
+	}
+	if want := time.Date(2026, 11, 24, 16, 0, 0, 0, time.UTC); !start.Equal(want) {
+		t.Errorf("start = %v, want %v", start, want)
+	}
+	if want := time.Date(2026, 11, 25, 16, 0, 0, 0, time.UTC); !end.Equal(want) {
+		t.Errorf("end = %v, want %v", end, want)
+	}
+
+	start, end, err = queryparams.ParseTimeRange(req("start=2026-11-25T10:00:00Z&end=2026-11-25T11:00:00Z"))
+	if err != nil || !start.Equal(time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)) ||
+		!end.Equal(time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)) {
+		t.Fatalf("rfc3339 = (%v, %v, %v)", start, end, err)
+	}
+
+	// RFC3339 相等边界表示空半开区间，按既有 parser 口径允许（仅 start 晚于 end 才非法）。
+	start, end, err = queryparams.ParseTimeRange(req("start=2026-11-25T10:00:00Z&end=2026-11-25T10:00:00Z"))
+	if err != nil || start == nil || end == nil || !start.Equal(*end) {
+		t.Fatalf("equal RFC3339 range = (%v, %v, %v)", start, end, err)
+	}
+
+	for query, want := range map[string]string{
+		"start=bad": "invalid start", "end=bad": "invalid end",
+		"start=2026-11-26&end=2026-11-25":                     "invalid time range",
+		"start=2026-11-25T10:00:00Z&end=2026-11-25T09:00:00Z": "invalid time range",
+	} {
+		if _, _, err := queryparams.ParseTimeRange(req(query)); err == nil || err.Error() != want {
+			t.Errorf("%s: err = %v, want %q", query, err, want)
+		}
+	}
 }

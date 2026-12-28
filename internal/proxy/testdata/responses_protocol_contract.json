@@ -1,0 +1,306 @@
+{
+  "source": "openai/openai-openapi",
+  "version": "2.3.0",
+  "extracted_at": "2026-12-24",
+  "response_required": [
+    "id",
+    "object",
+    "access_programs",
+    "created_at",
+    "error",
+    "incomplete_details",
+    "instructions",
+    "model",
+    "tools",
+    "parallel_tool_calls",
+    "metadata",
+    "tool_choice",
+    "temperature",
+    "top_p"
+  ],
+  "usage_required": [
+    "input_tokens",
+    "input_tokens_details",
+    "output_tokens",
+    "output_tokens_details",
+    "total_tokens"
+  ],
+  "usage_details_required": [
+    "cached_tokens",
+    "cache_write_tokens"
+  ],
+  "output_text_part_required": [
+    "type",
+    "text",
+    "annotations",
+    "logprobs"
+  ],
+  "items_required": {
+    "message": [
+      "id",
+      "type",
+      "role",
+      "content"
+    ],
+    "function_call": [
+      "type",
+      "call_id",
+      "name",
+      "arguments"
+    ],
+    "custom_tool_call": [
+      "type",
+      "call_id",
+      "name",
+      "input"
+    ],
+    "reasoning": [
+      "id",
+      "type",
+      "summary"
+    ]
+  },
+  "events_required": {
+    "response.created": [
+      "type",
+      "response",
+      "sequence_number"
+    ],
+    "response.in_progress": [
+      "type",
+      "response",
+      "sequence_number"
+    ],
+    "response.completed": [
+      "type",
+      "response",
+      "sequence_number"
+    ],
+    "response.incomplete": [
+      "type",
+      "response",
+      "sequence_number"
+    ],
+    "response.failed": [
+      "type",
+      "response",
+      "sequence_number"
+    ],
+    "response.output_item.added": [
+      "type",
+      "output_index",
+      "item",
+      "sequence_number"
+    ],
+    "response.output_item.done": [
+      "type",
+      "output_index",
+      "item",
+      "sequence_number"
+    ],
+    "response.content_part.added": [
+      "type",
+      "item_id",
+      "output_index",
+      "content_index",
+      "part",
+      "sequence_number"
+    ],
+    "response.content_part.done": [
+      "type",
+      "item_id",
+      "output_index",
+      "content_index",
+      "part",
+      "sequence_number"
+    ],
+    "response.output_text.delta": [
+      "type",
+      "item_id",
+      "output_index",
+      "content_index",
+      "delta",
+      "sequence_number",
+      "logprobs"
+    ],
+    "response.output_text.done": [
+      "type",
+      "item_id",
+      "output_index",
+      "content_index",
+      "text",
+      "sequence_number",
+      "logprobs"
+    ],
+    "response.function_call_arguments.delta": [
+      "type",
+      "item_id",
+      "output_index",
+      "delta",
+      "sequence_number"
+    ],
+    "response.function_call_arguments.done": [
+      "type",
+      "item_id",
+      "output_index",
+      "arguments",
+      "sequence_number"
+    ],
+    "response.custom_tool_call_input.done": [
+      "type",
+      "item_id",
+      "output_index",
+      "input",
+      "sequence_number"
+    ],
+    "response.reasoning_summary_part.added": [
+      "type",
+      "item_id",
+      "output_index",
+      "summary_index",
+      "part",
+      "sequence_number"
+    ],
+    "response.reasoning_summary_part.done": [
+      "type",
+      "item_id",
+      "output_index",
+      "summary_index",
+      "part",
+      "sequence_number"
+    ],
+    "response.reasoning_summary_text.delta": [
+      "type",
+      "item_id",
+      "output_index",
+      "summary_index",
+      "delta",
+      "sequence_number"
+    ],
+    "response.reasoning_summary_text.done": [
+      "type",
+      "item_id",
+      "output_index",
+      "summary_index",
+      "text",
+      "sequence_number"
+    ],
+    "error": [
+      "type",
+      "code",
+      "message",
+      "param",
+      "sequence_number"
+    ]
+  },
+  "types": {
+    "response": {
+      "id": "string",
+      "object": "string",
+      "created_at": "non_negative_integer",
+      "error": "object|null",
+      "incomplete_details": "object|null",
+      "instructions": "string|null",
+      "model": "string",
+      "tools": "array",
+      "parallel_tool_calls": "boolean",
+      "metadata": "object",
+      "tool_choice": "string|object",
+      "temperature": "number|null",
+      "top_p": "number|null",
+      "status": "string",
+      "store": "boolean",
+      "output": "array",
+      "usage": "object|null"
+    },
+    "usage": {
+      "input_tokens": "non_negative_integer",
+      "input_tokens_details": "object",
+      "output_tokens": "non_negative_integer",
+      "output_tokens_details": "object",
+      "total_tokens": "non_negative_integer"
+    },
+    "usage_details": {
+      "cached_tokens": "non_negative_integer",
+      "cache_write_tokens": "non_negative_integer"
+    },
+    "output_text_part": {
+      "type": "string",
+      "text": "string",
+      "annotations": "array",
+      "logprobs": "array"
+    },
+    "item": {
+      "id": "string",
+      "type": "string",
+      "role": "string",
+      "content": "array",
+      "call_id": "string",
+      "name": "string",
+      "arguments": "string",
+      "input": "string",
+      "summary": "array",
+      "status": "string"
+    },
+    "event": {
+      "type": "string",
+      "sequence_number": "non_negative_integer",
+      "response": "object",
+      "output_index": "non_negative_integer",
+      "item": "object",
+      "item_id": "string",
+      "content_index": "non_negative_integer",
+      "part": "object",
+      "delta": "string",
+      "logprobs": "array",
+      "text": "string",
+      "arguments": "string",
+      "input": "string",
+      "summary_index": "non_negative_integer"
+    },
+    "error": {
+      "type": "string",
+      "code": "string|null",
+      "message": "string",
+      "param": "string|null",
+      "sequence_number": "non_negative_integer"
+    }
+  },
+  "enums": {
+    "response.status": [
+      "queued",
+      "in_progress",
+      "completed",
+      "failed",
+      "incomplete",
+      "cancelled"
+    ],
+    "event.type": [
+      "response.created",
+      "response.in_progress",
+      "response.completed",
+      "response.incomplete",
+      "response.failed",
+      "response.output_item.added",
+      "response.output_item.done",
+      "response.content_part.added",
+      "response.content_part.done",
+      "response.output_text.delta",
+      "response.output_text.done",
+      "response.function_call_arguments.delta",
+      "response.function_call_arguments.done",
+      "response.custom_tool_call_input.done",
+      "response.reasoning_summary_part.added",
+      "response.reasoning_summary_part.done",
+      "response.reasoning_summary_text.delta",
+      "response.reasoning_summary_text.done",
+      "error"
+    ],
+    "item.type": [
+      "message",
+      "function_call",
+      "custom_tool_call",
+      "reasoning"
+    ]
+  }
+}

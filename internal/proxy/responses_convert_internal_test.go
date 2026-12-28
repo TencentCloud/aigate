@@ -329,16 +329,26 @@ func TestResponsesRequestToChat_TextFormat(t *testing.T) {
 		"tool_choice":"auto"
 	}`)
 
-	// text.format → response_format（原样透传 json_schema 结构）
+	// text.format → response_format：Responses 的扁平 json_schema 转成 chat 的嵌套形态。
 	rf, ok := out["response_format"].(map[string]any)
 	if !ok {
 		t.Fatalf("response_format = %#v, want an object", out["response_format"])
 	}
-	if rf["type"] != "json_schema" || rf["name"] != "out" {
+	if rf["type"] != "json_schema" {
 		t.Fatalf("response_format = %#v, want json_schema \"out\"", rf)
 	}
-	if _, ok := rf["schema"].(map[string]any); !ok {
-		t.Fatalf("response_format.schema = %#v, want the object schema", rf["schema"])
+	if _, exists := rf["name"]; exists {
+		t.Fatalf("response_format kept the flat Responses name field: %#v", rf)
+	}
+	js, ok := rf["json_schema"].(map[string]any)
+	if !ok {
+		t.Fatalf("response_format.json_schema = %#v, want an object", rf["json_schema"])
+	}
+	if js["name"] != "out" || js["strict"] != true {
+		t.Fatalf("response_format.json_schema = %#v, want name=out strict=true", js)
+	}
+	if _, ok := js["schema"].(map[string]any); !ok {
+		t.Fatalf("response_format.json_schema.schema = %#v, want the object schema", js["schema"])
 	}
 
 	// max_output_tokens → max_tokens
@@ -397,6 +407,32 @@ func TestResponsesRequestToChat_NoStreamOptions(t *testing.T) {
 	}
 }
 
+// TestResponsesRequestToChat_TextFormatNonJSONSchemaUnchanged 断言非 json_schema 的
+// text.format 原样透传，不额外包一层 json_schema。
+func TestResponsesRequestToChat_TextFormatNonJSONSchemaUnchanged(t *testing.T) {
+	for _, format := range []string{
+		`{"type":"json_object"}`,
+		`{"type":"text"}`,
+	} {
+		body := `{"model":"m","input":"hi","text":{"format":` + format + `}}`
+		out := respConvRequest(t, body)
+		rf, ok := out["response_format"].(map[string]any)
+		if !ok {
+			t.Fatalf("response_format = %#v, want an object", out["response_format"])
+		}
+		var want map[string]any
+		if err := json.Unmarshal([]byte(format), &want); err != nil {
+			t.Fatalf("unmarshal case %s: %v", format, err)
+		}
+		if rf["type"] != want["type"] {
+			t.Fatalf("response_format = %#v, want unchanged %v", rf, want)
+		}
+		if _, exists := rf["json_schema"]; exists {
+			t.Fatalf("response_format must not wrap %s into json_schema: %#v", format, rf)
+		}
+	}
+}
+
 // TestResponsesRequestToChat_Invalid 断言缺 model 与非法 JSON 都返回英文错误。
 func TestResponsesRequestToChat_Invalid(t *testing.T) {
 	if _, err := responsesRequestToChat([]byte(`{"input":"hi"}`)); err == nil {
@@ -424,7 +460,8 @@ func TestChatResponseToResponses_RoundTrip(t *testing.T) {
 			"completion_tokens_details":{"reasoning_tokens":2}}
 	}`
 
-	raw, err := chatResponseToResponses([]byte(chat), "client-model", "resp_abc")
+	meta := newResponsesMeta(nil, "resp_abc", "client-model", false)
+	raw, err := chatResponseToResponses([]byte(chat), meta)
 	if err != nil {
 		t.Fatalf("chatResponseToResponses returned an error: %v", err)
 	}
@@ -499,7 +536,8 @@ func TestChatResponseToResponses_ToolCallsAndLength(t *testing.T) {
 		"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}
 	}`
 
-	raw, err := chatResponseToResponses([]byte(chat), "m", "resp_x")
+	meta := newResponsesMeta(nil, "resp_x", "m", false)
+	raw, err := chatResponseToResponses([]byte(chat), meta)
 	if err != nil {
 		t.Fatalf("chatResponseToResponses returned an error: %v", err)
 	}
@@ -531,11 +569,138 @@ func TestChatResponseToResponses_ToolCallsAndLength(t *testing.T) {
 
 // TestChatResponseToResponses_Invalid 断言非 chat 响应返回错误。
 func TestChatResponseToResponses_Invalid(t *testing.T) {
-	if _, err := chatResponseToResponses([]byte(`not json`), "m", "resp_x"); err == nil {
+	meta := newResponsesMeta(nil, "resp_x", "m", false)
+	if _, err := chatResponseToResponses([]byte(`not json`), meta); err == nil {
 		t.Fatalf("invalid JSON: expected an error")
 	}
-	if _, err := chatResponseToResponses([]byte(`{"id":"x","choices":[]}`), "m", "resp_x"); err == nil {
+	if _, err := chatResponseToResponses([]byte(`{"id":"x","choices":[]}`), meta); err == nil {
 		t.Fatalf("empty choices: expected an error")
+	}
+}
+
+// TestChatResponseToResponses_ProtocolContract 断言非流式转换结果满足官方 Response
+// required 结构，且请求回显字段与 message item id / logprobs / usage 细节齐全。
+func TestChatResponseToResponses_ProtocolContract(t *testing.T) {
+	chat := `{
+		"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],
+		"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9,
+			"prompt_tokens_details":{"cached_tokens":3},
+			"completion_tokens_details":{"reasoning_tokens":1}}
+	}`
+	meta := newResponsesMeta(map[string]any{
+		"instructions":        "be brief",
+		"temperature":         0.4,
+		"top_p":               0.8,
+		"parallel_tool_calls": false,
+		"metadata":            map[string]any{"tag": "x"},
+		"tools":               []any{map[string]any{"type": "function", "name": "f"}},
+	}, "resp_abc", "client-model", true)
+
+	raw, err := chatResponseToResponses([]byte(chat), meta)
+	if err != nil {
+		t.Fatalf("chatResponseToResponses returned an error: %v", err)
+	}
+	out := respConvMapFromBytes(t, raw)
+	assertResponsesContract(t, "response", out)
+
+	if out["id"] != "resp_abc" || out["model"] != "client-model" {
+		t.Fatalf("id/model = %#v/%#v, want resp_abc/client-model", out["id"], out["model"])
+	}
+	if store, ok := out["store"].(bool); !ok || !store {
+		t.Fatalf("store = %#v, want true from meta", out["store"])
+	}
+	if out["instructions"] != "be brief" {
+		t.Fatalf("instructions = %#v, want echo from meta", out["instructions"])
+	}
+	if out["temperature"] != 0.4 || out["top_p"] != 0.8 {
+		t.Fatalf("temperature/top_p = %#v/%#v, want 0.4/0.8", out["temperature"], out["top_p"])
+	}
+	if out["parallel_tool_calls"] != false {
+		t.Fatalf("parallel_tool_calls = %#v, want false", out["parallel_tool_calls"])
+	}
+	if metaMap, ok := out["metadata"].(map[string]any); !ok || metaMap["tag"] != "x" {
+		t.Fatalf("metadata = %#v, want {tag:x}", out["metadata"])
+	}
+	tools, ok := out["tools"].([]any)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("tools = %#v, want the single echoed tool", out["tools"])
+	}
+
+	output, ok := out["output"].([]any)
+	if !ok || len(output) != 1 {
+		t.Fatalf("output = %#v, want one message item", out["output"])
+	}
+	item, ok := output[0].(map[string]any)
+	if !ok || item["id"] != "resp_abc_msg" {
+		t.Fatalf("output[0] = %#v, want id resp_abc_msg", output[0])
+	}
+	content, ok := item["content"].([]any)
+	if !ok || len(content) != 1 {
+		t.Fatalf("item.content = %#v, want one part", item["content"])
+	}
+	part, ok := content[0].(map[string]any)
+	if !ok {
+		t.Fatalf("item.content[0] = %#v, want object", content[0])
+	}
+	if lp, ok := part["logprobs"].([]any); !ok || len(lp) != 0 {
+		t.Fatalf("part.logprobs = %#v, want []", part["logprobs"])
+	}
+	if ann, ok := part["annotations"].([]any); !ok || len(ann) != 0 {
+		t.Fatalf("part.annotations = %#v, want []", part["annotations"])
+	}
+
+	usage, ok := out["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("usage = %#v, want object", out["usage"])
+	}
+	inDetails, ok := usage["input_tokens_details"].(map[string]any)
+	if !ok {
+		t.Fatalf("usage.input_tokens_details = %#v, want object", usage["input_tokens_details"])
+	}
+	if _, exists := inDetails["cache_write_tokens"]; !exists {
+		t.Fatalf("usage.input_tokens_details missing cache_write_tokens: %#v", inDetails)
+	}
+	if inDetails["cached_tokens"] != float64(3) {
+		t.Fatalf("cached_tokens = %#v, want 3", inDetails["cached_tokens"])
+	}
+}
+
+// TestChatResponseToResponses_IncompleteReasons 断言 finish_reason 映射：
+// length → incomplete/max_output_tokens，content_filter → incomplete/content_filter。
+func TestChatResponseToResponses_IncompleteReasons(t *testing.T) {
+	cases := []struct {
+		finish string
+		status string
+		reason string
+	}{
+		{"length", "incomplete", "max_output_tokens"},
+		{"content_filter", "incomplete", "content_filter"},
+		{"stop", "completed", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.finish, func(t *testing.T) {
+			chat := `{"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"` + tc.finish + `"}]}`
+			meta := newResponsesMeta(nil, "resp_x", "m", false)
+			raw, err := chatResponseToResponses([]byte(chat), meta)
+			if err != nil {
+				t.Fatalf("chatResponseToResponses: %v", err)
+			}
+			out := respConvMapFromBytes(t, raw)
+			assertResponsesContract(t, "response", out)
+			if out["status"] != tc.status {
+				t.Fatalf("status = %#v, want %q", out["status"], tc.status)
+			}
+			if tc.reason == "" {
+				if out["incomplete_details"] != nil {
+					t.Fatalf("incomplete_details = %#v, want nil for completed", out["incomplete_details"])
+				}
+				return
+			}
+			details, ok := out["incomplete_details"].(map[string]any)
+			if !ok || details["reason"] != tc.reason {
+				t.Fatalf("incomplete_details = %#v, want reason %q", out["incomplete_details"], tc.reason)
+			}
+		})
 	}
 }
 
@@ -547,7 +712,8 @@ func TestChatResponseToResponses_Invalid(t *testing.T) {
 func respStreamNew(t *testing.T, model string) (*responsesStreamTranslator, *httptest.ResponseRecorder) {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	return newResponsesStreamTranslator(rec, rec, model, "resp_stream"), rec
+	meta := newResponsesMeta(nil, "resp_stream", model, false)
+	return newResponsesStreamTranslator(rec, rec, meta), rec
 }
 
 // respStreamSSE 组装一个 chat 形态的 SSE 事件（data 行 + 空行结束）。
@@ -817,9 +983,97 @@ func TestResponsesStreamTranslator_ErrorEvent(t *testing.T) {
 		t.Fatalf("error event count = %d, want 1", n)
 	}
 	errPayload := respStreamDataOf(t, events, "error", 0)
-	errObj, ok := errPayload["error"].(map[string]any)
-	if !ok || errObj["message"] != "upstream exploded" {
-		t.Fatalf("error payload = %#v, want the upstream message", errPayload)
+	if errPayload["message"] != "upstream exploded" {
+		t.Fatalf("error payload = %#v, want the upstream message on the top level", errPayload)
+	}
+	if _, exists := errPayload["error"]; exists {
+		t.Fatalf("error payload still carries the legacy nested error object: %#v", errPayload)
+	}
+	for _, field := range []string{"code", "message", "param", "sequence_number"} {
+		if _, exists := errPayload[field]; !exists {
+			t.Fatalf("error payload missing top-level %q: %#v", field, errPayload)
+		}
+	}
+	assertResponsesContract(t, "event", errPayload)
+}
+
+// TestResponsesStreamTranslator_EventContractAndSequence 断言流式事件按 0 起连续递增编号，
+// 且每个事件与内嵌 response 都满足契约必填字段。
+func TestResponsesStreamTranslator_EventContractAndSequence(t *testing.T) {
+	tr, rec := respStreamNew(t, "client-model")
+	respStreamFeed(t, tr, respStreamChatTextChunk("hi"), 0)
+	respStreamFeed(t, tr, respStreamChatToolChunk(0, "call_1", "alpha", `{"a":1}`), 0)
+	respStreamFeed(t, tr, respStreamChatFinishChunk("tool_calls"), 0)
+	tr.Finish()
+
+	events := respStreamEvents(t, rec.Body.String())
+	if len(events) == 0 {
+		t.Fatal("stream produced no events")
+	}
+	for i, ev := range events {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(ev[1]), &payload); err != nil {
+			t.Fatalf("unmarshal event %q payload %q: %v", ev[0], ev[1], err)
+		}
+		if payload["type"] != ev[0] {
+			t.Fatalf("event %q carries data.type = %#v", ev[0], payload["type"])
+		}
+		seq, ok := payload["sequence_number"].(float64)
+		if !ok || int(seq) != i {
+			t.Fatalf("event %q (#%d) sequence_number = %#v, want %d", ev[0], i, payload["sequence_number"], i)
+		}
+		assertResponsesContract(t, "event", payload)
+	}
+}
+
+// TestResponsesStreamTranslator_IncompleteTerminal 断言终态事件按 status 选择：
+// length / content_filter → response.incomplete + 对应 incomplete_details.reason；正常 → completed。
+func TestResponsesStreamTranslator_IncompleteTerminal(t *testing.T) {
+	cases := []struct {
+		finish string
+		event  string
+		status string
+		reason string
+	}{
+		{"stop", "response.completed", "completed", ""},
+		{"length", "response.incomplete", "incomplete", "max_output_tokens"},
+		{"content_filter", "response.incomplete", "incomplete", "content_filter"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.finish, func(t *testing.T) {
+			tr, rec := respStreamNew(t, "client-model")
+			respStreamFeed(t, tr, respStreamChatTextChunk("part"), 0)
+			respStreamFeed(t, tr, respStreamChatFinishChunk(tc.finish), 0)
+			tr.Finish()
+
+			events := respStreamEvents(t, rec.Body.String())
+			last := events[len(events)-1]
+			if last[0] != tc.event {
+				t.Fatalf("terminal event = %q, want %q", last[0], tc.event)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(last[1]), &payload); err != nil {
+				t.Fatalf("unmarshal terminal payload: %v", err)
+			}
+			resp, ok := payload["response"].(map[string]any)
+			if !ok {
+				t.Fatalf("terminal payload lacks a response object: %v", payload)
+			}
+			if resp["status"] != tc.status {
+				t.Fatalf("response.status = %#v, want %q", resp["status"], tc.status)
+			}
+			if tc.reason == "" {
+				if resp["incomplete_details"] != nil {
+					t.Fatalf("incomplete_details = %#v, want nil for %q", resp["incomplete_details"], tc.status)
+				}
+			} else {
+				details, ok := resp["incomplete_details"].(map[string]any)
+				if !ok || details["reason"] != tc.reason {
+					t.Fatalf("incomplete_details = %#v, want reason %q", resp["incomplete_details"], tc.reason)
+				}
+			}
+			assertResponsesContract(t, "event", payload)
+		})
 	}
 }
 

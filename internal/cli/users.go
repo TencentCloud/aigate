@@ -35,7 +35,7 @@ func usersCommands() map[string]Command {
 					Method: http.MethodGet,
 					Path:   "/admin/users",
 					Body:   nil,
-				})
+				}, "q", "unassigned")
 			},
 		},
 		"create": {
@@ -67,17 +67,6 @@ func usersCommands() map[string]Command {
 					Plane:  client.PlaneAdmin,
 					Method: http.MethodDelete,
 					Path:   "/admin/users/" + strconv.FormatUint(ctx.ID, 10),
-					Body:   nil,
-				})
-			},
-		},
-		"rotate": {
-			Usage: "users rotate",
-			Run: func(ctx *Context, argv []string) int {
-				return execIDRequest(ctx, argv, client.Request{
-					Plane:  client.PlaneAdmin,
-					Method: http.MethodPost,
-					Path:   "/admin/users/" + strconv.FormatUint(ctx.ID, 10) + "/rotate",
 					Body:   nil,
 				})
 			},

@@ -28,17 +28,15 @@ func TestSoftDelete_MatchTargetsExcludesDeleted(t *testing.T) {
 	up := mustCreateProviderModel(t, store, "soft-del-up")
 	svc := mustCreateServiceModel(t, store, "soft-del-svc")
 	if err := store.CreateAIModelTarget(ctx, &model.AIModelTarget{
-		RouterID: svc.ID, UpstreamID: up.ID, Scope: model.RouterScopeGlobal,
-		Priority: 1, Enabled: true, AutoCreated: true,
+		RouterID: svc.ID, UpstreamID: up.ID, Priority: 1, Enabled: true, AutoCreated: true,
 	}); err != nil {
 		t.Fatalf("CreateAIModelTarget: %v", err)
 	}
 	if err := store.DeleteProviderModel(ctx, up.ID); err != nil {
 		t.Fatalf("DeleteProviderModel: %v", err)
 	}
-	key, _ := mustCreateAPIKey(t, store, 1, svc.ID)
 	// 候选不得再含已删上游（级联会把自动边一并软删）。
-	cands, err := store.MatchTargets(ctx, svc.ID, key)
+	cands, err := store.MatchTargets(ctx, svc.ID)
 	if err == nil {
 		for _, c := range cands {
 			if c.ProviderModelID == up.ID {

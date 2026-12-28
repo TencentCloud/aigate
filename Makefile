@@ -26,7 +26,7 @@ build-webui:
 	$(PNPM) --dir webui build
 
 run: build
-	$(BIN) -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token
+	$(BIN) -db-type sqlite -db-dsn aigate.db -init-admin-token dev-admin-token -dev
 
 test:
 	$(GO) test ./...

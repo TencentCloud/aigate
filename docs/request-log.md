@@ -2,7 +2,7 @@
 
 Request logging is a **replaceable capability** (an ability with pluggable
 implementations), not a plugin chain. One edge middleware wraps the data plane, tees the
-raw client-side request/response pair for every inference ingress, and hands it to
+client-side request/response bodies for the captured inference ingresses, and hands them to
 whatever implementation is selected — the core only knows the plugin interface and three
 configuration strings. It is **off by default**: `-request-log=none` (the default) does
 not install the middleware, does not write any request/response body to disk, and does not
@@ -15,6 +15,9 @@ payloads, error codes) lives in [API.md](API.md) §3.12 and [openapi.yaml](opena
 [API.zh-CN.md](API.zh-CN.md) and [request-log.zh-CN.md](request-log.zh-CN.md) are the
 Chinese mirrors.
 
+The MCP plane (`/mcp*`) does not go through this plugin — see "Caveats and known
+differences"; its call audit is the `mcp_tool_calls` rows described in [mcp.md](mcp.md).
+
 ## Core configuration
 
 | Flag | Environment variable | Default | Meaning |
@@ -24,9 +27,12 @@ Chinese mirrors.
 | `-request-log-config-file` | `AIGATE_REQUEST_LOG_CONFIG_FILE` | `""` | JSON file path; takes precedence over the inline value. |
 
 Precedence is flag > env > default, and a file wins over the inline config. The core only
-validates the *shape*: a non-empty name, and that a non-empty inline config is a JSON
-object. The content of that object belongs to the implementation — the core has no
-`es_endpoints`-style field. An unknown implementation name is rejected at startup.
+validates the *shape*: a non-empty name, a non-empty file path, and that a non-empty inline
+value is a JSON object; the loaded file or inline payload must itself be a JSON object.
+The content of that object belongs to the implementation — the core has no
+`es_endpoints`-style field. An unknown implementation name is rejected at startup. The
+config is loaded even when `-request-log=none`, so a missing file or invalid JSON still
+refuses startup.
 
 Built-in implementations: `none` (no-op), `sqlite`, `es`, `cls`.
 
@@ -71,6 +77,15 @@ never pulls bodies back. `Query` carries all filter fields as UTC values; `Page`
 `rows`, `total`, `page`, `page_size`. The exact JSON field names are in
 [API.md](API.md) §3.12.
 
+`Entry` and `Row` both carry `provider_model_id`: the auto-increment `ai_model.id` of
+the upstream model actually used or last attempted for the request (a routing fallback
+records the last attempt). `0` / absent means no upstream was attempted — including
+requests rejected before forwarding (authentication, routing, quota, rate-limit
+admission, protocol guards, or a pre-call guardrail) — as well as old logs written
+before this field existed. `model` remains the requested model name parsed from the
+request body, not the upstream row. The list filter is an exact integer match; `0` /
+absent means "no filter".
+
 Each request gets a 16-random-byte (32 hex char) ID, set on the response header
 `X-AIGate-Request-Id` before the handler runs, and stored as the row `id`.
 
@@ -98,8 +113,10 @@ filter never silently works in one backend and is ignored in another.
 
 ## Implementation configuration
 
-Config is a JSON object. `{}` (or an empty value) means "use the implementation's
-defaults"; invalid config is a startup error, never silently normalised.
+Config is a JSON object. Omitted keys take the implementation's defaults; `{}` works only
+when the implementation has no required keys (`sqlite`; `es` requires `endpoints`, `cls`
+requires `region` / `topic_id` / `secret_id` / `secret_key`). Invalid config is a startup
+error, never silently normalised.
 
 ### sqlite
 
@@ -143,7 +160,7 @@ Authentication fields (add them to the same object):
 | `username` / `password` | `""` | Basic auth. |
 | `api_key` | `""` | `Authorization: ApiKey <...>`; **mutually exclusive with `password`** (giving both is an error). |
 | `retention_days` | `7` | `0` = never prune; upper bound `36500`. |
-| `timeout` | `5s` | Parsed with `time.ParseDuration` (e.g. `5s`, `10s`). |
+| `timeout` | `5s` | Parsed with `time.ParseDuration` (e.g. `5s`, `10s`); must be positive. |
 
 Only stdlib `net/http` is used (`_bulk` / `_search` / `_doc` / `_delete_by_query`), so
 there is no new dependency and no version probing; target ES 8.x/9.x. Endpoints come
@@ -181,7 +198,7 @@ list/detail and the WebUI request-log page keep the same semantics.
 | `region` | (required) | CLS region, e.g. `ap-guangzhou`. |
 | `topic_id` | (required) | Log topic ID (not the name). |
 | `secret_id` / `secret_key` | (required) | Permanent AK/SK. |
-| `timeout` | `10s` | SDK request timeout, in whole seconds. |
+| `timeout` | `10s` | SDK request timeout; must be positive and is truncated to whole seconds. |
 | `compress_type` | `""` | `lz4` / `zstd` / `""` (no compression). |
 
 **There is no `retention_days`.** CLS cannot delete by condition; retention is owned by the
@@ -206,16 +223,18 @@ which is harder to diagnose than a startup failure.
 
 Indexed fields (`clsIndexFields` in `cls.go` is the single source of truth): `id` / `method`
 / `path` / `model` / `api_key_hash` / `error` / `stream` / `truncated` are `text` (`stream` /
-`truncated` hold `"true"` / `"false"`; CLS has no boolean index), `status_code` /
-`latency_ms` are `long`. The four body/header fields are **not indexed**. `created_at` is
+`truncated` hold `"true"` / `"false"`; CLS has no boolean index), `provider_model_id` /
+`status_code` / `latency_ms` / `ttft_ms` are `long`. The four body/header fields are **not indexed**. `created_at` is
 **also not indexed**: the time range is filtered by `SearchLog`'s `From` / `To` parameters
 (log timestamps), not CQL; it is written only as a field to restore the time for detail.
 
-**Search** uses CQL explicitly (`QuerySyntax=1`). The 13 filters map to CQL: strings as
-`field:"value"`, numeric ranges as `field>=a AND field<=b` (CQL has no `[a TO b]`). `q` is
+**Search** uses CQL explicitly (`QuerySyntax=1`). Non-time filters map to CQL: strings as
+`field:"value"`, exact numeric matches as `field:N`, numeric ranges as
+`field>=a AND field<=b` (CQL has no `[a TO b]`). `q` is
 free text; its CQL special characters (including `|`) are escaped and searched literally —
-an unescaped `|` opens a SQL pipe and changes the returned columns. A final condition over
-12KB (the CLS limit) returns an error.
+an unescaped `|` opens a SQL pipe and changes the returned columns. `start` / `end` are
+passed as `SearchLog`'s `From` / `To`, and `page` / `page_size` become `Offset` /
+`Limit`. A final condition over 12KB (the CLS limit) returns an error.
 
 **Time window**: defaults to the last 7 days (both `Search` and `Get`).
 
@@ -232,15 +251,20 @@ much memory.
 multiple `UploadLog` calls by byte budget (including per-field encoding overhead); a failing
 batch does not abort the rest, and the first error is returned for the writer to log.
 
-## Read API and all 13 filter parameters
+## Read API and all 14 filter parameters
 
 `GET /admin/request-logs` (list) and `GET /admin/request-logs/{id}` (detail) are
-registered **only when a plugin is enabled**; both sit behind the existing admin Bearer
-auth. The list returns `{"logs":[Row...],"total":N,"page":P,"page_size":S}` with metadata
-only; the detail returns the full `Entry` (the Row plus `request_body`, `response_body`,
-`request_headers`, `response_headers`).
+registered **only when a plugin is enabled**; both sit behind the existing admin auth
+subtree (admin role required). The list returns `{"logs":[...],"total":N,"page":P,"page_size":S}`:
+each plugin `Row` (metadata only — no bodies or headers) plus admin-plane derived fields:
+`username` / `key_name` resolved from `api_key_hash` against current keys/users, and
+`prompt_tokens` / `completion_tokens` / `prompt_cache_read_tokens` / `cost_platform_nanos` /
+`provider` enriched from the matching usage log by completion time and latency (empty or
+`0` when unmatched). The detail returns the full `Entry` (the Row plus `request_body`,
+`response_body`, `request_headers`, `response_headers`); it does not add the derived
+fields, so they are empty/`0` in detail responses.
 
-All 13 filter parameters are optional and combinable; `0` / empty means "no filter":
+All 14 filter parameters are optional and combinable; `0` / empty means "no filter":
 
 | # | Parameter | Meaning |
 |---|-----------|---------|
@@ -248,19 +272,20 @@ All 13 filter parameters are optional and combinable; `0` / empty means "no filt
 | 2 | `end` | Range end (see date semantics below). |
 | 3 | `api_key_id` | Key ID; translated by the admin plane to the key's current `proxy_token_hash`. Unknown key → 404. Wins over `api_key_hash`. |
 | 4 | `api_key_hash` | Direct credential sha256 hex filter. |
-| 5 | `model` | Exact model name parsed from the request body (the downstream service-model name; the response-side echo uses the same downstream name). |
-| 6 | `path` | Exact ingress path, e.g. `/v1/messages`. |
-| 7 | `status_code` | Exact HTTP status code. |
-| 8 | `stream` | `true` / `false` only. |
-| 9 | `min_latency_ms` | Inclusive lower latency bound. |
-| 10 | `max_latency_ms` | Inclusive upper latency bound; `min > max` → 400. |
-| 11 | `q` | Full text, best effort: `LIKE` in sqlite, `multi_match` in es. No consistent scoring is promised. |
-| 12 | `page` | 1-based, default `1`. |
-| 13 | `page_size` | Default `50`, capped at `500`. |
+| 5 | `model` | Exact raw model name parsed from the request body. It may be a downstream service-model alias; the response body echoes the canonical service-model name, so `model=<canonical-name>` does not match alias requests. |
+| 6 | `provider_model_id` | Exact match on the upstream model actually used or last attempted (`ai_model.id`); `0` / absent means no filter. |
+| 7 | `path` | Exact ingress path, e.g. `/v1/messages`. |
+| 8 | `status_code` | Exact HTTP status code. |
+| 9 | `stream` | Boolean parsed with `strconv.ParseBool` (`true` / `false` and its other accepted forms); non-boolean → 400 `invalid stream`. |
+| 10 | `min_latency_ms` | Inclusive lower latency bound. |
+| 11 | `max_latency_ms` | Inclusive upper latency bound; `min > max` → 400. |
+| 12 | `q` | Full text, best effort over `request_body` and `response_body`: `LIKE` in sqlite, `multi_match` in es. No consistent scoring is promised. |
+| 13 | `page` | 1-based, default `1`. |
+| 14 | `page_size` | Default `50`, capped at `500`. |
 
 ## Date and pagination semantics
 
-Both implementations consume the same normalised, **half-open UTC interval
+The backends consume the same normalised, **half-open UTC interval
 `[start, end)`**: `created_at >= start AND created_at < end` (never `BETWEEN`, which
 would drop everything after 00:00 on the `end` day).
 
@@ -273,7 +298,7 @@ would drop everything after 00:00 on the `end` day).
 - `page` / `page_size` default to `1` / `50`, `page_size` is capped at `500`, and the
   shared **`maxResultWindow = 10000`** applies: `(page-1)*page_size + page_size > 10000`
   → `400 page out of range`. sqlite's `OFFSET` has no such limit, so the check is applied
-  in the shared parser to keep both backends identical. Results are ordered
+  in the shared parser to keep the backends identical. Results are ordered
   `created_at DESC` (newest first).
 - A `YYYY-MM-DD` value in `/admin/request-logs` is interpreted in the **configured
   business timezone** (`-timezone`, default `Asia/Shanghai`): the whole local day, with
@@ -304,9 +329,14 @@ keys.
   inside that config, so **prefer `-request-log-config-file`** (a file with restricted
   permissions) over the inline `-request-log-config` flag, which would expose secrets in
   the process command line.
-- Bodies are the raw bytes the client saw, capped at 1 MiB per side (`truncated` marks a
-  cut). They may contain prompts and other user data — set retention to match your
-  compliance requirements. Do not put untrusted addresses in `endpoints`.
+- Bodies are captured as the client sent and saw them, except that keyword guardrail
+  matches are replaced with masked fragments (`ab****om`; a value of ≤4 runes becomes
+  `****`) before storage — the original text and any reversible token are never stored.
+  PII not matched by any guardrail rule is still stored raw. The request body is capped
+  by the data-plane request body limit (`-max-request-body-mb`, default 200 MiB), and the
+  response body at 1 MiB (`truncated` marks a cut). They may contain prompts and other
+  user data — set retention to match your compliance requirements. Do not put untrusted
+  addresses in `endpoints`.
 
 ## Retention
 
@@ -327,33 +357,47 @@ and creates the log topic's index. The core
 `sql/init.sql` is **unchanged**, no `autoMigrateModels` entry is added, and **no MySQL
 migration / incremental script is needed**. Existing MySQL deployments carry no new
 table; enabling the plugin with `sqlite` writes to a local file, and with `es` writes to
-the configured cluster. The two backends must still return the same fields, filters and
+the configured cluster. The backends must still return the same fields, filters and
 pagination so the admin UI and API contract stay identical.
 
 ## Caveats and known differences
 
 - **`q` matching differs, not just scoring.** sqlite uses a literal `LIKE` substring
   match; es uses a tokenized `multi_match` (split by the analyser). The same `q` can
-  therefore match different rows in the two backends — a matching-semantics difference,
+  therefore match different rows in different backends — a matching-semantics difference,
   beyond the lack of consistent scoring noted above.
-- **Bodies over 1 MiB lose best-effort metadata.** `model` and `stream` are parsed only
-  from the truncated request-body prefix (the 1 MiB capture cap). For a request body over
-  1 MiB the incomplete prefix usually fails to parse, so both fields are left empty in
-  the log.
+- **Captured ingress set.** Only POST requests to these seven paths are captured:
+  `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/decisions` (alias
+  `/decisions`), `/v1/systemone` (alias `/systemone`). All other paths — including
+  `/v1/embeddings`, `/v1/images/generations`, `/v1/rerank` and `/mcp*` — pass through
+  uncaptured.
+- **MCP paths are not covered.** `shouldCapture` matches the seven fixed inference POST
+  paths exactly; `/mcp`, `/mcp/{name}` and `/mcp/sse` are not among them. MCP requests
+  generate the same-format 32-hex `X-AIGate-Request-Id`, but their audit rows land in
+  `mcp_tool_calls.request_id` (metadata only, no bodies) and retention is controlled by
+  `-mcp-call-retention-days`, independent of this plugin's `retention_days`; see
+  [mcp.md](mcp.md).
+- **Bodies over the request-body limit lose best-effort metadata.** `model` and `stream`
+  are parsed only from the captured request-body prefix (capped by
+  `-max-request-body-mb`). A request body over that limit is rejected by the data plane
+  with 413, and its incomplete prefix usually fails to parse, so both fields are left
+  empty in the log.
 - **Mixed `x-api-key` and `Authorization: Bearer`.** When a client sends both, the log
   records `sha256(x-api-key)` (x-api-key takes priority), but `/v1/chat/completions`
   authenticates the Bearer key. Filtering by that Bearer key's `api_key_id` may therefore
   not find the row; use the `api_key_hash` of the actually-used x-api-key instead.
-- **Unknown config keys are rejected.** Both `sqlite` and `es` use
+- **Unknown config keys are rejected.** `sqlite`, `es` and `cls` use
   `DisallowUnknownFields`: a misspelled key such as `retention_day` is a startup error,
   not a silent fallback to the 7-day default.
 - **`es` is tested against a mock; smoke-test your real cluster.** The `es` implementation
   is exercised in tests only against an in-process mock Elasticsearch. Before production
   use, run a smoke test (create index, `_bulk`, `_search`, `_delete_by_query`) against
   your real ES 8.x/9.x cluster and its actual mappings/credentials.
-- **`created_at` precision.** `es` maps `created_at` as `date_nanos` and writes it in
-  RFC3339Nano (nanosecond precision); sqlite keeps full Go `time.Time` precision. Both
-  backends sort `created_at DESC, id DESC`, so `id` breaks ties for stable paging.
+- **`created_at` precision and ordering.** `es` maps `created_at` as `date_nanos` and
+  writes it in RFC3339Nano (nanosecond precision); sqlite keeps full Go `time.Time`
+  precision; `cls` writes Unix milliseconds. sqlite and es sort `created_at DESC, id
+  DESC`, so `id` breaks ties for stable paging; `cls` requests `Sort=desc` on the log
+  timestamp and has no secondary `id` order.
 - **`cls` has no `retention_days`.** Retention is owned by the CLS topic lifecycle
   configuration; the gateway never prunes.
 - **`cls` requires a time range.** `Search` / `Get` default to the last 7 days; `Get` has

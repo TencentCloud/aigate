@@ -22,13 +22,15 @@ import (
 )
 
 // PeakWindow 是一个高峰时段窗口。
-//   - Days 用 Go time.Weekday 编号（0=周日 … 6=周六），指窗口开始的那一天；
+//   - Workdays=true 表示按计费日历判定工作日（未登记按周一至周五），此时 Days 必须为空；
+//   - 否则 Days 用 Go time.Weekday 编号（0=周日 … 6=周六），指窗口开始的那一天；
 //   - Start/End 为 "HH:MM"，半开区间 [start, end)；end <= start 表示跨午夜；
 //   - "24:00" 是合法的当日结束时刻。
 type PeakWindow struct {
-	Days  []int  `json:"days"`
-	Start string `json:"start"`
-	End   string `json:"end"`
+	Days     []int  `json:"days,omitempty"`
+	Workdays bool   `json:"workdays,omitempty"`
+	Start    string `json:"start"`
+	End      string `json:"end"`
 }
 
 // PeakSchedule 是模型级的峰谷时段配置，时区为 IANA 名称。
@@ -60,9 +62,10 @@ func ParsePeakSchedule(raw string) (PeakSchedule, error) {
 // NormalizePeakHours 校验并规范化 peak_hours，返回可落库/比较的规范 JSON 文本。
 //
 // 空串、JSON null 与 "{}" 表示无时段配置，统一返回 "{}"；其余必须通过
-// ParsePeakSchedule，且时区为可解析的 IANA 名称、windows 非空、每个窗口的 days
-// 至少含一个 0..6 的值、start/end 为合法 HH:MM（含 24:00）——任何一条不满足都
-// 返回错误，避免落库后在运行期不可评估而 fail-closed 取高峰价。
+// ParsePeakSchedule，且时区为可解析的 IANA 名称、windows 非空、每个窗口要么
+// workdays=true 且 days 为空，要么 days 至少含一个 0..6 的值、start/end 为合法
+// HH:MM（含 24:00）——任何一条不满足都返回错误，避免落库后在运行期不可评估而
+// fail-closed 取高峰价。
 func NormalizePeakHours(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
@@ -85,15 +88,21 @@ func NormalizePeakHours(raw string) (string, error) {
 		return "", fmt.Errorf("peak_hours.windows must not be empty when timezone is configured")
 	}
 	for i, win := range sched.Windows {
-		validDay := false
-		for _, d := range win.Days {
-			if d >= 0 && d <= 6 {
-				validDay = true
-				break
+		if win.Workdays {
+			if len(win.Days) > 0 {
+				return "", fmt.Errorf("peak_hours.windows[%d].days must be empty when workdays is true", i)
 			}
-		}
-		if !validDay {
-			return "", fmt.Errorf("peak_hours.windows[%d].days must include at least one day in 0..6", i)
+		} else {
+			validDay := false
+			for _, d := range win.Days {
+				if d >= 0 && d <= 6 {
+					validDay = true
+					break
+				}
+			}
+			if !validDay {
+				return "", fmt.Errorf("peak_hours.windows[%d].days must include at least one day in 0..6", i)
+			}
 		}
 		if !validClock(win.Start) || !validClock(win.End) {
 			return "", fmt.Errorf("peak_hours.windows[%d] start and end must be HH:MM", i)
@@ -155,14 +164,16 @@ func loadLocation(name string) (*time.Location, error) {
 
 // parsedWindow 是校验通过的窗口，分钟值已归一化。
 type parsedWindow struct {
-	days   []int
-	start  int
-	finish int
-	wraps  bool // end <= start，跨午夜
+	days     []int
+	workdays bool
+	start    int
+	finish   int
+	wraps    bool // end <= start，跨午夜
 }
 
 // parseWindows 校验并归一化全部窗口。
-// 无 days、days 全越界或时钟串非法的窗口被丢弃；返回值为空表示调度不可评估。
+// 普通窗口无 days 或 days 全越界、以及时钟串非法的窗口被丢弃；workdays 窗口只
+// 要求时钟合法。返回值为空表示调度不可评估。
 func parseWindows(ws []PeakWindow) []parsedWindow {
 	out := make([]parsedWindow, 0, len(ws))
 	for _, w := range ws {
@@ -172,7 +183,7 @@ func parseWindows(ws []PeakWindow) []parsedWindow {
 				days = append(days, d)
 			}
 		}
-		if len(days) == 0 {
+		if len(days) == 0 && !w.Workdays {
 			continue
 		}
 		start, ok := parseClockMinutes(w.Start)
@@ -184,10 +195,11 @@ func parseWindows(ws []PeakWindow) []parsedWindow {
 			continue
 		}
 		out = append(out, parsedWindow{
-			days:   days,
-			start:  start,
-			finish: end,
-			wraps:  end <= start,
+			days:     days,
+			workdays: w.Workdays,
+			start:    start,
+			finish:   end,
+			wraps:    end <= start,
 		})
 	}
 	return out
@@ -201,6 +213,19 @@ func (w parsedWindow) inDays(wd time.Weekday) bool {
 		}
 	}
 	return false
+}
+
+// dayMatches 判断窗口是否覆盖 day 这一天：工作日窗口按计费日历判定（日历为 nil
+// 时按周一至周五），普通窗口按 days 判定。
+func (w parsedWindow) dayMatches(day time.Time, cal Calendar) bool {
+	if w.workdays {
+		if cal != nil {
+			return cal.IsWorkday(day)
+		}
+		wd := day.Weekday()
+		return wd != time.Saturday && wd != time.Sunday
+	}
+	return w.inDays(day.Weekday())
 }
 
 // hitOnStartDay 判断窗口在其开始那天的 [start, end) 内是否覆盖 minute。
@@ -244,14 +269,13 @@ func IsPeak(at time.Time, sched PeakSchedule, cal Calendar) (peak bool, evaluabl
 		return false, true
 	}
 	minute := local.Hour()*60 + local.Minute()
-	prevDay := local.AddDate(0, 0, -1).Weekday()
-	today := local.Weekday()
+	prev := local.AddDate(0, 0, -1)
 	for _, w := range windows {
-		if w.inDays(today) && w.hitOnStartDay(minute) {
+		if w.dayMatches(local, cal) && w.hitOnStartDay(minute) {
 			return true, true
 		}
 		// 跨午夜窗口：匹配前一天开始的窗口延续到今天。
-		if w.wraps && w.inDays(prevDay) && w.hitOnNextDay(minute) {
+		if w.wraps && w.dayMatches(prev, cal) && w.hitOnNextDay(minute) {
 			return true, true
 		}
 	}

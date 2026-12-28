@@ -24,8 +24,11 @@ var providerModelsDataBody = []byte(`{"provider":"openai","model_id":"gpt-4o","c
 // discoverDataBody 是 discover 用例的请求体：凭据或临时明文只经 --data 传给上游探测。
 var discoverDataBody = []byte(`{"model_type":"openai-completions","url":"https://api.example.com/v1","credential_id":3}`)
 
-// TestProviderModelsCommands 逐字覆盖 7 条 provider-models 命令的方法与路径：
-// 原 models 的 6 条路径改 /admin/provider-models，并新增 discover（上游模型清单探测）。
+// probeProtocolsDataBody 是 probe-protocols 用例的请求体：Base URL 与已保存凭据。
+var probeProtocolsDataBody = []byte(`{"url":"https://api.example.com/v1","credential_id":3}`)
+
+// TestProviderModelsCommands 逐字覆盖 8 条 provider-models 命令的方法与路径：
+// 原 models 的 6 条路径改 /admin/provider-models，并新增 discover 与 probe-protocols。
 func TestProviderModelsCommands(t *testing.T) {
 	runCommandCases(t, []commandCase{
 		{
@@ -72,6 +75,13 @@ func TestProviderModelsCommands(t *testing.T) {
 			wantMethod: http.MethodPost,
 			wantPath:   "/admin/provider-models/discover",
 			wantBody:   discoverDataBody,
+		},
+		{
+			name:       "provider-models probe-protocols --data",
+			args:       []string{"provider-models", "probe-protocols", "--data", string(probeProtocolsDataBody)},
+			wantMethod: http.MethodPost,
+			wantPath:   "/admin/provider-models/probe-protocols",
+			wantBody:   probeProtocolsDataBody,
 		},
 	})
 }

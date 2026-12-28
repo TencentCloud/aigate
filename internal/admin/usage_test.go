@@ -55,7 +55,11 @@ func seedUsage(t *testing.T, store *model.Store, userID, keyID, groupID, modelID
 //	user2/key12/group22/model31 = 30
 func seedUsageFixture(t *testing.T, store *model.Store) {
 	t.Helper()
-	now := time.Now().UTC()
+	// 以业务时区当天中午为基准：避免 UTC 零点后两分钟内 now-1min/now-2min 跨日，
+	// 使「按日期聚合为一行」的断言依赖测试运行时刻。
+	loc := model.BusinessLocation()
+	day := time.Now().In(loc)
+	now := time.Date(day.Year(), day.Month(), day.Day(), 12, 0, 0, 0, loc)
 	seedUsage(t, store, 1, 11, 21, 31, 100, now)
 	seedUsage(t, store, 1, 11, 21, 32, 50, now.Add(-time.Minute))
 	seedUsage(t, store, 2, 12, 22, 31, 30, now.Add(-2*time.Minute))
@@ -177,6 +181,131 @@ func TestUsageSummary_IncludesCacheTokens(t *testing.T) {
 	if row.TotalTokens != 7 || row.PromptTokens != 5 || row.CompletionTokens != 2 || row.RequestCount != 1 {
 		t.Errorf("aggregate fields mismatch, got %+v", row)
 	}
+}
+
+// TestUsageSummary_DateFillMissingDays 覆盖管理面按日聚合补齐缺失日期：
+// 中间缺日期补零且升序、已有日期不被覆盖、未传范围/非法范围保持原行为、其他维度不受影响。
+func TestUsageSummary_DateFillMissingDays(t *testing.T) {
+	srv, store, adminToken := newAdminServer(t)
+	day1 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	day3 := time.Date(2026, 1, 3, 10, 0, 0, 0, time.UTC)
+	seedUsage(t, store, 1, 11, 21, 31, 100, day1)
+	seedUsage(t, store, 1, 11, 21, 31, 300, day3)
+
+	t.Run("fills missing middle date with zero row in ascending order", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/admin/usage/summary?group_by=date&start=2026-01-01&end=2026-01-03", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		rows := mustDecode[usageSummaryResp](t, body).Rows
+		wantDates := []string{"2026-01-01", "2026-01-02", "2026-01-03"}
+		if len(rows) != len(wantDates) {
+			t.Fatalf("row count want %d, got %d, body: %s", len(wantDates), len(rows), body)
+		}
+		for i, want := range wantDates {
+			if !strings.HasPrefix(rows[i].Date, want) {
+				t.Fatalf("row %d date want prefix %q, got %q", i, want, rows[i].Date)
+			}
+		}
+		if rows[0].TotalTokens != 100 || rows[0].PromptTokens != 100 || rows[0].RequestCount != 1 {
+			t.Errorf("existing day1 row overwritten: %+v", rows[0])
+		}
+		if rows[2].TotalTokens != 300 || rows[2].PromptTokens != 300 || rows[2].RequestCount != 1 {
+			t.Errorf("existing day3 row overwritten: %+v", rows[2])
+		}
+		zero := rows[1]
+		if zero.PromptTokens != 0 || zero.CompletionTokens != 0 || zero.TotalTokens != 0 ||
+			zero.PromptCacheReadTokens != 0 || zero.PromptCacheWriteTokens != 0 || zero.RequestCount != 0 ||
+			zero.UserID != 0 || zero.APIKeyID != 0 || zero.ProviderModelID != 0 ||
+			zero.ServiceModelID != 0 || zero.GroupID != 0 || zero.Currency != "" ||
+			zero.CostVendorNanos != "0" || zero.CostPlatformNanos != "0" || zero.MixedCurrency {
+			t.Errorf("missing day row not zero-valued: %+v", zero)
+		}
+	})
+
+	t.Run("single existing day stays unchanged", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/admin/usage/summary?group_by=date&start=2026-01-01&end=2026-01-01", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		rows := mustDecode[usageSummaryResp](t, body).Rows
+		if len(rows) != 1 || rows[0].TotalTokens != 100 || rows[0].RequestCount != 1 {
+			t.Fatalf("rows = %+v, want single unchanged day1 row", rows)
+		}
+	})
+
+	t.Run("range without data yields zero rows for each day", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/admin/usage/summary?group_by=date&start=2026-01-02&end=2026-01-02", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		got := mustDecode[usageSummaryResp](t, body)
+		if len(got.Rows) != 1 || !strings.HasPrefix(got.Rows[0].Date, "2026-01-02") ||
+			got.Rows[0].TotalTokens != 0 || got.Rows[0].RequestCount != 0 {
+			t.Fatalf("rows = %+v, want one zero row for 2026-01-02", got.Rows)
+		}
+		if got.TotalCostPlatformNanos != "0" {
+			t.Errorf("total_cost_platform_nanos want 0, got %q", got.TotalCostPlatformNanos)
+		}
+	})
+
+	t.Run("no explicit range keeps original behavior", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/admin/usage/summary?group_by=date", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		rows := mustDecode[usageSummaryResp](t, body).Rows
+		if len(rows) != 2 {
+			t.Fatalf("row count want 2 (data days only), got %d, body: %s", len(rows), body)
+		}
+		if !strings.HasPrefix(rows[0].Date, "2026-01-01") || !strings.HasPrefix(rows[1].Date, "2026-01-03") {
+			t.Fatalf("rows dates = %q/%q, want 01-01/01-03", rows[0].Date, rows[1].Date)
+		}
+	})
+
+	t.Run("other dimensions are not padded", func(t *testing.T) {
+		for _, groupBy := range []string{"model", "key", "user", "group"} {
+			status, body := doRequest(t, srv, http.MethodGet,
+				"/admin/usage/summary?group_by="+groupBy+"&start=2026-01-01&end=2026-01-03", adminToken, nil)
+			assertStatus(t, status, http.StatusOK, body)
+			rows := mustDecode[usageSummaryResp](t, body).Rows
+			if len(rows) != 1 || sumTotals(rows) != 400 {
+				t.Errorf("group_by=%s rows = %+v, want one row summing 400", groupBy, rows)
+			}
+		}
+	})
+
+	t.Run("negative offset timezone keeps UTC date labels", func(t *testing.T) {
+		model.SetLocation(time.FixedZone("UTC-8", -8*3600))
+		t.Cleanup(func() { model.SetLocation(time.UTC) })
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/admin/usage/summary?group_by=date&start=2026-01-01&end=2026-01-03", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		rows := mustDecode[usageSummaryResp](t, body).Rows
+		wantDates := []string{"2026-01-01", "2026-01-02", "2026-01-03"}
+		if len(rows) != len(wantDates) {
+			t.Fatalf("row count want %d, got %d, body: %s", len(wantDates), len(rows), body)
+		}
+		for i, want := range wantDates {
+			if !strings.HasPrefix(rows[i].Date, want) {
+				t.Fatalf("row %d date want prefix %q, got %q", i, want, rows[i].Date)
+			}
+		}
+		if rows[0].TotalTokens != 100 || rows[1].TotalTokens != 0 || rows[2].TotalTokens != 300 {
+			t.Fatalf("rows tokens = %d/%d/%d, want 100/0/300", rows[0].TotalTokens, rows[1].TotalTokens, rows[2].TotalTokens)
+		}
+	})
+
+	t.Run("invalid range or excessive span keeps original behavior", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/admin/usage/summary?group_by=date&start=2026-01-03&end=2026-01-01", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		if rows := mustDecode[usageSummaryResp](t, body).Rows; len(rows) != 0 {
+			t.Errorf("reversed range rows = %+v, want empty", rows)
+		}
+		status, body = doRequest(t, srv, http.MethodGet,
+			"/admin/usage/summary?group_by=date&start=2020-01-01&end=2099-12-31", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		if rows := mustDecode[usageSummaryResp](t, body).Rows; len(rows) != 2 {
+			t.Errorf("excessive span row count want 2 (no expansion), got %d", len(rows))
+		}
+	})
 }
 
 // TestUsageLogs_PaginationAndOrder 覆盖明细查询的分页、倒序与过滤。
@@ -447,4 +576,121 @@ func TestUsageExportColumns(t *testing.T) {
 			t.Fatalf("json export dimensions = %d/%d, want 41/42", row.ProviderModelID, row.ServiceModelID)
 		}
 	})
+}
+
+// TestUsageLogsAndExportIncludeAgent 钉住用量明细与导出都透出 Agent 维度：
+// 明细列表取到 agent，CSV 的 agent 列紧跟 provider，JSON 导出一致。
+func TestUsageLogsAndExportIncludeAgent(t *testing.T) {
+	srv, store, adminToken := newAdminServer(t)
+	entry := &model.LLMUsageLog{
+		UserID: 1, APIKeyID: 2, GroupID: 3,
+		ProviderModelID: 41, ServiceModelID: 42,
+		Model: "upstream-a", Provider: "mock", Agent: "dsh", TotalTokens: 10,
+		StatusCode: http.StatusOK, CreatedAt: time.Now().UTC(),
+	}
+	if err := store.InsertUsageLog(context.Background(), entry); err != nil {
+		t.Fatalf("insert usage log: %v", err)
+	}
+
+	status, body := doRequest(t, srv, http.MethodGet, "/admin/usage/logs", adminToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	logs := mustDecode[usageLogsResp](t, body).Logs
+	if len(logs) != 1 {
+		t.Fatalf("logs = %d, want 1", len(logs))
+	}
+	if logs[0].Agent != "dsh" {
+		t.Fatalf("log agent = %q, want dsh", logs[0].Agent)
+	}
+
+	status, body = doRequest(t, srv, http.MethodGet, "/admin/usage/export?format=csv", adminToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	rows, err := csv.NewReader(strings.NewReader(string(body))).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("csv rows = %d, want header + 1 record", len(rows))
+	}
+	header := rows[0]
+	agentCol := -1
+	for i, name := range header {
+		if name == "agent" {
+			if i != len(header)-1 && header[i-1] != "provider" {
+				t.Fatalf("agent column at %d is not right after provider: %v", i, header)
+			}
+			agentCol = i
+		}
+	}
+	if agentCol < 0 {
+		t.Fatalf("csv header lacks agent column: %v", header)
+	}
+	if got := rows[1][agentCol]; got != "dsh" {
+		t.Fatalf("csv agent column = %q, want dsh", got)
+	}
+
+	t.Run("json export carries agent", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet, "/admin/usage/export?format=json", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		got := mustDecode[usageLogsResp](t, body)
+		if len(got.Logs) != 1 {
+			t.Fatalf("json export logs = %d, want 1", len(got.Logs))
+		}
+		if got.Logs[0].Agent != "dsh" {
+			t.Fatalf("json export agent = %q, want dsh", got.Logs[0].Agent)
+		}
+	})
+}
+
+func TestUsageSummary_IncludeDescendants(t *testing.T) {
+	srv, store, adminToken := newAdminServer(t)
+	root := &model.Group{Name: "root"}
+	if err := store.CreateGroup(context.Background(), root); err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+	child := &model.Group{Name: "child", ParentGroupID: root.ID}
+	removed := &model.Group{Name: "removed", ParentGroupID: root.ID}
+	sibling := &model.Group{Name: "sibling"}
+	for _, g := range []*model.Group{child, removed, sibling} {
+		if err := store.CreateGroup(context.Background(), g); err != nil {
+			t.Fatalf("create group: %v", err)
+		}
+	}
+	now := time.Now().UTC()
+	seedUsage(t, store, 1, 11, root.ID, 31, 10, now)
+	seedUsage(t, store, 1, 12, child.ID, 32, 20, now)
+	seedUsage(t, store, 1, 13, removed.ID, 33, 30, now)
+	seedUsage(t, store, 1, 14, sibling.ID, 34, 40, now)
+	if err := store.DeleteGroup(context.Background(), removed.ID); err != nil {
+		t.Fatalf("delete group: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		query string
+		want  int64
+	}{
+		{name: "direct", query: "group_id=" + itoa(root.ID), want: 10},
+		{name: "subtree includes soft-deleted descendant", query: "group_id=" + itoa(root.ID) + "&include_descendants=true", want: 60},
+		{name: "unknown group is empty", query: "group_id=999999&include_descendants=true", want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := doRequest(t, srv, http.MethodGet, "/admin/usage/summary?"+tc.query, adminToken, nil)
+			assertStatus(t, status, http.StatusOK, body)
+			got := mustDecode[usageSummaryResp](t, body)
+			if sum := sumTotals(got.Rows); sum != tc.want {
+				t.Fatalf("total_tokens = %d, want %d (body: %s)", sum, tc.want, body)
+			}
+		})
+	}
+
+	for _, query := range []string{
+		"include_descendants=true",
+		"group_id=" + itoa(root.ID) + "&include_descendants=maybe",
+	} {
+		status, body := doRequest(t, srv, http.MethodGet, "/admin/usage/summary?"+query, adminToken, nil)
+		if status != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400 (body: %s)", query, status, body)
+		}
+	}
 }

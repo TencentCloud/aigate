@@ -1,5 +1,6 @@
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import { Link } from "react-router-dom";
 
 import type { MCPConnectionTest, MCPServer, MCPTool } from "@/api/types";
 import { useToast } from "@/components/ui/Toast";
@@ -22,6 +23,7 @@ export function MCPPage() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<MCPServer | null>(null);
   const [deleting, setDeleting] = useState<MCPServer | null>(null);
+  const mcpClientURL = window.location.origin + "/mcp";
 
   const list = useQuery({
     queryKey: ["mcp-servers"],
@@ -58,7 +60,15 @@ export function MCPPage() {
   });
 
   const columns: Column<MCPServer>[] = [
-    { key: "name", header: t("mcp.name"), render: (s) => <span className="font-medium">{s.name}</span> },
+    {
+      key: "name",
+      header: t("mcp.name"),
+      render: (s) => (
+        <Link className="font-medium text-blue-600 hover:underline dark:text-blue-300" to={`/mcp/${s.id}`}>
+          {s.name}
+        </Link>
+      ),
+    },
     { key: "alias", header: t("mcp.alias"), render: (s) => s.alias || "—" },
     { key: "transport", header: t("mcp.transport"), render: (s) => <Badge>{s.transport}</Badge> },
     { key: "url", header: t("mcp.url"), render: (s) => <span className="font-mono text-xs">{s.url}</span> },
@@ -90,7 +100,7 @@ export function MCPPage() {
           <Button variant="ghost" onClick={() => setEditing(s)}>
             {t("common.edit")}
           </Button>
-          <Button variant="ghost" className="text-red-600" onClick={() => setDeleting(s)}>
+          <Button variant="danger-ghost" onClick={() => setDeleting(s)}>
             {t("common.delete")}
           </Button>
         </div>
@@ -101,6 +111,13 @@ export function MCPPage() {
   return (
     <section>
       <PageHeader title={t("mcp.title")} actions={<Button onClick={() => setCreating(true)}>{t("mcp.new")}</Button>} />
+      <div className="mb-4 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-line bg-surface-muted/40 px-3 py-2 text-xs text-slate-600">
+        <span className="font-medium text-slate-700">{t("mcp.clientEndpoint")}</span>
+        <code data-testid="mcp-client-url" className="rounded bg-surface px-1.5 py-0.5 font-mono text-slate-900">
+          {mcpClientURL}
+        </code>
+        <span>{t("mcp.clientEndpointHint")}</span>
+      </div>
       {list.isError ? (
         <QueryError error={list.error} onRetry={() => void list.refetch()} />
       ) : list.isLoading ? (

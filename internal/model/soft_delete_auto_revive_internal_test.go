@@ -37,7 +37,7 @@ func TestEnsureAutoServiceModelAfterDeleteRecreateWithFrozenClock(t *testing.T) 
 
 	newModel := func() *AIModel {
 		return &AIModel{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-			ProtocolType: ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+			Protocols: []string{ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	}
 	first := newModel()
 	if err := store.CreateProviderModelWithAutoServiceModel(ctx, first, nil); err != nil {
@@ -68,14 +68,14 @@ func TestEnsureAutoServiceModelAfterDeleteRecreateWithFrozenClock(t *testing.T) 
 		targets[0].DeletedAt.Valid == false || !targets[0].DeletedAt.Time.Equal(sentinelTime()) {
 		t.Fatalf("active targets = %+v err=%v, want exactly the recreated upstream %d", targets, err, second.ID)
 	}
-	cands, err := store.MatchTargets(ctx, svc.ID, nil)
+	cands, err := store.MatchTargets(ctx, svc.ID)
 	if err != nil || len(cands) != 1 || cands[0].ProviderModelID != second.ID {
 		t.Fatalf("MatchTargets = (%+v, %v), want candidate upstream %d", cands, err, second.ID)
 	}
 }
 
 // TestEnsureAutoServiceModelRevivesHiddenTargetRow 钉住「不可见但占键」的候选边行：
-// 唯一键 (router_id, upstream_id, scope, scope_id, deleted_at) 被一条 deleted_at 按时间值
+// 唯一键 (router_id, upstream_id, deleted_at) 被一条 deleted_at 按时间值
 // 等价哨兵、但文本不等于哨兵（SQLite 序列化为 "1970-01-01 00:00:00+00:00"）的行占住时，
 // GORM 软删查询查不到它；reviveHiddenRowsTx 必须把它恢复为活跃文本哨兵并让它重新可见。
 // 这里直接白盒调用 reviveHiddenRowsTx —— ensure 的跳过分支只有在插入真正被 ON CONFLICT
@@ -86,7 +86,7 @@ func TestEnsureAutoServiceModelRevivesHiddenTargetRow(t *testing.T) {
 	ctx := context.Background()
 
 	up := &AIModel{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-		ProtocolType: ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+		Protocols: []string{ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModelWithAutoServiceModel(ctx, up, nil); err != nil {
 		t.Fatalf("create provider model: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestEnsureAutoServiceModelRevivesHiddenTargetRow(t *testing.T) {
 	if err != nil || len(targets) != 1 || targets[0].UpstreamID != up.ID {
 		t.Fatalf("active targets = %+v err=%v, want revived upstream %d", targets, err, up.ID)
 	}
-	cands, err := store.MatchTargets(ctx, svc.ID, nil)
+	cands, err := store.MatchTargets(ctx, svc.ID)
 	if err != nil || len(cands) != 1 || cands[0].ProviderModelID != up.ID {
 		t.Fatalf("MatchTargets = (%+v, %v), want candidate upstream %d", cands, err, up.ID)
 	}

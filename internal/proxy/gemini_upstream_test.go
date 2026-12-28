@@ -56,7 +56,7 @@ func startGeminiEnv(t *testing.T, replies ...string) *geminiEnv {
 	})
 
 	m := newProviderModel("gemini-2.5-flash", e.upstream.URL+"/v1beta")
-	m.ProtocolType = model.ModelTypeGemini
+	m.Protocols = []string{model.ModelTypeGemini}
 	mustCreateProviderModel(t, e.store, m)
 	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
 

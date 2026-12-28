@@ -84,7 +84,7 @@ func newDBLogger() logger.Interface {
 }
 
 // sqliteDSNWithPragmas 为 SQLite DSN 追加并发相关参数：
-// busy_timeout 让写锁冲突时等待而不是立刻报 SQLITE_BUSY（用量异步写入与请求读并发）；
+// busy_timeout 让写锁冲突时等待而不是立刻报 SQLITE_BUSY（用量记账写入与请求读并发）；
 // journal_mode=WAL 提升读写并发；
 // _txlock=immediate 让事务在 BEGIN 时即取写锁，避免 deferred 事务先读后写升级写锁时
 // 因快照冲突立刻失败（busy_timeout 对升级失败不生效）。调用方已显式配置 _pragma 时保持不变。
@@ -103,15 +103,25 @@ func sqliteDSNWithPragmas(dsn string) string {
 // 独立成变量是给 schema 一致性测试用的：它与 sql/init.sql 必须一一对应。
 var autoMigrateModels = []any{
 	&User{},
+	&UserSession{},
 	&AIModel{},
 	&APIKey{},
 	&LLMUsageLog{},
 	&DailyUsageSummary{},
+	&DailyUsageModel{},
+	&DailyUsageKey{},
+	&DailyUsageUser{},
+	&DailyUsageGroup{},
+	&DailyUsageAgent{},
+	&DailyUsageError{},
 	&Group{},
+	&GroupAdmin{},
+	&ProjectAdmin{},
 	&Setting{},
 	&Credential{},
 	&Webhook{},
 	&WebhookDelivery{},
+	&Notification{},
 	&ResponseState{},
 	&AIModelPrice{},
 	&AIModelPriceRate{},
@@ -121,17 +131,40 @@ var autoMigrateModels = []any{
 	&MCPServer{},
 	&APIKeyMCPServer{},
 	&MCPToolCall{},
+	&Agent{},
+	&APIKeyAgent{},
+	&AgentCall{},
 	&Guardrail{},
 	&GuardrailBinding{},
 	&GuardrailRun{},
+	&AgentContextPolicy{},
 	&AIModelTarget{},
 	&APIKeyServiceModel{},
 	&APIKeyModelRateLimit{},
+	&AdminAuditLog{},
+	&QuotaSoftAlert{},
+	&QuotaRequest{},
+	&AgentUASample{},
+	&QuotaBucket{},
+	&QuotaReservation{},
+	&QuotaReservationItem{},
+	&UsageOutbox{},
+	&FinOpsAlertOverride{},
+	&FinOpsAlertState{},
 }
 
 // AutoMigrate 建表（仅用于 SQLite 本地开发；MySQL 生产使用 sql/init.sql）。
 func (s *Store) AutoMigrate() error {
-	return s.db.AutoMigrate(autoMigrateModels...)
+	if err := s.db.AutoMigrate(autoMigrateModels...); err != nil {
+		return err
+	}
+	if err := ensureUserTokenHashIndex(s.db); err != nil {
+		return err
+	}
+	if err := ensureActiveNameKeyConstraint(s.db); err != nil {
+		return err
+	}
+	return ensureActiveUsernameKeyConstraint(s.db)
 }
 
 // UnscopedDB 返回带 Unscoped 的会话（仅恢复工具与测试使用；生产查询不要用）。

@@ -26,8 +26,18 @@ import (
 	"gorm.io/gorm"
 )
 
-// M1 唯一需要凭据的鉴权模式；其余模式（passthrough / oauth2_*）由后续里程碑接入。
-const mcpAuthModeCredential = "credential"
+// 当前支持这三种鉴权模式；其余模式（passthrough / oauth2_*）由后续里程碑接入。
+const (
+	mcpAuthModeNone       = "none"
+	mcpAuthModeCredential = "credential"
+	mcpAuthModeBearer     = "bearer"
+)
+
+// MCP 上游传输类型白名单。
+const (
+	mcpTransportHTTP = "http"
+	mcpTransportSSE  = "sse"
+)
 
 // mcpPrefixRE 是工具名前缀的合法字符集：不允许 -，它是工具名分隔符。
 var mcpPrefixRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.]{0,63}$`)
@@ -45,23 +55,28 @@ var mcpReservedPrefixes = map[string]bool{
 // 不在 Alias 上做唯一索引：MySQL/SQLite 都会把空串当值，两台不填 alias 的服务器会插不进去；
 // 而 Alias 与别的行的 Name 相同时该索引也不报错，前缀却会真冲突。
 type MCPServer struct {
-	ID             uint           `gorm:"primaryKey"`
-	Name           string         `gorm:"size:128;not null;default:'';uniqueIndex:uk_mcp_servers_name,priority:1"`
-	Alias          string         `gorm:"size:128;not null;default:''"` // 可选展示名；空则用 Name
-	Prefix         string         `gorm:"size:128;not null;default:'';uniqueIndex:uk_mcp_servers_prefix,priority:1"`
-	Description    string         `gorm:"size:1024;not null;default:''"`
-	Transport      string         `gorm:"size:16;not null;default:'http'"` // http | sse
-	URL            string         `gorm:"size:512;not null;default:''"`
-	AuthMode       string         `gorm:"size:32;not null;default:'none'"` // none | credential | passthrough | oauth2_m2m | oauth2_user
-	CredentialID   uint           `gorm:"not null;default:0;index"`
-	CustomHeaders  string         `gorm:"type:text;not null"` // JSON 对象；不含密钥
-	ToolAllowlist  string         `gorm:"type:text;not null"` // JSON 数组；空 = 不启用白名单
-	ToolDenylist   string         `gorm:"type:text;not null"` // JSON 数组；优先于白名单
-	TimeoutSeconds int            `gorm:"not null;default:60"`
-	Enabled        bool           `gorm:"not null;default:true"`
-	DeletedAt      gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_mcp_servers_name,priority:2;uniqueIndex:uk_mcp_servers_prefix,priority:2"`
-	CreatedAt      time.Time      `gorm:"not null"`
-	UpdatedAt      time.Time      `gorm:"not null"`
+	ID                 uint           `gorm:"primaryKey"`
+	Name               string         `gorm:"size:128;not null;default:'';uniqueIndex:uk_mcp_servers_name,priority:1"`
+	Alias              string         `gorm:"size:128;not null;default:''"` // 可选展示名；空则用 Name
+	Prefix             string         `gorm:"size:128;not null;default:'';uniqueIndex:uk_mcp_servers_prefix,priority:1"`
+	Description        string         `gorm:"size:1024;not null;default:''"`
+	Transport          string         `gorm:"size:16;not null;default:'http'"` // http | sse
+	URL                string         `gorm:"size:512;not null;default:''"`
+	AuthMode           string         `gorm:"size:32;not null;default:'none'"` // none | credential | bearer | passthrough | oauth2_m2m | oauth2_user
+	CredentialID       uint           `gorm:"not null;default:0;index"`
+	CustomHeaders      string         `gorm:"type:text;not null"` // JSON 对象；不含密钥
+	ToolAllowlist      string         `gorm:"type:text;not null"` // JSON 数组；空 = 不启用白名单
+	ToolDenylist       string         `gorm:"type:text;not null"` // JSON 数组；优先于白名单
+	TimeoutSeconds     int            `gorm:"not null;default:60"`
+	Enabled            bool           `gorm:"not null;default:true"`
+	LastProbeAt        *time.Time     `gorm:"column:last_probe_at"` // 最近一次探测完成时间（UTC）；NULL 表示从未探测
+	LastProbeOK        bool           `gorm:"column:last_probe_ok;not null;default:false"`
+	LastProbeLatencyMS int64          `gorm:"column:last_probe_latency_ms;not null;default:0"`
+	LastProbeToolCount int            `gorm:"column:last_probe_tool_count;not null;default:0"`
+	LastProbeErrorKind string         `gorm:"column:last_probe_error_kind;size:32;not null;default:''"`
+	DeletedAt          gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_mcp_servers_name,priority:2;uniqueIndex:uk_mcp_servers_prefix,priority:2"`
+	CreatedAt          time.Time      `gorm:"not null"`
+	UpdatedAt          time.Time      `gorm:"not null"`
 }
 
 // TableName 显式指定表名（与 sql/init.sql 一致）。
@@ -89,7 +104,7 @@ type MCPToolCall struct {
 	APIKeyID           uint      `gorm:"not null;default:0;index"`
 	UserID             uint      `gorm:"not null;default:0;index"`
 	GroupID            uint      `gorm:"not null;default:0;index"`
-	MCPServerID        uint      `gorm:"not null;default:0;index"`
+	MCPServerID        uint      `gorm:"not null;default:0;index;index:idx_mcp_tool_calls_mcp_server_created_at,priority:1"`
 	MCPServerName      string    `gorm:"size:128;not null;default:''"`
 	ToolName           string    `gorm:"size:191;not null;default:''"` // 上游原始名
 	NamespacedToolName string    `gorm:"size:255;not null;default:''"` // {prefix}-{tool}
@@ -99,7 +114,7 @@ type MCPToolCall struct {
 	ErrorKind          string    `gorm:"size:32;not null;default:''"` // 封闭枚举，见设计文档 §8.10
 	LatencyMS          int       `gorm:"not null;default:0"`
 	CostNanos          int64     `gorm:"not null;default:0"` // M2
-	CreatedAt          time.Time `gorm:"not null;index"`
+	CreatedAt          time.Time `gorm:"not null;index;index:idx_mcp_tool_calls_mcp_server_created_at,priority:2"`
 }
 
 // TableName 显式指定表名（与 sql/init.sql 一致）。
@@ -126,12 +141,29 @@ func validateMCPServer(srv *MCPServer) error {
 			return err
 		}
 	}
-	if srv.AuthMode == mcpAuthModeCredential {
-		if srv.CredentialID == 0 {
-			return invalidInput("credential id is required when auth mode is credential")
+	// auth_mode / transport 是封闭枚举：非法值不能静默按 none/http 处理。
+	if srv.AuthMode == "" {
+		srv.AuthMode = mcpAuthModeNone
+	}
+	switch srv.AuthMode {
+	case mcpAuthModeNone:
+		if srv.CredentialID != 0 {
+			return invalidInput("credential id must be 0 when auth mode is %q", srv.AuthMode)
 		}
-	} else if srv.CredentialID != 0 {
-		return invalidInput("credential id must be 0 when auth mode is %q", srv.AuthMode)
+	case mcpAuthModeCredential, mcpAuthModeBearer:
+		if srv.CredentialID == 0 {
+			return invalidInput("credential id is required when auth mode is %s", srv.AuthMode)
+		}
+	default:
+		return invalidInput("auth mode must be %q, %q or %q", mcpAuthModeNone, mcpAuthModeCredential, mcpAuthModeBearer)
+	}
+	if srv.Transport == "" {
+		srv.Transport = mcpTransportHTTP
+	}
+	switch srv.Transport {
+	case mcpTransportHTTP, mcpTransportSSE:
+	default:
+		return invalidInput("transport must be %q or %q", mcpTransportHTTP, mcpTransportSSE)
 	}
 	if strings.TrimSpace(srv.CustomHeaders) != "" {
 		// value 只允许字符串：注册表把该列解码成 map[string]string，
@@ -217,18 +249,68 @@ func (s *Store) UpdateMCPServer(ctx context.Context, id uint, fields map[string]
 	merged.Name = mcpStringField(fields, "name", merged.Name)
 	merged.Alias = mcpStringField(fields, "alias", merged.Alias)
 	merged.AuthMode = mcpStringField(fields, "auth_mode", merged.AuthMode)
+	merged.Transport = mcpStringField(fields, "transport", merged.Transport)
 	merged.CredentialID = mcpUintField(fields, "credential_id", merged.CredentialID)
 	merged.CustomHeaders = mcpStringField(fields, "custom_headers", merged.CustomHeaders)
+	merged.URL = mcpStringField(fields, "url", merged.URL)
+	merged.TimeoutSeconds = mcpIntField(fields, "timeout_seconds", merged.TimeoutSeconds)
 	if err := validateMCPServer(&merged); err != nil {
 		return nil, err
 	}
 	if len(fields) > 0 {
+		if _, ok := fields["auth_mode"]; ok {
+			fields["auth_mode"] = merged.AuthMode
+		}
+		if _, ok := fields["transport"]; ok {
+			fields["transport"] = merged.Transport
+		}
 		fields["prefix"] = effectivePrefix(merged.Alias, merged.Name)
+		// 连接字段实际变化时，旧配置下的探测结果不再可信，同一次更新里清回未探测状态。
+		if existing.Transport != merged.Transport || existing.URL != merged.URL ||
+			existing.AuthMode != merged.AuthMode || existing.CredentialID != merged.CredentialID ||
+			existing.CustomHeaders != merged.CustomHeaders || existing.TimeoutSeconds != merged.TimeoutSeconds {
+			fields["last_probe_at"] = nil
+			fields["last_probe_ok"] = false
+			fields["last_probe_latency_ms"] = int64(0)
+			fields["last_probe_tool_count"] = 0
+			fields["last_probe_error_kind"] = ""
+		}
 		if err := s.db.WithContext(ctx).Model(&MCPServer{}).Where("id = ?", id).Updates(fields).Error; err != nil {
 			return nil, fmt.Errorf("update mcp server: %w", err)
 		}
 	}
 	return s.GetMCPServer(ctx, id)
+}
+
+// MCPProbeStatus 是一次探测的结果快照，用于写回服务器最近探测健康缓存。
+type MCPProbeStatus struct {
+	ProbedAt  time.Time
+	OK        bool
+	LatencyMS int64
+	ToolCount int
+	ErrorKind string
+}
+
+// UpdateMCPServerProbe 仅在服务器未被软删除且快照中的六个连接字段仍与库里一致时，
+// 写入最近一次探测结果并返回是否写入；不触碰 updated_at。条件不满足返回 (false, nil)。
+func (s *Store) UpdateMCPServerProbe(ctx context.Context, id uint, snapshot *MCPServer, probe MCPProbeStatus) (bool, error) {
+	if snapshot == nil {
+		return false, nil
+	}
+	res := s.db.WithContext(ctx).Model(&MCPServer{}).
+		Where("id = ? AND transport = ? AND url = ? AND auth_mode = ? AND credential_id = ? AND custom_headers = ? AND timeout_seconds = ?",
+			id, snapshot.Transport, snapshot.URL, snapshot.AuthMode, snapshot.CredentialID, snapshot.CustomHeaders, snapshot.TimeoutSeconds).
+		UpdateColumns(map[string]any{
+			"last_probe_at":         probe.ProbedAt.UTC(),
+			"last_probe_ok":         probe.OK,
+			"last_probe_latency_ms": probe.LatencyMS,
+			"last_probe_tool_count": probe.ToolCount,
+			"last_probe_error_kind": probe.ErrorKind,
+		})
+	if res.Error != nil {
+		return false, fmt.Errorf("update mcp server probe: %w", res.Error)
+	}
+	return res.RowsAffected > 0, nil
 }
 
 // mcpStringField 读取字符串类型的待更新字段，缺失或类型不符时回落现有值。
@@ -254,6 +336,21 @@ func mcpUintField(fields map[string]any, key string, fallback uint) uint {
 		if v >= 0 {
 			return uint(v)
 		}
+	}
+	return fallback
+}
+
+// mcpIntField 读取整数类型的待更新字段，缺失或类型不符时回落现有值。
+func mcpIntField(fields map[string]any, key string, fallback int) int {
+	switch v := fields[key].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case uint:
+		return int(v)
+	case uint64:
+		return int(v)
 	}
 	return fallback
 }

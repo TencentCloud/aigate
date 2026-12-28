@@ -48,6 +48,17 @@ func groupsCommands() map[string]Command {
 				})
 			},
 		},
+		"quota": {
+			Usage: "groups quota",
+			Run: func(ctx *Context, argv []string) int {
+				return execIDRequest(ctx, argv, client.Request{
+					Plane:  client.PlaneAdmin,
+					Method: http.MethodGet,
+					Path:   "/admin/user-groups/" + strconv.FormatUint(ctx.ID, 10) + "/quota",
+					Body:   nil,
+				})
+			},
+		},
 		"create": {
 			Usage: "groups create",
 			Run: func(ctx *Context, argv []string) int {

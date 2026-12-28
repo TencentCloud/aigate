@@ -50,6 +50,7 @@ func (shuffleStrategy) Describe() StrategyDescriptor {
 	min1, max10000 := 1, 10000
 	return StrategyDescriptor{
 		Name:        strategySimpleShuffle,
+		Category:    StrategyCategorySimple,
 		Title:       "Weighted shuffle",
 		Description: "Picks a candidate by weight configured on this routing instance (routing_strategy_args.weights).",
 		Fields: []StrategyConfigField{

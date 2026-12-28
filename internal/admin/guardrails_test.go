@@ -63,7 +63,7 @@ func newGuardrailServer(t *testing.T) (*httptest.Server, *model.Store, string, *
 		t.Fatalf("initial guardrail reload: %v", err)
 	}
 	mux := http.NewServeMux()
-	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, eng)
+	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, eng, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	_, token := seedAdmin(t, store)
@@ -769,7 +769,7 @@ func TestGuardrailRunsQuery(t *testing.T) {
 func TestGuardrailEndpointsWithoutEngine(t *testing.T) {
 	store := newTestStore(t)
 	mux := http.NewServeMux()
-	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil)
+	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	_, token := seedAdmin(t, store)
@@ -1269,7 +1269,7 @@ func TestDeleteProviderModelReloadsGuardrailSnapshot(t *testing.T) {
 	created := createGuardrail(t, srv, token, keywordBody("reload-after-upstream-delete"))
 	status, raw := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
 		"provider": "mock", "model_id": "reload-up", "model_name": "reload-up",
-		"url": "https://upstream.example/v1", "model_type": model.ModelTypeOpenAI,
+		"url": "https://upstream.example/v1", "protocol_types": []string{model.ModelTypeOpenAI},
 	})
 	assertStatus(t, status, http.StatusCreated, raw)
 	upID := mustDecode[modelResp](t, raw).ID

@@ -16,7 +16,7 @@ package admin_test
 // 计费管理面：价目、日历、汇率与平台结算币种的 CRUD、校验与缓存失效。
 //
 // 「写入后立刻读到新值」的断言一律经 newTestBillingServer 返回的**同一个** StoreSource 实例
-// 完成：缓存没有自动失效钩子，漏调 Invalidate* 时新数据要等进程重启才对数据面可见，
+// 完成：缓存仅有有限 TTL 兜底，漏调 Invalidate* 时本副本要等 TTL 过期才对数据面可见，
 // 那类回归只有共享同一实例的读回能发现。
 
 import (
@@ -112,12 +112,12 @@ type billingModelResp struct {
 func createBillingModel(t *testing.T, srv *httptest.Server, adminToken string, extra map[string]any) uint {
 	t.Helper()
 	body := map[string]any{
-		"provider":   "mock",
-		"model_id":   "m",
-		"model_name": "m",
-		"url":        "https://upstream.example/v1",
-		"api_key":    "sk-upstream-secret",
-		"model_type": "openai-completions",
+		"provider":       "mock",
+		"model_id":       "m",
+		"model_name":     "m",
+		"url":            "https://upstream.example/v1",
+		"api_key":        "sk-upstream-secret",
+		"protocol_types": []string{"openai-completions"},
 	}
 	for k, v := range extra {
 		body[k] = v
@@ -837,11 +837,11 @@ func TestAdminBilling_ModelCarriesPricingFields(t *testing.T) {
 	_, adminToken := seedAdmin(t, store)
 
 	body := map[string]any{
-		"provider":   "mock",
-		"model_id":   "m",
-		"url":        "https://x",
-		"model_type": "openai-completions",
-		"currency":   "cny",
+		"provider":       "mock",
+		"model_id":       "m",
+		"url":            "https://x",
+		"protocol_types": []string{"openai-completions"},
+		"currency":       "cny",
 		// 显式关闭「采信上游成本」：零值必须真的落库（列默认 true）。
 		"use_upstream_cost":   false,
 		"enable_peak_pricing": true,
@@ -859,7 +859,7 @@ func TestAdminBilling_ModelCarriesPricingFields(t *testing.T) {
 
 	// 默认值口径：不传时时 currency 为空、峰谷关闭、采信上游成本开启。
 	status, raw = doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider": "mock", "model_id": "d", "url": "https://x", "model_type": "openai-completions",
+		"provider": "mock", "model_id": "d", "url": "https://x", "protocol_types": []string{"openai-completions"},
 	})
 	assertStatus(t, status, http.StatusCreated, raw)
 	if def := mustDecode[billingModelResp](t, raw); def.Currency != "" || def.EnablePeakPricing || !def.UseUpstreamCost {
@@ -1106,6 +1106,43 @@ func TestAdminBilling_CalendarWritesInvalidateCache(t *testing.T) {
 	}
 }
 
+// TestAdminBilling_CalendarNegativeOffsetTimezone 覆盖负偏移时区下登记、读取与删除使用同一日期标签。
+func TestAdminBilling_CalendarNegativeOffsetTimezone(t *testing.T) {
+	srv, store, _ := newTestBillingServer(t)
+	_, adminToken := seedAdmin(t, store)
+	prev := model.BusinessLocation()
+	model.SetLocation(time.FixedZone("UTC-4", -4*60*60))
+	t.Cleanup(func() { model.SetLocation(prev) })
+
+	body := map[string]any{"days": []map[string]any{
+		{"date": "2026-10-01", "is_workday": false, "note": "节假日"},
+		{"date": "2026-10-31", "is_workday": true},
+	}}
+	status, raw := doRequest(t, srv, http.MethodPut, "/admin/billing-calendar", adminToken, body)
+	assertStatus(t, status, http.StatusOK, raw)
+
+	// 日期标签若被二次按业务时区换算，年/月边界会整体前移一天。
+	for _, path := range []string{
+		"/admin/billing-calendar?year=2026",
+		"/admin/billing-calendar?year=2026&month=10",
+	} {
+		status, raw = doRequest(t, srv, http.MethodGet, path, adminToken, nil)
+		assertStatus(t, status, http.StatusOK, raw)
+		got := mustDecode[calendarResp](t, raw)
+		if len(got.Days) != 2 || got.Days[0].Date != "2026-10-01" || got.Days[1].Date != "2026-10-31" {
+			t.Fatalf("%s days = %+v, want 2026-10-01 and 2026-10-31", path, got.Days)
+		}
+	}
+
+	status, raw = doRequest(t, srv, http.MethodDelete, "/admin/billing-calendar/2026-10-01", adminToken, nil)
+	assertStatus(t, status, http.StatusOK, raw)
+	status, raw = doRequest(t, srv, http.MethodGet, "/admin/billing-calendar?year=2026&month=10", adminToken, nil)
+	assertStatus(t, status, http.StatusOK, raw)
+	if left := mustDecode[calendarResp](t, raw); len(left.Days) != 1 || left.Days[0].Date != "2026-10-31" {
+		t.Fatalf("days after delete = %+v, want only 2026-10-31", left.Days)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 汇率
 // ---------------------------------------------------------------------------
@@ -1282,7 +1319,7 @@ func TestAdminBilling_ModelCapabilityFields(t *testing.T) {
 	_, adminToken := seedAdmin(t, store)
 
 	status, raw := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider": "mock", "model_id": "m", "url": "https://x", "model_type": "openai-completions",
+		"provider": "mock", "model_id": "m", "url": "https://x", "protocol_types": []string{"openai-completions"},
 	})
 	assertStatus(t, status, http.StatusCreated, raw)
 	def := mustDecode[billingModelResp](t, raw)
@@ -1340,7 +1377,7 @@ func TestAdminBilling_ModelCapabilityFields(t *testing.T) {
 		assertStatus(t, status, http.StatusBadRequest, raw)
 	}
 	status, raw = doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider": "mock", "model_id": "bad", "url": "https://x", "model_type": "openai-completions",
+		"provider": "mock", "model_id": "bad", "url": "https://x", "protocol_types": []string{"openai-completions"},
 		"effort_levels": []string{"extreme"},
 	})
 	assertStatus(t, status, http.StatusBadRequest, raw)

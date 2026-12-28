@@ -29,7 +29,6 @@ func TestServiceModelTargetAutoCreatedPersists(t *testing.T) {
 	tgt := &model.AIModelTarget{
 		RouterID:    svc.ID,
 		UpstreamID:  pm.ID,
-		Scope:       model.RouterScopeGlobal,
 		Priority:    0,
 		Enabled:     true,
 		AutoCreated: true,

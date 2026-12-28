@@ -55,7 +55,7 @@ func internalTestGuardrail(t *testing.T, store *Store, name string) uint {
 func internalTestModel(t *testing.T, store *Store, modelID string) uint {
 	t.Helper()
 	m := &AIModel{Provider: "test-provider", ModelID: modelID, ModelName: modelID, URL: "https://upstream.test/v1",
-		ProtocolType: ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+		Protocols: []string{ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModel(context.Background(), m); err != nil {
 		t.Fatalf("create provider model %q: %v", modelID, err)
 	}
@@ -89,11 +89,11 @@ func internalTestKey(t *testing.T, store *Store, ownerID uint, name string) uint
 // internalTestUser 入库一个用户并返回其 ID。
 func internalTestUser(t *testing.T, store *Store, name string) uint {
 	t.Helper()
-	_, hash, prefix, err := GenerateToken(TokenPrefixAccess)
+	_, hash, _, err := GenerateToken(TokenPrefixAccess)
 	if err != nil {
 		t.Fatalf("generate user token: %v", err)
 	}
-	u := &User{Username: name, APITokenHash: hash, APITokenPrefix: prefix}
+	u := &User{Username: name, APITokenHash: hash}
 	if err := store.CreateUser(context.Background(), u); err != nil {
 		t.Fatalf("create user %q: %v", name, err)
 	}

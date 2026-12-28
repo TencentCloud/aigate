@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/billing"
 	"aigate/internal/model"
 	"aigate/internal/proxy"
@@ -61,13 +62,12 @@ func (fixedPriceSource) PlatformCurrency(context.Context) (string, error) { retu
 // 价源固定，与被测 store 里的模型配置无关，无需求先登记价目。
 func newBillingEnv(t *testing.T, respond func(w http.ResponseWriter, r *http.Request)) *env {
 	t.Helper()
-	e := newEnv(t, respond)
-	// 新建写入器而不是改造 newEnv 的那个：对已启动的写入器调用 Stop 会关闭其队列并
-	// 让 startOnce 失效，复用后无法再起消费 goroutine。
-	e.usage = proxy.NewUsageWriter(e.store, 0, billing.NewEngine(fixedPriceSource{}, time.UTC))
-	e.usage.Start()
-	t.Cleanup(e.stopUsage)
-	return e
+	// 换用装配了计价引擎的记账入口：价源固定，与被测 store 里的模型配置无关。
+	return newEnvWithBuilder(t, respond, envBuilder{
+		usage: func(store *model.Store) proxy.UsageRecorder {
+			return accounting.NewRecorder(store, billing.NewEngine(fixedPriceSource{}, time.UTC))
+		},
+	})
 }
 
 // respondSSEThenAbort 先按 chunks 写出并 flush，随后关闭整条上游 TCP 连接：

@@ -29,6 +29,7 @@ func TestProtocolFamily(t *testing.T) {
 		protocol.TypeSystemOne:             "decision",
 		protocol.TypeOpenAIEmbeddings:      "embedding",
 		protocol.TypeOpenAIImages:          "image",
+		protocol.TypeCohereRerank:          "rerank",
 		"":                                 "chat",
 		"unknown-protocol":                 "chat",
 	}
@@ -52,6 +53,34 @@ func TestProtocolFamily(t *testing.T) {
 	if provider.IsImageModelType(protocol.TypeOpenAICompletions) {
 		t.Fatal("IsImageModelType(openai-completions) = true")
 	}
+	if !provider.IsRerankModelType(protocol.TypeCohereRerank) {
+		t.Fatal("IsRerankModelType(cohere-rerank) = false")
+	}
+	if provider.IsRerankModelType(protocol.TypeOpenAICompletions) {
+		t.Fatal("IsRerankModelType(openai-completions) = true")
+	}
+}
+
+func TestHasProtocolFamily(t *testing.T) {
+	chat := []string{protocol.TypeOpenAICompletions, protocol.TypeOpenAIResponses}
+	if !provider.HasProtocolFamily(chat, provider.FamilyChat) {
+		t.Fatal("HasProtocolFamily(chat protocols, chat) = false")
+	}
+	if provider.HasProtocolFamily(chat, provider.FamilyEmbedding) {
+		t.Fatal("HasProtocolFamily(chat protocols, embedding) = true")
+	}
+
+	embedding := []string{protocol.TypeOpenAIEmbeddings}
+	if provider.HasProtocolFamily(embedding, provider.FamilyChat) {
+		t.Fatal("HasProtocolFamily(embedding protocol, chat) = true")
+	}
+	if !provider.HasProtocolFamily(embedding, provider.FamilyEmbedding) {
+		t.Fatal("HasProtocolFamily(embedding protocol, embedding) = false")
+	}
+
+	if provider.HasProtocolFamily(nil, provider.FamilyChat) {
+		t.Fatal("HasProtocolFamily(nil, chat) = true")
+	}
 }
 
 func TestModeForProtocol(t *testing.T) {
@@ -64,6 +93,7 @@ func TestModeForProtocol(t *testing.T) {
 		protocol.TypeSystemOne:             "decisions",
 		protocol.TypeOpenAIEmbeddings:      "embedding",
 		protocol.TypeOpenAIImages:          "image",
+		protocol.TypeCohereRerank:          "rerank",
 		"":                                 "chat",
 		"unknown-protocol":                 "chat",
 	}
@@ -88,7 +118,16 @@ func TestModeForProtocols(t *testing.T) {
 		{"embedding wins over decision (reversed)", []string{protocol.TypeOpenAIEmbeddings, protocol.TypeOpenAIDecisions}, "embedding"},
 		{"image wins over embedding", []string{protocol.TypeOpenAIEmbeddings, protocol.TypeOpenAIImages}, "image"},
 		{"image wins over embedding (reversed)", []string{protocol.TypeOpenAIImages, protocol.TypeOpenAIEmbeddings}, "image"},
+		{"image wins over rerank", []string{protocol.TypeCohereRerank, protocol.TypeOpenAIImages}, "image"},
+		{"image wins over rerank (reversed)", []string{protocol.TypeOpenAIImages, protocol.TypeCohereRerank}, "image"},
+		{"embedding wins over rerank", []string{protocol.TypeCohereRerank, protocol.TypeOpenAIEmbeddings}, "embedding"},
+		{"embedding wins over rerank (reversed)", []string{protocol.TypeOpenAIEmbeddings, protocol.TypeCohereRerank}, "embedding"},
+		{"rerank wins over decision", []string{protocol.TypeOpenAIDecisions, protocol.TypeCohereRerank}, "rerank"},
+		{"rerank wins over decision (reversed)", []string{protocol.TypeCohereRerank, protocol.TypeOpenAIDecisions}, "rerank"},
+		{"rerank wins over chat", []string{protocol.TypeOpenAICompletions, protocol.TypeCohereRerank}, "rerank"},
+		{"rerank wins over chat (reversed)", []string{protocol.TypeCohereRerank, protocol.TypeOpenAICompletions}, "rerank"},
 		{"image wins over decision and chat", []string{protocol.TypeOpenAICompletions, protocol.TypeSystemOne, protocol.TypeOpenAIImages}, "image"},
+		{"rerank only", []string{protocol.TypeCohereRerank}, "rerank"},
 		{"unknown", []string{"unknown-protocol"}, "chat"},
 	}
 	for _, c := range cases {

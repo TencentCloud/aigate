@@ -138,7 +138,11 @@ func (s *Store) CreateProviderModelGroup(ctx context.Context, rows []AIModel, ze
 					rows[i].ModelType = AIModelKindUp
 				}
 				if rows[i].IsUp() {
-					rows[i].ProtocolType = defaultUpstreamProtocol(rows[i].ProtocolType)
+					normalized, err := NormalizeProtocols(defaultUpstreamProtocols(rows[i].Protocols))
+					if err != nil {
+						return fmt.Errorf("create provider model group: %w", err)
+					}
+					rows[i].Protocols = normalized
 				}
 				if err := tx.Create(&rows[i]).Error; err != nil {
 					return fmt.Errorf("create provider model: %w", err)
@@ -462,8 +466,12 @@ func (s *Store) AddProviderModelVariant(ctx context.Context, representativeID, c
 			// 清零让 GORM 省略该列，由列 DEFAULT 写入同为文本形态的哨兵值。
 			created.DeletedAt = gorm.DeletedAt{}
 			created.ModelType = AIModelKindUp
-			// 协议列在 up 行必须非空：代表行为空时按默认协议补齐（down 行不走此路径）。
-			created.ProtocolType = defaultUpstreamProtocol(created.ProtocolType)
+			// 协议集合在 up 行必须非空：代表行为空集合时按默认协议补齐（down 行不走此路径）。
+			normalized, err := NormalizeProtocols(defaultUpstreamProtocols(created.Protocols))
+			if err != nil {
+				return fmt.Errorf("create provider model variant: %w", err)
+			}
+			created.Protocols = normalized
 			if err := tx.Create(&created).Error; err != nil {
 				return fmt.Errorf("create provider model variant: %w", err)
 			}

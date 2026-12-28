@@ -39,6 +39,7 @@ func (costBasedStrategy) usesRuntimeMetrics() {}
 func (costBasedStrategy) Describe() StrategyDescriptor {
 	return StrategyDescriptor{
 		Name:        strategyCostBased,
+		Category:    StrategyCategorySimple,
 		Title:       "Cost based",
 		Description: "Picks the candidate with the lowest effective price; candidates without an effective price come last, and ties keep candidate order.",
 	}

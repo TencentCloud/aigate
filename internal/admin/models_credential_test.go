@@ -37,13 +37,13 @@ type modelCredResp struct {
 func createModelWithCredential(t *testing.T, srv *httptest.Server, adminToken, modelID string, credID uint) uint {
 	t.Helper()
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider":      "mock",
-		"model_id":      modelID,
-		"model_name":    modelID,
-		"url":           "https://upstream.example/v1",
-		"api_key":       upstreamPlainKey,
-		"credential_id": credID,
-		"model_type":    "openai-completions",
+		"provider":       "mock",
+		"model_id":       modelID,
+		"model_name":     modelID,
+		"url":            "https://upstream.example/v1",
+		"api_key":        upstreamPlainKey,
+		"credential_id":  credID,
+		"protocol_types": []string{"openai-completions"},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	resp := mustDecode[modelCredResp](t, body)
@@ -72,7 +72,7 @@ func resolveModelKey(t *testing.T, store *model.Store, keyID uint, serviceModelN
 	if len(candidates) == 0 {
 		t.Fatalf("LookupServiceModel(%q): no candidates", serviceModelName)
 	}
-	got, err := store.ResolveUpstreamByID(ctx, candidates[0].ProviderModelID)
+	got, err := store.ResolveUpstreamByID(ctx, candidates[0].ProviderModelID, "")
 	if err != nil {
 		t.Fatalf("ResolveUpstreamByID: %v", err)
 	}
@@ -112,10 +112,10 @@ func TestCreateModel_WithCredentialRef(t *testing.T) {
 func TestCreateModel_UnknownCredentialRejected(t *testing.T) {
 	srv, _, _, adminToken := credServer(t)
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"model_id":      "gpt-bad-cred",
-		"url":           "https://upstream.example/v1",
-		"model_type":    "openai-completions",
-		"credential_id": 999999,
+		"model_id":       "gpt-bad-cred",
+		"url":            "https://upstream.example/v1",
+		"protocol_types": []string{"openai-completions"},
+		"credential_id":  999999,
 	})
 	assertStatus(t, status, http.StatusBadRequest, body)
 	if msg := decodeError(t, body).Error.Message; !strings.Contains(msg, "credential") {
@@ -225,7 +225,7 @@ func TestModelCredential_ResolveLiveAndNoFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LookupServiceModel: %v", err)
 	}
-	if got, err := store.ResolveUpstreamByID(context.Background(), candidates[0].ProviderModelID); err == nil {
+	if got, err := store.ResolveUpstreamByID(context.Background(), candidates[0].ProviderModelID, ""); err == nil {
 		t.Fatalf("disabled credential: want error and no fallback key, got %+v", got)
 	}
 
@@ -262,7 +262,7 @@ func TestModelCredential_DecryptFailureFailsRequest(t *testing.T) {
 	}
 
 	// 更换主密钥：凭据与模型 api_key 均不可解 → 必须报错而不是回退。
-	if err := crypto.Configure("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"); err != nil {
+	if err := crypto.Configure("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", ""); err != nil {
 		t.Fatalf("configure another master key: %v", err)
 	}
 	entity, err := store.GetAPIKeyByID(context.Background(), key.ID)
@@ -273,7 +273,7 @@ func TestModelCredential_DecryptFailureFailsRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LookupServiceModel: %v", err)
 	}
-	if got, err := store.ResolveUpstreamByID(context.Background(), candidates[0].ProviderModelID); err == nil {
+	if got, err := store.ResolveUpstreamByID(context.Background(), candidates[0].ProviderModelID, ""); err == nil {
 		t.Fatalf("resolve after key rotation want error, got success: %+v", got)
 	}
 }

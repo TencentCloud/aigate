@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"aigate/internal/accounting"
 	"aigate/internal/model"
 )
 
@@ -29,7 +30,7 @@ func TestResolveFallbacksThreadsEmbeddingKind(t *testing.T) {
 
 	embed := &model.AIModel{
 		Provider: "mock-provider", ModelID: "embed-up", ModelName: "embed-up",
-		URL: "http://127.0.0.1:1/v1", ProtocolType: model.ModelTypeEmbeddings,
+		URL: "http://127.0.0.1:1/v1", Protocols: []string{model.ModelTypeEmbeddings},
 		QuotaDay: -1, Enabled: true,
 	}
 	if err := store.CreateProviderModel(ctx, embed); err != nil {
@@ -40,7 +41,7 @@ func TestResolveFallbacksThreadsEmbeddingKind(t *testing.T) {
 		t.Fatalf("create down model: %v", err)
 	}
 	if err := store.CreateAIModelTarget(ctx, &model.AIModelTarget{
-		RouterID: down.ID, UpstreamID: embed.ID, Scope: model.RouterScopeGlobal, Enabled: true,
+		RouterID: down.ID, UpstreamID: embed.ID, Enabled: true,
 	}); err != nil {
 		t.Fatalf("create target: %v", err)
 	}
@@ -49,33 +50,39 @@ func TestResolveFallbacksThreadsEmbeddingKind(t *testing.T) {
 		t.Fatalf("create api key: %v", err)
 	}
 
-	h := &Handler{store: store, usage: NewUsageWriter(store, 1, nil)}
+	h := &Handler{store: store, usage: accounting.NewRecorder(store, nil)}
 	primary := &model.Resolved{
 		ProviderModelID: 999, ModelID: "primary", ModelType: model.ModelTypeEmbeddings,
 		ServiceModelID: down.ID + 100, ServiceModelName: "outer-embed",
 		Candidates: []model.Candidate{
-			{ProviderModelID: 999, ModelID: "primary", ModelType: model.ModelTypeEmbeddings},
+			{ProviderModelID: 999, ModelID: "primary", Protocols: []string{model.ModelTypeEmbeddings}},
 			{ProviderModelID: down.ID, DownstreamID: down.ID, IsDownstream: true},
 		},
 	}
 	body := map[string]any{"input": "hello"}
 
-	chat := h.resolveFallbacks(ctx, key, primary, body, KindChat)
+	chat, err := h.resolveFallbacks(ctx, key, primary, body, KindChat, "")
+	if err != nil {
+		t.Fatalf("resolveFallbacks(KindChat): %v", err)
+	}
 	if len(chat) != 0 {
 		t.Fatalf("KindChat fallbacks = %+v, want none (embedding candidate filtered out)", chat)
 	}
-	emb := h.resolveFallbacks(ctx, key, primary, body, KindEmbedding)
+	emb, err := h.resolveFallbacks(ctx, key, primary, body, KindEmbedding, "")
+	if err != nil {
+		t.Fatalf("resolveFallbacks(KindEmbedding): %v", err)
+	}
 	if len(emb) != 1 || emb[0].ModelID != "embed-up" {
 		t.Fatalf("KindEmbedding fallbacks = %+v, want the embedding model resolved through the down candidate", emb)
 	}
 }
 
 func TestCandidatesKindInfersEmbedding(t *testing.T) {
-	pool := []model.Candidate{{ProviderModelID: 1, ModelType: model.ModelTypeEmbeddings}}
+	pool := []model.Candidate{{ProviderModelID: 1, Protocols: []string{model.ModelTypeEmbeddings}}}
 	if got := candidatesKind(pool); got != KindEmbedding {
 		t.Fatalf("candidatesKind(embedding pool) = %v, want KindEmbedding", got)
 	}
-	chat := []model.Candidate{{ProviderModelID: 1, ModelType: model.ModelTypeOpenAI}}
+	chat := []model.Candidate{{ProviderModelID: 1, Protocols: []string{model.ModelTypeOpenAI}}}
 	if got := candidatesKind(chat); got != KindChat {
 		t.Fatalf("candidatesKind(chat pool) = %v, want KindChat", got)
 	}
@@ -83,9 +90,9 @@ func TestCandidatesKindInfersEmbedding(t *testing.T) {
 
 func TestCandidatesForKindExcludesEmbeddingOnChat(t *testing.T) {
 	pool := []model.Candidate{
-		{ProviderModelID: 1, ModelType: model.ModelTypeOpenAI},
-		{ProviderModelID: 2, ModelType: model.ModelTypeEmbeddings},
-		{ProviderModelID: 3, ModelType: model.ModelTypeDecisions},
+		{ProviderModelID: 1, Protocols: []string{model.ModelTypeOpenAI}},
+		{ProviderModelID: 2, Protocols: []string{model.ModelTypeEmbeddings}},
+		{ProviderModelID: 3, Protocols: []string{model.ModelTypeDecisions}},
 	}
 	chat := candidatesForKind(pool, KindChat)
 	if len(chat) != 1 || chat[0].ProviderModelID != 1 {

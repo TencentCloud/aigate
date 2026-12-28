@@ -28,7 +28,7 @@ func newEmbeddingGuardEnv(t *testing.T) (*env, string) {
 	t.Helper()
 	e := newEnv(t, respondConstantJSON(http.StatusOK, `{"object":"list","data":[]}`))
 	m := newProviderModel("up-embed", e.upstream.URL+"/v1")
-	m.ProtocolType = model.ModelTypeEmbeddings
+	m.Protocols = []string{model.ModelTypeEmbeddings}
 	m.BillingMode = model.BillingModeInputOnly
 	mustCreateProviderModel(t, e.store, m)
 	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))

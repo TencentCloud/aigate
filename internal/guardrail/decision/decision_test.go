@@ -10,7 +10,6 @@
 // A copy of the Apache 2.0 License is included in this file.
 //
 //
-//
 
 // Package decision_test 以黑盒方式测试 decision_model 护栏：只经注册表与
 // NewForTest 注入的 fake DecisionProvider，依赖 guardrail 契约层的导出接口。
@@ -669,7 +668,7 @@ func TestDecisionWrongModelTypeInStore(t *testing.T) {
 	up := newDecisionUpstream(t, predicateAnswers(0.9))
 	modelID := seedDecisionModel(t, store, up.srv.URL+"/v1")
 	if _, err := store.UpdateProviderModel(context.Background(), modelID, map[string]any{
-		"protocol_type": protocol.TypeOpenAICompletions,
+		"protocol_type": fmt.Sprintf(`["%s"]`, protocol.TypeOpenAICompletions),
 	}); err != nil {
 		t.Fatalf("update protocol_type: %v", err)
 	}
@@ -771,7 +770,7 @@ func seedDecisionModel(t *testing.T, store *model.Store, url string) uint {
 		ModelName:         "decider",
 		URL:               url,
 		ModelType:         model.AIModelKindUp,
-		ProtocolType:      protocol.TypeOpenAIDecisions,
+		Protocols:         []string{protocol.TypeOpenAIDecisions},
 		CustomHTTPHeaders: `{}`,
 		CompatOptions:     `{}`,
 		QuotaDay:          -1,

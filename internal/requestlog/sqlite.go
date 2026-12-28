@@ -45,7 +45,7 @@ const (
 	// defaultSQLitePageSize 与 queryparams.DefaultPageSize 一致，供零值 Query 兜底。
 	defaultSQLitePageSize = 50
 	// sqliteListColumns 是列表查询显式选取的列：排除四个正文/头列，避免列表回带大字段。
-	sqliteListColumns = "id, created_at, method, path, model, api_key_hash, status_code, latency_ms, stream, error, truncated"
+	sqliteListColumns = "id, created_at, method, path, model, api_key_hash, provider_model_id, status_code, latency_ms, ttft_ms, stream, error, truncated"
 )
 
 var (
@@ -67,8 +67,10 @@ type sqliteRow struct {
 	Path            string    `gorm:"column:path;index:idx_rl_path"`
 	Model           string    `gorm:"column:model;index:idx_rl_model"`
 	APIKeyHash      string    `gorm:"column:api_key_hash;index:idx_rl_api_key_hash;index:idx_rl_created_hash,priority:2"`
+	ProviderModelID uint      `gorm:"column:provider_model_id;index:idx_rl_provider_model_id"`
 	StatusCode      int       `gorm:"column:status_code;index:idx_rl_status_code"`
 	LatencyMS       int       `gorm:"column:latency_ms;index:idx_rl_latency_ms"`
+	TTFTMS          int       `gorm:"column:ttft_ms"`
 	Stream          bool      `gorm:"column:stream"`
 	RequestBody     string    `gorm:"column:request_body"`
 	ResponseBody    string    `gorm:"column:response_body"`
@@ -207,8 +209,10 @@ func fromEntry(e Entry) sqliteRow {
 		Path:            e.Path,
 		Model:           e.Model,
 		APIKeyHash:      e.APIKeyHash,
+		ProviderModelID: e.ProviderModelID,
 		StatusCode:      e.StatusCode,
 		LatencyMS:       e.LatencyMS,
+		TTFTMS:          e.TTFTMS,
 		Stream:          e.Stream,
 		RequestBody:     e.RequestBody,
 		ResponseBody:    e.ResponseBody,
@@ -221,17 +225,19 @@ func fromEntry(e Entry) sqliteRow {
 
 func toRow(r sqliteRow) Row {
 	return Row{
-		ID:         r.ID,
-		CreatedAt:  r.CreatedAt,
-		Method:     r.Method,
-		Path:       r.Path,
-		Model:      r.Model,
-		APIKeyHash: r.APIKeyHash,
-		StatusCode: r.StatusCode,
-		LatencyMS:  r.LatencyMS,
-		Stream:     r.Stream,
-		Error:      r.Error,
-		Truncated:  r.Truncated,
+		ID:              r.ID,
+		CreatedAt:       r.CreatedAt,
+		Method:          r.Method,
+		Path:            r.Path,
+		Model:           r.Model,
+		APIKeyHash:      r.APIKeyHash,
+		ProviderModelID: r.ProviderModelID,
+		StatusCode:      r.StatusCode,
+		LatencyMS:       r.LatencyMS,
+		TTFTMS:          r.TTFTMS,
+		Stream:          r.Stream,
+		Error:           r.Error,
+		Truncated:       r.Truncated,
 	}
 }
 
@@ -243,8 +249,10 @@ func toEntry(r sqliteRow) Entry {
 		Path:            r.Path,
 		Model:           r.Model,
 		APIKeyHash:      r.APIKeyHash,
+		ProviderModelID: r.ProviderModelID,
 		StatusCode:      r.StatusCode,
 		LatencyMS:       r.LatencyMS,
+		TTFTMS:          r.TTFTMS,
 		Stream:          r.Stream,
 		RequestBody:     r.RequestBody,
 		ResponseBody:    r.ResponseBody,
@@ -287,6 +295,10 @@ func buildSQLiteWhere(q Query) (string, []any) {
 	if q.Model != "" {
 		conds = append(conds, "model = ?")
 		args = append(args, q.Model)
+	}
+	if q.ProviderModelID != 0 {
+		conds = append(conds, "provider_model_id = ?")
+		args = append(args, q.ProviderModelID)
 	}
 	if q.Path != "" {
 		conds = append(conds, "path = ?")

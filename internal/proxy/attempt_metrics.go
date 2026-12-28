@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"aigate/internal/metrics"
 	"aigate/internal/model"
 	"aigate/internal/provider"
 	"aigate/internal/routemetrics"
@@ -35,7 +36,10 @@ import (
 
 // attemptMetrics 跟踪一次上游尝试的开始时间、首次写出时间与结束结果。
 type attemptMetrics struct {
-	metrics         routemetrics.Metrics
+	metrics routemetrics.Metrics
+	// observer 与 providerModel 是进程内指标观测器及其上游展示名标签；与 routemetrics 并列观测。
+	observer        metrics.Observer
+	providerModel   string
 	providerModelID uint
 	lease           routemetrics.Attempt
 	start           time.Time
@@ -46,17 +50,25 @@ type attemptMetrics struct {
 
 // beginAttemptMetrics 在真正发起上游请求前登记一次尝试；未装配指标或没有目标时返回 nil。
 func (h *Handler) beginAttemptMetrics(ctx context.Context, target *model.Resolved, streaming bool) *attemptMetrics {
-	if h.routerMetrics == nil || target == nil {
+	if (h.routerMetrics == nil && h.metricsObserver == nil) || target == nil {
 		return nil
 	}
-	lease := h.routerMetrics.Begin(ctx, target.ProviderModelID)
-	return &attemptMetrics{
+	am := &attemptMetrics{
 		metrics:         h.routerMetrics,
+		observer:        h.metricsObserver,
+		providerModel:   target.ModelName,
 		providerModelID: target.ProviderModelID,
-		lease:           lease,
 		start:           time.Now(),
 		streaming:       streaming,
 	}
+	// 上游展示名为空时回退 model_id，与 provider_model 标签口径一致。
+	if am.providerModel == "" {
+		am.providerModel = target.ModelID
+	}
+	if h.routerMetrics != nil {
+		am.lease = h.routerMetrics.Begin(ctx, target.ProviderModelID)
+	}
+	return am
 }
 
 // markFirstWrite 记录首次向下游写出的时间；只取第一次。
@@ -68,11 +80,11 @@ func (a *attemptMetrics) markFirstWrite() {
 
 // finish 幂等：先记录成功延迟，再释放 inflight 并记录健康结果。
 func (a *attemptMetrics) finish(outcome routemetrics.Outcome) {
-	if a == nil || a.lease == nil {
+	if a == nil {
 		return
 	}
 	a.done.Do(func() {
-		if outcome == routemetrics.OutcomeSuccess {
+		if outcome == routemetrics.OutcomeSuccess && a.metrics != nil {
 			bg := context.Background()
 			if a.streaming {
 				if !a.firstWriteAt.IsZero() {
@@ -84,8 +96,30 @@ func (a *attemptMetrics) finish(outcome routemetrics.Outcome) {
 					routemetrics.LatencyTotal, time.Since(a.start))
 			}
 		}
-		a.lease.Finish(outcome)
+		if a.observer != nil {
+			// 成功且有首次写出时记 TTFT，其余（含非成功结果）记本次尝试总耗时。
+			kind, d := metrics.LatencyTotal, time.Since(a.start)
+			if outcome == routemetrics.OutcomeSuccess && !a.firstWriteAt.IsZero() {
+				kind, d = metrics.LatencyTTFT, a.firstWriteAt.Sub(a.start)
+			}
+			a.observer.ObserveUpstream(a.providerModel, upstreamOutcome(outcome), kind, d)
+		}
+		if a.lease != nil {
+			a.lease.Finish(outcome)
+		}
 	})
+}
+
+// upstreamOutcome 把路由健康三分类映射为上游指标的低基数 outcome 标签。
+func upstreamOutcome(outcome routemetrics.Outcome) string {
+	switch outcome {
+	case routemetrics.OutcomeSuccess:
+		return "success"
+	case routemetrics.OutcomeFailure:
+		return "failure"
+	default:
+		return "neutral"
+	}
 }
 
 // attemptHealthOutcome 把一次上游尝试归为路由健康口径的结果：

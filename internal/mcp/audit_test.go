@@ -47,6 +47,7 @@ func newAuditFixture(t *testing.T, upstream string) *auditFixture {
 	t.Helper()
 	allowToolsLoopback(t)
 	store, dsn := newTestStore(t)
+	mustEnsureTestOwner(t, store, 7)
 	f := &auditFixture{store: store, readDB: openReadDB(t, dsn), mux: newAssemblyMux()}
 	row := newMCPServer("alpha")
 	row.URL = upstream
@@ -408,10 +409,20 @@ func TestCallToolConnectErrorKinds(t *testing.T) {
 		row.URL = badURL
 		return row
 	}())
+	unauthorized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(unauthorized.Close)
+	epsilon := mustCreateMCPServer(t, f.store, func() *model.MCPServer {
+		row := newMCPServer("epsilon")
+		row.URL = unauthorized.URL + "/mcp"
+		return row
+	}())
 	if err := f.store.ReplaceKeyMCPServers(context.Background(), f.keyID, []model.APIKeyMCPServer{
 		{MCPServerID: f.server.ID, AllowedTools: "[]"},
 		{MCPServerID: gamma.ID, AllowedTools: "[]"},
 		{MCPServerID: delta.ID, AllowedTools: "[]"},
+		{MCPServerID: epsilon.ID, AllowedTools: "[]"},
 	}); err != nil {
 		t.Fatalf("ReplaceKeyMCPServers: %v", err)
 	}
@@ -437,5 +448,14 @@ func TestCallToolConnectErrorKinds(t *testing.T) {
 	rows = waitAuditRows(t, f.readDB, 2)
 	if got := rows[1].ErrorKind; got != mcp.ErrorKindUpstreamUnreachable {
 		t.Errorf("上游连接失败 error_kind = %q, want %q", got, mcp.ErrorKindUpstreamUnreachable)
+	}
+
+	resp = decodeRPC(t, f.post(t, callToolBody(4, "epsilon-echo", `{}`), hdr).Body.String())
+	if resp.Error == nil || resp.Error.Message != "upstream rejected credential" {
+		t.Fatalf("上游鉴权失败响应 = %+v, want -32603 upstream rejected credential", resp.Error)
+	}
+	rows = waitAuditRows(t, f.readDB, 3)
+	if got := rows[2].ErrorKind; got != mcp.ErrorKindUpstreamError {
+		t.Errorf("上游鉴权失败 error_kind = %q, want %q", got, mcp.ErrorKindUpstreamError)
 	}
 }

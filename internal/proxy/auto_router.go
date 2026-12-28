@@ -32,55 +32,68 @@ import (
 	"aigate/internal/provider"
 )
 
-// candidatesForKind 按入口 kind 过滤候选：四种入口族互斥（chat / decision / embedding / image）。
-// chat/Responses 排除决策、嵌入与生图协议模型；决策/嵌入/生图入口只保留各自协议族模型。
+// candidatesForKind 按入口 kind 过滤候选：五种入口族互斥（chat / decision / embedding / image / rerank）。
+// chat/Responses 排除决策、嵌入、生图与重排协议模型；决策/嵌入/生图/重排入口只保留各自协议族模型。
 //
-// down 候选（IsDownstream=true、ModelType 为空串）不承载协议族：按 chat 候选保留，
-// 在决策/嵌入/生图入口被丢弃——递归解析后它自己的候选集再按 kind 过滤，入口协议口径一致。
+// down 候选（IsDownstream=true、Protocols 为空集合）不承载协议族，对所有入口放行；
+// 递归解析后它自己的候选集再按 kind 过滤，因此入口协议口径一致。
 func candidatesForKind(pool []model.Candidate, kind IngressKind) []model.Candidate {
 	out := make([]model.Candidate, 0, len(pool))
 	for _, c := range pool {
 		if c.IsDownstream {
-			if kind == KindChat {
-				out = append(out, c)
-			}
+			out = append(out, c)
 			continue
 		}
-		if protocolMatchesKind(provider.ProtocolFamily(c.ModelType), kind) {
+		if protocolMatchesKind(c.Protocols, kind) {
 			out = append(out, c)
 		}
 	}
 	return out
 }
 
-// protocolMatchesKind 判定某个协议族是否属于入口 kind 的候选口径。
-func protocolMatchesKind(family string, kind IngressKind) bool {
+// protocolMatchesKind 判定协议集合里是否有协议属于入口 kind 的候选口径。
+func protocolMatchesKind(protocols []string, kind IngressKind) bool {
 	switch kind {
 	case KindDecision:
-		return family == provider.FamilyDecision
+		return provider.HasProtocolFamily(protocols, provider.FamilyDecision)
 	case KindEmbedding:
-		return family == provider.FamilyEmbedding
+		return provider.HasProtocolFamily(protocols, provider.FamilyEmbedding)
 	case KindImage:
-		return family == provider.FamilyImage
+		return provider.HasProtocolFamily(protocols, provider.FamilyImage)
+	case KindRerank:
+		return provider.HasProtocolFamily(protocols, provider.FamilyRerank)
 	default:
-		return family == provider.FamilyChat
+		return provider.HasProtocolFamily(protocols, provider.FamilyChat)
 	}
 }
 
 // candidatesKind 从候选集推断入口种类（预览契约里没有 kind 参数）：
-// 全为决策 / 嵌入 / 生图协议时按各自入口预览（混入其它族或 down 行时按 chat 入口），
+// 全为决策 / 嵌入 / 生图 / 重排协议时按各自入口预览（混入其它族或 down 行时按 chat 入口），
 // 与线上链的互斥过滤口径一致。
 func candidatesKind(pool []model.Candidate) IngressKind {
 	if len(pool) == 0 {
 		return KindChat
 	}
+	var protocols []string
+	for _, c := range pool {
+		if c.IsDownstream {
+			return KindChat
+		}
+		protocols = append(protocols, c.Protocols...)
+	}
+	return ingressKindForProtocols(protocols)
+}
+
+// ingressKindForProtocols 从一组叶子协议推断入口种类：全部属于同一族时取该族，
+// 混合族或空集回退 chat。
+func ingressKindForProtocols(protocols []string) IngressKind {
 	all := func(family string) bool {
-		for _, c := range pool {
-			if c.IsDownstream || provider.ProtocolFamily(c.ModelType) != family {
+		for _, p := range protocols {
+			if !provider.HasProtocolFamily([]string{p}, family) {
 				return false
 			}
 		}
-		return true
+		return len(protocols) > 0
 	}
 	switch {
 	case all(provider.FamilyDecision):
@@ -89,41 +102,31 @@ func candidatesKind(pool []model.Candidate) IngressKind {
 		return KindEmbedding
 	case all(provider.FamilyImage):
 		return KindImage
+	case all(provider.FamilyRerank):
+		return KindRerank
 	default:
 		return KindChat
 	}
 }
 
-// estimateTokens 是请求规模的粗略估算：按 UTF-8 字符数除以 4。
+// extractUserText 抽出用于题面的对话文本。
 //
-// 仓库没有 tokenizer，也不引入依赖；这个比例只用于「要不要短路」的阈值判断，
-// 不影响记账（记账一律采信上游返回的 usage）。集中在此处，日后替换只需改这一处。
-func estimateTokens(text string) int {
-	n := len([]rune(text))
-	return (n + 3) / 4
-}
-
-// extractUserText 抽出用于估算与题面的对话文本。
-//
-// 返回 state 是喂给决策模型的文本（系统提示 + 最近对话），lastUser 是最后一条用户消息，
-// total 是全部文本的字符数。
+// 返回 state 是喂给决策模型的文本（系统提示 + 最近对话），lastUser 是最后一条用户消息。
 //
 // 三条入口的任务背景位置不同，必须都覆盖：chat 在 messages 里（role=system/developer），
 // Anthropic 在顶层 system（字符串或 content 块数组），Responses 在顶层 instructions。
 // 只看 messages 会让非 chat 入口在「看不见角色设定」的情况下被迫路由——
 // 角色设定恰恰决定任务难度（例如「你是资深代码审查员」加一句「谢谢」）。
-func extractUserText(reqBody map[string]any) (state, lastUser string, total int) {
+func extractUserText(reqBody map[string]any) (state, lastUser string) {
 	var parts []string
 
 	// 顶层系统提示（Responses 的 instructions、Anthropic 的 system）。
 	if s, ok := reqBody["instructions"].(string); ok && s != "" {
 		parts = append(parts, s)
-		total += len([]rune(s))
 	}
 	if sys, ok := reqBody["system"]; ok {
 		if s := blockText(sys); s != "" {
 			parts = append(parts, s)
-			total += len([]rune(s))
 		}
 	}
 
@@ -134,7 +137,6 @@ func extractUserText(reqBody map[string]any) (state, lastUser string, total int)
 			continue
 		}
 		text := blockText(msg["content"])
-		total += len([]rune(text))
 		switch role, _ := msg["role"].(string); role {
 		case "system", "developer":
 			if text != "" {
@@ -148,7 +150,7 @@ func extractUserText(reqBody map[string]any) (state, lastUser string, total int)
 		}
 	}
 
-	return strings.Join(parts, "\n\n"), lastUser, total
+	return strings.Join(parts, "\n\n"), lastUser
 }
 
 // blockText 把 content / system 的两种形态（字符串、content 块数组）都抽成纯文本。
@@ -170,66 +172,6 @@ func blockText(v any) string {
 		return b.String()
 	}
 	return ""
-}
-
-// hasComplexShape 报告请求中是否存在「不适合短路」的形态：
-// 工具调用、图片等多模态输入、或结构化输出要求。
-func hasComplexShape(reqBody map[string]any) bool {
-	if _, ok := reqBody["tools"]; ok {
-		return true
-	}
-	if _, ok := reqBody["tool_choice"]; ok {
-		return true
-	}
-	if _, ok := reqBody["functions"]; ok {
-		return true
-	}
-	if tc, ok := reqBody["response_format"]; ok {
-		if m, isMap := tc.(map[string]any); isMap && len(m) > 0 {
-			return true
-		}
-	}
-	// 多模态 content：任何一条消息的 content 是数组即视为复杂。
-	msgs, ok := reqBody["messages"].([]any)
-	if !ok {
-		return false
-	}
-	for _, raw := range msgs {
-		msg, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if _, isArr := msg["content"].([]any); isArr {
-			return true
-		}
-	}
-	return false
-}
-
-// simpleSignals 是「确实简单」的本地信号（中英双语）。
-//
-// 这是刻意保守的一组：命中才认为任务简单。什么都不命中的 prompt
-// 会被「默认」判为最简档而非「有证据地」判为最简档，约一半通用流量属此类，
-// 正是要靠决策模型兜住的那一半。所以这里要求「未见信号就不短路」。
-var simpleSignals = []string{
-	// 中文
-	"翻译", "润色", "改写", "总结", "摘要", "格式化", "提取", "抽取", "分类", "打标签",
-	"排序", "转成", "简称", "缩写", "纠错", "改错", "校对",
-	// English
-	"translate", "proofread", "rewrite", "summarize", "summarise", "format",
-	"extract", "classify", "categorize", "label", "sort", "convert", "fix grammar",
-	"shorten", "abbreviate", "spell check",
-}
-
-// hasSimpleSignal 报告文本是否命中任一条简单信号。
-func hasSimpleSignal(text string) bool {
-	lower := strings.ToLower(text)
-	for _, s := range simpleSignals {
-		if strings.Contains(lower, s) {
-			return true
-		}
-	}
-	return false
 }
 
 // buildChoices 把候选列表转成决策模型的 choice 选项（值 = 唯一候选键，描述 = 价格档与来源）。
@@ -327,7 +269,7 @@ func describeCandidate(p pricedCandidate, cheapest, priciest int64) string {
 
 // pickCheapest 返回已定价候选中比价标量（CostNanos）最小者；无已定价候选时退回第一个（按候选集顺序）。
 //
-// 这是短路的落点：本地已判定任务简单，选最便宜的即可，不需要问决策模型。
+// 这是层内比价的落点：在指定层级模型池内选最便宜的候选。
 func pickCheapest(priced []pricedCandidate) model.Candidate {
 	var best *pricedCandidate
 	for i := range priced {
@@ -395,7 +337,7 @@ var autoNow = time.Now
 // 三条入口的字段布局不同（chat 用 messages，Anthropic 用顶层 system，
 // Responses 用 instructions），这里一次性抹平，策略只面对 RequestShape。
 func requestShape(reqBody map[string]any) RequestShape {
-	_, lastUser, total := extractUserText(reqBody)
+	_, lastUser := extractUserText(reqBody)
 	msgCount := 0
 	if msgs, ok := reqBody["messages"].([]any); ok {
 		msgCount = len(msgs)
@@ -404,13 +346,37 @@ func requestShape(reqBody map[string]any) RequestShape {
 	return RequestShape{
 		SystemPrompt:     systemPromptText(reqBody),
 		LastUser:         lastUser,
-		TotalChars:       total,
 		MessageCount:     msgCount,
-		HasTools:         hasTools(reqBody),
-		HasComplexShape:  hasComplexShape(reqBody),
 		Streaming:        streaming,
 		TPMReserveTokens: int(reserveTokens(reqBody)),
 	}
+}
+
+// requestShapeForKind 在 requestShape 的既有字段之上补抽 LatestAsk（最新人类输入）。
+//
+// kind 只有 chat 入口才把 Responses 原生的 input 当人类输入：嵌入/生图/重排入口的
+// input 是各自的业务载荷，不能当成人输入。
+func requestShapeForKind(reqBody map[string]any, kind IngressKind) RequestShape {
+	shape := requestShape(reqBody)
+	shape.LatestAsk = latestHumanAsk(reqBody, kind)
+	return shape
+}
+
+// latestHumanAsk 抽取最新人类输入文本（用于 keyword / llm 策略与 Responses 决策题面）。
+//
+// 口径（设计 §3.3）：
+//  1. 有 messages（chat / Anthropic 转 OpenAI 后、以及预览的 chat 形状）时，取最后一条
+//     humanText 非空的 role=user 消息文本（只取 text / input_text 块、跳过 tool_result、
+//     剥离完整 reminder 块）；找不到返回 ""（不回退到 input）。
+//  2. 没有 messages、且 kind == KindChat、且有 input（Responses 原生形状）时：字符串 input
+//     同样按 humanText 取文本；item 数组取最后一条 type 为空或 "message" 且 role=user、
+//     humanText 非空的 item 的 content，其余 item（function_call / function_call_output / 推理等）跳过。
+//  3. 其余（含嵌入/生图/重排入口的 input）返回 ""。
+//
+// 实现委托 latestHumanAskWithOrdinal（正向遍历时记录最新一条并统计提问序号），结果与旧实现一致。
+func latestHumanAsk(reqBody map[string]any, kind IngressKind) string {
+	text, _ := latestHumanAskWithOrdinal(reqBody, kind)
+	return text
 }
 
 // systemPromptText 抽取系统提示。
@@ -444,14 +410,4 @@ func systemPromptText(reqBody map[string]any) string {
 		}
 	}
 	return strings.Join(parts, "\n\n")
-}
-
-// hasTools 报告请求是否携带工具定义。
-func hasTools(reqBody map[string]any) bool {
-	for _, k := range []string{"tools", "tool_choice", "functions", "function_call"} {
-		if _, ok := reqBody[k]; ok {
-			return true
-		}
-	}
-	return false
 }

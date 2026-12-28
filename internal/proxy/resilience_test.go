@@ -421,7 +421,7 @@ func TestResilience_L3_FallbackSkipsDecisionModels(t *testing.T) {
 	pm := mustCreateProviderModel(t, e.store, withCompat(newProviderModel("mock-a", upA.URL()),
 		compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn})))
 	decision := newProviderModel("mock-decision", upB.URL())
-	decision.ProtocolType = model.ModelTypeDecisions
+	decision.Protocols = []string{model.ModelTypeDecisions}
 	dm := mustCreateProviderModel(t, e.store, decision)
 	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
 	seedCandidateChain(t, e.store, key, "mock-a", pm, dm)
@@ -944,4 +944,39 @@ func TestTwoBreakersStaySeparate(t *testing.T) {
 			t.Fatalf("upstream calls = %d, want 2 (the decision breaker must not skip provider attempts)", got)
 		}
 	})
+}
+
+// TestFallbackTriesInnerRouteSibling：外层候选只有一条服务模型 B，B 选中 P1 且 P1 失败时，
+// 兜底应按内层 B 的其余候选顺延到 P2，而不是停在 B 的单一结果上。
+func TestFallbackTriesInnerRouteSibling(t *testing.T) {
+	e, upP1, upP2 := newResilienceEnv(t, failAll(http.StatusServiceUnavailable, "inner primary down"), failThenSucceed(0, 0))
+	p1 := mustCreateProviderModel(t, e.store, withCompat(
+		newProviderModel("inner-p1", upP1.URL()),
+		compatJSON(t, model.CompatOptions{Fallback: model.FallbackOn})))
+	p2 := mustCreateProviderModel(t, e.store, newProviderModel("inner-p2", upP2.URL()))
+
+	downB := mustCreateDown(t, e.store, "down-inner")
+	mustAddTarget(t, e.store, downB.ID, p1.ID, 0)
+	mustAddTarget(t, e.store, downB.ID, p2.ID, 1)
+	if _, err := e.store.UpdateServiceModel(ctx(), downB.ID, map[string]any{
+		"routing_strategy":      "keyword",
+		"routing_strategy_args": fmt.Sprintf(`{"rules":[{"keywords":["choose-p1"],"provider_model_id":%d}]}`, p1.ID),
+	}); err != nil {
+		t.Fatalf("configure inner keyword strategy: %v", err)
+	}
+
+	outer := mustAddCandidateService(t, e.store, "outer-fallback")
+	mustAddTarget(t, e.store, outer.ID, downB.ID, 0)
+	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
+	mustBindServiceModels(t, e.store, key.ID, outer.ID)
+
+	resp := e.postChat(t, token, `{"model":"outer-fallback","messages":[{"role":"user","content":"choose-p1"}]}`, nil)
+	assertStatus(t, resp, http.StatusOK)
+	_ = readBody(t, resp)
+	if got := upP1.CallsFor("inner-p1"); got != 1 {
+		t.Fatalf("P1 calls = %d, want 1", got)
+	}
+	if got := upP2.CallsFor("inner-p2"); got != 1 {
+		t.Fatalf("P2 calls = %d, want 1 (inner sibling fallback)", got)
+	}
 }

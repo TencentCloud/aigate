@@ -41,12 +41,16 @@ func TestGuardrailEventConstants(t *testing.T) {
 	seen := map[string]bool{}
 	for _, typ := range []string{
 		TypeGuardrailBlocked, TypeGuardrailFlagged, TypeGuardrailError,
-		TypeRequestCompleted, TypeQuotaExceeded, TypeKeyDisabled, TypeKeyExpired,
+		TypeRequestCompleted, TypeQuotaExceeded, TypeQuotaSoftExceeded,
+		TypeKeyDisabled, TypeKeyExpired,
 	} {
 		if seen[typ] {
 			t.Fatalf("事件类型重复: %q", typ)
 		}
 		seen[typ] = true
+	}
+	if TypeQuotaSoftExceeded != "quota.soft_exceeded" {
+		t.Fatalf("TypeQuotaSoftExceeded = %q, want %q", TypeQuotaSoftExceeded, "quota.soft_exceeded")
 	}
 }
 
@@ -92,4 +96,32 @@ func TestEmitGuardrailEventWithoutDispatcher(t *testing.T) {
 	SetDefault(nil)
 	t.Cleanup(func() { SetDefault(nil) })
 	Emit(TypeGuardrailError, map[string]any{"error_type": "guardrail_unavailable"})
+}
+
+// TestAlertEventTypes 逐字钉住告警触发与恢复事件类型，且不复用既有事件类型。
+func TestAlertEventTypes(t *testing.T) {
+	want := map[string]string{
+		"TypeAlertTriggered": "alert.triggered",
+		"TypeAlertResolved":  "alert.resolved",
+	}
+	got := map[string]string{
+		"TypeAlertTriggered": TypeAlertTriggered,
+		"TypeAlertResolved":  TypeAlertResolved,
+	}
+	for name, value := range want {
+		if got[name] != value {
+			t.Fatalf("%s = %q, want %q", name, got[name], value)
+		}
+	}
+	seen := map[string]bool{}
+	for _, typ := range []string{
+		TypeAlertTriggered, TypeAlertResolved,
+		TypeRequestCompleted, TypeQuotaExceeded, TypeKeyDisabled, TypeKeyExpired,
+		TypeGuardrailBlocked, TypeGuardrailFlagged, TypeGuardrailError,
+	} {
+		if seen[typ] {
+			t.Fatalf("事件类型重复: %q", typ)
+		}
+		seen[typ] = true
+	}
 }

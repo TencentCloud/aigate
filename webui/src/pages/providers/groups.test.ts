@@ -6,7 +6,7 @@ import { groupByProvider, groupProviderModels, modelConfigInconsistent, priceSta
 function row(over: Partial<ProviderModel>): ProviderModel {
   return {
     id: 1, provider: "openai", model_id: "gpt-4o", model_name: "GPT-4o", url: "https://up/v1",
-    credential_id: 1, protocol_type: "openai-completions", billing_mode: "per_token",
+    credential_id: 1, protocol_types: ["openai-completions"], billing_mode: "per_token",
     custom_http_headers: null, compat_options: {}, quota_day: -1, enabled: true, currency: "USD",
     enable_peak_pricing: false, use_upstream_cost: true, rpm_limit: 0, tpm_limit: 0,
     context_window: 0, max_output_tokens: 0,
@@ -49,6 +49,7 @@ describe("provider groups", () => {
     expect(priceStatus(priced)).toEqual({ kind: "ok", currency: "USD" });
     expect(priceStatus([priced[0], rows[1]])).toEqual({ kind: "inconsistent" });
     expect(modelConfigInconsistent([rows[0], row({ id: 2, context_window: 1000 })])).toBe(true);
+    expect(modelConfigInconsistent([rows[0], row({ id: 2, protocol_types: ["openai-responses"] })])).toBe(true);
     expect(modelConfigInconsistent([
       row({ id: 1, compat_options: { max_retries: 1 } }),
       row({ id: 2, compat_options: { max_retries: 2 } }),

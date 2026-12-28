@@ -42,12 +42,12 @@ type autoEnv struct {
 }
 
 // newAutoEnv 组装策略用例夹具。decisionRespond 为 nil 时决策上游返回一个
-// 固定指向 "chosen" 的合法应答。
+// 固定选择 complex 层级的合法应答。
 func newAutoEnv(t *testing.T, decisionRespond func(http.ResponseWriter, *http.Request)) *autoEnv {
 	t.Helper()
 	if decisionRespond == nil {
 		decisionRespond = respondConstantJSON(http.StatusOK,
-			`{"model":"decider","answers":[{"type":"choice","name":"auto","choice":"chosen-model"}]}`)
+			`{"model":"decider","answers":[{"type":"choice","name":"auto","choice":"complex"}]}`)
 	}
 	e := newEnv(t, respondConstantJSON(http.StatusOK,
 		`{"id":"chatcmpl","object":"chat.completion","model":"upstream","choices":[`+
@@ -59,17 +59,26 @@ func newAutoEnv(t *testing.T, decisionRespond func(http.ResponseWriter, *http.Re
 	return &autoEnv{env: e, decision: decSrv, decRec: decRec}
 }
 
+// decisionTierConfigJSON 是一份合法的 decision 策略层级配置（三级 + 回退到 medium）。
+const decisionTierConfigJSON = `"tiers":[` +
+	`{"id":"simple","name":"Simple"},` +
+	`{"id":"medium","name":"Medium"},` +
+	`{"id":"complex","name":"Complex"}],` +
+	`"fallback_tier":"medium"`
+
 // serviceConfig 是一份 decision 策略配置（阈值与旧 auto 路由默认值一致）。
 func serviceConfig(decisionModelID uint) map[string]any {
 	return map[string]any{
-		"decision_model_id":     decisionModelID,
-		"max_candidates":        8,
-		"max_short_tokens":      200,
-		"max_context_tokens":    8000,
-		"max_chars":             8000,
-		"timeout_ms":            2000,
-		"cooldown_seconds":      30,
-		"short_circuit_enabled": true,
+		"decision_model_id": decisionModelID,
+		"tiers": []map[string]any{
+			{"id": "simple", "name": "Simple"},
+			{"id": "medium", "name": "Medium"},
+			{"id": "complex", "name": "Complex"},
+		},
+		"fallback_tier":    "medium",
+		"max_chars":        8000,
+		"timeout_ms":       2000,
+		"cooldown_seconds": 30,
 	}
 }
 
@@ -98,31 +107,25 @@ func (a *autoEnv) mustCreateService(t *testing.T, name string, decisionModelID u
 	return a.mustCreateRoutedService(t, name, serviceConfig(decisionModelID))
 }
 
-// updateServiceConfig 改一份下游策略配置（合并到现有 JSON）。
-func (a *autoEnv) updateServiceConfig(t *testing.T, svc *model.AIModel, patch map[string]any) {
-	t.Helper()
-	var cfg map[string]any
-	if err := json.Unmarshal([]byte(svc.RoutingStrategyArgs), &cfg); err != nil {
-		t.Fatalf("parse service config: %v", err)
-	}
-	for k, v := range patch {
-		cfg[k] = v
-	}
-	b, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("marshal service config: %v", err)
-	}
-	if _, err := a.store.UpdateServiceModel(ctx(), svc.ID,
-		map[string]any{"routing_strategy_args": string(b)}); err != nil {
-		t.Fatalf("update service config: %v", err)
-	}
-	svc.RoutingStrategyArgs = string(b)
-}
-
 // addTarget 给下游名追加一条 global 边。
 func (a *autoEnv) addTarget(t *testing.T, svc *model.AIModel, providerModelID uint, priority int) {
 	t.Helper()
 	mustAddTarget(t, a.store, svc.ID, providerModelID, priority)
+}
+
+// addTieredTarget 给下游名追加一条带层级标签的 global 边。
+func (a *autoEnv) addTieredTarget(t *testing.T, svc *model.AIModel, providerModelID uint, priority int, tier string) {
+	t.Helper()
+	tgt := &model.AIModelTarget{
+		RouterID:   svc.ID,
+		UpstreamID: providerModelID,
+		Priority:   priority,
+		Tier:       tier,
+		Enabled:    true,
+	}
+	if err := a.store.CreateAIModelTarget(ctx(), tgt); err != nil {
+		t.Fatalf("create tiered target: %v", err)
+	}
 }
 
 // bindKey 建一个只绑定给定下游名的密钥。
@@ -141,7 +144,7 @@ func (a *autoEnv) mustCreateDecisionModel(t *testing.T, modelID string) *model.A
 		ModelID:           modelID,
 		ModelName:         "name-" + modelID,
 		URL:               a.decision.URL + "/v1",
-		ProtocolType:      model.ModelTypeDecisions,
+		Protocols:         []string{model.ModelTypeDecisions},
 		CustomHTTPHeaders: "",
 		QuotaDay:          -1,
 		Enabled:           true,
@@ -207,7 +210,7 @@ func TestChain_SingleCandidateSkipsDecision(t *testing.T) {
 	}
 }
 
-// 决策路径：不短路（无简单信号），问决策模型并按其选择转发。
+// 决策路径：问决策模型并按其选择转发。
 func TestChain_DecisionPicksModel(t *testing.T) {
 	a := newAutoEnv(t, nil)
 	decider := a.mustCreateDecisionModel(t, "decider")
@@ -216,8 +219,8 @@ func TestChain_DecisionPicksModel(t *testing.T) {
 	a.addPrice(t, cheap.ID, 100)
 	a.addPrice(t, strong.ID, 10_000)
 	svc := a.mustCreateService(t, "svc", decider.ID)
-	a.addTarget(t, svc, cheap.ID, 0)
-	a.addTarget(t, svc, strong.ID, 1)
+	a.addTieredTarget(t, svc, cheap.ID, 0, "simple")
+	a.addTieredTarget(t, svc, strong.ID, 1, "complex")
 	_, token := a.bindKey(t, svc.ID)
 
 	resp := a.postChat(t, token, strings.Replace(multiTurnBody, "%s", "svc", 1), nil)
@@ -233,17 +236,17 @@ func TestChain_DecisionPicksModel(t *testing.T) {
 	if routed := resp.Header.Get("X-AIGate-Routed-Model"); routed != "chosen-model" {
 		t.Fatalf("routed header = %q, want chosen-model", routed)
 	}
-	// 题面只写相对档位，不写绝对价格数字（决策模型对绝对单价没有校准能力）。
+	// 判定模型只看层级，不把候选价格放进题面。
 	raw := string(a.decRec.RawBody())
 	if strings.Contains(raw, "10000") {
 		t.Fatalf("decision prompt must not carry absolute prices: %s", raw)
 	}
 	choices := decisionChoices(t, a.decRec.RawBody())
-	if got := choices["cheap-model"]; !strings.Contains(got, "cheapest") {
-		t.Fatalf("cheap-model description = %q, want it described as cheapest", got)
+	if got := choices["simple"]; got != "Simple" {
+		t.Fatalf("simple choice description = %q, want Simple", got)
 	}
-	if got := choices["chosen-model"]; !strings.Contains(got, "most expensive") {
-		t.Fatalf("chosen-model description = %q, want it described as most expensive", got)
+	if got := choices["complex"]; got != "Complex" {
+		t.Fatalf("complex choice description = %q, want Complex", got)
 	}
 }
 
@@ -269,33 +272,6 @@ func decisionChoices(t *testing.T, raw []byte) map[string]string {
 		out[c.Value] = c.Description
 	}
 	return out
-}
-
-// 短路路径：命中简单信号且是单轮短消息 → 不问决策模型，直接选最便宜的。
-func TestChain_ShortCircuitPicksCheapest(t *testing.T) {
-	a := newAutoEnv(t, nil)
-	decider := a.mustCreateDecisionModel(t, "decider")
-	cheap := a.mustCreateChatModel(t, "cheap-model")
-	pricey := a.mustCreateChatModel(t, "pricey-model")
-	a.addPrice(t, cheap.ID, 100)
-	a.addPrice(t, pricey.ID, 10_000)
-	svc := a.mustCreateService(t, "svc", decider.ID)
-	// priority 故意让贵的在前，验证短路按价格而不是候选顺序。
-	a.addTarget(t, svc, pricey.ID, 0)
-	a.addTarget(t, svc, cheap.ID, 1)
-	_, token := a.bindKey(t, svc.ID)
-
-	body := `{"model":"svc","messages":[{"role":"user","content":"把这句话翻译成英文"}]}`
-	resp := a.postChat(t, token, body, nil)
-	assertStatus(t, resp, http.StatusOK)
-	_ = readBody(t, resp)
-
-	if got := a.decRec.Calls(); got != 0 {
-		t.Fatalf("decision calls = %d, want 0 when short-circuiting", got)
-	}
-	if got := a.rec.Body()["model"]; got != "cheap-model" {
-		t.Fatalf("upstream model = %v, want cheap-model (cheapest)", got)
-	}
 }
 
 // 策略无法给出结论（决策模型不可用）→ 取 (priority, provider_model_id) 首个，请求照常成功。
@@ -327,8 +303,8 @@ func TestChain_FallbackOnUnknownChoice(t *testing.T) {
 	first := a.mustCreateChatModel(t, "first-model")
 	other := a.mustCreateChatModel(t, "other-model")
 	svc := a.mustCreateService(t, "svc", decider.ID)
-	a.addTarget(t, svc, first.ID, 0)
-	a.addTarget(t, svc, other.ID, 1)
+	a.addTieredTarget(t, svc, first.ID, 0, "medium")
+	a.addTieredTarget(t, svc, other.ID, 1, "medium")
 	_, token := a.bindKey(t, svc.ID)
 
 	resp := a.postChat(t, token, strings.Replace(multiTurnBody, "%s", "svc", 1), nil)
@@ -346,8 +322,8 @@ func TestChain_DecisionCallBilledButNotCountedTowardQuota(t *testing.T) {
 	cheap := a.mustCreateChatModel(t, "cheap-model")
 	strong := a.mustCreateChatModel(t, "chosen-model")
 	svc := a.mustCreateService(t, "svc", decider.ID)
-	a.addTarget(t, svc, cheap.ID, 0)
-	a.addTarget(t, svc, strong.ID, 1)
+	a.addTieredTarget(t, svc, cheap.ID, 0, "simple")
+	a.addTieredTarget(t, svc, strong.ID, 1, "complex")
 	_, token := a.bindKey(t, svc.ID)
 
 	resp := a.postChat(t, token, strings.Replace(multiTurnBody, "%s", "svc", 1), nil)
@@ -398,7 +374,7 @@ func TestChain_ExcludesDecisionModelFromCandidates(t *testing.T) {
 	}
 }
 
-// 价格装配存在时，候选按价格排序参与短路选择。
+// 价格装配存在时，同一层级内候选按价格排序择优。
 func TestChain_PriceSourceWired(t *testing.T) {
 	a := newAutoEnv(t, nil)
 	decider := a.mustCreateDecisionModel(t, "decider")
@@ -420,8 +396,8 @@ func TestChain_PriceSourceWired(t *testing.T) {
 	a.client = srv.Client()
 
 	svc := a.mustCreateService(t, "svc", decider.ID)
-	a.addTarget(t, svc, pricey.ID, 0)
-	a.addTarget(t, svc, cheap.ID, 1)
+	a.addTieredTarget(t, svc, pricey.ID, 0, "complex")
+	a.addTieredTarget(t, svc, cheap.ID, 1, "complex")
 	_, token := a.bindKey(t, svc.ID)
 
 	body := `{"model":"svc","messages":[{"role":"user","content":"请翻译这段话"}]}`
@@ -433,37 +409,6 @@ func TestChain_PriceSourceWired(t *testing.T) {
 	}
 }
 
-// max_candidates 必须真的生效：候选过多时按价格升序截断。
-func TestChain_MaxCandidatesTruncates(t *testing.T) {
-	a := newAutoEnv(t, nil)
-	decider := a.mustCreateDecisionModel(t, "decider")
-	svc := a.mustCreateService(t, "svc", decider.ID)
-	a.updateServiceConfig(t, svc, map[string]any{"max_candidates": 2})
-
-	// 5 个候选，价格递增：越靠后越贵，截断后只剩最便宜的两个。
-	for i, id := range []string{"m1", "m2", "m3", "m4", "m5"} {
-		m := a.mustCreateChatModel(t, id)
-		a.addPrice(t, m.ID, int64(100*(i+1)))
-		a.addTarget(t, svc, m.ID, i)
-	}
-	_, token := a.bindKey(t, svc.ID)
-
-	resp := a.postChat(t, token, strings.Replace(multiTurnBody, "%s", "svc", 1), nil)
-	assertStatus(t, resp, http.StatusOK)
-	_ = readBody(t, resp)
-
-	choices := decisionChoices(t, a.decRec.RawBody())
-	if len(choices) != 2 {
-		t.Fatalf("decision choices = %d, want 2 (truncated by max_candidates)", len(choices))
-	}
-	if _, ok := choices["m1"]; !ok {
-		t.Fatalf("cheapest candidate m1 should survive truncation: %v", choices)
-	}
-	if _, ok := choices["m5"]; ok {
-		t.Fatalf("most expensive m5 should be truncated away: %v", choices)
-	}
-}
-
 // 非 chat 入口的系统提示必须进入决策题面：只看 messages 会让决策模型看不见角色设定。
 func TestChain_AnthropicSystemPromptIncluded(t *testing.T) {
 	a := newAutoEnv(t, nil)
@@ -471,8 +416,8 @@ func TestChain_AnthropicSystemPromptIncluded(t *testing.T) {
 	cheap := a.mustCreateChatModel(t, "cheap-model")
 	strong := a.mustCreateChatModel(t, "chosen-model")
 	svc := a.mustCreateService(t, "svc", decider.ID)
-	a.addTarget(t, svc, cheap.ID, 0)
-	a.addTarget(t, svc, strong.ID, 1)
+	a.addTieredTarget(t, svc, cheap.ID, 0, "simple")
+	a.addTieredTarget(t, svc, strong.ID, 1, "complex")
 	_, token := a.bindKey(t, svc.ID)
 
 	body := `{"model":"svc","system":"You are a strict reviewer.","max_tokens":64,` +
@@ -489,14 +434,13 @@ func TestChain_AnthropicSystemPromptIncluded(t *testing.T) {
 	}
 }
 
-// 策略配置的默认值必须真正生效：未提供 short_circuit_enabled 时落库应为 true。
-// bool 字段无法用零值判断缺省，从零值反序列化会把它静默改成 false。
+// 策略配置规范化后不应携带已移除的 max_candidates 字段。
 func TestDecisionStrategyConfigDefaults(t *testing.T) {
 	s, err := proxy.StrategyByName("decision")
 	if err != nil {
 		t.Fatalf("strategy missing: %v", err)
 	}
-	got, err := s.ValidateConfig(ctx(), `{"decision_model_id":3}`)
+	got, err := s.ValidateConfig(ctx(), `{"decision_model_id":3,`+decisionTierConfigJSON+`}`)
 	if err != nil {
 		t.Fatalf("validate: %v", err)
 	}
@@ -504,22 +448,8 @@ func TestDecisionStrategyConfigDefaults(t *testing.T) {
 	if err := json.Unmarshal(got, &cfg); err != nil {
 		t.Fatalf("decode normalized config: %v", err)
 	}
-	if v, ok := cfg["short_circuit_enabled"].(bool); !ok || !v {
-		t.Fatalf("short_circuit_enabled = %v, want true by default", cfg["short_circuit_enabled"])
-	}
-	if v, _ := cfg["max_candidates"].(float64); v != 8 {
-		t.Fatalf("max_candidates = %v, want 8", cfg["max_candidates"])
-	}
-	// 显式 false 必须保留（不能被默认值覆盖）。
-	got, err = s.ValidateConfig(ctx(), `{"decision_model_id":3,"short_circuit_enabled":false}`)
-	if err != nil {
-		t.Fatalf("validate explicit false: %v", err)
-	}
-	if err := json.Unmarshal(got, &cfg); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if v, ok := cfg["short_circuit_enabled"].(bool); !ok || v {
-		t.Fatalf("explicit false should be preserved, got %v", cfg["short_circuit_enabled"])
+	if _, ok := cfg["max_candidates"]; ok {
+		t.Fatalf("normalized config should not carry max_candidates: %v", cfg)
 	}
 }
 
@@ -543,7 +473,7 @@ func TestDecisionStrategyDescribeReferencesAIModel(t *testing.T) {
 		t.Fatal("decision_model_id field is missing from the descriptor")
 	}
 	// 站点级配置：ID 不存在的模型也应通过语义校验（无表引用检查）。
-	if _, err := s.ValidateConfig(ctx(), `{"decision_model_id":999999}`); err != nil {
+	if _, err := s.ValidateConfig(ctx(), `{"decision_model_id":999999,`+decisionTierConfigJSON+`}`); err != nil {
 		t.Fatalf("ValidateConfig must not check table references: %v", err)
 	}
 }
@@ -587,5 +517,37 @@ func TestPreviewDoesNotFetchRuntimeForDecision(t *testing.T) {
 	}
 	if metrics.calls != 0 {
 		t.Fatalf("Snapshot calls = %d, want 0 for the non-runtime-aware decision strategy", metrics.calls)
+	}
+}
+
+// Preview 结果透传策略 Detail：decision 命中层级时 detail.tier 返回所选层级 id。
+func TestPreviewCarriesDecisionTierDetail(t *testing.T) {
+	a := newAutoEnv(t, nil)
+	decider := a.mustCreateDecisionModel(t, "decider")
+	cheap := a.mustCreateChatModel(t, "cheap-model")
+	strong := a.mustCreateChatModel(t, "strong-model")
+	a.addPrice(t, cheap.ID, 100)
+	a.addPrice(t, strong.ID, 10_000)
+	svc := a.mustCreateService(t, "svc", decider.ID)
+	a.addTieredTarget(t, svc, cheap.ID, 0, "simple")
+	a.addTieredTarget(t, svc, strong.ID, 1, "complex")
+	key, _ := a.bindKey(t, svc.ID)
+
+	h := proxy.NewHandler(a.store, a.usage, 429)
+	out, err := h.Preview(ctx(), svc.ID, key.ID, map[string]any{
+		"messages": []any{
+			map[string]any{"role": "user", "content": "analyze this distributed system"},
+			map[string]any{"role": "assistant", "content": "sure"},
+			map[string]any{"role": "user", "content": "why did that fail?"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if out.Cause != "llm_classifier" || out.ProviderModelID != strong.ID {
+		t.Fatalf("Preview = %+v, want llm_classifier hitting strong-model", out)
+	}
+	if got := out.Detail["tier"]; got != "complex" {
+		t.Fatalf("Detail.tier = %v, want complex", got)
 	}
 }

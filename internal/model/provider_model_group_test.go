@@ -26,7 +26,7 @@ func mustCreatePM(t *testing.T, store *model.Store, provider, modelID string, cr
 	t.Helper()
 	m := &model.AIModel{
 		Provider: provider, ModelID: modelID, ModelName: modelID,
-		URL: "https://up.example/v1", CredentialID: credID, ProtocolType: "openai-completions",
+		URL: "https://up.example/v1", CredentialID: credID, Protocols: []string{"openai-completions"},
 		BillingMode: "per_token", QuotaDay: quotaDay, Enabled: true, UseUpstreamCost: useUpstreamCost,
 	}
 	if err := store.CreateProviderModel(testCtx(), m); err != nil {
@@ -49,8 +49,8 @@ func TestProviderModelGroup_CreateUpdateDelete(t *testing.T) {
 	store := newTestStore(t)
 	ctx := testCtx()
 	rows := []model.AIModel{
-		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1, ProtocolType: "openai-completions", QuotaDay: 0, Enabled: true, UseUpstreamCost: false},
-		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 2, ProtocolType: "openai-completions", QuotaDay: 0, Enabled: true, UseUpstreamCost: false},
+		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1, Protocols: []string{"openai-completions"}, QuotaDay: 0, Enabled: true, UseUpstreamCost: false},
+		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 2, Protocols: []string{"openai-completions"}, QuotaDay: 0, Enabled: true, UseUpstreamCost: false},
 	}
 	if err := store.CreateProviderModelGroup(ctx, rows, map[string]any{"quota_day": 0, "use_upstream_cost": false}); err != nil {
 		t.Fatalf("CreateProviderModelGroup: %v", err)
@@ -244,7 +244,7 @@ func TestProviderModelGroup_DeleteRefusesReferenced(t *testing.T) {
 		t.Fatalf("create service model: %v", err)
 	}
 	if err := store.CreateAIModelTarget(ctx, &model.AIModelTarget{
-		RouterID: svc.ID, UpstreamID: variant.ID, Scope: model.RouterScopeGlobal, Enabled: true,
+		RouterID: svc.ID, UpstreamID: variant.ID, Enabled: true,
 	}); err != nil {
 		t.Fatalf("create target: %v", err)
 	}
@@ -375,8 +375,8 @@ func TestProviderModelGroup_DeleteCascadesPricesWithReferencingUsage(t *testing.
 	store, dsn := newTestStoreAt(t)
 	ctx := testCtx()
 	rows := []model.AIModel{
-		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1, ProtocolType: "openai-completions", QuotaDay: -1, Enabled: true, UseUpstreamCost: true},
-		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 2, ProtocolType: "openai-completions", QuotaDay: -1, Enabled: true, UseUpstreamCost: true},
+		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1, Protocols: []string{"openai-completions"}, QuotaDay: -1, Enabled: true, UseUpstreamCost: true},
+		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 2, Protocols: []string{"openai-completions"}, QuotaDay: -1, Enabled: true, UseUpstreamCost: true},
 	}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("CreateProviderModelGroup: %v", err)
@@ -444,8 +444,8 @@ func TestProviderModelGroup_CreateConcurrentDuplicate(t *testing.T) {
 	ctx := testCtx()
 	makeRows := func(credA, credB uint) []model.AIModel {
 		return []model.AIModel{
-			{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: credA, ProtocolType: "openai-completions", QuotaDay: -1, Enabled: true, UseUpstreamCost: true},
-			{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: credB, ProtocolType: "openai-completions", QuotaDay: -1, Enabled: true, UseUpstreamCost: true},
+			{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: credA, Protocols: []string{"openai-completions"}, QuotaDay: -1, Enabled: true, UseUpstreamCost: true},
+			{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: credB, Protocols: []string{"openai-completions"}, QuotaDay: -1, Enabled: true, UseUpstreamCost: true},
 		}
 	}
 	groups := [][]model.AIModel{makeRows(1, 2), makeRows(3, 4)}

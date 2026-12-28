@@ -190,6 +190,17 @@ type Provider interface {
 		reqBody []byte,
 		customHeaders map[string]string,
 	) (result *CompletionResult, statusCode int, err error)
+
+	// Rerank sends a non-streaming Cohere-compatible rerank request and returns
+	// the raw JSON response body plus parsed usage. Only the OpenAI-compatible
+	// implementation backing cohere-rerank supports it; the others return
+	// ErrRerankNotSupported.
+	Rerank(
+		ctx context.Context,
+		apiKey, apiBase, model string,
+		reqBody []byte,
+		customHeaders map[string]string,
+	) (result *CompletionResult, statusCode int, err error)
 }
 
 // richErrorf 用英文文案替换上游实现里的 i18n 文案，并通过 %w 把 base 保留在
@@ -228,6 +239,10 @@ func GetProvider(modelType string) Provider {
 	case protocol.TypeOpenAIImages:
 		// 生图协议只有 OpenAI 兼容实现（转发时拼 /images/generations，供 ImageGenerations 用）；
 		// chat 入口已在协议守卫拒绝它，显式登记以免依赖 default 兜底。
+		return &OpenAIProvider{}
+	case protocol.TypeCohereRerank:
+		// 重排协议只有 OpenAI 兼容实现（转发时拼 /rerank，供 Rerank 用）；
+		// rerank 入口守卫保证只有该协议会走到这里。
 		return &OpenAIProvider{}
 	default:
 		return &OpenAIProvider{}
@@ -320,6 +335,18 @@ func DoSSRFProtectedRequest(req *http.Request, timeout time.Duration) (*http.Res
 	return httpClientForTimeout(timeout).Do(req)
 }
 
+// DoSSRFProtectedRequestWithRetry 与 DoSSRFProtectedRequest 相同，但按请求 ctx
+// 携带的重试预算（WithRetryBudget）在读取响应体前重发连接失败与 429/5xx/529。
+//
+// 仅用于自身没有外层重试循环的调用方（Anthropic 直通）；已有外层循环的路径
+// 必须使用单次语义的 DoSSRFProtectedRequest，避免双层重试叠加。
+func DoSSRFProtectedRequestWithRetry(req *http.Request, timeout time.Duration) (*http.Response, error) {
+	if err := validateOutboundURL(req.Context(), req.URL.String()); err != nil {
+		return nil, err
+	}
+	return sendWithRetry(req, httpClientForTimeout(timeout).Do)
+}
+
 // SSRFSafeTransport 返回拨号层 SSRF 防护的 http.RoundTripper：
 // 拨号时重解析并校验每个 IP（含永久拒绝集）。
 // 注意：URL 级校验与「跨主机重定向剥鉴权头」属于 http.Client.CheckRedirect，
@@ -342,8 +369,8 @@ var errSSRFBlocked = errors.New("target address not allowed")
 // 包级零值仍是严格模式（拒绝一切私网 / 回环目标）；产品默认由 cmd/aigate 依配置打开。
 var allowPrivateUpstreamsFlag atomic.Bool
 
-// SetAllowPrivateUpstreams 设置是否放行私网 / 回环上游地址（配置默认 true；
-// 仅当显式 -allow-private-upstreams=false 时保持严格模式）。
+// SetAllowPrivateUpstreams 设置是否放行私网 / 回环上游地址（生产默认 false；
+// -dev 下默认 true，显式 -allow-private-upstreams=true 时放行）。
 //
 // 置为 true 后，loopback（127.0.0.0/8、::1）、RFC1918（10/8、172.16/12、192.168/16）、
 // CGNAT（100.64.0.0/10）、198.18.0.0/15、ULA（fc00::/7）、2001:db8::/32 会被放行，
@@ -564,6 +591,13 @@ func validateOutboundURL(ctx context.Context, raw string) error {
 		}
 	}
 	return nil
+}
+
+// SSRFSafeDialContext 对 TCP 拨号做 DNS 重解析与 IP 校验（永久拒绝集 + 允许私网开关）。
+// 供非 HTTP 出站（如 SMTP）复用与 HTTP 出站一致的 SSRF 策略。
+func SSRFSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return ssrfSafeDialContext(dialer, true)(ctx, network, addr)
 }
 
 func ssrfSafeDialContext(

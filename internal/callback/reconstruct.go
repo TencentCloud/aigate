@@ -278,7 +278,8 @@ func reconstructAnthropicStream(body []byte) []byte {
 	return out
 }
 
-// reconstructResponsesStream 优先取 response.completed 的完整对象；缺失时拼文本增量。
+// reconstructResponsesStream 优先取终态事件（completed / incomplete / failed）的完整响应对象；
+// 缺失时拼文本增量。终态对象含 output（工具调用）与 usage，避免截断响应在投递内容里丢字段。
 func reconstructResponsesStream(body []byte) []byte {
 	var deltas strings.Builder
 	for _, data := range sseDataLines(body) {
@@ -291,7 +292,7 @@ func reconstructResponsesStream(body []byte) []byte {
 			continue
 		}
 		switch ev.Type {
-		case "response.completed":
+		case "response.completed", "response.incomplete", "response.failed":
 			if len(ev.Response) > 0 && json.Valid(ev.Response) {
 				return ev.Response
 			}

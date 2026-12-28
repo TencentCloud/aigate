@@ -88,8 +88,8 @@ export function JudgeConfig({
               </Field>
             </div>
             <Button
-              variant="ghost"
-              className="mt-1 text-red-600"
+              variant="danger-ghost"
+              className="mt-1"
               onClick={() => onChange({ ...config, criteria: criteria.filter((_, i) => i !== index) })}
             >
               {t("guardrail.binding.remove")}

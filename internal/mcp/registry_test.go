@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -47,6 +48,20 @@ func newTestStore(t *testing.T) (*model.Store, string) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return store, dsn
+}
+
+// mustEnsureTestOwner 保证固定 ID 的测试密钥属主用户存在且启用。
+func mustEnsureTestOwner(t *testing.T, store *model.Store, id uint) {
+	t.Helper()
+	if _, err := store.GetUserByID(context.Background(), id); err == nil {
+		return
+	} else if !model.IsNotFound(err) {
+		t.Fatalf("GetUserByID(%d): %v", id, err)
+	}
+	u := &model.User{ID: id, Username: "owner-" + strconv.Itoa(int(id))}
+	if err := store.CreateUser(context.Background(), u); err != nil {
+		t.Fatalf("CreateUser(%d): %v", id, err)
+	}
 }
 
 // openReadDB 打开指向同一 SQLite 文件的第二条连接，用于构造历史数据。

@@ -62,7 +62,7 @@ test("toggle guardrail enabled state", async ({ page, request }) => {
     })
     .toBe(false);
   // 请求方不能通过 metadata 关闭护栏，文案必须出现在开关旁。
-  await expect(page.getByText(/Requesters cannot disable guardrails through metadata/)).toBeVisible();
+  await expect(page.getByText(/This switch is the single control for enabling or disabling guardrails/)).toBeVisible();
 });
 
 // 从模板创建只覆盖 keyword：baseline-pii-protection 无参数、无 llm_enrichment，

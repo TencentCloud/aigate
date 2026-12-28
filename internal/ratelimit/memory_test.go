@@ -15,6 +15,7 @@ package ratelimit_test
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -236,6 +237,50 @@ func TestMemory_SnapshotCountsUnlimitedScopes(t *testing.T) {
 	got = mustSnapshot(t, lim, scopes, fixedNow)
 	if got[rpm.Key] != 2 || got[tpm.Key] != 20 {
 		t.Errorf("Snapshot after Settle = %v, want %s=2 %s=20", got, rpm.Key, tpm.Key)
+	}
+}
+
+// TestMemory_BucketLimitReclaimsExpired 校验桶表达到硬上限后会淘汰旧桶，且全部过期后会被回收。
+func TestMemory_BucketLimitReclaimsExpired(t *testing.T) {
+	lim := newTestMemory(t)
+	limit := ratelimit.MemoryBucketLimitForTest()
+	if limit <= 0 {
+		t.Fatalf("bucket limit = %d, want positive", limit)
+	}
+
+	keyAt := func(i int) string {
+		return "login:ip_email:203.0.113.1:" + strconv.Itoa(i) + "@example.com"
+	}
+	for i := 0; i < limit; i++ {
+		scope := ratelimit.Scope{Kind: ratelimit.RPM, Key: keyAt(i), Limit: 60}
+		if d := mustReserve(t, lim, []ratelimit.Scope{scope}, 0, fixedNow); !d.Allowed {
+			t.Fatalf("fill Reserve #%d rejected: %+v", i, d)
+		}
+	}
+	if got := ratelimit.MemoryBucketCountForTest(lim); got != limit {
+		t.Fatalf("bucket count after fill = %d, want %d", got, limit)
+	}
+
+	// 已满时再新建桶：必须淘汰旧桶而不是继续增长。
+	overflow := ratelimit.Scope{Kind: ratelimit.RPM, Key: keyAt(limit), Limit: 60}
+	if d := mustReserve(t, lim, []ratelimit.Scope{overflow}, 0, fixedNow); !d.Allowed {
+		t.Fatalf("overflow Reserve rejected: %+v", d)
+	}
+	if got := ratelimit.MemoryBucketCountForTest(lim); got != limit {
+		t.Fatalf("bucket count after overflow = %d, want bounded %d", got, limit)
+	}
+
+	// 所有旧桶过期后，下一次 Reserve 应回收过期桶，只留下本次新建的桶。
+	later := fixedNow.Add(ratelimit.Window)
+	fresh := ratelimit.Scope{Kind: ratelimit.RPM, Key: "login:ip_email:203.0.113.2:fresh@example.com", Limit: 60}
+	if d := mustReserve(t, lim, []ratelimit.Scope{fresh}, 0, later); !d.Allowed {
+		t.Fatalf("fresh Reserve rejected: %+v", d)
+	}
+	if got := ratelimit.MemoryBucketCountForTest(lim); got != 1 {
+		t.Errorf("bucket count after expiry = %d, want 1", got)
+	}
+	if got := mustSnapshot(t, lim, []ratelimit.Scope{fresh}, later); got[fresh.Key] != 1 {
+		t.Errorf("Snapshot = %v, want %s=1", got, fresh.Key)
 	}
 }
 

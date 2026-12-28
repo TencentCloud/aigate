@@ -140,3 +140,96 @@ func TestUserQuota_ExposesUnit(t *testing.T) {
 		t.Errorf("token rule view mismatch, got %+v", u)
 	}
 }
+
+// TestQuota_UserTokenRulesPrecedence 覆盖配额视图的规则 fallback：
+// 个人规则 → 组默认策略 → 站点默认规则；空串/非法 JSON 视为未配置。
+func TestQuota_UserTokenRulesPrecedence(t *testing.T) {
+	t.Run("personal rules take precedence", func(t *testing.T) {
+		srv, store := newTestServer(t)
+		setDefaultQuotaRules(t, store, `[{"mode":"year","limit":9000}]`)
+		gid := seedGroup(t, store, "team-a", `[{"mode":"day","limit":1000}]`)
+		uid, token := seedUser(t, store, "alice", model.RoleUser, gid, true)
+		setUserQuotaRules(t, store, uid, `[{"mode":"month","limit":5000}]`)
+		seedUsage(t, store, uid, 11, gid, 31, 100, time.Now().UTC())
+
+		status, body := doRequest(t, srv, http.MethodGet, "/api/user/quota", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		got := mustDecode[quotaResp](t, body)
+		if got.UserID != uid || len(got.Usages) != 1 {
+			t.Fatalf("quota response mismatch: %+v", got)
+		}
+		if u := got.Usages[0]; u.Mode != "month" || u.Limit != 5000 || u.Used != "100" || !u.Active {
+			t.Fatalf("personal rule view mismatch: %+v", u)
+		}
+	})
+
+	t.Run("group rules used when personal rules unset", func(t *testing.T) {
+		srv, store := newTestServer(t)
+		setDefaultQuotaRules(t, store, `[{"mode":"year","limit":9000}]`)
+		gid := seedGroup(t, store, "team-a", `[{"mode":"day","limit":1000}]`)
+		uid, token := seedUser(t, store, "alice", model.RoleUser, gid, true)
+		seedUsage(t, store, uid, 11, gid, 31, 100, time.Now().UTC())
+
+		status, body := doRequest(t, srv, http.MethodGet, "/api/user/quota", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		got := mustDecode[quotaResp](t, body)
+		if len(got.Usages) != 1 {
+			t.Fatalf("rule count: want 1, got %d, response: %s", len(got.Usages), body)
+		}
+		if u := got.Usages[0]; u.Mode != "day" || u.Limit != 1000 || u.Used != "100" || !u.Active {
+			t.Fatalf("group rule view mismatch: %+v", u)
+		}
+	})
+
+	t.Run("global default used when personal and group rules unset", func(t *testing.T) {
+		srv, store := newTestServer(t)
+		setDefaultQuotaRules(t, store, `[{"mode":"year","limit":9000}]`)
+		gid := seedGroup(t, store, "team-a", "")
+		uid, token := seedUser(t, store, "alice", model.RoleUser, gid, true)
+		seedUsage(t, store, uid, 11, gid, 31, 100, time.Now().UTC())
+
+		status, body := doRequest(t, srv, http.MethodGet, "/api/user/quota", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		got := mustDecode[quotaResp](t, body)
+		if len(got.Usages) != 1 {
+			t.Fatalf("rule count: want 1, got %d, response: %s", len(got.Usages), body)
+		}
+		if u := got.Usages[0]; u.Mode != "year" || u.Limit != 9000 || u.Used != "100" || !u.Active {
+			t.Fatalf("global default rule view mismatch: %+v", u)
+		}
+	})
+
+	t.Run("invalid group rules fall back to global default", func(t *testing.T) {
+		srv, store := newTestServer(t)
+		setDefaultQuotaRules(t, store, `[{"mode":"year","limit":9000}]`)
+		gid := seedGroup(t, store, "team-a", `{"mode":"day"}`)
+		uid, token := seedUser(t, store, "alice", model.RoleUser, gid, true)
+		seedUsage(t, store, uid, 11, gid, 31, 100, time.Now().UTC())
+
+		status, body := doRequest(t, srv, http.MethodGet, "/api/user/quota", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		got := mustDecode[quotaResp](t, body)
+		if len(got.Usages) != 1 || got.Usages[0].Mode != "year" || got.Usages[0].Limit != 9000 {
+			t.Fatalf("global fallback view mismatch: %+v", got)
+		}
+	})
+}
+
+// setUserQuotaRules 设置用户个人配额规则。
+func setUserQuotaRules(t *testing.T, store *model.Store, userID uint, rules string) {
+	t.Helper()
+	if _, err := store.UpdateUser(context.Background(), userID, map[string]any{"token_quota_rules": rules}); err != nil {
+		t.Fatalf("update user quota rules: %v", err)
+	}
+}
+
+// setDefaultQuotaRules 设置站点默认用户配额规则。
+func setDefaultQuotaRules(t *testing.T, store *model.Store, rules string) {
+	t.Helper()
+	if _, err := store.GetSettings(context.Background()); err != nil {
+		t.Fatalf("get settings: %v", err)
+	}
+	if _, err := store.UpdateSettings(context.Background(), map[string]any{"default_token_quota_rules": rules}); err != nil {
+		t.Fatalf("update default quota rules: %v", err)
+	}
+}

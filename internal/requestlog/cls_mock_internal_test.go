@@ -59,6 +59,8 @@ type mockCLS struct {
 	lastSearchQuery string
 	lastLimit       int64
 	lastOffset      uint64
+	// modifyFields 记录最后一次 ModifyIndex 提交的索引字段（key -> Type）。
+	modifyFields map[string]string
 }
 
 func (m *mockCLS) handler(t *testing.T) http.HandlerFunc {
@@ -92,6 +94,26 @@ func (m *mockCLS) handler(t *testing.T) http.HandlerFunc {
 			if m.failModify {
 				writeCLSError(w, "FailedOperation", "modify failed")
 				return
+			}
+			body, _ := readAll(r)
+			var req struct {
+				Rule struct {
+					KeyValue struct {
+						KeyValues []struct {
+							Key   string
+							Value struct {
+								Type string
+							}
+						}
+					}
+				}
+			}
+			if err := json.Unmarshal(body, &req); err != nil {
+				t.Errorf("decode ModifyIndex request: %v", err)
+			}
+			m.modifyFields = make(map[string]string, len(req.Rule.KeyValue.KeyValues))
+			for _, kv := range req.Rule.KeyValue.KeyValues {
+				m.modifyFields[kv.Key] = kv.Value.Type
 			}
 			writeCLSResponse(w, map[string]any{"TopicId": "t1"})
 		case "UploadLog":
@@ -243,6 +265,12 @@ func TestCLSInitFillsMissingIndexFields(t *testing.T) {
 	if m.modifyCalls != 1 {
 		t.Errorf("ModifyIndex calls = %d, want 1 (missing fields)", m.modifyCalls)
 	}
+	if got := m.modifyFields["provider_model_id"]; got != "long" {
+		t.Errorf("ModifyIndex provider_model_id type = %q, want %q", got, "long")
+	}
+	if got := m.modifyFields["id"]; got != "text" {
+		t.Errorf("ModifyIndex 应保留已有字段 id type = %q, want %q", got, "text")
+	}
 }
 
 func TestCLSInitRejectsAuthFailure(t *testing.T) {
@@ -321,7 +349,7 @@ func TestCLSWritePropagatesError(t *testing.T) {
 }
 
 func TestCLSSearchPaginationAndCount(t *testing.T) {
-	doc := `{"id":"rid","created_at":"2026-12-07T10:00:00Z","model":"gpt-4","status_code":200}`
+	doc := `{"id":"rid","created_at":"2026-12-07T10:00:00Z","model":"gpt-4","provider_model_id":22,"status_code":200}`
 	m := &mockCLS{indexExists: true, searchResults: []string{doc}, searchTotal: 42}
 	startMockCLS(t, m)
 	p := &clsPlugin{}
@@ -329,7 +357,7 @@ func TestCLSSearchPaginationAndCount(t *testing.T) {
 		t.Fatalf("Init() error: %v", err)
 	}
 
-	page, err := p.Search(context.Background(), Query{Page: 3, PageSize: 20, Model: "gpt-4"})
+	page, err := p.Search(context.Background(), Query{Page: 3, PageSize: 20, Model: "gpt-4", ProviderModelID: 22})
 	if err != nil {
 		t.Fatalf("Search() error: %v", err)
 	}
@@ -342,11 +370,14 @@ func TestCLSSearchPaginationAndCount(t *testing.T) {
 	if len(page.Rows) != 1 || page.Rows[0].ID != "rid" {
 		t.Fatalf("Rows = %+v, want one row id=rid", page.Rows)
 	}
+	if page.Rows[0].ProviderModelID != 22 {
+		t.Errorf("Row.ProviderModelID = %d, want 22", page.Rows[0].ProviderModelID)
+	}
 	if m.lastLimit != 20 || m.lastOffset != 40 {
 		t.Errorf("Limit/Offset = %d/%d, want 20/40", m.lastLimit, m.lastOffset)
 	}
-	if m.lastSearchQuery != `model:"gpt-4"` {
-		t.Errorf("QueryString = %q, want %q", m.lastSearchQuery, `model:"gpt-4"`)
+	if m.lastSearchQuery != `model:"gpt-4" AND provider_model_id:22` {
+		t.Errorf("QueryString = %q, want %q", m.lastSearchQuery, `model:"gpt-4" AND provider_model_id:22`)
 	}
 }
 

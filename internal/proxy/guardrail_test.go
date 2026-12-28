@@ -36,6 +36,7 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/billing"
 	"aigate/internal/event"
 	"aigate/internal/guardrail"
@@ -65,8 +66,7 @@ func newGuardrailEnv(
 	store, dsn := newTestStore(t)
 	upstream, rec := startUpstream(t, respond)
 
-	usage := proxy.NewUsageWriter(store, 0, nil)
-	usage.Start()
+	usage := accounting.NewRecorder(store, nil)
 
 	eng := proxy.StartGuardrailEngineForTest(t, store)
 
@@ -567,7 +567,7 @@ var hex32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // 未装配中间件时由护栏自己生成 32 位 hex。
 func TestRequestIDNotOverwritten(t *testing.T) {
 	collector := &requestIDCollector{}
-	mw := func(next http.Handler) http.Handler { return requestlog.Middleware(next, collector) }
+	mw := func(next http.Handler) http.Handler { return requestlog.Middleware(next, collector, 1<<20) }
 
 	e, eng := newGuardrailEnv(t, respondConstantJSON(http.StatusOK, okChatBodyHello), mw)
 	proxy.CreateKeywordGuardrailForTest(t, e.store, proxy.KeywordGuardrailSpec{

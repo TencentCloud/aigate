@@ -108,12 +108,12 @@ func m3bImportPayload(dryRun bool, upstreamURL string) map[string]any {
 			{
 				"provider": "mock", "model_id": "m3b-legacy", "model_name": "m3b-legacy",
 				"url": upstreamURL + "/v1", "credential": "m3b-legacy-cred",
-				"model_type": "openai-completions", "quota_day": -1, "enabled": true,
+				"protocol_types": []string{"openai-completions"}, "quota_day": -1, "enabled": true,
 			},
 			{
 				"provider": "mock", "model_id": "m3b-decider", "model_name": "m3b-decider",
 				"url": upstreamURL + "/v1", "credential": "m3b-legacy-cred",
-				"model_type": "openai-decisions", "quota_day": -1, "enabled": true,
+				"protocol_types": []string{"openai-decisions"}, "quota_day": -1, "enabled": true,
 			},
 		},
 		"service_models": []map[string]any{ // renamed:asserts-absence
@@ -122,13 +122,13 @@ func m3bImportPayload(dryRun bool, upstreamURL string) map[string]any {
 				// 站点级决策模型引用：这里填一个不存在的 ID 也能通过（ValidateConfig 只做
 				// 必填/未知字段/取值校验，不做表引用检查）。真正转发不经过决策模型，因为
 				// 候选集只有一个边，selectCandidate 会直接选它。
-				"routing_strategy_args": `{"decision_model_id":1}`,
+				"routing_strategy_args": `{"decision_model_id":1,"tiers":[{"id":"simple","name":"SIMPLE"},{"id":"medium","name":"MEDIUM"},{"id":"complex","name":"COMPLEX"}],"fallback_tier":"medium"}`,
 			},
 		},
 		"targets": []map[string]any{
 			{
 				"service_model": "m3b-legacy", "provider": "mock", "model_id": "m3b-legacy",
-				"scope": "global", "scope_id": 0, "priority": 0, "enabled": true,
+				"priority": 0, "enabled": true, "tier": "medium",
 			},
 		},
 		"keys": []map[string]any{
@@ -162,8 +162,10 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 		unlimG   int64
 	)
 
-	t.Run("1. create the user and the groups (limited day=5 / explicitly unlimited)", func(t *testing.T) {
-		limitedG = m2CreateGroup(t, gw.baseURL, adminAuth, "m2-limited", `[{"mode":"day","limit":5}]`)
+	t.Run("1. create the user and the groups (limited day=20 / explicitly unlimited)", func(t *testing.T) {
+		// 准入按「输入估算 + 输出预留」预占：请求显式给 max_tokens=10 时估算约 11 tokens，
+		// 日限 20 让首请求可准入，同时首请求实际记入 18 tokens 后第二次准入（18+11>20）必被拒。
+		limitedG = m2CreateGroup(t, gw.baseURL, adminAuth, "m2-limited", `[{"mode":"day","limit":20}]`)
 		unlimG = m2CreateGroup(t, gw.baseURL, adminAuth, "m2-unlimited", `[]`)
 
 		u := createUser(t, gw.baseURL, "m2-user", limitedG)
@@ -177,14 +179,15 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 			_, key := m2CreateKey(t, gw.baseURL, adminAuth, userID, limitedG, serviceModelID)
 
 			status, _, body := m2PostChatWithHeader(t, gw.baseURL, key, map[string]any{
-				"model":    downstreamName,
-				"messages": []map[string]string{{"role": "user", "content": "hi"}},
+				"model":      downstreamName,
+				"max_tokens": 10,
+				"messages":   []map[string]string{{"role": "user", "content": "hi"}},
 			})
 			if status != http.StatusOK {
 				t.Fatalf("the first request from the limited group expected 200, got %d, response: %s", status, body)
 			}
 
-			// 日限 5，本次即将记入 18 tokens；等待异步落库后再发第二次。
+			// 日限 20，本次记入 18 tokens；等待账本落库后再发第二次（18+11 超过 20）。
 			waitFor(t, "the limited-group usage is persisted", usagePollTimeout, func() error {
 				var resp struct {
 					Total int64 `json:"total"`
@@ -199,8 +202,9 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 			})
 
 			status, header, body := m2PostChatWithHeader(t, gw.baseURL, key, map[string]any{
-				"model":    downstreamName,
-				"messages": []map[string]string{{"role": "user", "content": "hi again"}},
+				"model":      downstreamName,
+				"max_tokens": 10,
+				"messages":   []map[string]string{{"role": "user", "content": "hi again"}},
 			})
 			if status != http.StatusTooManyRequests {
 				t.Fatalf("the exceeding request expected 429, got %d, response: %s", status, body)
@@ -245,10 +249,6 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 			return nil
 		})
 
-		st, b := doRequest(t, http.MethodGet, gw.baseURL+"/admin/usage/summary?group_by=model", adminAuth, nil)
-		if st != http.StatusOK {
-			t.Fatalf("GET /admin/usage/summary expected 200, got %d, response: %s", st, b)
-		}
 		var resp struct {
 			GroupBy string `json:"group_by"`
 			Rows    []struct {
@@ -257,12 +257,19 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 				RequestCount    int64 `json:"request_count"`
 			} `json:"rows"`
 		}
-		if err := json.Unmarshal(b, &resp); err != nil {
-			t.Fatalf("failed to parse summary response: %v, response: %s", err, b)
-		}
-		if resp.GroupBy != "model" || len(resp.Rows) == 0 {
-			t.Fatalf("summary should be grouped by model and contain rows, got: %+v", resp)
-		}
+		waitFor(t, "admin usage summary is persisted", usagePollTimeout, func() error {
+			st, b := doRequest(t, http.MethodGet, gw.baseURL+"/admin/usage/summary?group_by=model", adminAuth, nil)
+			if st != http.StatusOK {
+				return fmt.Errorf("GET /admin/usage/summary returned %d: %s", st, b)
+			}
+			if err := json.Unmarshal(b, &resp); err != nil {
+				return err
+			}
+			if resp.GroupBy != "model" || len(resp.Rows) == 0 {
+				return fmt.Errorf("summary not persisted yet: %+v", resp)
+			}
+			return nil
+		})
 		if resp.Rows[0].TotalTokens <= 0 || resp.Rows[0].RequestCount <= 0 {
 			t.Errorf("summary rows should contain a positive token count and request count, got: %+v", resp.Rows[0])
 		}
@@ -281,7 +288,7 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 			t.Fatalf("unexpected me response: %+v (err=%v), response: %s", me, err, b)
 		}
 
-		// 配额视图：解析组策略（day/5），用量为该用户全部用量（>0）。
+		// 配额视图：解析组策略（day/20），用量为该用户全部用量（>0）。
 		st, b = doRequest(t, http.MethodGet, gw.baseURL+"/api/user/quota", userTok, nil)
 		if st != http.StatusOK {
 			t.Fatalf("GET /api/user/quota expected 200, got %d, response: %s", st, b)
@@ -301,7 +308,7 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 		if q.UserID != userID || len(q.Usages) != 1 {
 			t.Fatalf("unexpected quota view: %+v, response: %s", q, b)
 		}
-		if u := q.Usages[0]; u.Mode != "day" || u.Limit != 5 || !u.Active {
+		if u := q.Usages[0]; u.Mode != "day" || u.Limit != 20 || !u.Active {
 			t.Errorf("unexpected quota entry: %+v", u)
 		}
 		used, err := strconv.ParseInt(q.Usages[0].Used, 10, 64)
@@ -310,8 +317,8 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 		}
 
 		// 行级隔离：user 角色传他人 user_id 被忽略，仍只返回自己的记录。
-		// 用量为异步写入，且 ListUsageLogs 的 Count 与 Find 是两条独立 SQL：
-		// 必须轮询到 total 与 logs 数组一致且都达到 2 条，避免读到「total 落后于 rows」的中间态。
+		// 账本行在成功终态前已同步入账；但 ListUsageLogs 的 Count 与 Find 是两条独立 SQL，
+		// 这里仍轮询到 total 与 logs 数组一致且都达到 2 条，避免并发写入时读到中间态。
 		var logs struct {
 			Total int64 `json:"total"`
 			Logs  []struct {
@@ -343,7 +350,7 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 			}
 		}
 
-		// 管理员可显式查询指定用户；同样等异步写入稳定后再断言。
+		// 管理员可显式查询指定用户；等查询结果稳定后再断言。
 		var adminLogs struct {
 			Total int64 `json:"total"`
 			Logs  []struct {
@@ -371,20 +378,25 @@ func TestE2E_Admin_QuotaAndUsage(t *testing.T) {
 		})
 
 		// by-model 固定按模型聚合。
-		st, b = doRequest(t, http.MethodGet, gw.baseURL+"/api/user/usage/by-model", userTok, nil)
-		if st != http.StatusOK {
-			t.Fatalf("GET /api/user/usage/by-model expected 200, got %d, response: %s", st, b)
-		}
 		var byModel struct {
 			GroupBy string `json:"group_by"`
 			Rows    []struct {
 				TotalTokens int64 `json:"total_tokens"`
 			} `json:"rows"`
 		}
-		if err := json.Unmarshal(b, &byModel); err != nil || byModel.GroupBy != "model" || len(byModel.Rows) == 0 ||
-			byModel.Rows[0].TotalTokens <= 0 {
-			t.Fatalf("unexpected by-model response: %+v (err=%v), response: %s", byModel, err, b)
-		}
+		waitFor(t, "user usage by-model is persisted", usagePollTimeout, func() error {
+			st, b := doRequest(t, http.MethodGet, gw.baseURL+"/api/user/usage/by-model", userTok, nil)
+			if st != http.StatusOK {
+				return fmt.Errorf("GET /api/user/usage/by-model returned %d: %s", st, b)
+			}
+			if err := json.Unmarshal(b, &byModel); err != nil {
+				return err
+			}
+			if byModel.GroupBy != "model" || len(byModel.Rows) == 0 || byModel.Rows[0].TotalTokens <= 0 {
+				return fmt.Errorf("by-model not persisted yet: %+v", byModel)
+			}
+			return nil
+		})
 	})
 }
 
@@ -402,12 +414,12 @@ func TestE2E_Admin_KeyLevelQuota(t *testing.T) {
 		"openai-completions", nil)
 
 	t.Run("6. key-level quota: token_quota_rules on the key -> 429 with Retry-After", func(t *testing.T) {
-		// 独立用户（无分组，避免用户级规则干扰），仅密钥级 day=5。
+		// 独立用户（无分组，避免用户级规则干扰），仅密钥级 day=20（max_tokens=10 时估算约 11）。
 		u := createUser(t, gw.baseURL, "m2-keyquota-user", 0)
 
 		created := createKey(t, gw.baseURL, map[string]any{
 			"name": "m2-keyquota", "user_id": u.ID,
-			"token_quota_rules": `[{"mode":"day","limit":5}]`,
+			"token_quota_rules": `[{"mode":"day","limit":20}]`,
 			"bindings":          []map[string]any{{"service_model_id": serviceModelID}},
 		})
 		if created.Token == "" {
@@ -415,13 +427,14 @@ func TestE2E_Admin_KeyLevelQuota(t *testing.T) {
 		}
 
 		st, _, b := m2PostChatWithHeader(t, gw.baseURL, created.Token, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi"}},
 		})
 		if st != http.StatusOK {
 			t.Fatalf("the first key-level request expected 200, got %d, response: %s", st, b)
 		}
-		// 日限 5，本次即将记入 18 tokens；等待该密钥用量异步落库后再发第二次。
+		// 日限 20，本次记入 18 tokens；等待该密钥账本落库后再发第二次（18+11 超过 20）。
 		waitFor(t, "the key usage is persisted", usagePollTimeout, func() error {
 			st, b := doRequest(
 				t,
@@ -446,8 +459,9 @@ func TestE2E_Admin_KeyLevelQuota(t *testing.T) {
 		})
 
 		st, header, b := m2PostChatWithHeader(t, gw.baseURL, created.Token, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi again"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi again"}},
 		})
 		if st != http.StatusTooManyRequests {
 			t.Fatalf("the key-level exceeding request expected 429, got %d, response: %s", st, b)
@@ -474,10 +488,10 @@ func TestE2E_Admin_GroupQuotaOverride(t *testing.T) {
 	_, serviceModelID, downstreamName := newDownstream(t, gw.baseURL, openAIModelID, mock.URL()+"/v1",
 		"openai-completions", nil)
 
-	t.Run("7. group-level global quota override: the group's own rules apply and count per group", func(t *testing.T) {
-		// 组 G 显式全局规则（day=5）；站点保持默认不限 → 只有组规则生效。
+	t.Run("7. group shared quota: the group's own rules apply and count per group", func(t *testing.T) {
+		// 组 G 显式组预算（day=20，max_tokens=10 时估算约 11）；站点保持默认不限 → 只有组预算生效。
 		g := struct{ ID int64 }{ID: createGroupWith(t, gw.baseURL, "m2-goverride", map[string]any{
-			"global_token_quota_rules": `[{"mode":"day","limit":5}]`,
+			"global_token_quota_rules": `[{"mode":"day","limit":20}]`,
 		})}
 		var body []byte
 		_ = body
@@ -487,8 +501,9 @@ func TestE2E_Admin_GroupQuotaOverride(t *testing.T) {
 		_, key := m2CreateKey(t, gw.baseURL, adminAuth, u.ID, g.ID, serviceModelID)
 
 		st, _, b := m2PostChatWithHeader(t, gw.baseURL, key, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi"}},
 		})
 		if st != http.StatusOK {
 			t.Fatalf("the first request under the group override expected 200, got %d, response: %s", st, b)
@@ -517,14 +532,15 @@ func TestE2E_Admin_GroupQuotaOverride(t *testing.T) {
 		})
 
 		st, _, b = m2PostChatWithHeader(t, gw.baseURL, key, map[string]any{
-			"model":    downstreamName,
-			"messages": []map[string]string{{"role": "user", "content": "hi again"}},
+			"model":      downstreamName,
+			"max_tokens": 10,
+			"messages":   []map[string]string{{"role": "user", "content": "hi again"}},
 		})
 		if st != http.StatusTooManyRequests {
 			t.Fatalf("the group-override exceeding request expected 429, got %d, response: %s", st, b)
 		}
-		if !bytes.Contains(b, []byte("Global token quota exceeded")) {
-			t.Errorf("the 429 response should contain %q, response: %s", "Global token quota exceeded", b)
+		if !bytes.Contains(b, []byte("Group token quota exceeded")) {
+			t.Errorf("the 429 response should contain %q, response: %s", "Group token quota exceeded", b)
 		}
 	})
 }
@@ -594,8 +610,8 @@ func TestE2E_Admin_CredentialAndImport(t *testing.T) {
 			if err := db.QueryRow(`SELECT secrets_json FROM credentials WHERE id = ?`, credID).Scan(&secrets); err != nil {
 				t.Fatalf("failed to read credentials.secrets_json directly: %v", err)
 			}
-			if !strings.HasPrefix(secrets, "enc:v1:") {
-				t.Errorf("credentials.secrets_json expected ciphertext with the enc:v1: prefix, got %q", secrets)
+			if !strings.HasPrefix(secrets, "enc:v2:") {
+				t.Errorf("credentials.secrets_json expected ciphertext with the enc:v2: prefix, got %q", secrets)
 			}
 			if strings.Contains(secrets, credSecretE2E) {
 				t.Errorf("credentials.secrets_json contains plaintext: %q", secrets)
@@ -705,13 +721,13 @@ func TestE2E_Admin_CredentialAndImport(t *testing.T) {
 			}
 
 			downModelRowID = createModel(t, gw.baseURL, adminAuth, map[string]any{
-				"provider":   "mock",
-				"model_id":   "mock-down-e2e",
-				"model_name": "mock-down-e2e",
-				"url":        "http://127.0.0.1:1/v1",
-				"model_type": "openai-completions",
-				"quota_day":  -1,
-				"enabled":    true,
+				"provider":       "mock",
+				"model_id":       "mock-down-e2e",
+				"model_name":     "mock-down-e2e",
+				"url":            "http://127.0.0.1:1/v1",
+				"protocol_types": []string{"openai-completions"},
+				"quota_day":      -1,
+				"enabled":        true,
 			})
 			// 不可达也是 HTTP 200（结论在响应体里），因此 CLI 仍应退出 0 并原样输出该结论。
 			var down connectivityResult
@@ -775,25 +791,31 @@ func TestE2E_Admin_CredentialAndImport(t *testing.T) {
 			}
 			return nil
 		})
-		status, body = doRequest(
-			t,
-			http.MethodGet,
-			fmt.Sprintf("%s/api/user/keys/%d/usage", gw.baseURL, trendKeyID),
-			u.Token,
-			nil,
-		)
-		if status != http.StatusOK {
-			t.Fatalf("GET /api/user/keys/{id}/usage expected 200, got %d, response: %s", status, body)
-		}
 		var trend struct {
 			KeyID uint `json:"key_id"`
 			Rows  []struct {
 				TotalTokens int64 `json:"total_tokens"`
 			} `json:"rows"`
 		}
-		if err := json.Unmarshal(body, &trend); err != nil || len(trend.Rows) == 0 || trend.Rows[0].TotalTokens <= 0 {
-			t.Fatalf("unexpected trend response: %+v (err=%v), response: %s", trend, err, body)
-		}
+		waitFor(t, "the key trend usage is persisted", usagePollTimeout, func() error {
+			st, b := doRequest(
+				t,
+				http.MethodGet,
+				fmt.Sprintf("%s/api/user/keys/%d/usage", gw.baseURL, trendKeyID),
+				u.Token,
+				nil,
+			)
+			if st != http.StatusOK {
+				return fmt.Errorf("GET /api/user/keys/{id}/usage returned %d: %s", st, b)
+			}
+			if err := json.Unmarshal(b, &trend); err != nil {
+				return err
+			}
+			if len(trend.Rows) == 0 || trend.Rows[0].TotalTokens <= 0 {
+				return fmt.Errorf("trend not persisted yet: %+v", trend)
+			}
+			return nil
+		})
 	})
 }
 
@@ -876,11 +898,11 @@ func TestE2E_Admin_KeyTTLAndBindingPromotion(t *testing.T) {
 			t, gw.baseURL, "m3b-priority", openAIMock.URL()+"/v1", "openai-completions", nil)
 		modelB := createModel(t, gw.baseURL, adminAuth, map[string]any{
 			"provider": "mock", "model_id": "m3b-priority-b", "model_name": "m3b-priority-b",
-			"url":        openAIMock.URL() + "/v1",
-			"model_type": "openai-completions", "quota_day": -1, "enabled": true,
+			"url":            openAIMock.URL() + "/v1",
+			"protocol_types": []string{"openai-completions"}, "quota_day": -1, "enabled": true,
 		})
 		// 第二条边优先级更大：候选按 (priority, provider_model_id) 排序，它排在后面。
-		createTarget(t, gw.baseURL, serviceModelID, modelB, "global", 5)
+		createTarget(t, gw.baseURL, serviceModelID, modelB, 5)
 
 		key := createKey(t, gw.baseURL, map[string]any{
 			"name": "m3b-priority-key", "user_id": 1,
@@ -961,12 +983,12 @@ func TestE2E_Admin_ModelsAndForwardingFixture(t *testing.T) {
 	)
 
 	t.Run("1. create two models", func(t *testing.T) {
-		// OpenAI 兼容端点的 base url 带 /v1，网关会拼 /chat/completions。
+		// OpenAI 兼容端点的 base url 带 /v1，网关直接拼 /chat/completions（无版本段时补 /v1）。
 		openAIModelRowID, openAIServiceModelID, openAIDownstreamName = newDownstream(
 			t, gw.baseURL, openAIModelID, openAIMock.URL()+"/v1", "openai-completions", nil)
 		t.Logf("OpenAI-type model row id=%d", openAIModelRowID)
 
-		// Anthropic 端点不带 /v1，网关会拼 /v1/messages。
+		// Anthropic 端点不带 /v1，网关会补 /v1 再拼 /messages。
 		anthropicModelRowID, anthropicServiceModelID, anthropicDownstreamName = newDownstream(
 			t, gw.baseURL, anthropicModelID, anthropicMock.URL(), "anthropic-messages", nil)
 		t.Logf("Anthropic-type model row id=%d", anthropicModelRowID)
@@ -987,8 +1009,8 @@ func TestE2E_Admin_ModelsAndForwardingFixture(t *testing.T) {
 				{"service_model_id": anthropicServiceModelID},
 			},
 		})
-		if !strings.HasPrefix(resp.Token, "sk-") {
-			t.Fatalf("the token returned by key creation should start with sk-, got: %q", resp.Token)
+		if !strings.HasPrefix(resp.Token, "sk-ag-") {
+			t.Fatalf("the token returned by key creation should start with sk-ag-, got: %q", resp.Token)
 		}
 		if resp.ProxyTokenPrefix == "" {
 			t.Fatal("key creation response is missing proxy_token_prefix")
@@ -1157,7 +1179,7 @@ func TestE2E_Admin_ModelsAndForwardingFixture(t *testing.T) {
 		}
 	})
 
-	t.Run("9. usage is persisted asynchronously", func(t *testing.T) {
+	t.Run("9. usage is booked synchronously and daily projections land", func(t *testing.T) {
 		db := openE2EDB(t, dsn)
 		waitFor(t, "database reachable", usagePollTimeout, db.Ping)
 
@@ -1306,13 +1328,13 @@ func TestE2E_Admin_AutoServiceModelFlow(t *testing.T) {
 	// 上游会共享同一个自动实例并累积多条自动候选边，这里要断言「恰好一条」。
 	modelID := uniqueServiceModelName("auto-flow")
 	providerModelID := createModel(t, gw.baseURL, adminToken, map[string]any{
-		"provider":   "mock",
-		"model_id":   modelID,
-		"model_name": modelID,
-		"url":        mock.URL() + "/v1",
-		"model_type": "openai-completions",
-		"quota_day":  -1,
-		"enabled":    true,
+		"provider":       "mock",
+		"model_id":       modelID,
+		"model_name":     modelID,
+		"url":            mock.URL() + "/v1",
+		"protocol_types": []string{"openai-completions"},
+		"quota_day":      -1,
+		"enabled":        true,
 	})
 	autoName := "mock/" + modelID
 

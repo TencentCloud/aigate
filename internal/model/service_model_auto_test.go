@@ -30,10 +30,10 @@ func TestCreateProviderModelGroupAutoCreatesServiceModel(t *testing.T) {
 	ctx := testCtx()
 	rows := []model.AIModel{
 		{Provider: "openai", ModelID: "gpt-5", ModelName: "GPT 5", URL: "https://up/v1", CredentialID: 1,
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true, ContextWindow: 128000,
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true, ContextWindow: 128000,
 			MaxOutputTokens: 8192, SupportsImage: true, EffortLevels: "low,high"},
 		{Provider: "openai", ModelID: "gpt-5", ModelName: "GPT 5", URL: "https://up/v1", CredentialID: 2,
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true, ContextWindow: 128000,
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true, ContextWindow: 128000,
 			MaxOutputTokens: 8192, SupportsImage: true, EffortLevels: "low,high"},
 	}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
@@ -54,8 +54,7 @@ func TestCreateProviderModelGroupAutoCreatesServiceModel(t *testing.T) {
 		t.Fatalf("targets = %+v err=%v", targets, err)
 	}
 	for _, tg := range targets {
-		if tg.Scope != model.RouterScopeGlobal || tg.ScopeID != 0 || tg.Priority != 0 ||
-			!tg.Enabled || !tg.AutoCreated {
+		if tg.Priority != 0 || !tg.Enabled || !tg.AutoCreated {
 			t.Fatalf("auto target = %+v", tg)
 		}
 	}
@@ -66,7 +65,7 @@ func TestAddProviderModelVariantAppendsAutoTarget(t *testing.T) {
 	ctx := testCtx()
 	rows := []model.AIModel{{
 		Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -95,7 +94,7 @@ func TestEnsureSkipsExistingManualSameNameServiceModel(t *testing.T) {
 	}
 	rows := []model.AIModel{{
 		Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -115,13 +114,9 @@ func TestEnsureSkipsExistingManualSameNameServiceModel(t *testing.T) {
 	}
 }
 
-// TestEnsureAutoServiceModelUsesStoreNameKeyGuard 钉住 name_key 唯一性只由 Store 层
-// checkNameKeyUnique 兜底（无库级唯一索引）后的不变量：自动 ensure 在「已有 down 行占用
-// 同一 name_key」时必须以 Skipped 返回且不再插入第二条同名 down 行。
-//
-// 回归的是修复前的洞：自动路径做裸 Count 而不调用 Store 守卫，一旦 name_key 唯一索引
-// 被移除（合并后 up 行 name_key 全为空串，不能建普通唯一索引），并发 ensure 或手工
-// CreateServiceModel 与 ensure 竞争时双方都能通过检查并写出同名 down 行。
+// TestEnsureAutoServiceModelUsesStoreNameKeyGuard 钉住自动 ensure 在「已有 down 行占用
+// 同一 name_key」时必须先经 checkNameKeyUnique 返回 Skipped，且不再插入第二条同名 down 行；
+// 并发插入最终由库级 uk_ai_model_active_name_key 唯一索引裁决。
 // 这里用一个不经 auto_key 归属的同名手工实例（auto_key 为空）占住 name_key，
 // 再触发 ensure：修复后返回 Skipped，修复前会插入第二条同名 down 行。
 func TestEnsureAutoServiceModelUsesStoreNameKeyGuard(t *testing.T) {
@@ -134,7 +129,7 @@ func TestEnsureAutoServiceModelUsesStoreNameKeyGuard(t *testing.T) {
 	}
 	rows := []model.AIModel{{
 		Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -169,7 +164,7 @@ func TestAutoServiceModelNameTruncatesLongNames(t *testing.T) {
 	longModelID := strings.Repeat("m", 200)
 	rows := []model.AIModel{{
 		Provider: strings.Repeat("p", 60), ModelID: longModelID, ModelName: "Long",
-		URL: "https://up/v1", CredentialID: 1, ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		URL: "https://up/v1", CredentialID: 1, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -191,7 +186,7 @@ func TestEnsureAfterAdminRenameStillMaintainsByAutoKey(t *testing.T) {
 	ctx := testCtx()
 	rows := []model.AIModel{{
 		Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -276,7 +271,7 @@ func TestEnsurePreservesAutoServiceModelEdits(t *testing.T) {
 	ctx := testCtx()
 	rows := []model.AIModel{{
 		Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -323,16 +318,16 @@ func TestEnsurePreservesAutoServiceModelEdits(t *testing.T) {
 	}
 }
 
-// TestEnsureAppendsOnlyMissingAutoEdges 覆盖已有四元组边（即使不是自动边）不被重复插入或改写，
+// TestEnsureAppendsOnlyMissingAutoEdges 覆盖已有候选边（即使不是自动边）不被重复插入或改写，
 // 只补挂缺失的自动边。
 func TestEnsureAppendsOnlyMissingAutoEdges(t *testing.T) {
 	store := newTestStore(t)
 	ctx := testCtx()
 	rows := []model.AIModel{
 		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true},
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true},
 		{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 2,
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true},
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true},
 	}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -359,7 +354,7 @@ func TestEnsureAppendsOnlyMissingAutoEdges(t *testing.T) {
 	}
 	manual := &model.AIModelTarget{
 		RouterID: svc.ID, UpstreamID: rows[1].ID,
-		Scope: model.RouterScopeGlobal, Priority: 5, Enabled: false, AutoCreated: false,
+		Priority: 5, Enabled: false, AutoCreated: false,
 	}
 	if err := store.CreateAIModelTarget(ctx, manual); err != nil {
 		t.Fatalf("create manual edge: %v", err)
@@ -379,7 +374,7 @@ func TestEnsureAppendsOnlyMissingAutoEdges(t *testing.T) {
 				t.Fatalf("existing edge overwritten = %+v", tg)
 			}
 		case created.ID:
-			if !tg.AutoCreated || !tg.Enabled || tg.Priority != 0 || tg.Scope != model.RouterScopeGlobal || tg.ScopeID != 0 {
+			if !tg.AutoCreated || !tg.Enabled || tg.Priority != 0 {
 				t.Fatalf("new auto edge = %+v", tg)
 			}
 		}
@@ -393,7 +388,7 @@ func TestAutoServiceModelNameTruncatesLongUnicodeNames(t *testing.T) {
 	modelID := strings.Repeat("模", 200)
 	rows := []model.AIModel{{
 		Provider: "上游", ModelID: modelID, ModelName: "Unicode",
-		URL: "https://up/v1", CredentialID: 1, ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		URL: "https://up/v1", CredentialID: 1, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -423,7 +418,7 @@ func TestEnsureAutoServiceModelDisplayNameFallback(t *testing.T) {
 	ctx := testCtx()
 	rows := []model.AIModel{{
 		Provider: "p", ModelID: "m", ModelName: "", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -443,7 +438,7 @@ func TestEnsureAutoServiceModelDisplayNameTrimsProvider(t *testing.T) {
 	ctx := testCtx()
 	rows := []model.AIModel{{
 		Provider: " acme ", ModelID: " m1 ", ModelName: " Model One ", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -465,7 +460,7 @@ func TestEnsureAutoServiceModelDisplayNameTruncatesLong(t *testing.T) {
 	modelName := strings.Repeat("模", 180)
 	rows := []model.AIModel{{
 		Provider: provider, ModelID: "m1", ModelName: modelName, URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -490,7 +485,7 @@ func TestDeleteProviderModelCleansAutoTargetsAndKeepsManualRefusal(t *testing.T)
 	ctx := testCtx()
 	rows := []model.AIModel{{
 		Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -506,7 +501,7 @@ func TestDeleteProviderModelCleansAutoTargetsAndKeepsManualRefusal(t *testing.T)
 	// 自动下游仍有另一条候选边时不删除它。
 	rows2 := []model.AIModel{{
 		Provider: "other", ModelID: "m2", ModelName: "M2", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows2, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -514,7 +509,7 @@ func TestDeleteProviderModelCleansAutoTargetsAndKeepsManualRefusal(t *testing.T)
 	svc2, _ := store.GetServiceModelByNameKey(ctx, "other-m2")
 	extra := mustCreateProviderModel(t, store, "extra")
 	if err := store.CreateAIModelTarget(ctx, &model.AIModelTarget{
-		RouterID: svc2.ID, UpstreamID: extra.ID, Scope: model.RouterScopeGlobal, Enabled: true,
+		RouterID: svc2.ID, UpstreamID: extra.ID, Enabled: true,
 	}); err != nil {
 		t.Fatalf("create extra target: %v", err)
 	}
@@ -528,7 +523,7 @@ func TestDeleteProviderModelCleansAutoTargetsAndKeepsManualRefusal(t *testing.T)
 	// 删除被手工边引用的上游仍 409，且其自动下游保留。
 	pmRows := []model.AIModel{{
 		Provider: "manual", ModelID: "up", ModelName: "Up", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, pmRows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -540,7 +535,7 @@ func TestDeleteProviderModelCleansAutoTargetsAndKeepsManualRefusal(t *testing.T)
 	}
 	other := mustCreateServiceModel(t, store, "manual-svc")
 	manual := &model.AIModelTarget{RouterID: other.ID, UpstreamID: pm.ID,
-		Scope: model.RouterScopeGlobal, Enabled: true}
+		Enabled: true}
 	if err := store.CreateAIModelTarget(ctx, manual); err != nil {
 		t.Fatalf("create manual target: %v", err)
 	}
@@ -561,7 +556,7 @@ func TestDeleteProviderModelGroupCleansAutoTargets(t *testing.T) {
 	store := newTestStore(t)
 	ctx := testCtx()
 	rows := []model.AIModel{{Provider: "g", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-		CredentialID: 1, ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true}}
+		CredentialID: 1, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
 	}
@@ -585,7 +580,7 @@ func TestRenameProviderModelSyncsAutoKey(t *testing.T) {
 	store := newTestStore(t)
 	ctx := testCtx()
 	rows := []model.AIModel{{Provider: "old", ModelID: "m1", ModelName: "M", URL: "https://up/v1",
-		CredentialID: 1, ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true}}
+		CredentialID: 1, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
 	}
@@ -686,9 +681,9 @@ func TestPreviewAutoEnsure(t *testing.T) {
 
 	rows := []*model.AIModel{
 		{Provider: "prev", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true},
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true},
 		{Provider: "prev", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true},
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true},
 	}
 	for _, row := range rows {
 		if err := store.CreateProviderModel(ctx, row); err != nil {
@@ -711,7 +706,7 @@ func TestPreviewAutoEnsure(t *testing.T) {
 		t.Fatalf("EnsureAutoServiceModelForGroup = (%+v, %v)", ensured, err)
 	}
 	third := &model.AIModel{Provider: "prev", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModel(ctx, third); err != nil {
 		t.Fatalf("create third variant: %v", err)
 	}
@@ -737,7 +732,7 @@ func TestPreviewAutoEnsure(t *testing.T) {
 		t.Fatalf("create manual service model: %v", err)
 	}
 	conflict := &model.AIModel{Provider: "manual", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModel(ctx, conflict); err != nil {
 		t.Fatalf("create conflict provider model: %v", err)
 	}
@@ -793,9 +788,9 @@ func TestRenameMultiVariantGroupKeepsOldAutoModelAndAttachesDestination(t *testi
 	ctx := testCtx()
 	rows := []model.AIModel{
 		{Provider: "old", ModelID: "m1", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true},
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true},
 		{Provider: "old", ModelID: "m1", ModelName: "M", URL: "https://up/v1", CredentialID: 2,
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true},
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true},
 	}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create old group: %v", err)
@@ -841,9 +836,9 @@ func TestRenameLastRowMigratesAutoKeyAndAttachesExistingDestinationRows(t *testi
 	ctx := testCtx()
 	destRows := []*model.AIModel{
 		{Provider: "dest", ModelID: "m2", ModelName: "M", URL: "https://up/v1", CredentialID: 2,
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true},
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true},
 		{Provider: "dest", ModelID: "m2", ModelName: "M", URL: "https://up/v1", CredentialID: 3,
-			ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true},
+			Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true},
 	}
 	for _, row := range destRows {
 		if err := store.CreateProviderModel(ctx, row); err != nil {
@@ -851,7 +846,7 @@ func TestRenameLastRowMigratesAutoKeyAndAttachesExistingDestinationRows(t *testi
 		}
 	}
 	rows := []model.AIModel{{Provider: "old", ModelID: "m1", ModelName: "M", URL: "https://up/v1",
-		CredentialID: 1, ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true}}
+		CredentialID: 1, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create old group: %v", err)
 	}
@@ -887,13 +882,13 @@ func TestRenameLastRowWithDestinationKeyClashAttachesDestinationAndRetainsOld(t 
 	store := newTestStore(t)
 	ctx := testCtx()
 	destRows := []model.AIModel{{Provider: "dest", ModelID: "m2", ModelName: "M", URL: "https://up/v1",
-		CredentialID: 2, ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true}}
+		CredentialID: 2, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}}
 	if err := store.CreateProviderModelGroup(ctx, destRows, nil); err != nil {
 		t.Fatalf("create destination group: %v", err)
 	}
 	destSvc, _ := store.GetServiceModelByNameKey(ctx, "dest-m2")
 	oldRows := []model.AIModel{{Provider: "old", ModelID: "m1", ModelName: "M", URL: "https://up/v1",
-		CredentialID: 1, ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true}}
+		CredentialID: 1, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}}
 	if err := store.CreateProviderModelGroup(ctx, oldRows, nil); err != nil {
 		t.Fatalf("create old group: %v", err)
 	}
@@ -935,12 +930,12 @@ func TestRenameWithoutOldAutoServiceModelOnlyEnsuresDestination(t *testing.T) {
 	store := newTestStore(t)
 	ctx := testCtx()
 	destRow := &model.AIModel{Provider: "dest", ModelID: "m2", ModelName: "M", URL: "https://up/v1",
-		CredentialID: 2, ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+		CredentialID: 2, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModel(ctx, destRow); err != nil {
 		t.Fatalf("create destination row: %v", err)
 	}
 	oldRow := &model.AIModel{Provider: "old", ModelID: "m1", ModelName: "M", URL: "https://up/v1",
-		CredentialID: 1, ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+		CredentialID: 1, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModel(ctx, oldRow); err != nil {
 		t.Fatalf("create old row: %v", err)
 	}
@@ -974,7 +969,7 @@ func TestConcurrentCreateProviderModelWithAutoServiceModelSameGroup(t *testing.T
 	for i := range models {
 		models[i] = &model.AIModel{
 			Provider: "conc", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-			CredentialID: uint(i + 1), ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+			CredentialID: uint(i + 1), Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 		}
 	}
 	var wg sync.WaitGroup
@@ -1029,7 +1024,7 @@ func TestDeleteProviderModelCascadeRemovesDependentRows(t *testing.T) {
 	owner := mustCreateUser(t, store, "cascade-auto-owner")
 	rows := []model.AIModel{{
 		Provider: "dep", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -1084,7 +1079,7 @@ func TestDeleteAIModelTargetCascadesEmptyAutoServiceModel(t *testing.T) {
 	ctx := testCtx()
 	rows := []model.AIModel{{
 		Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1", CredentialID: 1,
-		ProtocolType: model.ModelTypeOpenAI, QuotaDay: -1, Enabled: true,
+		Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
 	}}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("create group: %v", err)

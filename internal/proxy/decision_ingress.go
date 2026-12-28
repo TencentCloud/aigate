@@ -19,9 +19,9 @@ package proxy
 // 执行顺序（与 spec §7.6 一致）：
 //  1. 密钥鉴权；
 //  2. 读 body + 入口协议解码（非法形状 400，不触达上游）；
-//  3. 模型解析 + 配额（每条路径恰好一次，走 resolveAndCheckQuota，不做 max_tokens 压制）；
+//  3. 模型解析（每条路径恰好一次，走 resolveAndCheckQuota，不做 max_tokens 压制）；
 //  4. 协议白名单守卫：命中模型的 model_type 必须是决策协议；
-//  5. 按 model_type 选 DecisionProvider，IR → 上游格式 → 发送；
+//  5. 配额准入（预占，admitQuota）；按 model_type 选 DecisionProvider，IR → 上游格式 → 发送；
 //  6. 上游非 200 原样透传；200 则按**入口格式**编回响应；
 //  7. 用量记账（input_only 模型把 completion 归零）。
 //
@@ -39,16 +39,19 @@ import (
 	"aigate/internal/httpx"
 	"aigate/internal/model"
 	"aigate/internal/provider"
+	"aigate/internal/requestlog"
 	"aigate/internal/routemetrics"
 )
 
 // handleDecisions 处理 OpenAI Decisions 入口。
 func (h *Handler) handleDecisions(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(withEndpoint(r.Context(), "/v1/decisions"))
 	h.handleDecision(w, r, ingressDecisions)
 }
 
 // handleSystemOne 处理 TypeSafe System One 入口。
 func (h *Handler) handleSystemOne(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(withEndpoint(r.Context(), "/v1/systemone"))
 	h.handleDecision(w, r, ingressSystemOne)
 }
 
@@ -98,8 +101,9 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 		return
 	}
 
-	// 3. 模型解析 + 配额（不做 max_tokens 压制：决策协议没有这个概念）。
-	resolved, ok := h.resolveAndCheckQuota(w, r, key, reqBody, KindDecision)
+	// 3. 模型解析（不做 max_tokens 压制：决策协议没有这个概念）。
+	// 决策入口传空期望协议：决策族（决策 / systemone）是单元素集合，按模型自身协议选择。
+	resolved, ok := h.resolveAndCheckQuota(w, r, key, reqBody, KindDecision, "")
 	if !ok {
 		return
 	}
@@ -115,7 +119,16 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 		return
 	}
 
-	// 5. 发送。
+	// 配额准入（预占）：body 定型之后、发送与记账之前；请求 ctx 替换后后续记账可见预占。
+	qst, ok := h.admitQuota(w, r, key, resolved, reqBody, KindDecision)
+	if !ok {
+		return
+	}
+	r = r.WithContext(withQuotaState(r.Context(), qst))
+	defer qst.refundUnsettled()
+
+	// 5. 发送。实际发起上游请求时才记录上游模型（未启用请求日志时为空操作）。
+	requestlog.RecordProviderModel(r.Context(), resolved.ProviderModelID)
 	am := h.beginAttemptMetrics(r.Context(), resolved, false)
 	outcome := routemetrics.OutcomeFailure
 	defer func() { am.finish(outcome) }()
@@ -134,32 +147,45 @@ func (h *Handler) handleDecision(w http.ResponseWriter, r *http.Request, kind in
 	outcome = attemptHealthOutcome(status, err, err == nil, r.Context())
 	if err != nil {
 		slog.Error("decision upstream error", "error", err, "model", resolved.ModelID)
+		// 非流式：先同步记账成功再写响应。
+		if lerr := h.logDecisionUsage(r.Context(), key, resolved, nil, http.StatusBadGateway, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
+			return
+		}
 		h.writeDecisionBadRequest(w, kind, err)
-		h.logDecisionUsage(r.Context(), key, resolved, nil, http.StatusBadGateway, start)
 		return
 	}
 
 	// 6. 上游错误原样透传；成功则按入口格式编回。
 	if result.StatusCode != http.StatusOK {
+		if lerr := h.logDecisionUsage(r.Context(), key, resolved, result.Resp, result.StatusCode, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(result.StatusCode)
 		_, _ = w.Write(result.Body)
-		h.logDecisionUsage(r.Context(), key, resolved, result.Resp, result.StatusCode, start)
 		return
 	}
 	out, err := encodeDecisionResponse(kind, result.Resp)
 	if err != nil {
 		slog.Error("encode decision response failed", "error", err, "model", resolved.ModelID)
+		if lerr := h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusBadGateway, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
+			return
+		}
 		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
-		h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusBadGateway, start)
 		return
 	}
 
-	// 7. 回包 + 用量。
+	// 7. 记账成功后再回包（非流式成功响应不得早于记账）。
+	if lerr := h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusOK, start); lerr != nil {
+		h.writeUsageRecordError(w, r, lerr)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
-	h.logDecisionUsage(r.Context(), key, resolved, result.Resp, http.StatusOK, start)
 }
 
 // encodeDecisionResponse 按入口格式把 IR 编成响应体。
@@ -199,7 +225,7 @@ func decisionBadRequestFormat(kind ingressKind) string {
 	return msgInvalidSystemOneInput
 }
 
-// logDecisionUsage 记账一次决策请求的用量。
+// logDecisionUsage 记账一次决策请求的用量，返回记账错误供调用方拒绝成功响应。
 //
 // input_only 模型（决策模型默认）没有可计费输出：completion 记 0，total 必须等于
 // prompt——UpsertDailyUsage 在 total_tokens<=0 时直接跳过，只置 0 而不改 total
@@ -208,17 +234,17 @@ func (h *Handler) logDecisionUsage(
 	ctx context.Context,
 	key *model.APIKey,
 	resolved *model.Resolved,
-	resp *provider.DecisionResponse,
+	result *provider.DecisionResponse,
 	statusCode int,
 	start time.Time,
-) {
+) error {
 	var usage *provider.Usage
-	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices && resp != nil {
-		usage = resp.Usage
+	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices && result != nil {
+		usage = result.Usage
 		if usage != nil && resolved.BillingMode == model.BillingModeInputOnly {
 			usage.CompletionTokens = 0
 			usage.TotalTokens = usage.PromptTokens
 		}
 	}
-	h.logUsage(ctx, key, resolved, usage, statusCode, start)
+	return h.logUsage(ctx, key, resolved, usage, statusCode, start)
 }

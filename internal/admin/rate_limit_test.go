@@ -45,8 +45,8 @@ func newRateLimitServer(t *testing.T) (*httptest.Server, *model.Store, string, u
 	_, adminToken := seedAdmin(t, store)
 	ownerID, userToken := seedUser(t, store, "owner", model.RoleUser, true)
 	mux := http.NewServeMux()
-	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil)
-	userapi.Register(mux, store)
+	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil, nil, nil, nil)
+	userapi.Register(mux, store, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv, store, adminToken, ownerID, userToken
@@ -306,11 +306,11 @@ func TestRateLimit_KeyRenameKeepsConfig(t *testing.T) {
 func TestRateLimit_ProviderModelCRUD(t *testing.T) {
 	srv, _, adminToken := newAdminServer(t)
 	base := map[string]any{
-		"provider":   "mock",
-		"model_id":   "gpt-limit",
-		"model_name": "gpt-limit",
-		"url":        "https://upstream.example/v1",
-		"model_type": model.ModelTypeOpenAI,
+		"provider":       "mock",
+		"model_id":       "gpt-limit",
+		"model_name":     "gpt-limit",
+		"url":            "https://upstream.example/v1",
+		"protocol_types": []string{model.ModelTypeOpenAI},
 	}
 	payload := map[string]any{"rpm_limit": 5, "tpm_limit": 500}
 	for k, v := range base {

@@ -34,7 +34,7 @@ func newImageIngressEnv(t *testing.T, respond func(http.ResponseWriter, *http.Re
 	t.Helper()
 	e := newEnv(t, respond)
 	m := newProviderModel("up-image", e.upstream.URL+"/v1")
-	m.ProtocolType = model.ModelTypeImages
+	m.Protocols = []string{model.ModelTypeImages}
 	m.BillingMode = model.BillingModeInputOnly
 	mustCreateProviderModel(t, e.store, m)
 	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
@@ -197,14 +197,14 @@ func TestImagesIngress_FallbackAndBreaker(t *testing.T) {
 	e := newEnv(t, respondConstantJSON(http.StatusOK, okChatBody))
 
 	pm := newProviderModel("img-primary", primary.URL()+"/v1")
-	pm.ProtocolType = model.ModelTypeImages
+	pm.Protocols = []string{model.ModelTypeImages}
 	pm.BillingMode = model.BillingModeInputOnly
 	pm = mustCreateProviderModel(t, e.store, withCompat(pm, compatJSON(t, model.CompatOptions{
 		Fallback:         model.FallbackOn,
 		BreakerThreshold: 1,
 	})))
 	bm := newProviderModel("img-backup", backup.URL()+"/v1")
-	bm.ProtocolType = model.ModelTypeImages
+	bm.Protocols = []string{model.ModelTypeImages}
 	bm.BillingMode = model.BillingModeInputOnly
 	bm = mustCreateProviderModel(t, e.store, bm)
 	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
@@ -301,7 +301,7 @@ func TestImagesIngress_QuotaAndRateLimit(t *testing.T) {
 		lim := ratelimit.NewMemory()
 		e := newEnvWithLimiter(t, respondConstantJSON(http.StatusOK, imageUpstreamReply), lim)
 		m := newProviderModel("up-image", e.upstream.URL+"/v1")
-		m.ProtocolType = model.ModelTypeImages
+		m.Protocols = []string{model.ModelTypeImages}
 		m.BillingMode = model.BillingModeInputOnly
 		mustCreateProviderModel(t, e.store, m)
 		key, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))

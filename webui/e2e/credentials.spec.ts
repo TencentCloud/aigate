@@ -58,7 +58,7 @@ test("manages credentials on the standalone page", async ({ page, request }) => 
     headers,
     data: {
       provider: "page-ref-provider", model_id: "page-ref-model-" + suffix, model_name: "Page Ref",
-      url: "http://127.0.0.1:19090/v1", model_type: "openai-completions", credential_ids: [credID],
+      url: "http://127.0.0.1:19090/v1", protocol_types: ["openai-completions"], credential_ids: [credID],
     },
   });
   expect(created.ok()).toBeTruthy();

@@ -37,9 +37,9 @@ func (syncFlusher) Flush() {}
 func newPassthroughStream(gatewayID string) (*responsesPassthroughStream, *httptest.ResponseRecorder) {
 	rec := httptest.NewRecorder()
 	return &responsesPassthroughStream{
-		w:         rec,
-		flusher:   syncFlusher{},
-		gatewayID: gatewayID,
+		w:       rec,
+		flusher: syncFlusher{},
+		meta:    responsesMeta{ID: gatewayID},
 	}, rec
 }
 
@@ -83,13 +83,19 @@ func TestResponsesPassthroughStream_FragmentedWrites(t *testing.T) {
 	if !strings.Contains(out, "event: response.created\n") || !strings.Contains(out, "event: response.completed\n") {
 		t.Fatalf("event: lines must be passed through verbatim, got:\n%s", out)
 	}
-	// 只看终态事件的 data 行：response.created 里的上游 id 属正常透传，不在改写范围。
-	terminalData := terminalDataLine(t, out)
-	if strings.Contains(terminalData, `"id":"resp_up"`) {
-		t.Fatalf("terminal event id must be rewritten to the gateway id, got:\n%s", terminalData)
+	// 两个事件块都必须重编码：id 改为网关 ID，并按官方事件顺序分配 sequence_number。
+	if !strings.Contains(out, `"type":"response.created"`) || !strings.Contains(out, `"sequence_number":0`) {
+		t.Fatalf("response.created must be normalized and numbered, got:\n%s", out)
 	}
+	if strings.Contains(out, `"id":"resp_up"`) {
+		t.Fatalf("upstream response id must not survive normalization, got:\n%s", out)
+	}
+	terminalData := terminalDataLine(t, out)
 	if !strings.Contains(terminalData, `"id":"resp_gateway"`) {
 		t.Fatalf("terminal event should carry the gateway id, got:\n%s", terminalData)
+	}
+	if !strings.Contains(terminalData, `"sequence_number":1`) {
+		t.Fatalf("terminal event sequence_number should follow created, got:\n%s", terminalData)
 	}
 	if s.usage == nil || s.usage.PromptTokens != 2 || s.usage.CompletionTokens != 3 || s.usage.TotalTokens != 5 {
 		t.Fatalf("usage = %+v, want prompt=2 completion=3 total=5", s.usage)
@@ -117,7 +123,7 @@ func TestResponsesPassthroughStream_LastLineWithoutNewline(t *testing.T) {
 // 回显为客户端请求的模型名（上游收到的是绑定的原始 ID）。
 func TestResponsesPassthroughStream_RewritesModelToRequestedName(t *testing.T) {
 	s, rec := newPassthroughStream("resp_gateway")
-	s.requestedName = "client-model"
+	s.meta.Model = "client-model"
 	_, _ = s.Write([]byte("event: response.completed\n" +
 		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"model\":\"upstream-id\",\"status\":\"completed\"}}\n\n"))
 
@@ -126,19 +132,93 @@ func TestResponsesPassthroughStream_RewritesModelToRequestedName(t *testing.T) {
 	}
 }
 
-// TestResponsesPassthroughStream_LeavesNonTerminalEventsAlone：非终态事件的 data 行必须逐字节透传。
-func TestResponsesPassthroughStream_LeavesNonTerminalEventsAlone(t *testing.T) {
-	const delta = `data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"hi","pad":"   "}`
+// TestResponsesPassthroughStream_ForwardsUnrecognizedFrames：扩展事件帧、注释帧与非 JSON 帧
+// 必须逐字节透传，且不占用网关的 sequence_number。
+func TestResponsesPassthroughStream_ForwardsUnrecognizedFrames(t *testing.T) {
+	const custom = "event: custom.ping\ndata: {\"type\":\"custom.ping\",\"pad\":\"   \"}\n\n"
+	const comment = ": keep-alive\n\n"
+	const nonJSON = "data: [DONE]\n\n"
+	const delta = "event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"hi\",\"sequence_number\":42}\n\n"
 	s, rec := newPassthroughStream("resp_gateway")
-	_, _ = s.Write([]byte("event: response.output_text.delta\n" + delta + "\n\n"))
+	_, _ = s.Write([]byte(custom + comment + nonJSON + delta))
 	s.close()
 
-	if got := rec.Body.String(); got != "event: response.output_text.delta\n"+delta+"\n\n" {
-		t.Fatalf("non-terminal event must be passed through verbatim:\n got %q\nwant %q",
-			got, "event: response.output_text.delta\n"+delta+"\n\n")
+	out := rec.Body.String()
+	for _, frame := range []string{custom, comment, nonJSON} {
+		if !strings.Contains(out, frame) {
+			t.Fatalf("unrecognized frame must be passed through verbatim %q, got:\n%s", frame, out)
+		}
+	}
+	if !strings.Contains(out, `"sequence_number":0`) || strings.Contains(out, `"sequence_number":42`) {
+		t.Fatalf("recognized delta must be renumbered from 0, got:\n%s", out)
 	}
 	if s.usage != nil {
 		t.Fatalf("usage should stay nil when no terminal event carries it, got %+v", s.usage)
+	}
+}
+
+// TestParseSSEFrame 校验帧解析：event/data 字段、CRLF、多行 data 拼接与官方事件识别。
+func TestParseSSEFrame(t *testing.T) {
+	cases := []struct {
+		name       string
+		raw        string
+		event      string
+		data       string
+		recognized bool
+	}{
+		{
+			name:       "official event",
+			raw:        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\"}\n\n",
+			event:      "response.output_text.delta",
+			data:       `{"type":"response.output_text.delta"}`,
+			recognized: true,
+		},
+		{
+			name:       "error event",
+			raw:        "event: error\ndata: {\"type\":\"error\",\"message\":\"boom\"}\n\n",
+			event:      "error",
+			data:       `{"type":"error","message":"boom"}`,
+			recognized: true,
+		},
+		{
+			name:       "custom event",
+			raw:        "event: custom.ping\ndata: {\"type\":\"custom.ping\"}\n\n",
+			event:      "custom.ping",
+			data:       `{"type":"custom.ping"}`,
+			recognized: false,
+		},
+		{
+			name:       "done frame",
+			raw:        "data: [DONE]\n\n",
+			event:      "",
+			data:       "[DONE]",
+			recognized: false,
+		},
+		{
+			name:       "crlf and multi-line data",
+			raw:        "event: response.created\r\ndata: {\"type\":\"response.created\",\r\ndata: \"response\":{}}\r\n\r\n",
+			event:      "response.created",
+			data:       "{\"type\":\"response.created\",\n\"response\":{}}",
+			recognized: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := parseSSEFrame(tc.raw)
+			if frame.event != tc.event {
+				t.Fatalf("event = %q, want %q", frame.event, tc.event)
+			}
+			if frame.data != tc.data {
+				t.Fatalf("data = %q, want %q", frame.data, tc.data)
+			}
+			if frame.recognized != tc.recognized {
+				t.Fatalf("recognized = %v, want %v", frame.recognized, tc.recognized)
+			}
+			if frame.raw != tc.raw {
+				t.Fatalf("raw = %q, want %q", frame.raw, tc.raw)
+			}
+		})
 	}
 }
 

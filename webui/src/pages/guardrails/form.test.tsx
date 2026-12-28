@@ -9,10 +9,10 @@ const ORIGINAL_NODE_ENV = vi.hoisted(() => {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { Guardrail, KindCapability } from "@/api/guardrails";
+import type { Guardrail, GuardrailBindingInput, KindCapability } from "@/api/guardrails";
 import { setLang } from "@/i18n";
 import { api } from "@/lib/api";
 
@@ -149,6 +149,17 @@ function renderPage(node: ReactNode) {
   );
 }
 
+// 受控 BindingsEditor 的测试壳：把最新绑定回显到 DOM，断言作用域切换后的 target_id。
+function BindingHarness({ initial }: { initial: GuardrailBindingInput }) {
+  const [bindings, setBindings] = useState<GuardrailBindingInput[]>([initial]);
+  return (
+    <>
+      <BindingsEditor value={bindings} onChange={setBindings} />
+      <output data-testid="binding-json">{JSON.stringify(bindings)}</output>
+    </>
+  );
+}
+
 function baseState(): FormState {
   return {
     name: "pii",
@@ -281,6 +292,23 @@ describe("guardrail form helpers", () => {
     expect(config.header_secrets).toEqual({ Authorization: "api_key" }); // 真实凭据键名，非掩码
   });
 
+  it("disables Save after switching binding scope clears its target", async () => {
+    const guardrail: Guardrail = {
+      ...HTTP_GUARDRAIL,
+      bindings: [{ id: 1, guardrail_id: 7, scope: "key", target_id: 5, enabled: true, created_at: "" }],
+    };
+    renderPage(<GuardrailForm guardrail={guardrail} onClose={() => {}} />);
+    await waitFor(() => expect(api).toHaveBeenCalledWith("/admin/guardrails/kinds"));
+
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.change(screen.getByTestId("binding-scope-0"), { target: { value: "model" } });
+
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true),
+    );
+    expect(screen.getAllByText("Pick a target for model/key bindings.").length).toBeGreaterThan(0);
+  });
+
   it("uses each Kind's Validate action set for rules, not capability.actions", async () => {
     expect(KEYWORD_RULE_ACTIONS).toEqual(["block", "mask", "log", "tokenize"]);
     expect(DECISION_CHECK_ACTIONS).toEqual(["block", "log"]);
@@ -377,6 +405,29 @@ describe("guardrail form helpers", () => {
     await waitFor(() => expect(select.querySelector('option[value="11"]')).not.toBeNull());
     expect(options(select)).toContain("guard-model (#11)");
     expect(vi.mocked(api).mock.calls.some(([path]) => path === "/admin/service-models")).toBe(true);
+  });
+
+  it("clears target_id when switching a key binding to model scope", async () => {
+    // 无论切到哪个作用域，旧 target_id 都来自另一套 ID 空间，必须清空强制重选。
+    renderPage(<BindingHarness initial={{ scope: "key", target_id: 5, enabled: true }} />);
+    fireEvent.change(screen.getByTestId("binding-scope-0"), { target: { value: "model" } });
+    await waitFor(() =>
+      expect(JSON.parse(screen.getByTestId("binding-json").textContent ?? "[]")[0]).toMatchObject({
+        scope: "model",
+        target_id: 0,
+      }),
+    );
+  });
+
+  it("clears target_id when switching a model binding to key scope", async () => {
+    renderPage(<BindingHarness initial={{ scope: "model", target_id: 11, enabled: true }} />);
+    fireEvent.change(screen.getByTestId("binding-scope-0"), { target: { value: "key" } });
+    await waitFor(() =>
+      expect(JSON.parse(screen.getByTestId("binding-json").textContent ?? "[]")[0]).toMatchObject({
+        scope: "key",
+        target_id: 0,
+      }),
+    );
   });
 
   it("renders template instantiation results as created and skipped groups", () => {

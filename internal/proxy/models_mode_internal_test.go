@@ -23,7 +23,7 @@ import (
 	"aigate/internal/provider"
 )
 
-// TestModeForProtocols_PriorityMatrix 覆盖族优先级矩阵 image > embedding > decisions > chat：
+// TestModeForProtocols_PriorityMatrix 覆盖族优先级矩阵 image > embedding > rerank > decisions > chat：
 // 每个混合池都按两种排列断言同一结果，空池与纯 chat 兜底为 chat。
 func TestModeForProtocols_PriorityMatrix(t *testing.T) {
 	cases := []struct {
@@ -36,15 +36,26 @@ func TestModeForProtocols_PriorityMatrix(t *testing.T) {
 		{name: "embeddings+image", protocols: []string{"openai-embeddings", "openai-images"}, want: "image"},
 		{name: "image+decisions", protocols: []string{"openai-images", "openai-decisions"}, want: "image"},
 		{name: "decisions+image", protocols: []string{"openai-decisions", "openai-images"}, want: "image"},
+		{name: "image+rerank", protocols: []string{"openai-images", "cohere-rerank"}, want: "image"},
+		{name: "rerank+image", protocols: []string{"cohere-rerank", "openai-images"}, want: "image"},
 		// embedding 高于 decisions。
 		{name: "decisions+embeddings", protocols: []string{"openai-decisions", "openai-embeddings"}, want: "embedding"},
 		{name: "embeddings+decisions", protocols: []string{"openai-embeddings", "openai-decisions"}, want: "embedding"},
+		// embedding 高于 rerank。
+		{name: "rerank+embeddings", protocols: []string{"cohere-rerank", "openai-embeddings"}, want: "embedding"},
+		{name: "embeddings+rerank", protocols: []string{"openai-embeddings", "cohere-rerank"}, want: "embedding"},
+		// rerank 高于 decisions 与 chat。
+		{name: "rerank+decisions", protocols: []string{"cohere-rerank", "openai-decisions"}, want: "rerank"},
+		{name: "decisions+rerank", protocols: []string{"openai-decisions", "cohere-rerank"}, want: "rerank"},
+		{name: "rerank+chat", protocols: []string{"cohere-rerank", "openai-completions"}, want: "rerank"},
+		{name: "chat+rerank", protocols: []string{"openai-completions", "cohere-rerank"}, want: "rerank"},
 		// decisions 高于 chat（含未知/空串按 chat 兜底的协议）。
 		{name: "decisions+chat", protocols: []string{"openai-decisions", "openai-completions"}, want: "decisions"},
 		{name: "chat+decisions", protocols: []string{"openai-completions", "openai-decisions"}, want: "decisions"},
 		{name: "image+chat", protocols: []string{"openai-images", "openai-completions"}, want: "image"},
 		// 单族与兜底。
 		{name: "image-only", protocols: []string{"openai-images"}, want: "image"},
+		{name: "rerank-only", protocols: []string{"cohere-rerank"}, want: "rerank"},
 		{name: "decisions-only", protocols: []string{"systemone"}, want: "decisions"},
 		{name: "chat-only", protocols: []string{"openai-completions"}, want: "chat"},
 		{name: "empty", protocols: nil, want: "chat"},

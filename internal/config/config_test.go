@@ -16,12 +16,26 @@ package config_test
 import (
 	"errors"
 	"flag"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"aigate/internal/config"
 )
+
+// testMasterKey 是测试用的固定主密钥（64 个十六进制字符）：生产模式下缺主密钥会拒绝启动，
+// 因此除专门验证该拒绝行为的用例之外，统一由 TestMain 提供。
+const testMasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// TestMain 为全部配置测试设置默认主密钥，并清空会影响默认值断言的环境变量。
+func TestMain(m *testing.M) {
+	os.Setenv("AIGATE_MASTER_KEY", testMasterKey)
+	os.Unsetenv("AIGATE_DEV")
+	os.Unsetenv("AIGATE_ALLOW_PRIVATE_UPSTREAMS")
+	os.Unsetenv("AIGATE_PREVIOUS_MASTER_KEY")
+	os.Exit(m.Run())
+}
 
 // 非法配置必须以英文错误拒绝（开源口径：运行文本恒英文）。
 func TestLoad_InvalidValues(t *testing.T) {
@@ -34,6 +48,7 @@ func TestLoad_InvalidValues(t *testing.T) {
 		{"empty addr", []string{"-addr", ""}, "addr must not be empty"},
 		{"bad timezone", []string{"-timezone", "Mars/Olympus"}, "invalid timezone"},
 		{"bad usage buffer", []string{"-usage-buffer", "0"}, "usage-buffer must be >= 1"},
+		{"bad quota fail-open flag", []string{"-quota-fail-open=maybe"}, "for -quota-fail-open"},
 		{"bad webhook buffer", []string{"-webhook-buffer", "0"}, "webhook-buffer must be >= 1"},
 		{
 			"bad delivery retention",
@@ -145,8 +160,12 @@ func TestLoad_DefaultsAndHelp(t *testing.T) {
 		cfg.WebhookDeliveryRetentionDays != 7 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
-	if cfg.QuotaExceededStatus != 429 || !cfg.AllowPrivateUpstreams {
+	if cfg.QuotaExceededStatus != 429 || cfg.AllowPrivateUpstreams {
 		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	// 生产模式（未传 -dev）：非开发模式，私网/回环上游默认拒绝（fail-closed）。
+	if cfg.Dev || cfg.AllowPrivateUpstreamsSource != config.AllowPrivateSourceDefault {
+		t.Fatalf("unexpected mode defaults: dev=%v source=%q", cfg.Dev, cfg.AllowPrivateUpstreamsSource)
 	}
 	// Responses 有状态能力：存储默认开启、保留期默认 7 天（design §7）。
 	if !cfg.AllowResponseStorage || cfg.ResponseRetentionDays != 7 {
@@ -162,23 +181,162 @@ func TestLoad_DefaultsAndHelp(t *testing.T) {
 	}
 }
 
-// TestLoad_AllowPrivateUpstreams：私网/回环上游默认放行（自托管常见场景），
-// 置 false（env 或 flag）收紧为严格模式，flag 优先。
+// 生产模式（未传 -dev）缺主密钥必须拒绝启动，错误同时提示 -master-key/AIGATE_MASTER_KEY 与 -dev 两条出路。
+func TestLoad_StrictRequiresMasterKey(t *testing.T) {
+	t.Setenv("AIGATE_MASTER_KEY", "")
+	_, err := config.Load(nil)
+	if err == nil {
+		t.Fatal("Load(nil) 缺主密钥应拒绝启动，实得 nil")
+	}
+	if !strings.Contains(err.Error(), "master key is required") {
+		t.Fatalf("err = %v, want 含 \"master key is required\"", err)
+	}
+	if !strings.Contains(err.Error(), "-dev") {
+		t.Fatalf("err = %v, want 含 \"-dev\"", err)
+	}
+}
+
+// -dev 只放宽两项默认值：缺主密钥允许启动；私网/回环上游默认放行。显式 flag 仍优先。
+func TestLoad_DevModeAllowsPlaintextAndPrivateUpstreams(t *testing.T) {
+	t.Setenv("AIGATE_MASTER_KEY", "")
+	cfg, err := config.Load([]string{"-dev"})
+	if err != nil {
+		t.Fatalf("Load(-dev) err = %v", err)
+	}
+	if !cfg.Dev {
+		t.Fatal("Dev = false, want true")
+	}
+	if !cfg.AllowPrivateUpstreams || cfg.AllowPrivateUpstreamsSource != config.AllowPrivateSourceDefault {
+		t.Fatalf("dev 默认应放行私网上游且来源为 default：allow=%v source=%q",
+			cfg.AllowPrivateUpstreams, cfg.AllowPrivateUpstreamsSource)
+	}
+
+	cfg, err = config.Load([]string{"-dev", "-allow-private-upstreams=false"})
+	if err != nil {
+		t.Fatalf("Load(-dev -allow-private-upstreams=false) err = %v", err)
+	}
+	if cfg.AllowPrivateUpstreams || cfg.AllowPrivateUpstreamsSource != config.AllowPrivateSourceFlag {
+		t.Fatalf("显式 flag 应覆盖 dev 默认：allow=%v source=%q",
+			cfg.AllowPrivateUpstreams, cfg.AllowPrivateUpstreamsSource)
+	}
+}
+
+// TestLoad_AllowPrivateUpstreams：生产默认拒绝私网/回环上游；显式 env / flag 优先于模式默认，
+// Source 记录来源（default / env / flag），不能从解析后的布尔值回推。
 func TestLoad_AllowPrivateUpstreams(t *testing.T) {
+	t.Run("production default rejects", func(t *testing.T) {
+		cfg, err := config.Load(nil)
+		if err != nil {
+			t.Fatalf("Load() err = %v", err)
+		}
+		if cfg.AllowPrivateUpstreams || cfg.AllowPrivateUpstreamsSource != config.AllowPrivateSourceDefault {
+			t.Fatalf("生产默认应拒绝私网上游：allow=%v source=%q",
+				cfg.AllowPrivateUpstreams, cfg.AllowPrivateUpstreamsSource)
+		}
+	})
+
+	t.Run("env true", func(t *testing.T) {
+		t.Setenv("AIGATE_ALLOW_PRIVATE_UPSTREAMS", "true")
+		cfg, err := config.Load(nil)
+		if err != nil {
+			t.Fatalf("Load() err = %v", err)
+		}
+		if !cfg.AllowPrivateUpstreams || cfg.AllowPrivateUpstreamsSource != config.AllowPrivateSourceEnv {
+			t.Fatalf("env 未生效：allow=%v source=%q", cfg.AllowPrivateUpstreams, cfg.AllowPrivateUpstreamsSource)
+		}
+	})
+
+	t.Run("flag overrides env", func(t *testing.T) {
+		t.Setenv("AIGATE_ALLOW_PRIVATE_UPSTREAMS", "true")
+		cfg, err := config.Load([]string{"-allow-private-upstreams=false"})
+		if err != nil {
+			t.Fatalf("Load() err = %v", err)
+		}
+		if cfg.AllowPrivateUpstreams || cfg.AllowPrivateUpstreamsSource != config.AllowPrivateSourceFlag {
+			t.Fatalf("flag 应覆盖 env：allow=%v source=%q",
+				cfg.AllowPrivateUpstreams, cfg.AllowPrivateUpstreamsSource)
+		}
+	})
+
+	t.Run("dev default allows", func(t *testing.T) {
+		cfg, err := config.Load([]string{"-dev"})
+		if err != nil {
+			t.Fatalf("Load(-dev) err = %v", err)
+		}
+		if !cfg.AllowPrivateUpstreams || cfg.AllowPrivateUpstreamsSource != config.AllowPrivateSourceDefault {
+			t.Fatalf("-dev 默认应允许私网上游：allow=%v source=%q",
+				cfg.AllowPrivateUpstreams, cfg.AllowPrivateUpstreamsSource)
+		}
+	})
+}
+
+// previous-master-key 遵循 flag > env；仅有旧密钥而无当前主密钥时拒绝启动；非法 AIGATE_DEV 拒绝启动。
+func TestLoad_PreviousMasterKey(t *testing.T) {
+	cfg, err := config.Load([]string{"-previous-master-key", "x"})
+	if err != nil {
+		t.Fatalf("Load(-previous-master-key x) err = %v", err)
+	}
+	if cfg.PreviousMasterKey != "x" {
+		t.Fatalf("PreviousMasterKey = %q, want x", cfg.PreviousMasterKey)
+	}
+
+	t.Setenv("AIGATE_PREVIOUS_MASTER_KEY", "y")
+	cfg, err = config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load() err = %v", err)
+	}
+	if cfg.PreviousMasterKey != "y" {
+		t.Fatalf("env 未生效：PreviousMasterKey = %q, want y", cfg.PreviousMasterKey)
+	}
+	cfg, err = config.Load([]string{"-previous-master-key", "x"})
+	if err != nil {
+		t.Fatalf("Load() err = %v", err)
+	}
+	if cfg.PreviousMasterKey != "x" {
+		t.Fatalf("flag 应覆盖 env：PreviousMasterKey = %q, want x", cfg.PreviousMasterKey)
+	}
+
+	t.Setenv("AIGATE_MASTER_KEY", "")
+	if _, err = config.Load([]string{"-dev", "-previous-master-key", "x"}); err == nil ||
+		!strings.Contains(err.Error(), "previous-master-key") {
+		t.Fatalf("缺当前主密钥时 previous-master-key 应被拒绝，实得 %v", err)
+	}
+
+	t.Setenv("AIGATE_DEV", "maybe")
+	if _, err = config.Load(nil); err == nil || !strings.Contains(err.Error(), "AIGATE_DEV") {
+		t.Fatalf("非法 AIGATE_DEV 应拒绝启动，实得 %v", err)
+	}
+}
+
+// TestLoad_QuotaFailOpen：配额基础设施失败默认 fail-closed（false）；env 与 flag
+// 都能改为 true/false，flag 优先；非法环境变量在解析阶段拒绝启动。
+func TestLoad_QuotaFailOpen(t *testing.T) {
+	t.Setenv("AIGATE_QUOTA_FAIL_OPEN", "")
 	cfg, err := config.Load(nil)
 	if err != nil {
 		t.Fatalf("Load() err = %v", err)
 	}
-	if !cfg.AllowPrivateUpstreams {
-		t.Fatalf("default AllowPrivateUpstreams = false, want true")
+	if cfg.QuotaFailOpen {
+		t.Fatalf("default QuotaFailOpen = true, want false")
 	}
 
-	t.Setenv("AIGATE_ALLOW_PRIVATE_UPSTREAMS", "false")
-	if cfg, err = config.Load(nil); err != nil || cfg.AllowPrivateUpstreams {
-		t.Fatalf("env value not applied: allow=%v (err=%v)", cfg.AllowPrivateUpstreams, err)
+	t.Setenv("AIGATE_QUOTA_FAIL_OPEN", "true")
+	if cfg, err = config.Load(nil); err != nil || !cfg.QuotaFailOpen {
+		t.Fatalf("env value not applied: failOpen=%v (err=%v)", cfg.QuotaFailOpen, err)
 	}
-	if cfg, err = config.Load([]string{"-allow-private-upstreams=true"}); err != nil || !cfg.AllowPrivateUpstreams {
-		t.Fatalf("flag must win over env: allow=%v (err=%v)", cfg.AllowPrivateUpstreams, err)
+	if cfg, err = config.Load([]string{"-quota-fail-open=false"}); err != nil || cfg.QuotaFailOpen {
+		t.Fatalf("flag must win over env: failOpen=%v (err=%v)", cfg.QuotaFailOpen, err)
+	}
+
+	t.Setenv("AIGATE_QUOTA_FAIL_OPEN", "false")
+	if cfg, err = config.Load([]string{"-quota-fail-open=true"}); err != nil || !cfg.QuotaFailOpen {
+		t.Fatalf("flag must win over env: failOpen=%v (err=%v)", cfg.QuotaFailOpen, err)
+	}
+
+	t.Setenv("AIGATE_QUOTA_FAIL_OPEN", "not-a-bool")
+	if _, err := config.Load(nil); err == nil ||
+		!strings.Contains(err.Error(), "invalid boolean in environment variable AIGATE_QUOTA_FAIL_OPEN") {
+		t.Fatalf("Load() err = %v, want invalid boolean error", err)
 	}
 }
 
@@ -552,6 +710,129 @@ func TestGuardrailRetentionValidation(t *testing.T) {
 	}
 	cfg, err = config.Load([]string{"-guardrail-run-retention-days", "7"})
 	if err != nil || cfg.GuardrailRunRetentionDays != 7 {
+		t.Fatalf("flag 应覆盖 env：retention=%v err=%v", cfg, err)
+	}
+}
+
+// 指标与告警三项配置遵循 flag > env > 默认：默认 false / 空 / 空。
+func TestLoadMetricsAlertFlags(t *testing.T) {
+	// 显式清空相关环境变量，避免外部 env 干扰默认值断言。
+	t.Setenv("AIGATE_METRICS_PUBLIC", "")
+	t.Setenv("AIGATE_ALERT_CONFIG", "")
+	t.Setenv("AIGATE_ALERT_CONFIG_FILE", "")
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load(nil) 失败：%v", err)
+	}
+	if cfg.MetricsPublic || cfg.AlertConfig != "" || cfg.AlertConfigFile != "" {
+		t.Fatalf("默认值不符：public=%v config=%q file=%q",
+			cfg.MetricsPublic, cfg.AlertConfig, cfg.AlertConfigFile)
+	}
+
+	t.Setenv("AIGATE_METRICS_PUBLIC", "true")
+	t.Setenv("AIGATE_ALERT_CONFIG", `{"env":true}`)
+	t.Setenv("AIGATE_ALERT_CONFIG_FILE", "/env/alert.json")
+	cfg, err = config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load(nil) 失败：%v", err)
+	}
+	if !cfg.MetricsPublic || cfg.AlertConfig != `{"env":true}` || cfg.AlertConfigFile != "/env/alert.json" {
+		t.Fatalf("env 未生效：public=%v config=%q file=%q",
+			cfg.MetricsPublic, cfg.AlertConfig, cfg.AlertConfigFile)
+	}
+
+	// flag 覆盖 env。
+	cfg, err = config.Load([]string{
+		"-metrics-public=false",
+		"-alert-config", `{"flag":true}`,
+		"-alert-config-file", "/flag/alert.json",
+	})
+	if err != nil {
+		t.Fatalf("Load(flags) 失败：%v", err)
+	}
+	if cfg.MetricsPublic || cfg.AlertConfig != `{"flag":true}` || cfg.AlertConfigFile != "/flag/alert.json" {
+		t.Fatalf("flag 未覆盖 env：public=%v config=%q file=%q",
+			cfg.MetricsPublic, cfg.AlertConfig, cfg.AlertConfigFile)
+	}
+}
+
+// 非法内联告警配置与空白配置文件路径都在启动期拒绝，禁止静默归一。
+func TestLoadRejectsInvalidAlertConfig(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{"inline is not a JSON object", []string{"-alert-config", "[]"}, "alert-config must be a valid JSON object"},
+		{"inline is malformed JSON", []string{"-alert-config", "{bad}"}, "alert-config must be a valid JSON object"},
+		{"blank config file path", []string{"-alert-config-file", "   "}, "alert-config-file must be a non-empty path"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Load(%v) err = %v，want 含 %q", tc.args, err, tc.wantSub)
+			}
+		})
+	}
+	// 非法 env 覆盖同口径。
+	t.Setenv("AIGATE_ALERT_CONFIG", "not-json")
+	if _, err := config.Load(nil); err == nil || !strings.Contains(err.Error(), "alert-config") {
+		t.Fatalf("非法 env 内联配置应拒绝，实得 %v", err)
+	}
+}
+
+// 通知保留期：默认 90 天，合法范围 0..maxRetentionDays（0 = 不清理）；
+// flag > env > 默认，与其它按天计的保留期同口径。
+func TestNotificationRetentionConfig(t *testing.T) {
+	// 显式清空环境变量，避免外部 env 干扰默认值断言。
+	t.Setenv("AIGATE_NOTIFICATION_RETENTION_DAYS", "")
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("Load(nil) err = %v", err)
+	}
+	if cfg.NotificationRetentionDays != 90 {
+		t.Fatalf("default NotificationRetentionDays = %d, want 90", cfg.NotificationRetentionDays)
+	}
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{
+			"negative retention",
+			[]string{"-notification-retention-days", "-1"},
+			"notification-retention-days must be >= 0",
+		},
+		{
+			"retention just above the bound",
+			[]string{"-notification-retention-days", "36501"},
+			"notification-retention-days must be <= 36500",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Load(%v) err = %v, want substring %q", tc.args, err, tc.wantSub)
+			}
+		})
+	}
+	t.Run("zero passes", func(t *testing.T) {
+		cfg, err := config.Load([]string{"-notification-retention-days", "0"})
+		if err != nil || cfg.NotificationRetentionDays != 0 {
+			t.Fatalf("0 应通过且不清理：retention=%v err=%v", cfg, err)
+		}
+	})
+
+	t.Setenv("AIGATE_NOTIFICATION_RETENTION_DAYS", "30")
+	cfg, err = config.Load(nil)
+	if err != nil || cfg.NotificationRetentionDays != 30 {
+		t.Fatalf("env 未生效：retention=%v err=%v", cfg, err)
+	}
+	cfg, err = config.Load([]string{"-notification-retention-days", "7"})
+	if err != nil || cfg.NotificationRetentionDays != 7 {
 		t.Fatalf("flag 应覆盖 env：retention=%v err=%v", cfg, err)
 	}
 }

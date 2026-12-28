@@ -11,7 +11,7 @@
 //
 //
 
-// 下游 sk- 鉴权：凭据解析、启用/过期判定与密钥级服务器范围求值。
+// 下游 sk-ag- 鉴权：凭据解析、启用/过期判定与密钥级服务器范围求值。
 package mcp
 
 import (
@@ -39,7 +39,7 @@ const (
 	mcpServerPathValue     = "name"
 )
 
-// authKeyMCP 校验 sk- 凭据、算出本次可访问的服务器集合，并复核已知会话绑定。
+// authKeyMCP 校验 sk-ag- 凭据、算出本次可访问的服务器集合，并复核已知会话绑定。
 // 失败时已写出 JSON 错误响应；第三个返回值为 false 时调用方必须立即返回。
 // Scope 逐请求现算；SDK 的 handler ctx 派生自建连那次请求，不能当作身份来源。
 // Streamable 只把本次范围经内部头逐请求传给中间件，SSE 的例外见 server.go。
@@ -75,7 +75,7 @@ func (g *Gateway) authKeyMCP(w http.ResponseWriter, r *http.Request) (*model.API
 	// SSE POST 的 401 由传输包装层在调用本函数之前给出（包装层明确知道自己属于哪种传输）。
 	// 未绑定的会话 id 不在此处凭空判定，交由包装层在建连时 bindSession 后逐请求 checkSession。
 	if id := sessionIDFromRequest(r); id != "" {
-		if _, bound := g.sessions.Load(id); bound && !g.checkSession(id, scope) {
+		if g.sessionBound(id) && !g.checkSession(id, scope) {
 			httpx.WriteError(w, http.StatusForbidden, msgMCPSessionForbidden)
 			return nil, nil, false
 		}

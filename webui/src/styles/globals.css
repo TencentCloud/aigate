@@ -8,6 +8,15 @@ body,
   height: 100%;
 }
 
+html,
+body {
+  font-family: Inter, "SF Pro Text", -apple-system, BlinkMacSystemFont,
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Noto Sans SC", sans-serif;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
 :root {
   color-scheme: light;
 
@@ -17,7 +26,8 @@ body,
   --slate-200: 226 232 240;
   --slate-300: 203 213 225;
   --slate-400: 148 163 184;
-  --slate-500: 100 116 139;
+  /* 略深于 Tailwind 默认色：在 --page-bg 上仍保持正文文字 4.5:1 对比度。 */
+  --slate-500: 92 108 132;
   --slate-600: 71 85 105;
   --slate-700: 51 65 85;
   --slate-800: 30 41 59;
@@ -29,6 +39,7 @@ body,
   --surface-raised: 255 255 255;
   --surface-overlay: 255 255 255;
   --surface-muted: 248 250 252;
+  --surface-hover: 241 245 249;
   --border-subtle: 226 232 240;
   --border: 203 213 225;
   --border-strong: 148 163 184;
@@ -83,13 +94,22 @@ body,
   --rose-700: 190 18 60;
   --rose-800: 159 18 57;
 
-  --page-bg: 248 250 252;
+  --page-bg: 243 246 251;
   --scrim: 15 23 42;
   --code-bg: 15 23 42;
   --code-fg: 241 245 249;
   --chart-grid: 226 232 240;
   --chart-requests: 37 99 235;
-  --chart-tokens: 16 185 129;
+  --chart-tokens: 5 150 105;
+  /* 活动图 5 级色阶：0 级中性灰，1→4 级由浅到深。 */
+  --heat-0: 226 232 240;
+  --heat-1: 209 250 229;
+  --heat-2: 110 231 183;
+  --heat-3: 52 211 153;
+  --heat-4: 5 150 93;
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.04), 0 10px 30px -18px rgb(15 23 42 / 0.22);
+  --shadow-card-hover: 0 1px 2px rgb(15 23 42 / 0.05), 0 18px 40px -20px rgb(15 23 42 / 0.28);
+  --shadow-pop: 0 28px 64px -24px rgb(15 23 42 / 0.4);
 }
 
 :root.dark {
@@ -111,13 +131,14 @@ body,
 
   --c-white: 30 30 33;
   --c-on-accent: 249 250 251;
-  --surface: 27 27 28;
-  --surface-raised: 35 35 36;
-  --surface-overlay: 44 44 46;
+  --surface: 27 27 30;
+  --surface-raised: 35 35 39;
+  --surface-overlay: 44 44 49;
   --surface-muted: 21 21 23;
-  --border-subtle: 48 48 52;
-  --border: 56 56 60;
-  --border-strong: 90 90 96;
+  --surface-hover: 40 40 45;
+  --border-subtle: 45 45 51;
+  --border: 56 56 63;
+  --border-strong: 78 78 86;
 
   --blue-50: 30 39 52;
   --blue-100: 38 49 70;
@@ -176,9 +197,143 @@ body,
   --chart-grid: 56 56 61;
   --chart-requests: 96 165 250;
   --chart-tokens: 78 209 126;
+  /* 活动图 5 级色阶：1→4 级由暗到亮。 */
+  --heat-0: 63 63 70;
+  --heat-1: 6 78 59;
+  --heat-2: 4 120 87;
+  --heat-3: 16 185 129;
+  --heat-4: 52 211 153;
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 16px 36px -22px rgb(0 0 0 / 0.65);
+  --shadow-card-hover: 0 1px 2px rgb(0 0 0 / 0.35), 0 24px 48px -24px rgb(0 0 0 / 0.75);
+  --shadow-pop: 0 28px 64px -24px rgb(0 0 0 / 0.8);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--slate-300)) transparent;
+}
+
+::selection {
+  background-color: rgb(var(--blue-200) / 0.7);
+  color: rgb(var(--slate-900));
 }
 
 body {
   background-color: rgb(var(--page-bg));
   @apply text-slate-900 antialiased;
+}
+
+@layer base {
+  /* 未被组件显式覆盖的交互元素统一提供可见的键盘焦点环。 */
+  :where(a, button, summary, select, [role="button"], [role="tab"]):focus-visible {
+    outline: 2px solid rgb(var(--blue-500));
+    outline-offset: 2px;
+  }
+}
+
+/* Recharts 图例文字默认跟随序列色，使用中性文本色保证亮色主题下的对比度。 */
+.recharts-legend-item-text {
+  color: rgb(var(--slate-600)) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 请求日志详情里的 Markdown 渲染样式（Tailwind preflight 清掉了默认排版） */
+.md-body {
+  @apply text-sm leading-6 text-slate-700;
+}
+
+.md-body > :first-child {
+  margin-top: 0;
+}
+
+.md-body > :last-child {
+  margin-bottom: 0;
+}
+
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4,
+.md-body h5,
+.md-body h6 {
+  @apply mb-2 mt-4 font-semibold text-slate-900;
+}
+
+.md-body h1 {
+  @apply text-xl;
+}
+
+.md-body h2 {
+  @apply text-lg;
+}
+
+.md-body h3 {
+  @apply text-base;
+}
+
+.md-body p {
+  @apply my-2;
+}
+
+.md-body ul {
+  @apply my-2 list-disc pl-5;
+}
+
+.md-body ol {
+  @apply my-2 list-decimal pl-5;
+}
+
+.md-body li {
+  @apply my-1;
+}
+
+.md-body a {
+  @apply break-all text-blue-600 hover:underline dark:text-blue-300;
+}
+
+.md-body blockquote {
+  @apply my-2 border-l-2 border-line-strong pl-3 text-slate-500;
+}
+
+.md-body hr {
+  @apply my-3 border-line;
+}
+
+.md-body code {
+  @apply rounded border border-line bg-surface px-1 py-0.5 text-xs text-slate-800;
+}
+
+.md-body pre {
+  @apply my-2 overflow-x-auto rounded-md border border-line bg-surface p-3 text-xs text-slate-800;
+}
+
+.md-body pre code {
+  @apply bg-transparent p-0 text-inherit;
+}
+
+.md-body table {
+  @apply my-2 w-full border-collapse text-left text-xs;
+}
+
+.md-body th,
+.md-body td {
+  @apply border border-line px-2 py-1 align-top;
+}
+
+.md-body th {
+  @apply bg-surface-muted font-medium text-slate-700;
+}
+
+.md-body img {
+  @apply max-w-full;
 }

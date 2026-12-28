@@ -37,15 +37,15 @@ func (d *panickingDecider) Decide(
 func TestDecisionStrategySkipsLLMForEmbeddingRequest(t *testing.T) {
 	decider := &panickingDecider{}
 	cands := []model.Candidate{
-		{ProviderModelID: 1, ModelID: "embed-a", ModelType: model.ModelTypeEmbeddings},
-		{ProviderModelID: 2, ModelID: "embed-b", ModelType: model.ModelTypeEmbeddings},
+		{ProviderModelID: 1, ModelID: "embed-a", Protocols: []string{model.ModelTypeEmbeddings}},
+		{ProviderModelID: 2, ModelID: "embed-b", Protocols: []string{model.ModelTypeEmbeddings}},
 	}
 	in := RouteInput{
 		Candidates: cands,
 		Request:    requestShape(map[string]any{"input": "hello"}),
 		Now:        time.Now(),
 	}
-	got, err := decisionStrategy{}.Select(context.Background(), []byte(`{}`), in, StrategyDeps{Decide: decider})
+	got, err := decisionStrategy{}.Select(context.Background(), tierSelectTestConfig(0), in, StrategyDeps{Decide: decider})
 	if err != nil {
 		t.Fatalf("Select err = %v", err)
 	}

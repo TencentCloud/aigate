@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 
 import { ADMIN_TOKEN, login, seed } from "./helpers";
 
-// 计费配置的用户路径：模型币种/峰谷开关 → 价目抽屉（基础 4 价 + 扩展费率 + 峰谷时段）→
+// 计费配置的用户路径：模型币种/峰谷开关 → 价目抽屉（四行计费项 × 基础价/高峰价、上下文档位 + 峰谷时段）→
 // 调价（追加快照不回溯）→ 纠错（修正并重算历史）→ 被引用快照禁用删除 → 日历 → 汇率。
 
 test("configures model currency, peak pricing, prices, adjustments and corrections", async ({ page, request }) => {
@@ -13,7 +13,9 @@ test("configures model currency, peak pricing, prices, adjustments and correctio
 
   await page.goto("/ui/providers");
   // 模型行在供应商分组里，分组默认折叠，先展开。
-  const group = page.getByRole("button", { name: /^OA openai/ });
+  // 已知供应商展示品牌 Logo 后，分组按钮的可访问名称不再以缩写 "OA" 开头，
+  // 按 provider-row 的 data-testid 定位展开按钮（对 Logo/缩写两种展示都稳定）。
+  const group = page.getByTestId("provider-row-openai").locator("button[aria-expanded]");
   await expect(group).toBeVisible();
   if ((await group.getAttribute("aria-expanded")) === "false") await group.click();
 
@@ -102,12 +104,12 @@ test("configures model currency, peak pricing, prices, adjustments and correctio
   await expect(priceDrawer.getByTestId("price-peak-pricing")).toBeChecked();
   await expect(priceDrawer.getByTestId("price-upstream-cost")).not.toBeChecked();
 
-  // 基础 4 价按币种单位录入，提交时换算成纳元十进制字符串。
-  await expect(priceDrawer.getByTestId("price-base-input_nanos")).toBeVisible();
-  await priceDrawer.getByTestId("price-base-input_nanos").fill("0.075");
-  await priceDrawer.getByTestId("price-base-output_nanos").fill("4");
-  await priceDrawer.getByTestId("price-base-cache_read_nanos").fill("0.015");
-  await priceDrawer.getByTestId("price-base-cache_write_nanos").fill("0.05");
+  // 四行计费项按币种单位录入，提交时换算成纳元十进制字符串。
+  await expect(priceDrawer.getByTestId("price-base-input")).toBeVisible();
+  await priceDrawer.getByTestId("price-base-input").fill("0.075");
+  await priceDrawer.getByTestId("price-base-output").fill("4");
+  await priceDrawer.getByTestId("price-base-cache_read").fill("0.015");
+  await priceDrawer.getByTestId("price-base-cache_write").fill("0.05");
 
   // 峰谷时段：时区 + 一个工作日窗口。
   await priceDrawer.getByTestId("peak-timezone").selectOption("Asia/Shanghai");
@@ -118,12 +120,8 @@ test("configures model currency, peak pricing, prices, adjustments and correctio
   await peakWindow.getByLabel("Start").fill("09:00");
   await peakWindow.getByLabel("End").fill("12:00");
 
-  // 扩展费率：output / peak / 上下文下限 0 / 金额 8。
-  await priceDrawer.getByTestId("price-rate-add").click();
-  await priceDrawer.getByTestId("price-rate-0-component").selectOption("output");
-  await priceDrawer.getByTestId("price-rate-0-period").selectOption("peak");
-  await priceDrawer.getByTestId("price-rate-0-context").fill("0");
-  await priceDrawer.getByTestId("price-rate-0-amount").fill("8");
+  // 高峰价：输出 8，与基础价 4 的差额折算成一条 output/peak 扩展费率。
+  await priceDrawer.getByTestId("price-peak-output").fill("8");
 
   const [appendReq] = await Promise.all([
     page.waitForRequest(
@@ -158,9 +156,7 @@ test("configures model currency, peak pricing, prices, adjustments and correctio
   const firstVersion = priceDrawer.getByTestId("price-version").first();
   await expect(firstVersion.getByTestId("price-row-base")).toContainText("Input 0.075");
   await expect(firstVersion.getByTestId("price-row-base")).toContainText("Output 4");
-  await expect(firstVersion.getByTestId("price-row-rates")).toContainText("Output");
-  await expect(firstVersion.getByTestId("price-row-rates")).toContainText("Peak");
-  await expect(firstVersion.getByTestId("price-row-rates")).toContainText("8");
+  await expect(firstVersion.getByTestId("price-row-peak")).toContainText("Output 8");
 
   // 服务端落库的形状：base/rates 的金额都是纳元字符串。
   const pricesResp = await request.get("/admin/provider-models/" + modelID + "/prices", { headers });
@@ -220,7 +216,7 @@ test("configures model currency, peak pricing, prices, adjustments and correctio
     .toBeGreaterThan(0);
 
   // 调价：追加一条未来生效的新快照（输出 4 → 5），旧快照不受影响。
-  await priceDrawer.getByTestId("price-base-output_nanos").fill("5");
+  await priceDrawer.getByTestId("price-base-output").fill("5");
   await priceDrawer.getByTestId("price-effective-at").fill("2099-01-01T00:00");
   const [appendAgainReq] = await Promise.all([
     page.waitForRequest(
@@ -265,8 +261,9 @@ test("configures model currency, peak pricing, prices, adjustments and correctio
   await expect(priceDrawer.getByTestId("price-effective-at")).toHaveJSProperty("readOnly", true);
   await expect(priceDrawer.getByTestId("price-currency-readonly")).toHaveJSProperty("readOnly", true);
   await expect(priceDrawer.getByTestId("price-currency-readonly")).toHaveValue("CNY");
-  await expect(priceDrawer.getByTestId("price-base-output_nanos")).toHaveValue("4");
-  await priceDrawer.getByTestId("price-base-output_nanos").fill("2");
+  await expect(priceDrawer.getByTestId("price-base-output")).toHaveValue("4");
+  await expect(priceDrawer.getByTestId("price-peak-output")).toHaveValue("8");
+  await priceDrawer.getByTestId("price-base-output").fill("2");
   await priceDrawer.getByTestId("price-submit-correct").click();
   const correctDialog = page.getByRole("alertdialog");
   await expect(correctDialog).toContainText("All historical computed usage matched to it will be recalculated");
@@ -301,6 +298,7 @@ test("configures model currency, peak pricing, prices, adjustments and correctio
     ),
   ).toBeVisible();
   await expect(oldRow.getByTestId("price-row-base")).toContainText("Output 2");
+  await expect(oldRow.getByTestId("price-row-peak")).toContainText("Output 8");
   await expect(newRow.getByTestId("price-row-base")).toContainText("Output 5");
 
   const correctedResp = await request.get("/admin/provider-models/" + modelID + "/prices", { headers });

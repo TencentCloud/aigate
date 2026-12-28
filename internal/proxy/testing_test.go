@@ -36,11 +36,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"aigate/internal/accounting"
+	"aigate/internal/agentua"
 	"aigate/internal/billing"
 	"aigate/internal/model"
 	"aigate/internal/provider"
@@ -109,11 +112,11 @@ func countRows(t *testing.T, db *gorm.DB, dest any) int64 {
 // mustCreateUser 入库一个默认角色（user）的用户。
 func mustCreateUser(t *testing.T, store *model.Store, name string) *model.User {
 	t.Helper()
-	_, hash, prefix, err := model.GenerateToken(model.TokenPrefixAccess)
+	_, hash, _, err := model.GenerateToken(model.TokenPrefixAccess)
 	if err != nil {
 		t.Fatalf("generate user token: %v", err)
 	}
-	u := &model.User{Username: name, APITokenHash: hash, APITokenPrefix: prefix}
+	u := &model.User{Username: name, APITokenHash: hash}
 	if err := store.CreateUser(ctx(), u); err != nil {
 		t.Fatalf("create user %q: %v", name, err)
 	}
@@ -134,7 +137,7 @@ func newProviderModel(modelID, upstreamURL string) *model.AIModel {
 		ModelID:           modelID,
 		ModelName:         "name-" + modelID,
 		URL:               upstreamURL,
-		ModelType:         model.ModelTypeOpenAI,
+		Protocols:         []string{model.ModelTypeOpenAI},
 		CustomHTTPHeaders: "",
 		QuotaDay:          -1,
 		Enabled:           true,
@@ -178,7 +181,7 @@ func mustCreateProviderModelNoCredential(t *testing.T, store *model.Store, m *mo
 // mustCreateKey 入库一个数据面密钥（含下游模型绑定），返回实体与 token 明文。
 //
 // 入参是上游模型 ID：新解析链的下游名由上游 model_id 归一化生成，夹具据此补齐
-// 下游名、一条 global 关联边与密钥绑定（见 seedServiceRoute）。
+// 下游名、一条关联边与密钥绑定（见 seedServiceRoute）。
 func mustCreateKey(
 	t *testing.T,
 	store *model.Store,
@@ -207,7 +210,7 @@ func mustCreateKey(
 }
 
 // seedServiceRoute 为给定上游模型补齐新解析链所需的三件实体：
-// 下游名（name_key 由上游 model_id 归一化）、一条 global 关联边、一条密钥绑定。
+// 下游名（name_key 由上游 model_id 归一化）、一条关联边、一条密钥绑定。
 func seedServiceRoute(t *testing.T, store *model.Store, keyID uint, providerModelIDs []uint) {
 	t.Helper()
 	seen := make(map[uint]struct{}, len(providerModelIDs))
@@ -242,7 +245,7 @@ func seedServiceRoute(t *testing.T, store *model.Store, keyID uint, providerMode
 		}
 		exists := false
 		for _, tgt := range targets {
-			if tgt.UpstreamID == m.ID && tgt.Scope == model.RouterScopeGlobal && tgt.ScopeID == 0 {
+			if tgt.UpstreamID == m.ID {
 				exists = true
 				break
 			}
@@ -251,7 +254,6 @@ func seedServiceRoute(t *testing.T, store *model.Store, keyID uint, providerMode
 			tgt := &model.AIModelTarget{
 				RouterID:   svc.ID,
 				UpstreamID: m.ID,
-				Scope:      model.RouterScopeGlobal,
 				Enabled:    true,
 			}
 			if err := store.CreateAIModelTarget(ctx(), tgt); err != nil {
@@ -277,7 +279,7 @@ func seedServiceRoute(t *testing.T, store *model.Store, keyID uint, providerMode
 // 决定，不再来自密钥绑定的 sort_order）；保留签名只为让既有调用点保持逐字可读。
 func primary(providerModelID uint, _ int) uint { return providerModelID }
 
-// mustAddCandidateService 入库一个下游名，并把给定上游按顺序加成 global 关联边
+// mustAddCandidateService 入库一个下游名，并把给定上游按顺序加成关联边
 // （priority = 下标，越小越先）。不绑定密钥：绑定由调用方经 mustBindServiceModels 完成，
 // 因为一个密钥可以同时绑定多个下游名。
 func mustAddCandidateService(t *testing.T, store *model.Store, name string, models ...*model.AIModel) *model.AIModel {
@@ -414,8 +416,10 @@ func respondConstantJSON(status int, body string) func(http.ResponseWriter, *htt
 type env struct {
 	store *model.Store
 	dsn   string
-	usage *proxy.UsageWriter
+	usage *accounting.Recorder
 	user  *model.User
+	// agentUA 是本次夹具装配的 User-Agent 规则引擎，供用例修改规则后 Reload。
+	agentUA *agentua.Engine
 	// handler 是本次夹具装配的数据面处理器，供用例追加装配（护栏引擎等）。
 	handler *proxy.Handler
 
@@ -424,8 +428,6 @@ type env struct {
 
 	server *httptest.Server
 	client *http.Client
-
-	stopOnce sync.Once
 }
 
 // newEnv 组装一套完整夹具（含用量写入器并在用例结束排空）。
@@ -452,7 +454,7 @@ func newEnvWithLimiter(
 	}, middleware...)
 }
 
-// newEnvWithOptions 是夹具的唯一构造点：configure 在注册路由前追加装配 handler，
+// newEnvWithOptions 是夹具的公共入口：configure 在注册路由前追加装配 handler，
 // 保证两个入口装配出的网关除该回调外完全一致。
 func newEnvWithOptions(
 	t *testing.T,
@@ -461,19 +463,63 @@ func newEnvWithOptions(
 	middleware ...func(http.Handler) http.Handler,
 ) *env {
 	t.Helper()
+	return newEnvWithBuilder(t, respond, envBuilder{configure: configure}, middleware...)
+}
+
+// envBuilder 是夹具构造的可选装配项：configure 在注册路由前追加装配 handler；
+// usage 非 nil 时用它构造记账入口（默认 accounting.NewRecorder(store, nil)）。
+type envBuilder struct {
+	configure func(*proxy.Handler)
+	usage     func(*model.Store) proxy.UsageRecorder
+}
+
+// newEnvWithUsageRecorder 用注入的记账入口（如 fake UsageRecorder）构造夹具。
+func newEnvWithUsageRecorder(
+	t *testing.T,
+	respond func(w http.ResponseWriter, r *http.Request),
+	rec proxy.UsageRecorder,
+	middleware ...func(http.Handler) http.Handler,
+) *env {
+	t.Helper()
+	return newEnvWithBuilder(t, respond, envBuilder{
+		usage: func(*model.Store) proxy.UsageRecorder { return rec },
+	}, middleware...)
+}
+
+// newEnvWithBuilder 是夹具的公共构造实现。
+func newEnvWithBuilder(
+	t *testing.T,
+	respond func(w http.ResponseWriter, r *http.Request),
+	opts envBuilder,
+	middleware ...func(http.Handler) http.Handler,
+) *env {
+	t.Helper()
 	allowPrivateUpstreams(t)
 
 	store, dsn := newTestStore(t)
+	agentUA := agentua.NewEngine(store)
+	if err := agentUA.Start(context.Background()); err != nil {
+		t.Fatalf("start agent ua engine: %v", err)
+	}
+	t.Cleanup(agentUA.Stop)
 	upstream, rec := startUpstream(t, respond)
 
-	usage := proxy.NewUsageWriter(store, 0, nil)
-	usage.Start()
+	// 生产装配是同步记账入口；测试夹具默认不装配计价引擎。
+	var usage proxy.UsageRecorder = accounting.NewRecorder(store, nil)
+	var recorder *accounting.Recorder
+	if opts.usage != nil {
+		usage = opts.usage(store)
+		recorder, _ = usage.(*accounting.Recorder)
+	} else {
+		recorder = usage.(*accounting.Recorder)
+	}
 
 	mux := http.NewServeMux()
 	// 与生产装配一致：auto 路由与记账共用同一个价目来源。
 	handler := proxy.NewHandler(store, usage, 429)
-	if configure != nil {
-		configure(handler)
+	handler.SetAgentUAEngine(agentUA)
+	if opts.configure != nil {
+		opts.configure(handler)
 	}
 	handler.SetAutoPriceSource(billing.NewStoreSource(store))
 	handler.Register(mux)
@@ -487,21 +533,35 @@ func newEnvWithOptions(
 	e := &env{
 		store:    store,
 		dsn:      dsn,
-		usage:    usage,
+		usage:    recorder,
 		user:     mustCreateUser(t, store, "tester"),
+		agentUA:  agentUA,
 		handler:  handler,
 		upstream: upstream,
 		rec:      rec,
 		server:   server,
 		client:   server.Client(),
 	}
-	t.Cleanup(e.stopUsage)
 	return e
 }
 
-// stopUsage 停止用量写入器并把队列排空（幂等）。断言落库前必须先调用。
-func (e *env) stopUsage() {
-	e.stopOnce.Do(func() { e.usage.Stop(context.Background()) })
+// stopUsage 保留为既有调用点的兼容方法：同步记账无需排空队列，已无实际操作。
+func (e *env) stopUsage() {}
+
+// drainUsageOutbox 同步消费当前到期的 outbox 行，让派生日表 / UA 观察样本投影可见。
+// 生产由 accounting.Worker 异步投影；数据面夹具未启动 Worker，断言投影前需显式排空。
+func (e *env) drainUsageOutbox(t *testing.T) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		processed, dead, err := accounting.ProcessOutboxOnce(ctx(), e.store, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("process usage outbox: %v", err)
+		}
+		if processed == 0 && dead == 0 {
+			return
+		}
+	}
+	t.Fatal("usage outbox did not drain within 100 rounds")
 }
 
 // postChat 向被测网关发出一次 chat/completions 请求。

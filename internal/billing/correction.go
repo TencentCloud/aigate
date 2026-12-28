@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -74,6 +75,35 @@ type dailyDeltaKey struct {
 	APIKeyID        uint
 	ProviderModelID uint
 	ServiceModelID  uint
+}
+
+// usageDailyCostDeltaKey 是五张实体用量表成本增量的聚合键：每张表按各自唯一键聚合，
+// 包含 endpoint、group_id 与 agent，避免旧日聚合坐标无法表达三者的差异。
+type usageDailyCostDeltaKey struct {
+	Table           string
+	Date            time.Time
+	ProviderModelID uint
+	ServiceModelID  uint
+	APIKeyID        uint
+	UserID          uint
+	GroupID         uint
+	Endpoint        string
+	Agent           string
+}
+
+func addUsageDailyCostDelta(deltas map[usageDailyCostDeltaKey]model.UsageDailyCostDelta, key usageDailyCostDeltaKey, delta int64) {
+	d := deltas[key]
+	d.Table = key.Table
+	d.Date = key.Date
+	d.ProviderModelID = key.ProviderModelID
+	d.ServiceModelID = key.ServiceModelID
+	d.APIKeyID = key.APIKeyID
+	d.UserID = key.UserID
+	d.GroupID = key.GroupID
+	d.Endpoint = key.Endpoint
+	d.Agent = key.Agent
+	d.PlatformNanos += delta
+	deltas[key] = d
 }
 
 // buildPriceCorrectionSnapshot 把价目头与基础价/费率序列化为规范化快照 JSON。
@@ -162,15 +192,15 @@ func normalizePriceCorrection(in PriceCorrection) (PriceCorrection, []model.AIMo
 
 // CorrectPrice 修正一条价目快照并回溯重算引用它的历史自算用量。
 //
-// 所有 DB 操作经 store.WithTx 的 tx-scoped Store 在同一事务内执行；
-// 任一步失败整个事务回滚（包括审计行）。提交后由调用方失效对应模型缓存。
+// 所有 DB 操作经 store.WithTxRetry 的 tx-scoped Store 在同一事务内执行（瞬时锁冲突重试 3 次，
+// 业务错误不重试）；任一步失败整个事务回滚（包括审计行）。提交后由调用方失效对应模型缓存。
 func CorrectPrice(ctx context.Context, store *model.Store, priceID uint, in PriceCorrection) (PriceCorrectionResult, error) {
 	in, modelRates, newSchedule, err := normalizePriceCorrection(in)
 	if err != nil {
 		return PriceCorrectionResult{}, err
 	}
 	var res PriceCorrectionResult
-	err = store.WithTx(ctx, func(tx *model.Store) error {
+	err = store.WithTxRetry(ctx, 3, func(tx *model.Store) error {
 		var txErr error
 		res, txErr = correctPriceInTx(ctx, tx, priceID, in, modelRates, newSchedule)
 		return txErr
@@ -274,7 +304,8 @@ func CorrectPriceGroup(ctx context.Context, store *model.Store, groupID, priceID
 		return PriceGroupCorrectionResult{}, err
 	}
 	var out PriceGroupCorrectionResult
-	err = store.WithTx(ctx, func(tx *model.Store) error {
+	err = store.WithTxRetry(ctx, 3, func(tx *model.Store) error {
+		out = PriceGroupCorrectionResult{}
 		prices, err := tx.ListProviderModelPriceGroupAt(ctx, groupID, priceID)
 		if err != nil {
 			return err
@@ -318,7 +349,8 @@ func loadCorrectionCalendar(ctx context.Context, tx *model.Store, priceID uint) 
 	}
 	overrides := map[string]bool{}
 	if ok {
-		days, err := tx.ListBillingCalendarDays(ctx, minAt.Add(-48*time.Hour), maxAt)
+		// ListBillingCalendarDays 按日期标签存取：先把时刻按业务时区换算成标签。
+		days, err := tx.ListBillingCalendarDays(ctx, model.LocalDate(minAt.Add(-48*time.Hour)), model.LocalDate(maxAt))
 		if err != nil {
 			return nil, err
 		}
@@ -329,11 +361,48 @@ func loadCorrectionCalendar(ctx context.Context, tx *model.Store, priceID uint) 
 	return NewCalendar(overrides), nil
 }
 
+// updateUnprojectedOutboxPayload 在 outbox 行仍为 pending/dead（尚未投影）时，把该行 payload
+// 中的成本字段与时段改写为本次重算的新值，保留其余字段（如 RawUserAgent/ServiceModelName）。
+// 返回 true 表示该用量的派生投影尚未发生、调用方不得再累计日聚合与派生日表 delta；
+// 无 UsageID、无对应 outbox 行（旧数据或 done 行已清理）或 outbox 已 done 时返回 false，
+// 调用方保持原有 delta 逻辑。
+func updateUnprojectedOutboxPayload(ctx context.Context, tx *model.Store, row model.LLMUsageLog, vendorNanos, platformNanos int64, period string) (bool, error) {
+	if row.UsageID == nil || *row.UsageID == "" {
+		return false, nil
+	}
+	outbox, found, err := tx.GetUsageOutboxByUsageIDForUpdate(ctx, *row.UsageID)
+	if err != nil {
+		return false, err
+	}
+	if !found || (outbox.Status != model.UsageOutboxPending && outbox.Status != model.UsageOutboxDead) {
+		return false, nil
+	}
+	var entry model.LLMUsageLog
+	if err := json.Unmarshal([]byte(outbox.Payload), &entry); err != nil {
+		return false, fmt.Errorf("unmarshal usage outbox payload for usage %s: %w", *row.UsageID, err)
+	}
+	if entry.CostVendorNanos == vendorNanos && entry.CostPlatformNanos == platformNanos && entry.PricingPeriod == period {
+		return true, nil
+	}
+	entry.CostVendorNanos = vendorNanos
+	entry.CostPlatformNanos = platformNanos
+	entry.PricingPeriod = period
+	raw, err := json.Marshal(&entry)
+	if err != nil {
+		return false, fmt.Errorf("marshal usage outbox payload for usage %s: %w", *row.UsageID, err)
+	}
+	if err := tx.UpdateUsageOutboxPayload(ctx, outbox.ID, string(raw), time.Now().UTC()); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // recomputeComputedUsage 分批重算某价目快照下 pricing_source='computed' 的用量明细并增量更新日聚合。
 // updateUnchanged=true 时更新所有自算行并全部计数（纠错语义）；false 时只更新金额或时段
 // 实际发生变化的行并只计数这些行（提交后补扫语义）。
 func recomputeComputedUsage(ctx context.Context, tx *model.Store, priceID uint, cfg usageRecalcConfig) (int64, error) {
 	deltas := make(map[dailyDeltaKey]model.DailyUsageCostDelta)
+	derivedDeltas := make(map[usageDailyCostDeltaKey]model.UsageDailyCostDelta)
 	var affected int64
 	afterID := uint(0)
 	for {
@@ -365,9 +434,14 @@ func recomputeComputedUsage(ctx context.Context, tx *model.Store, priceID uint, 
 				if err := tx.UpdateUsageLogCosts(ctx, row.ID, priceID, vendor, platform, period); err != nil {
 					return 0, err
 				}
-				if row.CountsTowardQuota() && row.TotalTokens > 0 {
+				unprojected, err := updateUnprojectedOutboxPayload(ctx, tx, row, vendor, platform, period)
+				if err != nil {
+					return 0, err
+				}
+				if !unprojected && row.CountsTowardQuota() && row.TotalTokens > 0 {
+					date := model.LocalDate(row.CreatedAt)
 					key := dailyDeltaKey{
-						Date:            model.LocalDate(row.CreatedAt),
+						Date:            date,
 						UserID:          row.UserID,
 						APIKeyID:        row.APIKeyID,
 						ProviderModelID: row.ProviderModelID,
@@ -382,6 +456,29 @@ func recomputeComputedUsage(ctx context.Context, tx *model.Store, priceID uint, 
 					d.VendorNanos += vendor - row.CostVendorNanos
 					d.PlatformNanos += platform - row.CostPlatformNanos
 					deltas[key] = d
+					if platformDelta := platform - row.CostPlatformNanos; platformDelta != 0 {
+						addUsageDailyCostDelta(derivedDeltas, usageDailyCostDeltaKey{
+							Table: "models", Date: date,
+							ProviderModelID: row.ProviderModelID, ServiceModelID: row.ServiceModelID,
+							Endpoint: row.Endpoint,
+						}, platformDelta)
+						addUsageDailyCostDelta(derivedDeltas, usageDailyCostDeltaKey{
+							Table: "keys", Date: date,
+							APIKeyID: row.APIKeyID, Endpoint: row.Endpoint,
+						}, platformDelta)
+						addUsageDailyCostDelta(derivedDeltas, usageDailyCostDeltaKey{
+							Table: "users", Date: date,
+							UserID: row.UserID, Endpoint: row.Endpoint,
+						}, platformDelta)
+						addUsageDailyCostDelta(derivedDeltas, usageDailyCostDeltaKey{
+							Table: "groups", Date: date,
+							GroupID: row.GroupID, Endpoint: row.Endpoint,
+						}, platformDelta)
+						addUsageDailyCostDelta(derivedDeltas, usageDailyCostDeltaKey{
+							Table: "agents", Date: date,
+							Agent: row.Agent, Endpoint: row.Endpoint,
+						}, platformDelta)
+					}
 				}
 				affected++
 			}
@@ -396,6 +493,19 @@ func recomputeComputedUsage(ctx context.Context, tx *model.Store, priceID uint, 
 	if err := tx.ApplyDailyUsageCostDeltas(ctx, orderedDeltas); err != nil {
 		return 0, err
 	}
+	derivedOrdered := make([]model.UsageDailyCostDelta, 0, len(derivedDeltas))
+	for _, d := range derivedDeltas {
+		derivedOrdered = append(derivedOrdered, d)
+	}
+	// 排序统一由 ApplyUsageDailyCostDeltas 完成；缺行跳过不失败（派生表上线前的历史明细没有对应行）。
+	skipped, err := tx.ApplyUsageDailyCostDeltas(ctx, derivedOrdered)
+	if err != nil {
+		return 0, err
+	}
+	if skipped > 0 {
+		slog.Warn("usage daily derived cost deltas skipped missing rows",
+			"price_id", priceID, "skipped", skipped)
+	}
 	return affected, nil
 }
 
@@ -405,7 +515,7 @@ func recomputeComputedUsage(ctx context.Context, tx *model.Store, priceID uint, 
 // recheckPeak 为 true 时，对记录时段非空的行按当前 peak_hours 与当前计费日历重新判定峰谷。
 func ResyncPriceUsage(ctx context.Context, store *model.Store, priceID uint, recheckPeak bool) (int64, error) {
 	var resynced int64
-	err := store.WithTx(ctx, func(tx *model.Store) error {
+	err := store.WithTxRetry(ctx, 3, func(tx *model.Store) error {
 		header, err := tx.GetProviderModelPriceForUpdate(ctx, priceID)
 		if err != nil {
 			return err

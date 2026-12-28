@@ -335,3 +335,98 @@ func TestDeleteKey(t *testing.T) {
 	status, body = doRequest(t, srv, http.MethodDelete, "/admin/keys/"+itoa(created.ID), adminToken, nil)
 	assertStatus(t, status, http.StatusNotFound, body)
 }
+
+// TestKey_MaxParallelRequests 覆盖密钥并发上限的创建/更新/读取回显与负值拒绝。
+func TestKey_MaxParallelRequests(t *testing.T) {
+	srv, store, adminToken := newAdminServer(t)
+	ownerID := seedOwner(t, store)
+
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/keys", adminToken, map[string]any{
+		"name":                  "parallel-key",
+		"user_id":               ownerID,
+		"max_parallel_requests": 5,
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+	created := mustDecode[keyResp](t, body)
+	if created.MaxParallelRequests != 5 {
+		t.Fatalf("create echo max_parallel_requests want 5, got %d", created.MaxParallelRequests)
+	}
+
+	t.Run("default 0", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPost, "/admin/keys", adminToken, map[string]any{
+			"name": "plain-key", "user_id": ownerID,
+		})
+		assertStatus(t, status, http.StatusCreated, body)
+		if got := mustDecode[keyResp](t, body).MaxParallelRequests; got != 0 {
+			t.Errorf("default max_parallel_requests want 0, got %d", got)
+		}
+	})
+
+	t.Run("detail echoes value", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet, "/admin/keys/"+itoa(created.ID), adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[keyResp](t, body).MaxParallelRequests; got != 5 {
+			t.Errorf("detail max_parallel_requests want 5, got %d", got)
+		}
+	})
+
+	t.Run("list echoes value", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet, "/admin/keys", adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		found := false
+		for _, item := range mustDecode[keyListResp](t, body).Keys {
+			if item.ID == created.ID {
+				found = true
+				if item.MaxParallelRequests != 5 {
+					t.Errorf("list max_parallel_requests want 5, got %d", item.MaxParallelRequests)
+				}
+			}
+		}
+		if !found {
+			t.Error("created key missing from list")
+		}
+	})
+
+	path := "/admin/keys/" + itoa(created.ID)
+	t.Run("update to zero and back", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPut, path, adminToken,
+			map[string]any{"max_parallel_requests": 0})
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[keyResp](t, body).MaxParallelRequests; got != 0 {
+			t.Errorf("updated max_parallel_requests want 0, got %d", got)
+		}
+		status, body = doRequest(t, srv, http.MethodPut, path, adminToken,
+			map[string]any{"max_parallel_requests": 2})
+		assertStatus(t, status, http.StatusOK, body)
+		if got := mustDecode[keyResp](t, body).MaxParallelRequests; got != 2 {
+			t.Errorf("update max_parallel_requests want 2, got %d", got)
+		}
+	})
+
+	t.Run("create negative rejected", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPost, "/admin/keys", adminToken, map[string]any{
+			"name":                  "bad-key",
+			"user_id":               ownerID,
+			"max_parallel_requests": -1,
+		})
+		assertStatus(t, status, http.StatusBadRequest, body)
+		if msg := decodeError(t, body).Error.Message; msg != "max_parallel_requests must not be negative" {
+			t.Errorf("error message = %q, want %q", msg, "max_parallel_requests must not be negative")
+		}
+	})
+
+	t.Run("update negative rejected without partial write", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodPut, path, adminToken,
+			map[string]any{"name": "changed", "max_parallel_requests": -1})
+		assertStatus(t, status, http.StatusBadRequest, body)
+		if msg := decodeError(t, body).Error.Message; msg != "max_parallel_requests must not be negative" {
+			t.Errorf("error message = %q, want %q", msg, "max_parallel_requests must not be negative")
+		}
+		status, body = doRequest(t, srv, http.MethodGet, path, adminToken, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		got := mustDecode[keyResp](t, body)
+		if got.MaxParallelRequests != 2 || got.Name == "changed" {
+			t.Errorf("rejected update left partial state: %+v", got)
+		}
+	})
+}

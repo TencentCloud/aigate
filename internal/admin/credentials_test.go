@@ -47,7 +47,7 @@ func credServer(t *testing.T) (*httptest.Server, *model.Store, string, string) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	mux := http.NewServeMux()
-	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil)
+	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
@@ -73,10 +73,10 @@ func openRawDB(t *testing.T, dsn string) *gorm.DB {
 // withTestMasterKey 启用主密钥并在测试结束时恢复禁用态。
 func withTestMasterKey(t *testing.T, key string) {
 	t.Helper()
-	if err := crypto.Configure(key); err != nil {
+	if err := crypto.Configure(key, ""); err != nil {
 		t.Fatalf("configure master key: %v", err)
 	}
-	t.Cleanup(func() { _ = crypto.Configure("") })
+	t.Cleanup(func() { _ = crypto.Configure("", "") })
 }
 
 const testMasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -90,6 +90,7 @@ type credentialResp struct {
 	Enabled     bool               `json:"enabled"`
 	ModelRefs   int64              `json:"model_refs"`
 	MCPRefs     int64              `json:"mcp_refs"`
+	AgentRefs   int64              `json:"agent_refs"`
 	CreatedAt   string             `json:"created_at"`
 	UpdatedAt   string             `json:"updated_at"`
 }
@@ -224,13 +225,13 @@ func TestCredentials_EncryptedAtRest(t *testing.T) {
 		t.Fatalf("FirstHeaderSecretValue = (%q, %v), want decrypted plaintext", v, err)
 	}
 
-	// 直读原始列：必须是 enc:v1: 前缀密文且不含明文。
+	// 直读原始列：必须是密文且不含明文。
 	db := openRawDB(t, dsn)
 	var row model.Credential
 	if err := db.First(&row, created.ID).Error; err != nil {
 		t.Fatalf("read raw credential row: %v", err)
 	}
-	if !strings.HasPrefix(row.SecretsJSON, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(row.SecretsJSON, crypto.CiphertextPrefixV2) {
 		t.Fatalf("persisted secrets_json not ciphertext: %q", row.SecretsJSON)
 	}
 	if strings.Contains(row.SecretsJSON, plain) {
@@ -526,7 +527,7 @@ func TestCredentials_EncryptedAtRest_UpdatePaths(t *testing.T) {
 		if err := db.First(&row, created.ID).Error; err != nil {
 			t.Fatalf("%s: read raw row: %v", step, err)
 		}
-		if !strings.HasPrefix(row.SecretsJSON, crypto.CiphertextPrefix) {
+		if !strings.HasPrefix(row.SecretsJSON, crypto.CiphertextPrefixV2) {
 			t.Fatalf("%s: persisted secrets_json not ciphertext: %q", step, row.SecretsJSON)
 		}
 		if strings.Contains(row.SecretsJSON, plain) {
@@ -560,7 +561,7 @@ func TestCredentials_EncryptedAtRest_UpdatePaths(t *testing.T) {
 	if err := db.First(&row, created.ID).Error; err != nil {
 		t.Fatalf("read raw row: %v", err)
 	}
-	if !strings.HasPrefix(row.SecretsJSON, crypto.CiphertextPrefix) || strings.Contains(row.SecretsJSON, "sk-brand-new") {
+	if !strings.HasPrefix(row.SecretsJSON, crypto.CiphertextPrefixV2) || strings.Contains(row.SecretsJSON, "sk-brand-new") {
 		t.Fatalf("new secret not encrypted: %q", row.SecretsJSON)
 	}
 }

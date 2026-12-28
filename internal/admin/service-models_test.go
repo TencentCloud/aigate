@@ -41,6 +41,12 @@ func (stubStrategies) List() []dto.RouterStrategy {
 	}}}
 }
 
+func (stubStrategies) DeriveTargets(
+	_ context.Context, _, _ string,
+) ([]uint, bool, error) {
+	return nil, false, nil
+}
+
 func (stubStrategies) ValidateConfig(ctx context.Context, strategy, raw string) (json.RawMessage, error) {
 	if strategy != "decision" {
 		return nil, errors.New("unknown routing strategy: " + strategy)
@@ -52,7 +58,10 @@ func (stubStrategies) ValidateConfig(ctx context.Context, strategy, raw string) 
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return nil, err
 	}
-	known := map[string]bool{"decision_model_id": true, "max_candidates": true, "short_circuit_enabled": true}
+	known := map[string]bool{
+		"decision_model_id": true, "max_candidates": true,
+		"tiers": true, "fallback_tier": true, "default_model_id": true,
+	}
 	for k := range cfg {
 		if !known[k] {
 			return nil, errors.New("invalid config: unknown field " + k)
@@ -84,6 +93,7 @@ func (stubPreviewer) Preview(
 		ModelID:         "upstream-7",
 		ModelName:       "Upstream 7",
 		Cause:           "cheapest",
+		Detail:          map[string]any{"tier": "simple"},
 	}, nil
 }
 
@@ -121,14 +131,12 @@ type serviceModelListResp struct {
 
 // serviceModelTargetResp 是关联边的对外表示。
 type serviceModelTargetResp struct {
-	ID              uint   `json:"id"`
-	ServiceModelID  uint   `json:"service_model_id"`
-	ProviderModelID uint   `json:"provider_model_id"`
-	Scope           string `json:"scope"`
-	ScopeID         uint   `json:"scope_id"`
-	Priority        int    `json:"priority"`
-	Enabled         bool   `json:"enabled"`
-	AutoCreated     bool   `json:"auto_created"`
+	ID              uint `json:"id"`
+	ServiceModelID  uint `json:"service_model_id"`
+	ProviderModelID uint `json:"provider_model_id"`
+	Priority        int  `json:"priority"`
+	Enabled         bool `json:"enabled"`
+	AutoCreated     bool `json:"auto_created"`
 }
 
 type serviceModelTargetsResp struct {
@@ -140,7 +148,7 @@ func serviceModelBody(name string) map[string]any {
 	return map[string]any{
 		"name":                  name,
 		"routing_strategy":      "decision",
-		"routing_strategy_args": `{"decision_model_id":1}`,
+		"routing_strategy_args": `{"decision_model_id":1,"tiers":[{"id":"simple","name":"SIMPLE"}],"fallback_tier":"simple"}`,
 		"context_window":        128000,
 		"max_output_tokens":     4096,
 		"supports_image":        true,
@@ -388,7 +396,7 @@ func TestServiceModelsNameKeyConflict(t *testing.T) {
 
 func TestServiceModelsTargetsEndpoint(t *testing.T) {
 	withStrategies(t)
-	srv, store, token := newAdminServer(t)
+	srv, _, token := newAdminServer(t)
 	svc := createServiceModelBody(t, srv, token, serviceModelBody("Chat-Targets"))
 	upA := createModel(t, srv, token, "up-a", model.ModelTypeOpenAI)
 	upB := createModel(t, srv, token, "up-b", model.ModelTypeOpenAI)
@@ -400,33 +408,42 @@ func TestServiceModelsTargetsEndpoint(t *testing.T) {
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	first := mustDecode[serviceModelTargetResp](t, body)
-	if first.ServiceModelID != svc.ID || first.ProviderModelID != upA || first.Scope != "global" ||
+	if first.ServiceModelID != svc.ID || first.ProviderModelID != upA ||
 		first.Priority != 10 || !first.Enabled {
 		t.Fatalf("created target = %+v", first)
 	}
+	// 响应不再暴露路由作用域字段。
+	var rawCreate map[string]any
+	if err := json.Unmarshal(body, &rawCreate); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	for _, field := range []string{"scope", "scope_id"} {
+		if _, ok := rawCreate[field]; ok {
+			t.Fatalf("created target body = %s, must not expose %q", body, field)
+		}
+	}
 
-	// 重复四元组 → 409。
+	// 重复边 → 409，文案不含作用域表述。
 	status, body = doRequest(t, srv, http.MethodPost, base, token, map[string]any{
 		"provider_model_id": upA,
 		"priority":          99,
 	})
 	if status != http.StatusConflict {
-		t.Fatalf("duplicate quadruple = %d, want 409 (body=%s)", status, body)
+		t.Fatalf("duplicate target = %d, want 409 (body=%s)", status, body)
+	}
+	if msg := decodeError(t, body).Error.Message; msg != "this upstream model is already a target" {
+		t.Fatalf("duplicate target message = %q", msg)
 	}
 
-	// 第二条边：作用域为 key（scope_id 取真实密钥 ID）。
-	ownerID := seedOwner(t, store)
-	key := createKey(t, srv, token, ownerID, nil)
+	// 第二条边。
 	status, body = doRequest(t, srv, http.MethodPost, base, token, map[string]any{
 		"provider_model_id": upB,
-		"scope":             "key",
-		"scope_id":          key.ID,
 		"priority":          5,
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	second := mustDecode[serviceModelTargetResp](t, body)
-	if second.Scope != "key" || second.ScopeID != key.ID {
-		t.Fatalf("scoped target = %+v", second)
+	if second.ProviderModelID != upB || second.Priority != 5 {
+		t.Fatalf("second target = %+v", second)
 	}
 
 	status, body = doRequest(t, srv, http.MethodGet, base, token, nil)
@@ -449,50 +466,11 @@ func TestServiceModelsTargetsEndpoint(t *testing.T) {
 		t.Fatalf("updated target = %+v", updated)
 	}
 
-	// 校验：非 global 缺 scope_id → 400；未知 provider model → 400；非法作用域 → 400。
-	status, body = doRequest(t, srv, http.MethodPost, base, token, map[string]any{
-		"provider_model_id": upA, "scope": "user",
-	})
-	assertStatus(t, status, http.StatusBadRequest, body)
+	// 校验：未知 provider model → 400。
 	status, body = doRequest(t, srv, http.MethodPost, base, token, map[string]any{
 		"provider_model_id": 999999,
 	})
 	assertStatus(t, status, http.StatusBadRequest, body)
-	status, body = doRequest(t, srv, http.MethodPost, base, token, map[string]any{
-		"provider_model_id": upA, "scope": "tenant", "scope_id": 1,
-	})
-	assertStatus(t, status, http.StatusBadRequest, body)
-
-	// 更新路径的作用域校验与创建路径同口径：非法作用域必须 400（不是 500）。
-	putBad := []struct {
-		name string
-		body map[string]any
-	}{
-		{"non-global scope without scope_id", map[string]any{"scope": "user"}},
-		{"unknown scope", map[string]any{"scope": "tenant"}},
-		{"user scope with zero scope_id", map[string]any{"scope": "user", "scope_id": 0}},
-	}
-	for _, tc := range putBad {
-		status, body := doRequest(t, srv, http.MethodPut, targetPath, token, tc.body)
-		if status != http.StatusBadRequest {
-			t.Errorf("PUT %s: status = %d, want 400 (body=%s)", tc.name, status, body)
-		}
-	}
-	// 非法更新不得改动原行。
-	status, body = doRequest(t, srv, http.MethodGet, base, token, nil)
-	assertStatus(t, status, http.StatusOK, body)
-	for _, row := range mustDecode[serviceModelTargetsResp](t, body).Targets {
-		if row.ID == first.ID && (row.Scope != "global" || row.ScopeID != 0) {
-			t.Errorf("rejected scope update changed the row: %+v", row)
-		}
-	}
-	// 合法的 scope 变更仍然生效。
-	status, body = doRequest(t, srv, http.MethodPut, targetPath, token,
-		map[string]any{"scope": "key", "scope_id": key.ID})
-	assertStatus(t, status, http.StatusOK, body)
-	if got := mustDecode[serviceModelTargetResp](t, body); got.Scope != "key" || got.ScopeID != key.ID {
-		t.Errorf("valid scope update = %+v, want key/%d", got, key.ID)
-	}
 
 	// 删边（同一路径前缀），重复删除 404。
 	status, body = doRequest(t, srv, http.MethodDelete, targetPath, token, nil)
@@ -551,11 +529,10 @@ func TestServiceModelTargetsAutoCreatedExposed(t *testing.T) {
 	}
 
 	// 自动创建流程落库的边：列表/更新响应都必须回显 true。
+	upAuto := createModel(t, srv, token, "up-auto-2", model.ModelTypeOpenAI)
 	auto := &model.AIModelTarget{
 		RouterID:    svc.ID,
-		UpstreamID:  up,
-		Scope:       "key",
-		ScopeID:     42,
+		UpstreamID:  upAuto,
 		AutoCreated: true,
 		Enabled:     true,
 	}
@@ -645,6 +622,9 @@ func TestServiceModelsPreviewEndpoint(t *testing.T) {
 	}
 	if raw["service_model_id"] != float64(svc.ID) || raw["provider_model_id"] != float64(7) {
 		t.Fatalf("preview = %s, want service_model_id=%d provider_model_id=7", body, svc.ID)
+	}
+	if detail, ok := raw["detail"].(map[string]any); !ok || detail["tier"] != "simple" {
+		t.Fatalf("preview detail = %v, want tier simple", raw["detail"])
 	}
 	// 新契约没有 router_id / ai_model_id / fallback 这三个退役字段。 // renamed:asserts-absence
 	for _, gone := range []string{"router_id", "ai_model_id", "fallback", "fallback_of"} { // renamed:asserts-absence
@@ -1055,27 +1035,75 @@ func TestTargetsCleanedOnEntityDelete(t *testing.T) {
 	srv, store, token := newAdminServer(t)
 	svc := createServiceModelBody(t, srv, token, serviceModelBody("Clean-Svc"))
 	up := createModel(t, srv, token, "up-clean", model.ModelTypeOpenAI)
-	ownerID := seedOwner(t, store)
-	key := createKey(t, srv, token, ownerID, nil)
 
-	for _, payload := range []map[string]any{
-		{"provider_model_id": up},
-		{"provider_model_id": up, "scope": "key", "scope_id": key.ID, "priority": 1},
-	} {
-		status, body := doRequest(t, srv, http.MethodPost, "/admin/service-models/"+itoa(svc.ID)+"/targets",
-			token, payload)
-		assertStatus(t, status, http.StatusCreated, body)
-	}
-	if rows, err := store.ListAIModelTargets(context.Background(), svc.ID); err != nil || len(rows) != 2 {
-		t.Fatalf("seed targets = %d, err %v", len(rows), err)
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/service-models/"+itoa(svc.ID)+"/targets",
+		token, map[string]any{"provider_model_id": up})
+	assertStatus(t, status, http.StatusCreated, body)
+	if rows, err := store.ListAIModelTargets(context.Background(), svc.ID); err != nil || len(rows) != 1 {
+		t.Fatalf("seed targets = %d, err %v, want 1", len(rows), err)
 	}
 
-	status, body := doRequest(t, srv, http.MethodDelete, "/admin/service-models/"+itoa(svc.ID), token, nil)
+	status, body = doRequest(t, srv, http.MethodDelete, "/admin/service-models/"+itoa(svc.ID), token, nil)
 	if status != http.StatusNoContent {
 		t.Fatalf("delete = %d (body=%s)", status, body)
 	}
 	if rows, err := store.ListAIModelTargets(context.Background(), svc.ID); err != nil || len(rows) != 0 {
 		t.Fatalf("targets after delete = %d, err %v, want 0", len(rows), err)
+	}
+}
+
+// 旧的 scope/scope_id 写入字段被忽略：创建与更新都按无边界的候选边处理，
+// 响应不再暴露作用域字段。
+func TestServiceModelsTargetsIgnoreLegacyScope(t *testing.T) {
+	withStrategies(t)
+	srv, store, token := newAdminServer(t)
+	svc := createServiceModelBody(t, srv, token, serviceModelBody("Chat-Legacy"))
+	up := createModel(t, srv, token, "up-legacy", model.ModelTypeOpenAI)
+	base := "/admin/service-models/" + itoa(svc.ID) + "/targets"
+
+	status, body := doRequest(t, srv, http.MethodPost, base, token, map[string]any{
+		"provider_model_id": up,
+		"scope":             "user",
+		"scope_id":          99,
+		"priority":          2,
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+	var rawCreate map[string]any
+	if err := json.Unmarshal(body, &rawCreate); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	for _, field := range []string{"scope", "scope_id"} {
+		if _, ok := rawCreate[field]; ok {
+			t.Fatalf("created target body = %s, must not expose %q", body, field)
+		}
+	}
+	created := mustDecode[serviceModelTargetResp](t, body)
+
+	status, body = doRequest(t, srv, http.MethodGet, base, token, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	for _, field := range []string{"scope", "scope_id"} {
+		if strings.Contains(string(body), `"`+field+`"`) {
+			t.Fatalf("list targets body = %s, must not expose %q", body, field)
+		}
+	}
+	rows, err := store.ListAIModelTargets(context.Background(), svc.ID)
+	if err != nil || len(rows) != 1 || rows[0].Priority != 2 {
+		t.Fatalf("stored targets = %+v, err = %v, want one target with priority 2", rows, err)
+	}
+
+	targetPath := base + "/" + itoa(created.ID)
+	status, body = doRequest(t, srv, http.MethodPut, targetPath, token, map[string]any{
+		"scope":    "key",
+		"scope_id": 7,
+		"priority": 3,
+	})
+	assertStatus(t, status, http.StatusOK, body)
+	if got := mustDecode[serviceModelTargetResp](t, body); got.Priority != 3 {
+		t.Fatalf("updated target = %+v, want priority 3", got)
+	}
+	rows, err = store.ListAIModelTargets(context.Background(), svc.ID)
+	if err != nil || len(rows) != 1 || rows[0].Priority != 3 {
+		t.Fatalf("stored targets after update = %+v, err = %v, want priority 3", rows, err)
 	}
 }
 
@@ -1165,5 +1193,49 @@ func TestKindMismatchIsNotFound(t *testing.T) {
 		if status != http.StatusNotFound {
 			t.Errorf("%s %s = %d, want 404 (body=%s)", tc.method, tc.path, status, body)
 		}
+	}
+}
+
+// TestServiceModelTargetRejectsSelfReference：候选边不能指向服务模型自身，
+// 创建与更新都返回 400，且不落库。
+func TestServiceModelTargetRejectsSelfReference(t *testing.T) {
+	withStrategies(t)
+	srv, _, token := newAdminServer(t)
+	svc := createServiceModelBody(t, srv, token, serviceModelBody("Chat-Self"))
+	base := "/admin/service-models/" + itoa(svc.ID) + "/targets"
+
+	status, body := doRequest(t, srv, http.MethodPost, base, token, map[string]any{
+		"provider_model_id": svc.ID,
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("create self target = %d, want 400 (body=%s)", status, body)
+	}
+	if !strings.Contains(string(body), "upstream model cannot be the router itself") {
+		t.Fatalf("create self target body = %s, want self-reference message", body)
+	}
+
+	up := createModel(t, srv, token, "up-self-check", model.ModelTypeOpenAI)
+	status, body = doRequest(t, srv, http.MethodPost, base, token, map[string]any{
+		"provider_model_id": up,
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+	created := mustDecode[serviceModelTargetResp](t, body)
+
+	targetPath := base + "/" + itoa(created.ID)
+	status, body = doRequest(t, srv, http.MethodPut, targetPath, token, map[string]any{
+		"provider_model_id": svc.ID,
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("update to self target = %d, want 400 (body=%s)", status, body)
+	}
+	if !strings.Contains(string(body), "upstream model cannot be the router itself") {
+		t.Fatalf("update to self target body = %s, want self-reference message", body)
+	}
+
+	status, body = doRequest(t, srv, http.MethodGet, base, token, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	got := mustDecode[serviceModelTargetsResp](t, body)
+	if len(got.Targets) != 1 || got.Targets[0].ProviderModelID != up {
+		t.Fatalf("targets after self update = %+v, want unchanged upstream %d", got.Targets, up)
 	}
 }

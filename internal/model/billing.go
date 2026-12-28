@@ -159,10 +159,11 @@ type CurrencyRate struct {
 // TableName 显式指定表名（与 sql/init.sql 一致）。
 func (CurrencyRate) TableName() string { return "currency_rates" }
 
-// calendarDate 把任意时刻归一为日历表的日期标签（业务时区当日 00:00 的 UTC 表示）。
-// 只取日期部分，时刻被丢弃：日历是「按天」的数据。
+// calendarDate 把日期标签归一为日历表存取的 UTC 午夜。
+// 入参必须是日期标签（LocalDate / ParseDateLabel 的结果）；这里只丢弃时分秒与原始偏移，
+// 不得再按业务时区换算，否则负偏移时区会把标签整体提前一天。
 func calendarDate(t time.Time) time.Time {
-	return localDate(t)
+	return utcDateLabel(t)
 }
 
 // validatePriceBase 校验规则头的 4 个基础价非负。
@@ -323,6 +324,7 @@ func (s *Store) DeleteProviderModelPrice(ctx context.Context, id uint) error {
 }
 
 // ListBillingCalendarDays 列出 [from, to] 内的日历登记（含首含尾，按日期升序）。
+// from / to 均为日期标签（业务时区日历日对应的 UTC 午夜），调用方负责从时刻换算标签。
 func (s *Store) ListBillingCalendarDays(ctx context.Context, from, to time.Time) ([]BillingCalendarDay, error) {
 	var days []BillingCalendarDay
 	if err := s.db.WithContext(ctx).
@@ -333,7 +335,7 @@ func (s *Store) ListBillingCalendarDays(ctx context.Context, from, to time.Time)
 	return days, nil
 }
 
-// UpsertBillingCalendarDays 批量登记日历（按日期覆盖写）。
+// UpsertBillingCalendarDays 批量登记日历（按日期覆盖写，day.Date 为日期标签）。
 //
 // IsWorkday 有 default:true，Create 会跳过零值，放到 OnConflict 里显式赋值，
 // 保证「改为节假日」不会被默认值悄悄改写回 true。
@@ -367,7 +369,7 @@ func (s *Store) UpsertBillingCalendarDays(ctx context.Context, days []BillingCal
 	return nil
 }
 
-// DeleteBillingCalendarDay 删除某一天的登记（之后该日回落到按星期几推断）。
+// DeleteBillingCalendarDay 删除某一天的登记（date 为日期标签；之后该日回落到按星期几推断）。
 func (s *Store) DeleteBillingCalendarDay(ctx context.Context, date time.Time) error {
 	if err := s.db.WithContext(ctx).Where("date = ?", calendarDate(date)).
 		Delete(&BillingCalendarDay{}).Error; err != nil {
@@ -396,6 +398,15 @@ func (s *Store) ListCurrencyRates(ctx context.Context, from, to string) ([]Curre
 		return nil, fmt.Errorf("list currency rates: %w", err)
 	}
 	return rates, nil
+}
+
+// GetCurrencyRate 按 ID 读取一条汇率快照。
+func (s *Store) GetCurrencyRate(ctx context.Context, id uint) (*CurrencyRate, error) {
+	var rate CurrencyRate
+	if err := s.db.WithContext(ctx).First(&rate, id).Error; err != nil {
+		return nil, fmt.Errorf("get currency rate: %w", err)
+	}
+	return &rate, nil
 }
 
 // DeleteCurrencyRate 按 ID 删除一条汇率快照（删除不存在的行不算错误）。

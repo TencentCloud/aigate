@@ -15,9 +15,11 @@
 package mcp
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 // TestSessionBinding 覆盖会话身份绑定、换 key 拒绝、身份字段逐项比对与解绑（Review Focus 4）。
@@ -103,5 +105,78 @@ func TestSessionIDFromRequest(t *testing.T) {
 				t.Errorf("sessionIDFromRequest = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestSessionBindingExpiresAndRefreshes 覆盖空闲 TTL：过期后拒绝并清理，有效访问则刷新到期时间。
+func TestSessionBindingExpiresAndRefreshes(t *testing.T) {
+	g := NewGateway(nil)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	g.sessions.now = func() time.Time { return now }
+	scope := &Scope{KeyID: 11, UserID: 7, GroupID: 3}
+	g.bindSession("sess-1", scope)
+
+	now = now.Add(sessionBindingTTL - time.Second)
+	if !g.checkSession("sess-1", scope) {
+		t.Fatal("未到期的绑定应通过")
+	}
+	now = now.Add(sessionBindingTTL - time.Second)
+	if !g.checkSession("sess-1", scope) {
+		t.Fatal("有效访问应刷新到期时间")
+	}
+	if !g.sessionBound("sess-1") {
+		t.Fatal("未到期的绑定应视为已绑定")
+	}
+	now = now.Add(sessionBindingTTL + time.Second)
+	if g.checkSession("sess-1", scope) {
+		t.Fatal("空闲过期后的绑定不应通过")
+	}
+	if _, ok := g.sessions.entries["sess-1"]; ok {
+		t.Fatal("检查发现过期后应删除条目")
+	}
+	if g.sessionBound("sess-1") {
+		t.Fatal("过期绑定不应视为已绑定")
+	}
+}
+
+// TestSessionBindingMismatchDoesNotRefresh 断言身份不符的请求不会延长会话寿命。
+func TestSessionBindingMismatchDoesNotRefresh(t *testing.T) {
+	g := NewGateway(nil)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	g.sessions.now = func() time.Time { return now }
+	scope := &Scope{KeyID: 11, UserID: 7, GroupID: 3}
+	g.bindSession("sess-1", scope)
+
+	if g.checkSession("sess-1", &Scope{KeyID: 12, UserID: 7, GroupID: 3}) {
+		t.Fatal("身份不符不应通过")
+	}
+	now = now.Add(sessionBindingTTL + time.Second)
+	if g.checkSession("sess-1", scope) {
+		t.Fatal("身份不符的请求不应刷新绑定到期时间")
+	}
+}
+
+// TestSessionBindingCapacityEvictsEarliest 断言容量上限生效，最早到期的条目被淘汰。
+func TestSessionBindingCapacityEvictsEarliest(t *testing.T) {
+	g := NewGateway(nil)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	g.sessions.now = func() time.Time { return now }
+	scope := &Scope{KeyID: 11, UserID: 7, GroupID: 3}
+	for i := 0; i < maxSessionBindings; i++ {
+		now = now.Add(time.Millisecond)
+		g.bindSession(fmt.Sprintf("sess-%d", i), scope)
+	}
+	if got := len(g.sessions.entries); got != maxSessionBindings {
+		t.Fatalf("entry count = %d, want %d", got, maxSessionBindings)
+	}
+	g.bindSession("sess-overflow", scope)
+	if got := len(g.sessions.entries); got != maxSessionBindings {
+		t.Fatalf("entry count after overflow = %d, want %d", got, maxSessionBindings)
+	}
+	if g.sessionBound("sess-0") {
+		t.Fatal("最早到期的条目应被淘汰")
+	}
+	if !g.sessionBound("sess-overflow") || !g.sessionBound(fmt.Sprintf("sess-%d", maxSessionBindings-1)) {
+		t.Fatal("新绑定与最近条目应保留")
 	}
 }

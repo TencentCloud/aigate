@@ -38,8 +38,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
-	"aigate/internal/httpx"
 	"aigate/internal/model"
 	"aigate/internal/provider"
 
@@ -75,7 +75,7 @@ func (h *Handler) prepareResponsesState(
 	if v, exists := reqBody["background"]; exists && v != nil {
 		b, ok := v.(bool)
 		if !ok {
-			httpx.WriteError(w, http.StatusBadRequest, msgResponsesInvalidBackground)
+			writeResponsesError(w, http.StatusBadRequest, msgResponsesInvalidBackground)
 			return nil, false
 		}
 		background = b
@@ -85,7 +85,7 @@ func (h *Handler) prepareResponsesState(
 	if background {
 		if raw, exists := reqBody["store"]; exists && raw != nil {
 			if b, ok := raw.(bool); ok && !b {
-				httpx.WriteError(w, http.StatusBadRequest, msgResponsesBackgroundRequiresStore)
+				writeResponsesError(w, http.StatusBadRequest, msgResponsesBackgroundRequiresStore)
 				return nil, false
 			}
 		}
@@ -98,7 +98,7 @@ func (h *Handler) prepareResponsesState(
 	if hasStore && explicitStore != nil {
 		b, ok := explicitStore.(bool)
 		if !ok {
-			httpx.WriteError(w, http.StatusBadRequest, msgResponsesInvalidStore)
+			writeResponsesError(w, http.StatusBadRequest, msgResponsesInvalidStore)
 			return nil, false
 		}
 		store = b
@@ -114,24 +114,24 @@ func (h *Handler) prepareResponsesState(
 	if !h.allowResponseStorage {
 		if background {
 			// 无存储则结果无处存放，异步流程根本不成立（规格 §5.6 隐私兜底）。
-			httpx.WriteError(w, http.StatusBadRequest, msgResponsesBackgroundDisabled)
+			writeResponsesError(w, http.StatusBadRequest, msgResponsesBackgroundDisabled)
 			return nil, false
 		}
 		if stateful {
-			httpx.WriteError(w, http.StatusBadRequest, msgResponsesStatefulDisabled)
+			writeResponsesError(w, http.StatusBadRequest, msgResponsesStatefulDisabled)
 			return nil, false
 		}
 		// 只有**显式**要求存储才拒绝；缺省的 store 缺省值虽是 true，但那是站点默认，
 		// 不是客户端的显式诉求——这里恰恰是要把站点默认压成 false。
 		if requestedStore {
-			httpx.WriteError(w, http.StatusBadRequest, msgResponsesStorageDisabled)
+			writeResponsesError(w, http.StatusBadRequest, msgResponsesStorageDisabled)
 			return nil, false
 		}
 		return &responsesStatefulInput{store: false}, true
 	}
 	// 两者互斥（OpenAI 语义）；先于任何查库判定，避免把「参数冲突」伪装成 404。
 	if previousID != "" && conversationID != "" {
-		httpx.WriteError(w, http.StatusBadRequest, msgResponsesContinuationConflict)
+		writeResponsesError(w, http.StatusBadRequest, msgResponsesContinuationConflict)
 		return nil, false
 	}
 
@@ -212,14 +212,14 @@ func (h *Handler) loadResponsesParent(
 	case err == nil:
 	case errors.Is(err, model.ErrResponseStateNotFound):
 		if state.previousID != "" {
-			httpx.WriteError(w, http.StatusNotFound, msgResponsesNotFound)
+			writeResponsesError(w, http.StatusNotFound, msgResponsesNotFound)
 			return nil, false
 		}
 		return nil, true // 会话尚无可用行：按新会话处理
 	default:
 		slog.Error("load response state failed", "error", err, "previous_response_id", state.previousID,
 			"conversation", state.conversationID)
-		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
+		writeResponsesError(w, http.StatusInternalServerError, msgInternalError)
 		return nil, false
 	}
 
@@ -227,7 +227,7 @@ func (h *Handler) loadResponsesParent(
 	// 日志里也不记录「该行属于谁」，避免运维侧出现可被社工的影子信息。
 	if row.OwnerUserID != key.UserID {
 		slog.Warn("response state owner mismatch", "response_id", row.ID, "api_key_id", key.ID)
-		httpx.WriteError(w, http.StatusNotFound, msgResponsesNotFound)
+		writeResponsesError(w, http.StatusNotFound, msgResponsesNotFound)
 		return nil, false
 	}
 	return row, true
@@ -281,14 +281,17 @@ func applyResponsesHistory(reqBody map[string]any, history []any) {
 	reqBody["input"] = combined
 }
 
-// buildResponsesItemsSnapshot 生成本行的累积 items：原有历史 + 本轮 input（不含 instructions）
-// + 本轮 output items，供下一轮续接。
+// buildResponsesItemsSnapshot 生成本行的累积 items：本轮 input（不含 instructions）+ 本轮 output items，
+// 供下一轮续接。
+//
+// 注意：有状态请求的 reqBody["input"] 已在 prepareResponsesState 里前置了父行历史
+// （applyResponsesHistory），因此这里不能再拼一次 history，否则历史会重复两份、逐轮指数膨胀。
+// 从 reqBody["input"] 取也顺带保证快照与真正转发给上游（经过 compat 修补与护栏 mask）的输入一致。
 //
 // 不含 instructions 的理由：它在 Responses 协议里是「本请求的系统提示」，语义上不属于对话历史；
 // 转换器每轮都会把它作为首条 system 消息重新发出。若存进历史，续接时会重复注入上一轮的 system。
-func buildResponsesItemsSnapshot(history []any, reqBody map[string]any, output []any) []any {
-	snapshot := make([]any, 0, len(history)+len(output)+1)
-	snapshot = append(snapshot, history...)
+func buildResponsesItemsSnapshot(reqBody map[string]any, output []any) []any {
+	snapshot := make([]any, 0, len(output)+1)
 	switch input := reqBody["input"].(type) {
 	case string:
 		snapshot = append(snapshot, map[string]any{"role": "user", "content": input})
@@ -328,6 +331,10 @@ func responsesUsageFields(resp map[string]any) (input, output, total, reasoning 
 	return input, output, total, reasoning
 }
 
+// responsesPersistTimeout 是终态会话状态落库的超时上限：落库发生在终态事件写出之后，
+// 不能依赖请求 ctx（客户端收到终态后立即断开时请求 ctx 会被取消）。
+const responsesPersistTimeout = 5 * time.Second
+
 // persistResponsesState 落一行已完成（或已完成但被截断）的会话状态。
 //
 // 失败只记 Error 日志、不回给调用方：此时响应的正文已经写出（甚至在流式路径上早已落盘），
@@ -366,7 +373,10 @@ func (h *Handler) persistResponsesState(
 		TotalTokens:        totalTokens,
 		ReasoningTokens:    reasoningTokens,
 	}
-	err = h.store.CreateResponseState(ctx, row)
+	// 脱离请求取消但保留 trace 等上下文值：客户端收到终态后立即断开不应丢掉本轮状态。
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), responsesPersistTimeout)
+	defer cancel()
+	err = h.store.CreateResponseState(persistCtx, row)
 	switch {
 	case err == nil:
 	case errors.Is(err, gorm.ErrDuplicatedKey):
@@ -416,40 +426,6 @@ func (h *Handler) persistResponsesStreamState(
 		return
 	}
 	h.persistResponsesState(ctx, key, respID, state, requestedModel, items, body)
-}
-
-// buildResponsesBody 是直通路径的响应改写：把上游 id 换成网关 id、回显客户端请求名与 store，
-// 并返回解析结果供落库（id 与 store 已写回 body，两者保持一致）。
-func buildResponsesBody(respBody []byte, respID, requestedModel string, store bool) ([]byte, map[string]any) {
-	var resp map[string]any
-	if err := json.Unmarshal(respBody, &resp); err != nil || resp == nil {
-		return respBody, nil
-	}
-	resp["id"] = respID
-	if _, exists := resp["model"]; exists && requestedModel != "" {
-		resp["model"] = requestedModel
-	}
-	resp["store"] = store
-	out, err := json.Marshal(resp)
-	if err != nil {
-		return respBody, nil
-	}
-	return out, resp
-}
-
-// normalizeResponsesStore 给转换路径的响应补上 store 回显（该路径的响应体由网关构造，
-// 不含 store 字段）。解析失败时原样返回。
-func normalizeResponsesStore(respBody []byte, store bool) []byte {
-	var resp map[string]any
-	if err := json.Unmarshal(respBody, &resp); err != nil || resp == nil {
-		return respBody
-	}
-	resp["store"] = store
-	out, err := json.Marshal(resp)
-	if err != nil {
-		return respBody
-	}
-	return out
 }
 
 // responsesUsageFromBody 解析响应体里的 usage，用于用量记账（直通路径写回 store 之后调用）。

@@ -2,11 +2,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import type {
-  PriceBase,
   PriceCorrectionInput,
   PriceCorrectionResp,
   PriceInput,
-  PriceRate,
   ProviderModel,
   ProviderModelPrice,
 } from "@/api/types";
@@ -18,103 +16,17 @@ import { useI18n } from "@/i18n";
 import type { MessageKey } from "@/i18n/en";
 import { api } from "@/lib/api";
 import { formatDateTime, toLocalInput } from "@/lib/format";
-import { inputToNanos, nanosToInput } from "@/lib/nanos";
 
 import { PeakHoursEditor, parsePeakHours } from "./PeakHoursEditor";
-
-const BASE_FIELDS = ["input_nanos", "output_nanos", "cache_read_nanos", "cache_write_nanos"] as const;
-type BaseField = (typeof BASE_FIELDS)[number];
-type Component = "input" | "output" | "cache_read" | "cache_write";
-type Period = "" | "peak" | "offpeak";
-
-const COMPONENTS: readonly Component[] = ["input", "output", "cache_read", "cache_write"];
-const PERIODS: readonly Period[] = ["", "peak", "offpeak"];
-
-interface RateDraft {
-  component: Component;
-  period: Period;
-  context_min_tokens: string; // 十进制整数文本
-  amount: string; // 币种单位文本，提交转 amount_nanos 字符串
-}
-
-export interface FormDraft {
-  base: Record<BaseField, string>;
-  rates: RateDraft[];
-}
+import { PriceTierEditor } from "./PriceTierEditor";
+import { PriceTierSummary } from "./PriceTierSummary";
+import { compileDraft, draftFromPrice, type PriceComponent, type TierDraft } from "./priceTiers";
 
 // CURRENCY_OPTIONS 是计价币种下拉的常见选项；下拉只是便利，服务端只校验三位大写。
 const CURRENCY_OPTIONS = ["CNY", "USD", "HKD", "EUR", "GBP", "JPY", "SGD", "AUD", "CAD", "KRW"];
 
 /** CURRENCY_CUSTOM 是币种下拉里「手输」的哨兵值，不是合法币种。 */
 const CURRENCY_CUSTOM = "__custom";
-
-// 服务端 context_min_tokens 是 int64，但浏览器 JSON number 只能精确表示到 2^53-1。
-const MAX_INT64 = 9_223_372_036_854_775_807n;
-const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
-
-export function draftFrom(price: ProviderModelPrice | null): FormDraft {
-  if (!price) {
-    return {
-      base: { input_nanos: "0", output_nanos: "0", cache_read_nanos: "0", cache_write_nanos: "0" },
-      rates: [],
-    };
-  }
-  return {
-    base: {
-      input_nanos: nanosToInput(price.base.input_nanos),
-      output_nanos: nanosToInput(price.base.output_nanos),
-      cache_read_nanos: nanosToInput(price.base.cache_read_nanos),
-      cache_write_nanos: nanosToInput(price.base.cache_write_nanos),
-    },
-    rates: (price.rates ?? []).map((rate) => ({
-      component: rate.component,
-      period: rate.period,
-      context_min_tokens: String(rate.context_min_tokens),
-      amount: nanosToInput(rate.amount_nanos),
-    })),
-  };
-}
-
-export function buildBase(
-  draft: FormDraft,
-  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
-): PriceBase | string {
-  const base: PriceBase = { input_nanos: "", output_nanos: "", cache_read_nanos: "", cache_write_nanos: "" };
-  for (const field of BASE_FIELDS) {
-    const nanos = inputToNanos(draft.base[field]);
-    if (nanos === null) return t("price.invalidAmount", { field: t(BASE_FIELD_LABELS[field]) });
-    base[field] = nanos;
-  }
-  return base;
-}
-
-export function buildRates(
-  draft: FormDraft,
-  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
-): PriceRate[] | string {
-  const rates: PriceRate[] = [];
-  const seen = new Set<string>();
-  for (const row of draft.rates) {
-    const ctx = row.context_min_tokens.trim();
-    if (!/^\d+$/.test(ctx)) return t("price.invalidContext");
-    const ctxValue = BigInt(ctx);
-    if (ctxValue > MAX_INT64 || ctxValue > MAX_SAFE_INTEGER) return t("price.invalidContext");
-    const amount = inputToNanos(row.amount);
-    if (amount === null) return t("price.invalidAmount", { field: t("price.amount") });
-    // 用 BigInt 规范化后再做去重键，避免 "01" 与 "1" 被当成不同档位。
-    const canonicalCtx = ctxValue.toString();
-    const key = row.component + "|" + row.period + "|" + canonicalCtx;
-    if (seen.has(key)) return t("price.duplicateRate");
-    seen.add(key);
-    rates.push({
-      component: row.component,
-      period: row.period,
-      context_min_tokens: Number(ctxValue),
-      amount_nanos: amount,
-    });
-  }
-  return rates;
-}
 
 /** timestampOf 把 datetime-local 文本解析成毫秒；空文本或非法值返回 NaN。 */
 function timestampOf(local: string): number {
@@ -125,24 +37,16 @@ type PendingSubmit =
   | { mode: "append"; body: PriceInput }
   | { mode: "correct"; priceID: number; body: PriceCorrectionInput };
 
-const BASE_FIELD_LABELS: Record<BaseField, MessageKey> = {
-  input_nanos: "price.input",
-  output_nanos: "price.output",
-  cache_read_nanos: "price.cacheRead",
-  cache_write_nanos: "price.cacheWrite",
-};
-
-const COMPONENT_LABELS: Record<Component, MessageKey> = {
+const COMPONENT_LABELS: Record<PriceComponent, MessageKey> = {
   input: "price.component.input",
   output: "price.component.output",
   cache_read: "price.component.cache_read",
   cache_write: "price.component.cache_write",
 };
 
-const PERIOD_LABELS: Record<Period, MessageKey> = {
-  "": "price.period.none",
-  peak: "price.period.peak",
-  offpeak: "price.period.offpeak",
+const COLUMN_LABELS: Record<"base" | "peak", MessageKey> = {
+  base: "price.basePrice",
+  peak: "price.peakPrice",
 };
 
 /**
@@ -161,7 +65,7 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
 
   const prices = query.data?.prices ?? [];
   const latest = prices[0] ?? null;
-  const [draft, setDraft] = useState<FormDraft>(() => draftFrom(null));
+  const [draft, setDraft] = useState<TierDraft[]>(() => draftFromPrice(null, model.enable_peak_pricing));
   const [currency, setCurrency] = useState(model.currency);
   // 已有币种不在常见选项里时，下拉切到「手输」并保留原值。
   const [customCurrency, setCustomCurrency] = useState(
@@ -185,7 +89,7 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
   const [hydrated, setHydrated] = useState(false);
   if (!hydrated && query.isSuccess) {
     if (latest) {
-      setDraft(draftFrom(latest));
+      setDraft(draftFromPrice(latest, model.enable_peak_pricing));
       setPeakHours(latest.peak_hours || "{}");
       if (!model.currency) setCurrency(latest.currency);
     }
@@ -231,30 +135,12 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
     }
   }
 
-  function addRate() {
-    setDraft((prev) => ({
-      ...prev,
-      rates: [...prev.rates, { component: "input", period: "", context_min_tokens: "0", amount: "0" }],
-    }));
-  }
-
-  function updateRate(index: number, patch: Partial<RateDraft>) {
-    setDraft((prev) => ({
-      ...prev,
-      rates: prev.rates.map((row, i) => (i === index ? { ...row, ...patch } : row)),
-    }));
-  }
-
-  function removeRate(index: number) {
-    setDraft((prev) => ({ ...prev, rates: prev.rates.filter((_, i) => i !== index) }));
-  }
-
   function startCorrect(price: ProviderModelPrice) {
     setError("");
     setPending(null);
     setConfirmStep(null);
     setEditingPrice(price);
-    setDraft(draftFrom(price));
+    setDraft(draftFromPrice(price, model.enable_peak_pricing));
     setPeakHours(price.peak_hours || "{}");
   }
 
@@ -263,22 +149,25 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
     setPending(null);
     setConfirmStep(null);
     setEditingPrice(null);
-    setDraft(draftFrom(latest));
+    setDraft(draftFromPrice(latest, model.enable_peak_pricing));
     setPeakHours(latest?.peak_hours || "{}");
   }
 
   function submit() {
     setError("");
-    const base = buildBase(draft, t);
-    if (typeof base === "string") {
-      setError(base);
+    const compiled = compileDraft(draft);
+    if (!compiled.ok) {
+      const first = compiled.errors[0];
+      if (first.kind === "threshold") {
+        setError(t("price.tier.invalid"));
+      } else {
+        const column = t(COLUMN_LABELS[first.field.column]);
+        setError(t("price.invalidAmount", { field: t(COMPONENT_LABELS[first.field.component]) + " " + column }));
+      }
       return;
     }
-    const rates = buildRates(draft, t);
-    if (typeof rates === "string") {
-      setError(rates);
-      return;
-    }
+    const base = compiled.base;
+    const rates = compiled.rates;
     const schedule = parsePeakHours(peakHours);
     if (peakEditorVisible && schedule.windows.length > 0 && schedule.timezone === "") {
       setError(t("peak.timezoneRequired"));
@@ -381,7 +270,7 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
             base: payload.body.base,
             rates: payload.body.rates,
           };
-          setDraft(draftFrom(corrected));
+          setDraft(draftFromPrice(corrected, model.enable_peak_pricing));
           setPeakHours(corrected.peak_hours || "{}");
         }
         setEditingPrice(null);
@@ -411,7 +300,7 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
       if (editingPrice?.id === price.id) {
         const remaining = prices.find((p) => p.id !== price.id) ?? null;
         setEditingPrice(null);
-        setDraft(draftFrom(remaining));
+        setDraft(draftFromPrice(remaining, model.enable_peak_pricing));
         setPeakHours(remaining?.peak_hours || "{}");
         setPending(null);
         setConfirmStep(null);
@@ -484,7 +373,7 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
             </label>
             <p className="text-xs text-slate-500">{t("price.enablePeakPricingHint")}</p>
             {peakEnabled ? null : (
-              <p className="text-xs text-amber-600" data-testid="price-peak-disabled-hint">
+              <p className="text-xs text-amber-700" data-testid="price-peak-disabled-hint">
                 {t("price.peakDisabledRatesHint")}
               </p>
             )}
@@ -539,8 +428,7 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
                             {t("price.correct")}
                           </Button>
                           <Button
-                            variant="ghost"
-                            className="text-red-600"
+                            variant="danger-ghost"
                             onClick={() => setDeleting(price)}
                             disabled={busy || blocked || editingPrice !== null}
                             title={blocked ? t("price.deleteBlocked") : undefined}
@@ -557,8 +445,10 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
                         </div>
                       </div>
                       <div className="mt-2 grid gap-1">
-                        <BaseSummary price={price} />
-                        <RatesSummary price={price} />
+                        <PriceTierSummary
+                          tiers={draftFromPrice(price, model.enable_peak_pricing)}
+                          showPeak={peakEnabled}
+                        />
                       </div>
                     </div>
                   );
@@ -610,106 +500,7 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
               </>
             )}
 
-            <div className="rounded-lg border border-line p-3">
-              <div className="mb-2 text-xs font-medium text-slate-500">{t("price.base")}</div>
-              <div className="grid grid-cols-2 gap-2">
-                {BASE_FIELDS.map((field) => (
-                  <Field key={field} label={t(BASE_FIELD_LABELS[field])}>
-                    <Input
-                      type="text"
-                      inputMode="decimal"
-                      value={draft.base[field]}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, base: { ...prev.base, [field]: e.target.value } }))
-                      }
-                      data-testid={"price-base-" + field}
-                    />
-                  </Field>
-                ))}
-              </div>
-              <p className="mt-1 text-xs text-slate-500">{t("price.amountHint", { currency: activeCurrency })}</p>
-            </div>
-
-            <div className="rounded-lg border border-line p-3">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="text-xs font-medium text-slate-500">{t("price.rates")}</div>
-                <Button variant="secondary" onClick={addRate} data-testid="price-rate-add">
-                  {t("price.rateAdd")}
-                </Button>
-              </div>
-              {draft.rates.length === 0 ? (
-                <p className="text-xs text-slate-500" data-testid="price-rate-empty">
-                  {t("price.rateEmpty")}
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {draft.rates.map((row, index) => (
-                    <div
-                      key={index}
-                      className="space-y-2 rounded-md border border-line p-2"
-                      data-testid={"price-rate-" + index}
-                    >
-                      <div className="grid grid-cols-2 gap-2">
-                        <Field label={t("price.component")}>
-                          <Select
-                            value={row.component}
-                            onChange={(e) => updateRate(index, { component: e.target.value as Component })}
-                            data-testid={"price-rate-" + index + "-component"}
-                          >
-                            {COMPONENTS.map((component) => (
-                              <option key={component} value={component}>
-                                {t(COMPONENT_LABELS[component])}
-                              </option>
-                            ))}
-                          </Select>
-                        </Field>
-                        <Field label={t("price.period")}>
-                          <Select
-                            value={row.period}
-                            onChange={(e) => updateRate(index, { period: e.target.value as Period })}
-                            data-testid={"price-rate-" + index + "-period"}
-                          >
-                            {PERIODS.map((period) => (
-                              <option key={period} value={period}>
-                                {t(PERIOD_LABELS[period])}
-                              </option>
-                            ))}
-                          </Select>
-                        </Field>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <Field label={t("price.contextMinTokens")}>
-                          <Input
-                            type="text"
-                            inputMode="numeric"
-                            value={row.context_min_tokens}
-                            onChange={(e) => updateRate(index, { context_min_tokens: e.target.value })}
-                            data-testid={"price-rate-" + index + "-context"}
-                          />
-                        </Field>
-                        <Field label={t("price.amount")}>
-                          <Input
-                            type="text"
-                            inputMode="decimal"
-                            value={row.amount}
-                            onChange={(e) => updateRate(index, { amount: e.target.value })}
-                            data-testid={"price-rate-" + index + "-amount"}
-                          />
-                        </Field>
-                      </div>
-                      <Button
-                        variant="ghost"
-                        className="text-red-600"
-                        onClick={() => removeRate(index)}
-                        data-testid={"price-rate-" + index + "-remove"}
-                      >
-                        {t("common.delete")}
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+            <PriceTierEditor tiers={draft} onChange={setDraft} peakEnabled={peakEnabled} currency={activeCurrency} />
 
             {peakEditorVisible ? (
               <div>
@@ -766,39 +557,5 @@ export function PriceEditor({ model, onClose }: { model: ProviderModel; onClose:
         onConfirm={confirmPending}
       />
     </Drawer>
-  );
-}
-
-function BaseSummary({ price }: { price: ProviderModelPrice }) {
-  const { t } = useI18n();
-  return (
-    <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600" data-testid="price-row-base">
-      {BASE_FIELDS.map((field) => (
-        <span key={field}>
-          {t(BASE_FIELD_LABELS[field])} {nanosToInput(price.base[field])}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-function RatesSummary({ price }: { price: ProviderModelPrice }) {
-  const { t } = useI18n();
-  if (!price.rates || price.rates.length === 0) {
-    return (
-      <div className="text-xs text-slate-500" data-testid="price-row-rates">
-        —
-      </div>
-    );
-  }
-  return (
-    <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600" data-testid="price-row-rates">
-      {price.rates.map((rate, index) => (
-        <span key={rate.id ?? index}>
-          {t(COMPONENT_LABELS[rate.component])} · {t(PERIOD_LABELS[rate.period])} · ≥{rate.context_min_tokens}:{" "}
-          {nanosToInput(rate.amount_nanos)}
-        </span>
-      ))}
-    </div>
   );
 }

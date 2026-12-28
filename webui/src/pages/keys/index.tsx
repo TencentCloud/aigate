@@ -2,16 +2,20 @@ import { useQueries, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
 import type {
+  AgentResponse,
   ApiKey,
+  KeyAgentGrant,
   KeyInput,
   KeyMCPServerGrant,
   KeyServiceModelBinding,
   MCPServer,
   MCPTool,
+  Project,
   ServiceModel,
   User,
   UserGroup,
 } from "@/api/types";
+import { useMe } from "@/components/MeContext";
 import { QuotaRuleEditor } from "@/components/QuotaRuleEditor";
 import { TokenDialog } from "@/components/TokenDialog";
 import { ConfirmDialog, Drawer } from "@/components/ui/Overlay";
@@ -25,14 +29,18 @@ import { formatDateTime } from "@/lib/format";
 
 export function KeysPage() {
   const { t } = useI18n();
+  const me = useMe();
+  const isAdmin = me?.role === "admin";
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<ApiKey | null>(null);
   const [deleting, setDeleting] = useState<ApiKey | null>(null);
   const [rotating, setRotating] = useState<ApiKey | null>(null);
+  const [viewingBindings, setViewingBindings] = useState<ApiKey | null>(null);
   const [plainToken, setPlainToken] = useState("");
 
   const list = useQuery({ queryKey: ["keys"], queryFn: () => api<{ keys: ApiKey[] }>("/admin/keys") });
   const users = useQuery({ queryKey: ["users"], queryFn: () => api<{ users: User[] }>("/admin/users") });
+  const projects = useQuery({ queryKey: ["projects"], queryFn: () => api<{ projects: Project[] }>("/admin/projects") });
   const groups = useQuery({ queryKey: ["groups"], queryFn: () => api<{ user_groups: UserGroup[] }>("/admin/user-groups") });
 
   const remove = useApiMutation([["keys"]], (id: number) => api("/admin/keys/" + id, { method: "DELETE" }), {
@@ -48,6 +56,7 @@ export function KeysPage() {
 
   const userName = new Map<number, string>();
   (users.data?.users ?? []).forEach((u) => userName.set(u.id, u.username));
+  (projects.data?.projects ?? []).forEach((p) => userName.set(p.id, `${p.name} (${t("project.tag")})`));
   const groupName = new Map<number, string>();
   (groups.data?.user_groups ?? []).forEach((g) => groupName.set(g.id, g.name));
 
@@ -59,7 +68,7 @@ export function KeysPage() {
     {
       key: "models",
       header: t("key.bindings"),
-      render: (k) => k.bindings.map((b) => (b.service_model_id === 0 ? t("key.allModels") : b.name)).join(", ") || "—",
+      render: (k) => <KeyBindingsCell bindings={k.bindings} onOpen={() => setViewingBindings(k)} />,
     },
     {
       key: "status",
@@ -78,7 +87,7 @@ export function KeysPage() {
           <Button variant="ghost" onClick={() => setRotating(k)}>
             {t("key.rotate")}
           </Button>
-          <Button variant="ghost" className="text-red-600" onClick={() => setDeleting(k)}>
+          <Button variant="danger-ghost" onClick={() => setDeleting(k)}>
             {t("common.delete")}
           </Button>
         </div>
@@ -112,7 +121,9 @@ export function KeysPage() {
         <KeyDrawer
           apiKey={editing}
           users={users.data?.users ?? []}
+          projects={projects.data?.projects ?? []}
           groups={groups.data?.user_groups ?? []}
+          isAdmin={isAdmin}
           onClose={() => {
             setCreating(false);
             setEditing(null);
@@ -122,6 +133,21 @@ export function KeysPage() {
       ) : null}
 
       {plainToken ? <TokenDialog token={plainToken} onClose={() => setPlainToken("")} /> : null}
+
+      {viewingBindings ? (
+        <Drawer open title={t("key.bindings")} onClose={() => setViewingBindings(null)}>
+          <p className="mb-2 text-sm text-slate-600">
+            <span className="font-medium text-slate-800">{viewingBindings.name}</span>
+            {" · "}
+            {t("key.bindingsCount", { count: viewingBindings.bindings.length })}
+          </p>
+          <ul className="space-y-1 text-sm">
+            {viewingBindings.bindings.map((binding) => (
+              <li key={binding.service_model_id}>{bindingName(binding, t)}</li>
+            ))}
+          </ul>
+        </Drawer>
+      ) : null}
 
       <ConfirmDialog
         open={deleting !== null}
@@ -142,6 +168,30 @@ export function KeysPage() {
         onConfirm={() => rotating && rotate.mutate(rotating.id)}
       />
     </section>
+  );
+}
+
+type Translate = ReturnType<typeof useI18n>["t"];
+
+function bindingName(binding: KeyServiceModelBinding, t: Translate): string {
+  return binding.service_model_id === 0 ? t("key.allModels") : binding.name;
+}
+
+/** KeyBindingsCell 把多个绑定折叠成数量，点击后在抽屉中展示全部名称。 */
+function KeyBindingsCell({
+  bindings,
+  onOpen,
+}: {
+  bindings: KeyServiceModelBinding[];
+  onOpen: () => void;
+}) {
+  const { t } = useI18n();
+  if (bindings.length === 0) return <>—</>;
+  if (bindings.length === 1) return <>{bindingName(bindings[0], t)}</>;
+  return (
+    <Button variant="ghost" size="none" aria-haspopup="dialog" onClick={onOpen}>
+      {t("key.bindingsCount", { count: bindings.length })}
+    </Button>
   );
 }
 
@@ -179,13 +229,17 @@ function limitsFromRows(rows: ModelLimitRow[]) {
 function KeyDrawer({
   apiKey,
   users,
+  projects,
   groups,
+  isAdmin,
   onClose,
   onCreated,
 }: {
   apiKey: ApiKey | null;
   users: User[];
+  projects: Project[];
   groups: UserGroup[];
+  isAdmin: boolean;
   onClose: () => void;
   onCreated: (token: string) => void;
 }) {
@@ -208,6 +262,7 @@ function KeyDrawer({
     expires_at: apiKey?.expires_at ?? null,
     bindings: (apiKey?.bindings ?? []).map((b: KeyServiceModelBinding) => ({ service_model_id: b.service_model_id })),
     mcp_servers: (apiKey?.mcp_servers ?? []).map((g) => ({ server_id: g.server_id, allowed_tools: [...g.allowed_tools] })),
+    agents: (apiKey?.agents ?? []).map((g) => ({ agent_id: g.agent_id })),
   });
   // 编辑行从回显值初始化；保存时按行重建完整 map（PUT 语义为按指标整体替换）。
   const [modelRows, setModelRows] = useState<ModelLimitRow[]>(() =>
@@ -223,13 +278,15 @@ function KeyDrawer({
       ...limitsFromRows(modelRows),
     };
     // mcp_servers 是全量替换且只在编辑态接受：只提交 server_id 与 allowed_tools。
-    if (apiKey) {
+    if (apiKey && isAdmin) {
       payload.mcp_servers = (form.mcp_servers ?? []).map((g) => ({
         server_id: g.server_id,
         allowed_tools: g.allowed_tools,
       }));
+      payload.agents = (form.agents ?? []).map((g) => ({ agent_id: g.agent_id }));
     } else {
       delete payload.mcp_servers;
+      delete payload.agents;
     }
     return api<ApiKey>(apiKey ? "/admin/keys/" + apiKey.id : "/admin/keys", {
       method: apiKey ? "PUT" : "POST",
@@ -243,6 +300,10 @@ function KeyDrawer({
   });
 
   const set = <K extends keyof KeyInput>(key: K, value: KeyInput[K]) => setForm((f) => ({ ...f, [key]: value }));
+  const selectOwner = (value: number) => {
+    const project = projects.find((p) => p.id === value);
+    setForm((f) => ({ ...f, user_id: value, group_id: project ? project.group_id : f.group_id }));
+  };
   // service_model_id=0 是通配项，与正 ID 互斥：勾选它清空其余，勾选其余时移除它。
   const toggleBinding = (id: number) =>
     setForm((f) => {
@@ -283,25 +344,34 @@ function KeyDrawer({
           <Input value={form.name} onChange={(e) => set("name", e.target.value)} />
         </Field>
         <Field label={t("key.user")}>
-          <Select value={form.user_id} onChange={(e) => set("user_id", Number(e.target.value))}>
+          <Select value={form.user_id} onChange={(e) => selectOwner(Number(e.target.value))}>
             <option value={0}>{t("common.select")}</option>
-            {users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.username}
+            {isAdmin
+              ? users.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.username}
+                  </option>
+                ))
+              : null}
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({t("project.tag")})
               </option>
             ))}
           </Select>
         </Field>
-        <Field label={t("key.group")}>
-          <Select value={form.group_id} onChange={(e) => set("group_id", Number(e.target.value))}>
-            <option value={0}>{t("common.select")}</option>
-            {groups.map((g) => (
-              <option key={g.id} value={g.id}>
-                {g.name}
-              </option>
-            ))}
-          </Select>
-        </Field>
+        {isAdmin ? (
+          <Field label={t("key.group")}>
+            <Select value={form.group_id} onChange={(e) => set("group_id", Number(e.target.value))}>
+              <option value={0}>{t("common.select")}</option>
+              {groups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+        ) : null}
         <Field label={t("key.maxTokens")}>
           <Input type="number" min={0} value={form.max_tokens} onChange={(e) => set("max_tokens", Number(e.target.value))} />
         </Field>
@@ -401,8 +471,7 @@ function KeyDrawer({
                 onChange={(e) => setModelRow(index, { tpm: Number(e.target.value) })}
               />
               <Button
-                variant="ghost"
-                className="text-red-600"
+                variant="danger-ghost"
                 onClick={() => setModelRows((rows) => rows.filter((_, i) => i !== index))}
               >
                 ×
@@ -416,11 +485,17 @@ function KeyDrawer({
             {t("key.addModelLimit")}
           </Button>
         </div>
-        {apiKey ? (
-          <MCPGrantEditor
-            value={form.mcp_servers ?? []}
-            onChange={(next) => set("mcp_servers", next)}
-          />
+        {apiKey && isAdmin ? (
+          <>
+            <MCPGrantEditor
+              value={form.mcp_servers ?? []}
+              onChange={(next) => set("mcp_servers", next)}
+            />
+            <AgentGrantEditor
+              value={form.agents ?? []}
+              onChange={(next) => set("agents", next)}
+            />
+          </>
         ) : null}
       </div>
     </Drawer>
@@ -469,7 +544,7 @@ function MCPGrantEditor({ value, onChange }: { value: KeyMCPServerGrant[]; onCha
   return (
     <div className="space-y-2">
       <div className="text-sm font-medium text-slate-700">{t("key.mcpServers")}</div>
-      {servers.isError ? <p className="text-xs text-red-600">{t("key.mcpToolsFailed")}</p> : null}
+      {servers.isError ? <p className="text-xs text-red-600 dark:text-red-400">{t("key.mcpToolsFailed")}</p> : null}
       {servers.isSuccess && (servers.data?.mcp_servers ?? []).length === 0 ? (
         <p className="text-xs text-slate-500">{t("key.mcpNoServers")}</p>
       ) : null}
@@ -488,7 +563,7 @@ function MCPGrantEditor({ value, onChange }: { value: KeyMCPServerGrant[]; onCha
             {grant ? (
               <div className="mt-2 pl-6">
                 <div className="mb-1 text-xs text-slate-500">{t("key.mcpToolsHint")}</div>
-                {catalog?.isError ? <p className="text-xs text-red-600">{t("key.mcpToolsFailed")}</p> : null}
+                {catalog?.isError ? <p className="text-xs text-red-600 dark:text-red-400">{t("key.mcpToolsFailed")}</p> : null}
                 {catalog?.isLoading ? <p className="text-xs text-slate-500">{t("key.mcpToolsLoading")}</p> : null}
                 {catalog?.isSuccess && tools.length === 0 ? (
                   <p className="text-xs text-slate-500">{t("mcp.noTools")}</p>
@@ -511,6 +586,44 @@ function MCPGrantEditor({ value, onChange }: { value: KeyMCPServerGrant[]; onCha
           </div>
         );
       })}
+    </div>
+  );
+}
+
+/** AgentGrantEditor 勾选密钥可见的 Agent；PUT 时整体替换授权。 */
+function AgentGrantEditor({ value, onChange }: { value: KeyAgentGrant[]; onChange: (next: KeyAgentGrant[]) => void }) {
+  const { t } = useI18n();
+  const agents = useQuery({
+    queryKey: ["agents"],
+    queryFn: () => api<{ agents: AgentResponse[] }>("/admin/agents"),
+  });
+
+  const toggle = (id: number) =>
+    onChange(
+      value.some((g) => g.agent_id === id)
+        ? value.filter((g) => g.agent_id !== id)
+        : [...value, { agent_id: id }],
+    );
+
+  return (
+    <div className="space-y-2">
+      <div className="text-sm font-medium text-slate-700">{t("key.agents")}</div>
+      {agents.isError ? <p className="text-xs text-red-600 dark:text-red-400">{t("key.agentGrantsFailed")}</p> : null}
+      {agents.isSuccess && (agents.data?.agents ?? []).length === 0 ? (
+        <p className="text-xs text-slate-500">{t("key.noAgents")}</p>
+      ) : null}
+      {(agents.data?.agents ?? []).map((agent) => (
+        <label key={agent.id} className="flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            aria-label={agent.name}
+            checked={value.some((g) => g.agent_id === agent.id)}
+            onChange={() => toggle(agent.id)}
+          />
+          <span>{agent.name}</span>
+          {agent.enabled === false ? <span className="text-xs text-slate-500">{t("common.disabled")}</span> : null}
+        </label>
+      ))}
     </div>
   );
 }

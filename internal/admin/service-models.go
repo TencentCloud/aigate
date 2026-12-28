@@ -31,8 +31,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"aigate/internal/dto"
 	"aigate/internal/guardrail"
@@ -47,6 +49,8 @@ type RouterStrategies interface {
 	List() []dto.RouterStrategy
 	// ValidateConfig 校验并规范化配置；策略不存在时返回 ErrUnknownStrategy。
 	ValidateConfig(ctx context.Context, strategy, raw string) (json.RawMessage, error)
+	// DeriveTargets 返回策略配置派生的有序候选上游 ID；第二个返回值表示策略是否为派生策略。
+	DeriveTargets(ctx context.Context, strategy, raw string) ([]uint, bool, error)
 }
 
 // ErrUnknownStrategy 是 dto.ErrUnknownStrategy 的别名（单一哨兵，见 dto/routers.go）。
@@ -78,10 +82,11 @@ func SetServiceModelPreviewer(p RouterPreviewer) { routerPreviewer = p }
 // name_key 只读（由 name 归一化派生）；routing_strategy_args 是策略私有配置 JSON 原文，
 // 前端按策略描述渲染表单。
 type serviceModelResponse struct {
-	ID           uint   `json:"id"`
-	Kind         string `json:"kind"`
+	ID   uint   `json:"id"`
+	Kind string `json:"kind"`
+	// ProtocolType 仅为兼容旧响应保留：down 行没有协议集合，恒为空串。
 	ProtocolType string `json:"protocol_type"`
-	// Mode 是只读模型类型（chat / embedding / decisions），由直接 up 候选的上游协议族派生；
+	// Mode 是只读模型类型（chat / embedding / rerank / decisions / image），由直接 up 候选的上游协议族派生；
 	// 只在列表响应返回，单资源响应无消费方、不额外查询。
 	Mode                    string   `json:"mode,omitempty"`
 	Name                    string   `json:"name"`
@@ -96,6 +101,7 @@ type serviceModelResponse struct {
 	MaxOutputTokens         int      `json:"max_output_tokens"`
 	SupportsImage           bool     `json:"supports_image"`
 	EffortLevels            []string `json:"effort_levels"`
+	Aliases                 []string `json:"aliases"`
 	CreatedAt               string   `json:"created_at"`
 	UpdatedAt               string   `json:"updated_at"`
 }
@@ -113,6 +119,7 @@ type serviceModelCreateRequest struct {
 	MaxOutputTokens         *int      `json:"max_output_tokens"`
 	SupportsImage           *bool     `json:"supports_image"`
 	EffortLevels            *[]string `json:"effort_levels"`
+	Aliases                 []string  `json:"aliases"`
 }
 
 // serviceModelUpdateRequest 是局部更新请求；nil 字段表示不变。
@@ -128,6 +135,7 @@ type serviceModelUpdateRequest struct {
 	MaxOutputTokens         *int      `json:"max_output_tokens"`
 	SupportsImage           *bool     `json:"supports_image"`
 	EffortLevels            *[]string `json:"effort_levels"`
+	Aliases                 *[]string `json:"aliases"`
 }
 
 // serviceModelTargetResponse 是关联边的对外表示。
@@ -138,32 +146,35 @@ type serviceModelTargetResponse struct {
 	ID              uint   `json:"id"`
 	ServiceModelID  uint   `json:"service_model_id"`
 	ProviderModelID uint   `json:"provider_model_id"`
-	Scope           string `json:"scope"`
-	ScopeID         uint   `json:"scope_id"`
 	Priority        int    `json:"priority"`
+	Tier            string `json:"tier"`
 	Enabled         bool   `json:"enabled"`
 	AutoCreated     bool   `json:"auto_created"`
 	CreatedAt       string `json:"created_at"`
 	UpdatedAt       string `json:"updated_at"`
 }
 
-// serviceModelTargetCreateRequest 是新建关联边的请求体；scope 缺省 global、enabled 缺省 true。
+// serviceModelTargetCreateRequest 是新建关联边的请求体；enabled 缺省 true。
 type serviceModelTargetCreateRequest struct {
 	ProviderModelID uint   `json:"provider_model_id"`
-	Scope           string `json:"scope"`
-	ScopeID         uint   `json:"scope_id"`
 	Priority        int    `json:"priority"`
+	Tier            string `json:"tier"`
 	Enabled         *bool  `json:"enabled"`
 }
 
 // serviceModelTargetUpdateRequest 是局部更新关联边的请求体；nil 字段表示不变。
 type serviceModelTargetUpdateRequest struct {
 	ProviderModelID *uint   `json:"provider_model_id"`
-	Scope           *string `json:"scope"`
-	ScopeID         *uint   `json:"scope_id"`
 	Priority        *int    `json:"priority"`
+	Tier            *string `json:"tier"`
 	Enabled         *bool   `json:"enabled"`
 }
+
+// maxTargetTierLength 是候选边 tier 标签的字符数上限（与数据库列宽一致）。
+const maxTargetTierLength = 64
+
+// targetTierTooLongMsg 是 tier 超长的错误文案。
+const targetTierTooLongMsg = "tier must not exceed 64 characters"
 
 // normalizeClassificationFrequency 归一化读路径的分类频率：空串与未知值按 every_request 返回，
 // 与写路径（applyServiceModelValidation）和数据面 classifyFrequency 同一口径。
@@ -180,7 +191,7 @@ func toServiceModelResponse(m *model.AIModel) serviceModelResponse {
 	return serviceModelResponse{
 		ID:                      m.ID,
 		Kind:                    kindOf(*m),
-		ProtocolType:            m.ProtocolType,
+		ProtocolType:            "",
 		Name:                    m.Name,
 		NameKey:                 m.NameKey,
 		DisplayName:             m.DisplayName,
@@ -193,6 +204,7 @@ func toServiceModelResponse(m *model.AIModel) serviceModelResponse {
 		MaxOutputTokens:         m.MaxOutputTokens,
 		SupportsImage:           m.SupportsImage,
 		EffortLevels:            model.SplitEffortLevels(m.EffortLevels),
+		Aliases:                 model.ParseServiceModelAliases(m.Aliases),
 		CreatedAt:               m.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:               m.UpdatedAt.UTC().Format(time.RFC3339),
 	}
@@ -203,9 +215,8 @@ func toServiceModelTargetResponse(t *model.AIModelTarget) serviceModelTargetResp
 		ID:              t.ID,
 		ServiceModelID:  t.RouterID,
 		ProviderModelID: t.UpstreamID,
-		Scope:           t.Scope,
-		ScopeID:         t.ScopeID,
 		Priority:        t.Priority,
+		Tier:            t.Tier,
 		Enabled:         t.Enabled,
 		AutoCreated:     t.AutoCreated,
 		CreatedAt:       t.CreatedAt.UTC().Format(time.RFC3339),
@@ -297,13 +308,42 @@ func handleCreateServiceModel(store *model.Store) http.HandlerFunc {
 			}
 			m.EffortLevels = model.JoinEffortLevels(*req.EffortLevels)
 		}
+		m.Aliases = model.EncodeServiceModelAliases(req.Aliases)
 		if !validateServiceModelFields(w, r, m) {
+			return
+		}
+		derivedIDs, derived, deriveMsg, err := deriveStrategyTargets(
+			r.Context(), store, 0, m.RoutingStrategy, m.RoutingStrategyArgs)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		if deriveMsg != "" {
+			httpx.WriteError(w, http.StatusBadRequest, deriveMsg)
+			return
+		}
+		msg, err := validateDecisionRouteTargets(r.Context(), store, 0, m.RoutingStrategyArgs)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		if msg != "" {
+			httpx.WriteError(w, http.StatusBadRequest, msg)
 			return
 		}
 		if err := store.CreateServiceModel(r.Context(), m); err != nil {
 			writeServiceModelError(w, err)
 			return
 		}
+		if derived {
+			// 服务行已创建；派生候选边同步失败返回 500，客户端重试 PUT 即可补齐。
+			if err := store.SyncAIModelTargets(r.Context(), m.ID, derivedIDs); err != nil {
+				writeInternalError(w, err)
+				return
+			}
+		}
+		setAudit(r, auditActionCreate, auditResourceServiceModel, m.ID, serviceModelAuditName(m),
+			serviceModelCreateAuditChanges(m)...)
 		httpx.WriteJSON(w, http.StatusCreated, toServiceModelResponse(m))
 	}
 }
@@ -376,7 +416,33 @@ func handleUpdateServiceModel(store *model.Store) http.HandlerFunc {
 			merged.EffortLevels = model.JoinEffortLevels(*req.EffortLevels)
 			fields["effort_levels"] = merged.EffortLevels
 		}
+		if req.Aliases != nil {
+			merged.Aliases = model.EncodeServiceModelAliases(*req.Aliases)
+		}
 		if !validateServiceModelFields(w, r, &merged) {
+			return
+		}
+		derivedIDs, derived, deriveMsg, err := deriveStrategyTargets(
+			r.Context(), store, id, merged.RoutingStrategy, merged.RoutingStrategyArgs)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		if deriveMsg != "" {
+			httpx.WriteError(w, http.StatusBadRequest, deriveMsg)
+			return
+		}
+		// 校验已就地规范化别名：写库字段必须是编码后的存储值。
+		if req.Aliases != nil {
+			fields["aliases"] = merged.Aliases
+		}
+		msg, err := validateDecisionRouteTargets(r.Context(), store, id, merged.RoutingStrategyArgs)
+		if err != nil {
+			writeInternalError(w, err)
+			return
+		}
+		if msg != "" {
+			httpx.WriteError(w, http.StatusBadRequest, msg)
 			return
 		}
 		// 策略可能规范化了配置：任何更新都把校验后的配置写回（幂等）。
@@ -388,6 +454,15 @@ func handleUpdateServiceModel(store *model.Store) http.HandlerFunc {
 			writeServiceModelError(w, err)
 			return
 		}
+		if derived {
+			// 更新已落库；派生候选边同步失败返回 500，客户端重试 PUT 即可补齐。
+			if err := store.SyncAIModelTargets(r.Context(), updated.ID, derivedIDs); err != nil {
+				writeInternalError(w, err)
+				return
+			}
+		}
+		setAudit(r, auditActionUpdate, auditResourceServiceModel, updated.ID, serviceModelAuditName(updated),
+			serviceModelUpdateAuditChanges(current, updated)...)
 		httpx.WriteJSON(w, http.StatusOK, toServiceModelResponse(updated))
 	}
 }
@@ -403,10 +478,16 @@ func handleDeleteServiceModel(store *model.Store, eng *guardrail.Engine) http.Ha
 		if !ok {
 			return
 		}
+		target, err := store.GetServiceModel(r.Context(), id)
+		if err != nil {
+			writeServiceModelError(w, err)
+			return
+		}
 		if err := store.DeleteServiceModel(r.Context(), id); err != nil {
 			writeServiceModelError(w, err)
 			return
 		}
+		setAudit(r, auditActionDelete, auditResourceServiceModel, target.ID, serviceModelAuditName(target))
 		if !reloadGuardrails(w, r, eng) {
 			return
 		}
@@ -510,6 +591,11 @@ func handleCreateServiceModelTarget(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, "provider_model_id is required")
 			return
 		}
+		tier := strings.TrimSpace(req.Tier)
+		if utf8.RuneCountInString(tier) > maxTargetTierLength {
+			httpx.WriteError(w, http.StatusBadRequest, targetTierTooLongMsg)
+			return
+		}
 		if _, err := store.GetAIModelByID(r.Context(), req.ProviderModelID); err != nil {
 			if model.IsNotFound(err) {
 				httpx.WriteError(w, http.StatusBadRequest,
@@ -519,18 +605,11 @@ func handleCreateServiceModelTarget(store *model.Store) http.HandlerFunc {
 			writeInternalError(w, err)
 			return
 		}
-		// 作用域规范化（global 清空 scope_id，其余要求 > 0）在写库前先做一次，
-		// 让非法作用域得到 400 而不是 500。
-		if _, _, err := model.NormalizeRouterScope(req.Scope, req.ScopeID); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, err.Error())
-			return
-		}
 		target := &model.AIModelTarget{
 			RouterID:   serviceModelID,
 			UpstreamID: req.ProviderModelID,
-			Scope:      req.Scope,
-			ScopeID:    req.ScopeID,
 			Priority:   req.Priority,
+			Tier:       tier,
 			Enabled:    true,
 		}
 		if req.Enabled != nil {
@@ -540,6 +619,8 @@ func handleCreateServiceModelTarget(store *model.Store) http.HandlerFunc {
 			writeServiceModelTargetError(w, err)
 			return
 		}
+		setAudit(r, auditActionCreate, auditResourceServiceModelTarget, target.ID,
+			serviceModelTargetAuditName(serviceModelID, target.ID), serviceModelTargetCreateAuditChanges(target)...)
 		httpx.WriteJSON(w, http.StatusCreated, toServiceModelTargetResponse(target))
 	}
 }
@@ -566,7 +647,7 @@ func handleUpdateServiceModelTarget(store *model.Store) http.HandlerFunc {
 			writeServiceModelTargetError(w, err)
 			return
 		}
-		// 边只在其所属下游名的作用域内可写：避免跨下游名改边。
+		// 边只在其所属下游名下可写：避免跨下游名改边。
 		if current.RouterID != serviceModelID {
 			httpx.WriteError(w, http.StatusNotFound, "target not found")
 			return
@@ -588,26 +669,16 @@ func handleUpdateServiceModelTarget(store *model.Store) http.HandlerFunc {
 			}
 			fields["upstream_id"] = *req.ProviderModelID
 		}
-		if req.Scope != nil || req.ScopeID != nil {
-			// 与创建路径同一口径：先规范化，非法作用域当场 400。
-			// 只在 model 层报错会让 writeServiceModelTargetError 落到 default → 500。
-			scope, scopeID := current.Scope, current.ScopeID
-			if req.Scope != nil {
-				scope = *req.Scope
-			}
-			if req.ScopeID != nil {
-				scopeID = *req.ScopeID
-			}
-			normalizedScope, normalizedID, err := model.NormalizeRouterScope(scope, scopeID)
-			if err != nil {
-				httpx.WriteError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			fields["scope"] = normalizedScope
-			fields["scope_id"] = normalizedID
-		}
 		if req.Priority != nil {
 			fields["priority"] = *req.Priority
+		}
+		if req.Tier != nil {
+			tier := strings.TrimSpace(*req.Tier)
+			if utf8.RuneCountInString(tier) > maxTargetTierLength {
+				httpx.WriteError(w, http.StatusBadRequest, targetTierTooLongMsg)
+				return
+			}
+			fields["tier"] = tier
 		}
 		if req.Enabled != nil {
 			fields["enabled"] = *req.Enabled
@@ -617,6 +688,9 @@ func handleUpdateServiceModelTarget(store *model.Store) http.HandlerFunc {
 			writeServiceModelTargetError(w, err)
 			return
 		}
+		setAudit(r, auditActionUpdate, auditResourceServiceModelTarget, updated.ID,
+			serviceModelTargetAuditName(serviceModelID, updated.ID),
+			serviceModelTargetUpdateAuditChanges(current, updated)...)
 		httpx.WriteJSON(w, http.StatusOK, toServiceModelTargetResponse(updated))
 	}
 }
@@ -649,11 +723,227 @@ func handleDeleteServiceModelTarget(store *model.Store, eng *guardrail.Engine) h
 			writeServiceModelTargetError(w, err)
 			return
 		}
+		setAudit(r, auditActionDelete, auditResourceServiceModelTarget, current.ID,
+			serviceModelTargetAuditName(serviceModelID, current.ID))
 		if !reloadGuardrails(w, r, eng) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// serviceModelAuditName 返回下游模型的审计标识（展示名优先）。
+func serviceModelAuditName(m *model.AIModel) string {
+	if m == nil {
+		return ""
+	}
+	if m.Name != "" {
+		return m.Name
+	}
+	return m.DisplayName
+}
+
+// serviceModelCreateAuditChanges 描述新建下游模型的初始可配置字段（Before 恒为 nil）。
+func serviceModelCreateAuditChanges(m *model.AIModel) []auditChange {
+	return []auditChange{
+		{Field: "name", Before: nil, After: m.Name},
+		{Field: "display_name", Before: nil, After: m.DisplayName},
+		{Field: "description", Before: nil, After: m.Description},
+		{Field: "enabled", Before: nil, After: m.Enabled},
+		{Field: "routing_strategy", Before: nil, After: m.RoutingStrategy},
+		{Field: "routing_strategy_args", Before: nil, After: m.RoutingStrategyArgs},
+		{Field: "classification_frequency", Before: nil, After: m.ClassificationFrequency},
+		{Field: "context_window", Before: nil, After: m.ContextWindow},
+		{Field: "max_output_tokens", Before: nil, After: m.MaxOutputTokens},
+		{Field: "supports_image", Before: nil, After: m.SupportsImage},
+		{Field: "effort_levels", Before: nil, After: model.SplitEffortLevels(m.EffortLevels)},
+		{Field: "aliases", Before: nil, After: model.ParseServiceModelAliases(m.Aliases)},
+	}
+}
+
+// serviceModelUpdateAuditChanges 只记录更新前后实际发生变化的字段。
+func serviceModelUpdateAuditChanges(before, after *model.AIModel) []auditChange {
+	if before == nil || after == nil {
+		return nil
+	}
+	changes := make([]auditChange, 0, 12)
+	add := func(field string, b, a any, changed bool) {
+		if changed {
+			changes = append(changes, auditChange{Field: field, Before: b, After: a})
+		}
+	}
+	add("name", before.Name, after.Name, before.Name != after.Name)
+	add("display_name", before.DisplayName, after.DisplayName, before.DisplayName != after.DisplayName)
+	add("description", before.Description, after.Description, before.Description != after.Description)
+	add("enabled", before.Enabled, after.Enabled, before.Enabled != after.Enabled)
+	add("routing_strategy", before.RoutingStrategy, after.RoutingStrategy,
+		before.RoutingStrategy != after.RoutingStrategy)
+	add("routing_strategy_args", before.RoutingStrategyArgs, after.RoutingStrategyArgs,
+		before.RoutingStrategyArgs != after.RoutingStrategyArgs)
+	add("classification_frequency", before.ClassificationFrequency, after.ClassificationFrequency,
+		before.ClassificationFrequency != after.ClassificationFrequency)
+	add("context_window", before.ContextWindow, after.ContextWindow,
+		before.ContextWindow != after.ContextWindow)
+	add("max_output_tokens", before.MaxOutputTokens, after.MaxOutputTokens,
+		before.MaxOutputTokens != after.MaxOutputTokens)
+	add("supports_image", before.SupportsImage, after.SupportsImage,
+		before.SupportsImage != after.SupportsImage)
+	beforeEffort := model.SplitEffortLevels(before.EffortLevels)
+	afterEffort := model.SplitEffortLevels(after.EffortLevels)
+	add("effort_levels", beforeEffort, afterEffort, !slices.Equal(beforeEffort, afterEffort))
+	beforeAliases := model.ParseServiceModelAliases(before.Aliases)
+	afterAliases := model.ParseServiceModelAliases(after.Aliases)
+	add("aliases", beforeAliases, afterAliases, !slices.Equal(beforeAliases, afterAliases))
+	return changes
+}
+
+// serviceModelTargetAuditName 返回关联边的审计标识。
+func serviceModelTargetAuditName(serviceModelID, targetID uint) string {
+	return fmt.Sprintf("service_model:%d/target:%d", serviceModelID, targetID)
+}
+
+// serviceModelTargetCreateAuditChanges 描述新建关联边的初始字段（Before 恒为 nil）。
+func serviceModelTargetCreateAuditChanges(t *model.AIModelTarget) []auditChange {
+	return []auditChange{
+		{Field: "provider_model_id", Before: nil, After: t.UpstreamID},
+		{Field: "priority", Before: nil, After: t.Priority},
+		{Field: "tier", Before: nil, After: t.Tier},
+		{Field: "enabled", Before: nil, After: t.Enabled},
+	}
+}
+
+// serviceModelTargetUpdateAuditChanges 只记录关联边实际发生变化的字段。
+func serviceModelTargetUpdateAuditChanges(before, after *model.AIModelTarget) []auditChange {
+	if before == nil || after == nil {
+		return nil
+	}
+	changes := make([]auditChange, 0, 3)
+	add := func(field string, b, a any, changed bool) {
+		if changed {
+			changes = append(changes, auditChange{Field: field, Before: b, After: a})
+		}
+	}
+	add("provider_model_id", before.UpstreamID, after.UpstreamID, before.UpstreamID != after.UpstreamID)
+	add("priority", before.Priority, after.Priority, before.Priority != after.Priority)
+	add("tier", before.Tier, after.Tier, before.Tier != after.Tier)
+	add("enabled", before.Enabled, after.Enabled, before.Enabled != after.Enabled)
+	return changes
+}
+
+// decisionRouteTierConfig 是 decision 路由配置中与候选边引用校验相关的字段。
+type decisionRouteTierConfig struct {
+	tiers          map[string]struct{}
+	defaultModelID uint
+}
+
+// parseDecisionRouteTierConfig 解析 decision 路由配置；配置不可解析或未含 tiers 时返回 false，
+// 此时层级引用校验不生效，保持旧配置与其他策略的写入行为不变。
+func parseDecisionRouteTierConfig(args string) (decisionRouteTierConfig, bool) {
+	var raw struct {
+		Tiers *[]struct {
+			ID string `json:"id"`
+		} `json:"tiers"`
+		DefaultModelID uint `json:"default_model_id"`
+	}
+	if err := json.Unmarshal([]byte(args), &raw); err != nil || raw.Tiers == nil {
+		return decisionRouteTierConfig{}, false
+	}
+	cfg := decisionRouteTierConfig{
+		tiers:          make(map[string]struct{}, len(*raw.Tiers)),
+		defaultModelID: raw.DefaultModelID,
+	}
+	for _, tier := range *raw.Tiers {
+		cfg.tiers[strings.TrimSpace(tier.ID)] = struct{}{}
+	}
+	return cfg, true
+}
+
+// validateDecisionRouteTargetsList 按给定候选边集合校验 decision 路由的层级引用完整性：
+// 启用中的边必须标注已定义层级，default_model_id 非 0 时必须指向该路由的某条边。
+// 空边集合法（新建路由尚无候选边）。
+func validateDecisionRouteTargetsList(args string, targets []model.AIModelTarget) string {
+	cfg, ok := parseDecisionRouteTierConfig(args)
+	if !ok {
+		return ""
+	}
+	for _, target := range targets {
+		if !target.Enabled {
+			continue
+		}
+		if msg := validateDecisionRouteTier(cfg, target.Tier, target.ID, target.UpstreamID); msg != "" {
+			return msg
+		}
+	}
+	if cfg.defaultModelID != 0 {
+		found := false
+		for _, target := range targets {
+			if target.UpstreamID == cfg.defaultModelID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "invalid config: default_model_id must be a target of this route"
+		}
+	}
+	return ""
+}
+
+// validateDecisionRouteTier 校验单条候选边的 tier 是否在路由配置的 tiers 中。
+// 错误文案同时带上候选边 id、上游 id 与 tier 标签，导入时边尚未落库（id 为 0）也能定位。
+func validateDecisionRouteTier(cfg decisionRouteTierConfig, tier string, targetID, upstreamID uint) string {
+	tier = strings.TrimSpace(tier)
+	if tier != "" {
+		if _, defined := cfg.tiers[tier]; defined {
+			return ""
+		}
+	}
+	return fmt.Sprintf("invalid config: tier of target %d (provider_model_id %d, tier %q) is not defined",
+		targetID, upstreamID, tier)
+}
+
+// validateDecisionRouteTargets 读取路由既有候选边并校验层级引用完整性。
+// 新建路由（routerID 为 0、尚无候选边）同样适用，因此 default_model_id 必须为 0。
+func validateDecisionRouteTargets(
+	ctx context.Context, store *model.Store, routerID uint, args string,
+) (string, error) {
+	if _, ok := parseDecisionRouteTierConfig(args); !ok {
+		return "", nil
+	}
+	targets, err := store.ListAIModelTargets(ctx, routerID)
+	if err != nil {
+		return "", fmt.Errorf("list service model targets: %w", err)
+	}
+	return validateDecisionRouteTargetsList(args, targets), nil
+}
+
+// deriveStrategyTargets 返回策略配置派生的有序候选上游 ID。
+// 第二个返回值表示该策略是否属于派生策略；msg 为英文校验错误文案，空串表示通过。
+func deriveStrategyTargets(
+	ctx context.Context, store *model.Store, routerID uint, strategy, args string,
+) (ids []uint, derived bool, msg string, err error) {
+	if routerStrategies == nil {
+		return nil, false, "", nil
+	}
+	ids, derived, err = routerStrategies.DeriveTargets(ctx, strategy, args)
+	if err != nil {
+		return nil, false, "", fmt.Errorf("derive strategy targets: %w", err)
+	}
+	if !derived {
+		return nil, false, "", nil
+	}
+	for _, upstreamID := range ids {
+		if upstreamID == routerID {
+			return nil, true, "invalid config: rule target cannot be the router itself", nil
+		}
+		if _, err := store.GetAIModelByID(ctx, upstreamID); err != nil {
+			if model.IsNotFound(err) {
+				return nil, true, fmt.Sprintf("invalid config: rule target upstream model %d not found", upstreamID), nil
+			}
+			return nil, true, "", fmt.Errorf("lookup rule target upstream model %d: %w", upstreamID, err)
+		}
+	}
+	return ids, true, "", nil
 }
 
 // validateServiceModelFields 做结构性校验并调用策略的语义校验；失败时已写出 400。
@@ -669,6 +959,12 @@ func validateServiceModelFields(w http.ResponseWriter, r *http.Request, m *model
 // 返回英文错误文案，空串表示通过。管理面端点与导入（POST /admin/import）共用本函数，
 // 避免两条写路径的校验口径漂移。
 func applyServiceModelValidation(ctx context.Context, m *model.AIModel) string {
+	// 别名统一在写路径入口规范化：管理面 POST/PUT 与导入共用本函数，避免口径漂移。
+	aliases, err := model.NormalizeServiceModelAliases(model.ParseServiceModelAliases(m.Aliases))
+	if err != nil {
+		return err.Error()
+	}
+	m.Aliases = model.EncodeServiceModelAliases(aliases)
 	if m.ClassificationFrequency == "" {
 		// 缺省按 every_request 落库（列默认值同口径）。
 		m.ClassificationFrequency = model.ClassificationFrequencyEveryRequest
@@ -728,6 +1024,9 @@ func writeServiceModelError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusConflict, "a service model with the same name already exists")
 	case model.IsNotFound(err):
 		httpx.WriteError(w, http.StatusNotFound, "service model not found")
+	case errors.Is(err, model.ErrServiceModelConflict):
+		// 冲突错误同时是 ValidationError；只回清洗后的英文冲突原因。
+		httpx.WriteError(w, http.StatusBadRequest, cleanServiceModelConflict(err))
 	case model.IsValidationError(err):
 		httpx.WriteError(w, http.StatusBadRequest, err.Error())
 	default:
@@ -735,15 +1034,20 @@ func writeServiceModelError(w http.ResponseWriter, err error) {
 	}
 }
 
+// cleanServiceModelConflict 去掉冲突错误冗余的内部哨兵后缀，只保留英文冲突原因。
+// 管理面错误响应与导入明细（真实导入与 dry-run）共用同一份文案口径。
+func cleanServiceModelConflict(err error) string {
+	return strings.TrimSuffix(err.Error(), ": "+model.ErrServiceModelConflict.Error())
+}
+
 // writeServiceModelTargetError 把关联边的 model 层错误映射成 HTTP 响应。
 //
-// 四元组重复由唯一约束报出，按 409 处理：它是「资源已存在」而非参数非法，
-// 前端据此提示「该上游在该作用域下已存在」。
+// 重复边由唯一约束报出，按 409 处理：它是「资源已存在」而非参数非法。
 func writeServiceModelTargetError(w http.ResponseWriter, err error) {
 	switch {
 	case model.IsDuplicated(err):
 		httpx.WriteError(w, http.StatusConflict,
-			"this upstream model is already a target in the same scope")
+			"this upstream model is already a target")
 	case model.IsNotFound(err):
 		httpx.WriteError(w, http.StatusNotFound, "target not found")
 	case model.IsValidationError(err):

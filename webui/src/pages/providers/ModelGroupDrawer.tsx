@@ -122,7 +122,7 @@ export function ModelVariants({ group, credentials }: { group: ModelGroup; crede
               <div className="flex items-center gap-1">
                 <Button variant="ghost" onClick={() => void test(row.id)}>{t("model.test")}</Button>
                 <Button variant="ghost" onClick={() => setEditing(row)}>{t("common.edit")}</Button>
-                <Button variant="ghost" className="text-red-600" onClick={() => setDeleting(row)}>
+                <Button variant="danger-ghost" onClick={() => setDeleting(row)}>
                   {t("common.delete")}
                 </Button>
               </div>

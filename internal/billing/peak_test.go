@@ -162,6 +162,69 @@ func TestNormalizePeakHours_RejectsInvalidSchedules(t *testing.T) {
 	}
 }
 
+func TestIsPeak_WorkdaysWindow(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	sched, err := ParsePeakSchedule(`{"timezone":"Asia/Shanghai","windows":[{"workdays":true,"start":"09:00","end":"12:00"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		at   time.Time
+		cal  Calendar
+		want bool
+	}{
+		{"weekday default", time.Date(2026, 11, 23, 10, 0, 0, 0, loc), nil, true}, // 周一
+		{"holiday off", time.Date(2026, 10, 1, 10, 0, 0, 0, loc), NewCalendar(map[string]bool{"2026-10-01": false}), false},
+		{"weekend off", time.Date(2026, 10, 3, 10, 0, 0, 0, loc), nil, false}, // 周六
+		{"make-up workday on", time.Date(2026, 10, 3, 10, 0, 0, 0, loc), NewCalendar(map[string]bool{"2026-10-03": true}), true},
+	}
+	for _, c := range cases {
+		got, ok := IsPeak(c.at, sched, c.cal)
+		if !ok || got != c.want {
+			t.Errorf("%s: peak=%v ok=%v want %v", c.name, got, ok, c.want)
+		}
+	}
+}
+
+// 工作日窗口跨午夜：周五 23:00 命中；周六 01:00 在未登记调休时因全局日历校验不命中，
+// 把周六登记为工作日（调休上班）后，延续自周五的窗口命中。
+func TestIsPeak_WorkdaysWindowWrapsMidnight(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	sched, err := ParsePeakSchedule(`{"timezone":"Asia/Shanghai","windows":[{"workdays":true,"start":"22:00","end":"02:00"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fri := time.Date(2026, 11, 27, 23, 0, 0, 0, loc)
+	sat := time.Date(2026, 11, 28, 1, 0, 0, 0, loc)
+	if peak, ok := IsPeak(fri, sched, NewCalendar(nil)); !ok || !peak {
+		t.Fatalf("friday 23:00 peak=%v ok=%v, want true,true", peak, ok)
+	}
+	if peak, ok := IsPeak(sat, sched, NewCalendar(nil)); !ok || peak {
+		t.Fatalf("saturday 01:00 peak=%v ok=%v, want false,true", peak, ok)
+	}
+	makeup := NewCalendar(map[string]bool{"2026-11-28": true})
+	if peak, ok := IsPeak(sat, sched, makeup); !ok || !peak {
+		t.Fatalf("saturday 01:00 with make-up workday peak=%v ok=%v, want true,true", peak, ok)
+	}
+}
+
+func TestNormalizePeakHours_Workdays(t *testing.T) {
+	in := `{"timezone":"UTC","windows":[{"workdays":true,"start":"09:00","end":"12:00"}]}`
+	got, err := NormalizePeakHours(in)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	if got != in {
+		t.Errorf("NormalizePeakHours(%q) = %q, want %q", in, got, in)
+	}
+	// workdays=true 与 days 互斥：同时带 days 必须拒绝。
+	mixed := `{"timezone":"UTC","windows":[{"days":[1],"workdays":true,"start":"09:00","end":"12:00"}]}`
+	if got, err := NormalizePeakHours(mixed); err == nil {
+		t.Errorf("NormalizePeakHours(%q) = %q, want error", mixed, got)
+	}
+}
+
 func TestParseClockMinutes_Accepts24(t *testing.T) {
 	if _, ok := parseClockMinutes("24:00"); !ok {
 		t.Fatal("24:00 must be accepted as end-of-day")

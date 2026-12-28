@@ -128,11 +128,18 @@ func ensureAutoServiceModelsTx(tx *gorm.DB, rows []AIModel) (AutoEnsureResult, e
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		name := autoServiceModelName(provider, modelID, key)
 		nameKey := NormalizeServiceModelName(name)
-		// name_key 的唯一性只由 Store 层兜底（无库级唯一索引，见 AIModel.NameKey 注释）：
-		// 自动实例的写入路径同样必须经过 checkNameKeyUniqueTx，否则并发 ensure 或
-		// 手工 CreateServiceModel 与 ensure 竞争时双方都能通过检查并写进同名 down 行。
+		// 自动实例的写入路径同样先经过 checkNameKeyUniqueTx，以便在已有同名 down 行时
+		// 直接跳过；并发插入的最终裁决由 uk_ai_model_active_name_key 完成（见 AIModel.NameKey 注释）。
 		if err := checkNameKeyUniqueTx(tx, 0, nameKey); err != nil {
 			if errors.Is(err, ErrNameKeyTaken) {
+				out.Skipped = true
+				return out, nil
+			}
+			return out, err
+		}
+		// 规范名撞既有别名同样按「名称冲突」跳过，避免自动生成实例遮蔽别名解析。
+		if err := checkServiceModelAliasConflictsTx(tx, 0, nameKey, nil); err != nil {
+			if errors.Is(err, ErrServiceModelConflict) {
 				out.Skipped = true
 				return out, nil
 			}
@@ -163,10 +170,10 @@ func ensureAutoServiceModelsTx(tx *gorm.DB, rows []AIModel) (AutoEnsureResult, e
 		if svc.ID == 0 || res.RowsAffected == 0 {
 			// 并发下可能被别的请求创建；回读 auto_key。MySQL REPEATABLE READ 下普通 First
 			// 可能仍使用事务快照而看不到已提交的竞争行，因此非 SQLite 用锁定当前读回读。
-			// 唯一的最终仲裁是 auto_key 唯一索引（name_key 已无库级唯一约束，见
-			// AIModel.NameKey 注释）：ON CONFLICT DO NOTHING 只会在同一 auto_key 已被
-			// 并发插入时跳过本次插入，此时回读必能读到竞争行；回读不到说明竞争行已回滚，
-			// 异常按跳过处理。也可能被一条「不可见但仍占键」的自动实例占住（见
+			// 最终仲裁是 auto_key 与 uk_ai_model_active_name_key 两个唯一索引：ON CONFLICT
+			// DO NOTHING 会在同一 auto_key 已被并发插入时跳过本次插入，此时回读必能读到竞争行；
+			// 回读不到说明竞争行已回滚，也可能只是同名手工实例抢占了 name_key，按跳过处理。
+			// 也可能被一条「不可见但仍占键」的自动实例占住（见
 			// reviveHiddenRowsTx）：恢复该行为活跃哨兵文本后回读，避免直接跳过而组无可用路由实例。
 			var reloaded AIModel
 			rerr := currentRead(tx.Where("auto_key = ?", key)).First(&reloaded).Error
@@ -202,7 +209,7 @@ func ensureAutoServiceModelsTx(tx *gorm.DB, rows []AIModel) (AutoEnsureResult, e
 	for _, row := range rows {
 		target := AIModelTarget{
 			RouterID: svc.ID, UpstreamID: row.ID,
-			Scope: RouterScopeGlobal, ScopeID: 0, Priority: 0, Enabled: true, AutoCreated: true,
+			Priority: 0, Enabled: true, AutoCreated: true,
 		}
 		res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&target)
 		if res.Error != nil {
@@ -217,16 +224,14 @@ func ensureAutoServiceModelsTx(tx *gorm.DB, rows []AIModel) (AutoEnsureResult, e
 		// 此时恢复该行为活跃文本哨兵，让 ensure 结果仍然产出可用的活跃候选边。
 		var active int64
 		if err := tx.Model(&AIModelTarget{}).
-			Where("router_id = ? AND upstream_id = ? AND scope = ? AND scope_id = 0",
-				svc.ID, row.ID, RouterScopeGlobal).Count(&active).Error; err != nil {
+			Where("router_id = ? AND upstream_id = ?", svc.ID, row.ID).Count(&active).Error; err != nil {
 			return out, fmt.Errorf("count auto service model target: %w", err)
 		}
 		if active > 0 {
 			continue
 		}
 		revived, err := reviveHiddenRowsTx(tx, &AIModelTarget{},
-			"router_id = ? AND upstream_id = ? AND scope = ? AND scope_id = 0",
-			svc.ID, row.ID, RouterScopeGlobal)
+			"router_id = ? AND upstream_id = ?", svc.ID, row.ID)
 		if err != nil {
 			return out, fmt.Errorf("revive auto service model target: %w", err)
 		}
@@ -290,8 +295,7 @@ func (s *Store) PreviewAutoEnsure(ctx context.Context, provider, modelID string)
 		for _, row := range rows {
 			var n int64
 			if err := s.db.WithContext(ctx).Model(&AIModelTarget{}).
-				Where("router_id = ? AND upstream_id = ? AND scope = ? AND scope_id = 0",
-					svc.ID, row.ID, RouterScopeGlobal).Count(&n).Error; err != nil {
+				Where("router_id = ? AND upstream_id = ?", svc.ID, row.ID).Count(&n).Error; err != nil {
 				return out, err
 			}
 			if n == 0 {
@@ -306,6 +310,13 @@ func (s *Store) PreviewAutoEnsure(ctx context.Context, provider, modelID string)
 	nameKey := NormalizeServiceModelName(autoServiceModelName(provider, modelID, key))
 	if err := s.checkNameKeyUnique(ctx, 0, nameKey); err != nil {
 		if errors.Is(err, ErrNameKeyTaken) {
+			out.Skipped = true
+			return out, nil
+		}
+		return out, err
+	}
+	if err := checkServiceModelAliasConflictsTx(s.db.WithContext(ctx), 0, nameKey, nil); err != nil {
+		if errors.Is(err, ErrServiceModelConflict) {
 			out.Skipped = true
 			return out, nil
 		}
@@ -393,9 +404,13 @@ func (s *Store) CreateProviderModelWithAutoServiceModel(
 			if err := lockProviderModelGroupTx(tx, m.Provider, m.ModelID); err != nil {
 				return err
 			}
-			// 显式写 up 种类与协议默认值：协议列在 up 行必须非空（BeforeCreate 只是兜底）。
+			// 显式写 up 种类与协议默认值：协议集合在 up 行必须非空（BeforeCreate 只是兜底）。
 			m.ModelType = AIModelKindUp
-			m.ProtocolType = defaultUpstreamProtocol(m.ProtocolType)
+			normalized, normErr := NormalizeProtocols(defaultUpstreamProtocols(m.Protocols))
+			if normErr != nil {
+				return fmt.Errorf("create provider model: %w", normErr)
+			}
+			m.Protocols = normalized
 			if err := tx.Create(m).Error; err != nil {
 				return fmt.Errorf("create provider model: %w", err)
 			}

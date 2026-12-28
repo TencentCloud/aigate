@@ -47,10 +47,38 @@ func handleUsageSummary(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, "group_by must be one of date, model, key, user, group")
 			return
 		}
+		// include_descendants=true 时按分组子树过滤；缺省/空/false 保持单组等值语义。
+		includeDescendants := false
+		if raw := strings.TrimSpace(r.URL.Query().Get("include_descendants")); raw != "" {
+			v, err := strconv.ParseBool(raw)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "invalid include_descendants")
+				return
+			}
+			includeDescendants = v
+		}
+		if includeDescendants {
+			if f.GroupID == 0 {
+				httpx.WriteError(w, http.StatusBadRequest, "include_descendants requires group_id")
+				return
+			}
+			tree, err := store.LoadGroupTree(r.Context())
+			if err != nil {
+				writeInternalError(w, err)
+				return
+			}
+			if ids := tree.SubtreeIDs(f.GroupID); len(ids) > 0 {
+				f.GroupIDs = ids
+				f.GroupID = 0
+			}
+		}
 		rows, err := store.QueryUsageSummary(r.Context(), f, groupBy)
 		if err != nil {
 			writeInternalError(w, err)
 			return
+		}
+		if groupBy == "date" {
+			rows = model.FillMissingUsageSummaryDates(rows, f)
 		}
 		if rows == nil {
 			rows = []model.UsageSummaryRow{}
@@ -149,7 +177,7 @@ func handleUsageExport(store *model.Store) http.HandlerFunc {
 
 // usageExportCSVColumns 与明细接口（UsageLogRow）字段一一对应。
 var usageExportCSVColumns = []string{
-	"id", "api_key_id", "user_id", "group_id", "provider_model_id", "service_model_id", "model", "provider",
+	"id", "api_key_id", "user_id", "group_id", "provider_model_id", "service_model_id", "model", "provider", "agent",
 	"prompt_tokens", "completion_tokens", "total_tokens",
 	"prompt_cache_read_tokens", "prompt_cache_write_tokens",
 	"status_code", "latency", "cost_vendor_nanos", "cost_platform_nanos", "created_at",
@@ -173,7 +201,7 @@ func exportUsageCSV(w http.ResponseWriter, r *http.Request, store *model.Store, 
 				strconv.FormatUint(uint64(row.GroupID), 10),
 				strconv.FormatUint(uint64(row.ProviderModelID), 10),
 				strconv.FormatUint(uint64(row.ServiceModelID), 10),
-				row.Model, row.Provider,
+				row.Model, row.Provider, row.Agent,
 				strconv.Itoa(row.PromptTokens), strconv.Itoa(row.CompletionTokens), strconv.Itoa(row.TotalTokens),
 				strconv.Itoa(row.PromptCacheReadTokens), strconv.Itoa(row.PromptCacheWriteTokens),
 				strconv.Itoa(row.StatusCode), strconv.Itoa(row.Latency),

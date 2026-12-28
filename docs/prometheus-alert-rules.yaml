@@ -1,0 +1,33 @@
+# 集群级 Prometheus 告警规则示例（仅文档，不引入代码或外部依赖）。
+# 用法：把本文件加入 Prometheus 的 rule_files，抓取每个 AIGate 实例的 /metrics。
+# /metrics 只暴露本实例计数器，因此两条规则都先按实例求和再做集群级判断；
+# 引用的指标与标签均来自 AIGate 的 9 个 `aigate_` 指标
+# （`aigate_requests_total{endpoint,status_code}`、
+# `aigate_request_duration_seconds{endpoint}` 的直方图序列），`le` 是直方图桶固有标签。
+# 该文件与内置阈值告警互不冲突：内置告警经 alert.triggered / alert.resolved 事件出口投递，
+# 这里的规则由已部署 Prometheus/Alertmanager 栈独立评估。
+
+groups:
+  - name: aigate
+    rules:
+      # 5 分钟内 5xx 占比超过 5%：分子只数 status_code=~"5.."，分母是全部推理入口请求。
+      # 注意与内置默认 error_rate 规则口径不同：内置规则数全部非 2xx（含 4xx），
+      # 本示例只数 5xx，两者的分子与触发结果不保证一致。
+      - alert: AIGateHighErrorRate
+        expr: sum(rate(aigate_requests_total{status_code=~"5.."}[5m])) / sum(rate(aigate_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: AIGate 集群 5xx 错误率过高
+          description: 近 5 分钟 5xx 请求占全部请求的比例超过 5%，请检查上游与网关日志。
+
+      # 按 endpoint 计算 P99 请求耗时（含流式整条 SSE 生命周期），超过 30 秒持续 5 分钟即告警。
+      - alert: AIGateHighP99Latency
+        expr: histogram_quantile(0.99, sum by (le, endpoint) (rate(aigate_request_duration_seconds_bucket[5m]))) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: AIGate 集群 P99 请求延迟过高
+          description: '{{ $labels.endpoint }} 的 P99 请求耗时超过 30 秒，请检查上游延迟与流式长连接。'

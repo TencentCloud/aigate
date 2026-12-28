@@ -241,7 +241,7 @@ func rpcTimeout(srv *Server) time.Duration {
 func credentialFingerprint(ctx context.Context, store *model.Store, srv *Server) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%s|%d", srv.AuthMode, srv.CredentialID)
-	if srv.AuthMode == upstreamCredentialMode && store != nil && srv.CredentialID > 0 {
+	if (srv.AuthMode == upstreamCredentialMode || srv.AuthMode == upstreamBearerMode) && store != nil && srv.CredentialID > 0 {
 		cred, err := store.GetCredentialByID(ctx, srv.CredentialID)
 		if err != nil {
 			// 凭据不可用时本轮连接也会失败，失败不进缓存；用固定标记占位。
@@ -283,6 +283,8 @@ func catalogOutcome(err error) string {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, errUpstreamCredential):
+		return "unauthorized"
+	case errors.Is(err, errUpstreamUnauthorized):
 		return "unauthorized"
 	default:
 		return "unreachable"

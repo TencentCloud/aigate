@@ -19,7 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/billing"
 	"aigate/internal/model"
+	"aigate/internal/proxy"
 )
 
 // quotaErrorDetail 是 429 响应里 error 对象的扩展视图：除统一错误体的三键外，
@@ -61,7 +63,10 @@ func assertQuotaExceededUnit(
 // 密钥规则 unit=cost、限额 1（结算币种整单位），窗口内已有 2 元用量 → 拒绝并带
 // unit=cost 与平台结算币种（默认 CNY）。
 func TestProxy_CostQuotaExceededReturnsUnitAndCurrency(t *testing.T) {
-	e := newEnv(t, respondConstantJSON(http.StatusOK, okChatBody))
+	// 新准入在事务判定前先用估算器折算 cost 预占（fail-closed）：这里装配固定价目估计器。
+	e := newEnvWithOptions(t, respondConstantJSON(http.StatusOK, okChatBody), func(h *proxy.Handler) {
+		h.SetQuotaCostEstimator(billing.NewEngine(fixedPriceSource{}, time.UTC))
+	})
 	m := mustCreateProviderModel(t, e.store, newProviderModel("mock-a", e.upstream.URL))
 	key, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
 

@@ -52,6 +52,7 @@ func TestFlagParseErrorsExit2(t *testing.T) {
 		{name: "无 query 命令未知 flag", args: []string{"provider-models", "list", "--bogus-flag", "xyz"}},
 		{name: "无 query 命令多余位置参数", args: []string{"provider-models", "list", "stray"}},
 		{name: "无 query 命令 settings 多余位置参数", args: []string{"settings", "get", "stray"}},
+		{name: "self usage dashboard 不接受 provider-model-id", args: []string{"self", "usage", "dashboard", "--provider-model-id", "4"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

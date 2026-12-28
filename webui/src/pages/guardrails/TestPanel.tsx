@@ -63,7 +63,7 @@ export function TestPanel() {
     <div className="space-y-3">
       <PageHeader title={t("guardrail.testTitle")} />
       <p className="rounded-md bg-amber-50 p-3 text-sm text-amber-800">{t("guardrail.testUpstreamHint")}</p>
-      <div className="grid grid-cols-2 gap-3 rounded-xl border border-line bg-surface p-4">
+      <div className="grid grid-cols-2 gap-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
         <Field label={t("guardrail.testGuardrail")}>
           <Select value={selectedId} onChange={(e) => setId(e.target.value)}>
             {items.length === 0 ? <option value="">—</option> : null}

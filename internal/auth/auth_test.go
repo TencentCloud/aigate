@@ -127,3 +127,105 @@ func TestRequireUser_AllowsAdminAndUser(t *testing.T) {
 		assertStatus(t, status, http.StatusOK, body)
 	})
 }
+
+// TestRequireAdminOrGroupAdmin_GroupAdminAllowed 覆盖 scoped 管理入口的角色校验：
+// admin 与 group_admin 放行并注入当前用户，普通 user 403，禁用账号与缺失 token 401。
+func TestRequireAdminOrGroupAdmin_GroupAdminAllowed(t *testing.T) {
+	store := newTestStore(t)
+	_, adminToken := seedAdmin(t, store)
+	groupAdminID, groupAdminToken := seedUser(t, store, "dept-admin", model.RoleGroupAdmin, true)
+	_, userToken := seedUser(t, store, "alice", model.RoleUser, true)
+	_, disabledAdminToken := seedUser(t, store, "bob", model.RoleAdmin, false)
+	_, disabledGroupAdminToken := seedUser(t, store, "carol", model.RoleGroupAdmin, false)
+	srv := newAuthServer(t, store, auth.RequireAdminOrGroupAdmin)
+
+	cases := []struct {
+		name          string
+		authorization string
+		wantStatus    int
+		wantRole      string
+		wantID        uint
+	}{
+		{name: "missing Authorization", authorization: "", wantStatus: http.StatusUnauthorized},
+		{name: "valid admin", authorization: "Bearer " + adminToken, wantStatus: http.StatusOK, wantRole: model.RoleAdmin},
+		{
+			name:          "valid group_admin",
+			authorization: "Bearer " + groupAdminToken,
+			wantStatus:    http.StatusOK,
+			wantRole:      model.RoleGroupAdmin,
+			wantID:        groupAdminID,
+		},
+		{name: "regular user", authorization: "Bearer " + userToken, wantStatus: http.StatusForbidden},
+		{name: "disabled admin", authorization: "Bearer " + disabledAdminToken, wantStatus: http.StatusUnauthorized},
+		{name: "disabled group_admin", authorization: "Bearer " + disabledGroupAdminToken, wantStatus: http.StatusUnauthorized},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := doRequest(t, srv, http.MethodGet, "/admin/anything", tc.authorization, nil)
+			assertStatus(t, status, tc.wantStatus, body)
+			if tc.wantStatus != http.StatusOK {
+				return
+			}
+			got := mustDecode[struct {
+				ID   uint   `json:"id"`
+				Role string `json:"role"`
+			}](t, body)
+			if got.Role != tc.wantRole {
+				t.Errorf("context role: want %q, got %q", tc.wantRole, got.Role)
+			}
+			if tc.wantID != 0 && got.ID != tc.wantID {
+				t.Errorf("context user id: want %d, got %d", tc.wantID, got.ID)
+			}
+		})
+	}
+}
+
+// TestRequireUser_AllowsGroupAdmin 覆盖 group_admin 访问本人用户面：角色放行并注入上下文。
+func TestRequireUser_AllowsGroupAdmin(t *testing.T) {
+	store := newTestStore(t)
+	groupAdminID, groupAdminToken := seedUser(t, store, "dept-admin", model.RoleGroupAdmin, true)
+	srv := newAuthServer(t, store, auth.RequireUser)
+
+	status, body := doRequest(t, srv, http.MethodGet, "/api/user/me", "Bearer "+groupAdminToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	got := mustDecode[struct {
+		ID   uint   `json:"id"`
+		Role string `json:"role"`
+	}](t, body)
+	if got.ID != groupAdminID || got.Role != model.RoleGroupAdmin {
+		t.Errorf("context user = {id:%d role:%q}, want {id:%d role:%q}", got.ID, got.Role, groupAdminID, model.RoleGroupAdmin)
+	}
+}
+
+// TestRequireUser_AllowsProjectAdmin 覆盖 project_admin 访问本人用户面：角色放行并注入上下文；
+// 管理面（RequireAdmin）与部门管理入口（RequireAdminOrGroupAdmin）仍对 project_admin 返回 403。
+func TestRequireUser_AllowsProjectAdmin(t *testing.T) {
+	store := newTestStore(t)
+	projectAdminID, projectAdminToken := seedUser(t, store, "project-admin", model.RoleProjectAdmin, true)
+	srv := newAuthServer(t, store, auth.RequireUser)
+
+	status, body := doRequest(t, srv, http.MethodGet, "/api/user/me", "Bearer "+projectAdminToken, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	got := mustDecode[struct {
+		ID   uint   `json:"id"`
+		Role string `json:"role"`
+	}](t, body)
+	if got.ID != projectAdminID || got.Role != model.RoleProjectAdmin {
+		t.Errorf("context user = {id:%d role:%q}, want {id:%d role:%q}", got.ID, got.Role, projectAdminID, model.RoleProjectAdmin)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		middleware func(*model.Store, http.Handler) http.Handler
+	}{
+		{name: "RequireAdmin", middleware: auth.RequireAdmin},
+		{name: "RequireAdminOrGroupAdmin", middleware: auth.RequireAdminOrGroupAdmin},
+	} {
+		t.Run(tc.name+" denies project_admin", func(t *testing.T) {
+			denied := newAuthServer(t, store, tc.middleware)
+			status, body := doRequest(t, denied, http.MethodGet, "/admin/anything", "Bearer "+projectAdminToken, nil)
+			assertStatus(t, status, http.StatusForbidden, body)
+		})
+	}
+}

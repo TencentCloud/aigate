@@ -77,7 +77,7 @@ var (
 
 // ListModels 用给定密钥向上游查询可用模型及其能力声明。
 //
-// url 语义与转发一致：openai-completions 是带 /v1 的 base，anthropic-messages 是 host。
+// url 语义与转发一致：三种对话协议的 base 可为 host 或含 /v1，统一归一到 <host> 后拼协议路径。
 // 返回的错误为 *ConnectivityError，便于调用方复用既有 error_kind 分类。
 func ListModels(ctx context.Context, modelType, apiKey, apiBase string) ([]DiscoveredModel, error) {
 	if strings.TrimSpace(apiBase) == "" {
@@ -85,13 +85,17 @@ func ListModels(ctx context.Context, modelType, apiKey, apiBase string) ([]Disco
 	}
 	base := strings.TrimRight(apiBase, "/")
 	target := base + "/models"
+	switch modelType {
+	case protocol.TypeOpenAICompletions, protocol.TypeOpenAIResponses, protocol.TypeAnthropicMessages:
+		// 三种对话协议的模型列表挂在归一后 base 的 /models 下（如 /v1/models、/v4/models）。
+		target = NormalizeChatBaseURL(base) + "/models"
+	}
 	auth := func(h http.Header) {
 		if apiKey != "" {
 			h.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
 	if modelType == protocol.TypeAnthropicMessages {
-		target = base + "/v1/models"
 		auth = func(h http.Header) {
 			if apiKey != "" {
 				h.Set("x-api-key", apiKey)

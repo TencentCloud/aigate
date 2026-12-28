@@ -87,7 +87,7 @@ func TestSoftDelete_GroupLockExcludesDeletedRows(t *testing.T) {
 	ctx := context.Background()
 
 	up := &AIModel{Provider: "p", ModelID: "soft-lock-del", URL: "https://u/v1",
-		ProtocolType: ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+		Protocols: []string{ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModel(ctx, up); err != nil {
 		t.Fatalf("CreateProviderModel: %v", err)
 	}
@@ -125,7 +125,7 @@ func TestSoftDelete_GroupLockStillLocksEmptyGroup(t *testing.T) {
 	ctx := context.Background()
 
 	up := &AIModel{Provider: "p", ModelID: "soft-lock-empty", URL: "https://u/v1",
-		ProtocolType: ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+		Protocols: []string{ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModel(ctx, up); err != nil {
 		t.Fatalf("CreateProviderModel: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestSoftDelete_GroupLockActiveRowFiltered(t *testing.T) {
 	ctx := context.Background()
 
 	up := &AIModel{Provider: "p", ModelID: "soft-lock-active", URL: "https://u/v1",
-		ProtocolType: ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+		Protocols: []string{ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModel(ctx, up); err != nil {
 		t.Fatalf("CreateProviderModel: %v", err)
 	}

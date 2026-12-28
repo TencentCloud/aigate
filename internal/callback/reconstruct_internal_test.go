@@ -156,6 +156,50 @@ func TestReconstructResponsesStreamPrefersCompleted(t *testing.T) {
 	}
 }
 
+func TestReconstructResponsesStreamRecognizesTerminalEvents(t *testing.T) {
+	for _, terminal := range []string{"response.incomplete", "response.failed"} {
+		t.Run(terminal, func(t *testing.T) {
+			body := []byte(strings.Join([]string{
+				`event: response.output_text.delta`,
+				`data: {"type":"response.output_text.delta","delta":"truncated"}`,
+				``,
+				`event: ` + terminal,
+				`data: {"type":"` + terminal + `","response":{"id":"resp_term","status":"incomplete",` +
+					`"output":[{"type":"function_call","call_id":"call_1","name":"alpha","arguments":"{\"a\":1}"}],` +
+					`"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}`,
+				``,
+			}, "\n"))
+			out := buildOutput("/v1/responses", true, body)
+			var resp struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+				Output []struct {
+					Type      string `json:"type"`
+					CallID    string `json:"call_id"`
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"output"`
+				Usage struct {
+					TotalTokens int `json:"total_tokens"`
+				} `json:"usage"`
+			}
+			if err := json.Unmarshal(out, &resp); err != nil {
+				t.Fatalf("output 不是 JSON：%v (%s)", err, out)
+			}
+			if resp.ID != "resp_term" || resp.Status != "incomplete" {
+				t.Fatalf("应取 %s 的完整终态对象，实得 %s", terminal, out)
+			}
+			if len(resp.Output) != 1 || resp.Output[0].Type != "function_call" ||
+				resp.Output[0].CallID != "call_1" || resp.Output[0].Arguments != `{"a":1}` {
+				t.Errorf("%s 重建后丢失工具调用：%s", terminal, out)
+			}
+			if resp.Usage.TotalTokens != 10 {
+				t.Errorf("%s 重建后丢失 usage：%s", terminal, out)
+			}
+		})
+	}
+}
+
 func TestReconstructResponsesStreamFallbackDeltas(t *testing.T) {
 	body := []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n")
 	out := buildOutput("/v1/responses", true, body)

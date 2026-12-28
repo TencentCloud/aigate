@@ -1287,8 +1287,8 @@ func TestCorrectPriceGroup_CorrectsAllVariantsAtomically(t *testing.T) {
 	store, raw := newCorrectionTestStore(t)
 	ctx := context.Background()
 	rows := []model.AIModel{
-		{Provider: "p", ModelID: "group-correct", ModelName: "m", URL: "https://up.example/v1", CredentialID: 1, ModelType: model.AIModelKindUp, ProtocolType: "openai-completions", QuotaDay: -1, Enabled: true},
-		{Provider: "p", ModelID: "group-correct", ModelName: "m", URL: "https://up.example/v1", CredentialID: 2, ModelType: model.AIModelKindUp, ProtocolType: "openai-completions", QuotaDay: -1, Enabled: true},
+		{Provider: "p", ModelID: "group-correct", ModelName: "m", URL: "https://up.example/v1", CredentialID: 1, ModelType: model.AIModelKindUp, Protocols: []string{"openai-completions"}, QuotaDay: -1, Enabled: true},
+		{Provider: "p", ModelID: "group-correct", ModelName: "m", URL: "https://up.example/v1", CredentialID: 2, ModelType: model.AIModelKindUp, Protocols: []string{"openai-completions"}, QuotaDay: -1, Enabled: true},
 	}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("CreateProviderModelGroup: %v", err)
@@ -1423,8 +1423,8 @@ func TestCorrectPriceGroup_RollsBackAllVariantsOnFailure(t *testing.T) {
 	store, raw := newCorrectionTestStore(t)
 	ctx := context.Background()
 	rows := []model.AIModel{
-		{Provider: "p", ModelID: "group-rollback", ModelName: "m", URL: "https://up.example/v1", CredentialID: 1, ModelType: model.AIModelKindUp, ProtocolType: "openai-completions", QuotaDay: -1, Enabled: true},
-		{Provider: "p", ModelID: "group-rollback", ModelName: "m", URL: "https://up.example/v1", CredentialID: 2, ModelType: model.AIModelKindUp, ProtocolType: "openai-completions", QuotaDay: -1, Enabled: true},
+		{Provider: "p", ModelID: "group-rollback", ModelName: "m", URL: "https://up.example/v1", CredentialID: 1, ModelType: model.AIModelKindUp, Protocols: []string{"openai-completions"}, QuotaDay: -1, Enabled: true},
+		{Provider: "p", ModelID: "group-rollback", ModelName: "m", URL: "https://up.example/v1", CredentialID: 2, ModelType: model.AIModelKindUp, Protocols: []string{"openai-completions"}, QuotaDay: -1, Enabled: true},
 	}
 	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
 		t.Fatalf("CreateProviderModelGroup: %v", err)
@@ -1496,5 +1496,262 @@ func TestCorrectPriceGroup_RollsBackAllVariantsOnFailure(t *testing.T) {
 	}
 	if n := countRawRows(t, raw, "ai_model_price_corrections"); n != 0 {
 		t.Fatalf("audit rows after rollback = %d, want 0", n)
+	}
+}
+
+func derivedUsageCost(t *testing.T, raw *gorm.DB, table, where string, args ...any) int64 {
+	t.Helper()
+	var cost int64
+	if err := raw.Table(table).Select("cost_platform_nanos").Where(where, args...).Row().Scan(&cost); err != nil {
+		t.Fatalf("read %s cost (%s): %v", table, where, err)
+	}
+	return cost
+}
+
+// 同旧坐标但不同 endpoint/group 的两笔自算明细纠正后，四张派生表按各自唯一键独立累加增量。
+func TestCorrectPrice_RecalculatesDerivedTables(t *testing.T) {
+	store, raw := newCorrectionTestStore(t)
+	ctx := context.Background()
+	m := createCorrectionModel(t, store, false)
+	p := &model.AIModelPrice{
+		ProviderModelID: m.ID,
+		Currency:        "CNY",
+		EffectiveAt:     time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		PeakHours:       "{}",
+		BaseOutputNanos: 1_000_000,
+	}
+	if err := store.CreateProviderModelPrice(ctx, p, nil); err != nil {
+		t.Fatalf("create price: %v", err)
+	}
+	created := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	mkRow := func(groupID uint, endpoint string) *model.LLMUsageLog {
+		row := &model.LLMUsageLog{
+			APIKeyID:          2,
+			UserID:            1,
+			GroupID:           groupID,
+			ProviderModelID:   m.ID,
+			ServiceModelID:    3,
+			Endpoint:          endpoint,
+			Agent:             "codex",
+			PromptTokens:      10,
+			CompletionTokens:  100,
+			TotalTokens:       110,
+			CostVendorNanos:   100,
+			CostPlatformNanos: 100,
+			PriceID:           p.ID,
+			PricingPeriod:     model.PricingPeriodOffpeak,
+			PricingSource:     model.PricingSourceComputed,
+			FXRateMicros:      1_000_000,
+			CreatedAt:         created,
+		}
+		row.SetCountTowardQuota(true)
+		return row
+	}
+	for _, row := range []*model.LLMUsageLog{
+		mkRow(4, "/v1/chat/completions"),
+		mkRow(5, "/v1/messages"),
+	} {
+		if err := store.InsertUsageLog(ctx, row); err != nil {
+			t.Fatalf("insert usage: %v", err)
+		}
+		if err := store.UpsertDailyUsage(ctx, row); err != nil {
+			t.Fatalf("upsert daily summary: %v", err)
+		}
+		if err := store.UpsertUsageDailyStats(ctx, row); err != nil {
+			t.Fatalf("upsert derived stats: %v", err)
+		}
+	}
+
+	res, err := billing.CorrectPrice(ctx, store, p.ID, billing.PriceCorrection{
+		PeakHours: "{}",
+		Base:      billing.BasePrice{Output: 2_000_000},
+	})
+	if err != nil {
+		t.Fatalf("CorrectPrice: %v", err)
+	}
+	if res.AffectedUsageCount != 2 {
+		t.Fatalf("affected = %d, want 2", res.AffectedUsageCount)
+	}
+
+	for _, tc := range []struct {
+		table string
+		where string
+		args  []any
+	}{
+		{"daily_usage_models", "provider_model_id = ? AND service_model_id = ? AND endpoint = ?", []any{m.ID, 3, "/v1/chat/completions"}},
+		{"daily_usage_models", "provider_model_id = ? AND service_model_id = ? AND endpoint = ?", []any{m.ID, 3, "/v1/messages"}},
+		{"daily_usage_keys", "api_key_id = ? AND endpoint = ?", []any{2, "/v1/chat/completions"}},
+		{"daily_usage_keys", "api_key_id = ? AND endpoint = ?", []any{2, "/v1/messages"}},
+		{"daily_usage_users", "user_id = ? AND endpoint = ?", []any{1, "/v1/chat/completions"}},
+		{"daily_usage_users", "user_id = ? AND endpoint = ?", []any{1, "/v1/messages"}},
+		{"daily_usage_groups", "group_id = ? AND endpoint = ?", []any{4, "/v1/chat/completions"}},
+		{"daily_usage_groups", "group_id = ? AND endpoint = ?", []any{5, "/v1/messages"}},
+		{"daily_usage_agents", "agent = ? AND endpoint = ?", []any{"codex", "/v1/chat/completions"}},
+		{"daily_usage_agents", "agent = ? AND endpoint = ?", []any{"codex", "/v1/messages"}},
+	} {
+		if got := derivedUsageCost(t, raw, tc.table, tc.where, tc.args...); got != 200 {
+			t.Fatalf("%s cost (%s %v) = %d, want 200", tc.table, tc.where, tc.args, got)
+		}
+	}
+	if summary := findUsageSummary(t, store, m.ID, 3); summary.CostPlatformNanos != 400 || summary.CostVendorNanos != 400 {
+		t.Fatalf("daily summary = %d/%d, want 400/400", summary.CostVendorNanos, summary.CostPlatformNanos)
+	}
+}
+
+// 新派生表缺行（上线前历史明细没有对应行）时纠错成功并跳过，不插入行。
+func TestCorrectPrice_MissingDerivedRowSkipped(t *testing.T) {
+	store, raw := newCorrectionTestStore(t)
+	ctx := context.Background()
+	m := createCorrectionModel(t, store, false)
+	p := &model.AIModelPrice{
+		ProviderModelID: m.ID,
+		Currency:        "CNY",
+		EffectiveAt:     time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		PeakHours:       "{}",
+		BaseOutputNanos: 1_000_000,
+	}
+	if err := store.CreateProviderModelPrice(ctx, p, nil); err != nil {
+		t.Fatalf("create price: %v", err)
+	}
+	row := &model.LLMUsageLog{
+		APIKeyID:          2,
+		UserID:            1,
+		GroupID:           4,
+		ProviderModelID:   m.ID,
+		ServiceModelID:    3,
+		Endpoint:          "/v1/chat/completions",
+		PromptTokens:      10,
+		CompletionTokens:  100,
+		TotalTokens:       110,
+		CostVendorNanos:   100,
+		CostPlatformNanos: 100,
+		PriceID:           p.ID,
+		PricingPeriod:     model.PricingPeriodOffpeak,
+		PricingSource:     model.PricingSourceComputed,
+		FXRateMicros:      1_000_000,
+		CreatedAt:         time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC),
+	}
+	row.SetCountTowardQuota(true)
+	if err := store.InsertUsageLog(ctx, row); err != nil {
+		t.Fatalf("insert usage: %v", err)
+	}
+	// 只建旧日汇总行，故意不建四张派生日表行。
+	if err := store.UpsertDailyUsage(ctx, row); err != nil {
+		t.Fatalf("upsert daily usage: %v", err)
+	}
+
+	res, err := billing.CorrectPrice(ctx, store, p.ID, billing.PriceCorrection{
+		PeakHours: "{}",
+		Base:      billing.BasePrice{Output: 2_000_000},
+	})
+	if err != nil {
+		t.Fatalf("CorrectPrice with missing derived rows: %v", err)
+	}
+	if res.AffectedUsageCount != 1 {
+		t.Fatalf("affected = %d, want 1", res.AffectedUsageCount)
+	}
+	if summary := findUsageSummary(t, store, m.ID, 3); summary.CostPlatformNanos != 200 {
+		t.Fatalf("daily summary = %d, want 200", summary.CostPlatformNanos)
+	}
+	for _, table := range []string{"daily_usage_models", "daily_usage_keys", "daily_usage_users", "daily_usage_groups", "daily_usage_agents"} {
+		if n := countRawRows(t, raw, table); n != 0 {
+			t.Fatalf("%s rows = %d, want 0 (must not insert missing derived rows)", table, n)
+		}
+	}
+}
+
+// ResyncPriceUsage 走同一套派生表增量逻辑：补扫的迟到行同步更新四张派生表。
+func TestResyncPriceUsage_UpdatesDerivedTables(t *testing.T) {
+	store, raw := newCorrectionTestStore(t)
+	ctx := context.Background()
+	m := createCorrectionModel(t, store, false)
+	p := &model.AIModelPrice{
+		ProviderModelID: m.ID,
+		Currency:        "CNY",
+		EffectiveAt:     time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		PeakHours:       "{}",
+		BaseOutputNanos: 1_000_000,
+	}
+	if err := store.CreateProviderModelPrice(ctx, p, nil); err != nil {
+		t.Fatalf("create price: %v", err)
+	}
+	created := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	mkRow := func(groupID uint, endpoint string) *model.LLMUsageLog {
+		row := &model.LLMUsageLog{
+			APIKeyID:          2,
+			UserID:            1,
+			GroupID:           groupID,
+			ProviderModelID:   m.ID,
+			ServiceModelID:    3,
+			Endpoint:          endpoint,
+			Agent:             "codex",
+			PromptTokens:      10,
+			CompletionTokens:  100,
+			TotalTokens:       110,
+			CostVendorNanos:   100,
+			CostPlatformNanos: 100,
+			PriceID:           p.ID,
+			PricingPeriod:     model.PricingPeriodOffpeak,
+			PricingSource:     model.PricingSourceComputed,
+			FXRateMicros:      1_000_000,
+			CreatedAt:         created,
+		}
+		row.SetCountTowardQuota(true)
+		return row
+	}
+	initial := mkRow(4, "/v1/chat/completions")
+	if err := store.InsertUsageLog(ctx, initial); err != nil {
+		t.Fatalf("insert initial usage: %v", err)
+	}
+	if err := store.UpsertDailyUsage(ctx, initial); err != nil {
+		t.Fatalf("upsert initial daily: %v", err)
+	}
+	if err := store.UpsertUsageDailyStats(ctx, initial); err != nil {
+		t.Fatalf("upsert initial derived stats: %v", err)
+	}
+	if _, err := billing.CorrectPrice(ctx, store, p.ID, billing.PriceCorrection{
+		PeakHours: "{}",
+		Base:      billing.BasePrice{Output: 2_000_000},
+	}); err != nil {
+		t.Fatalf("CorrectPrice: %v", err)
+	}
+
+	// 模拟纠错事务提交后落库的迟到自算行（旧价记账与聚合）。
+	straggler := mkRow(5, "/v1/messages")
+	if err := store.InsertUsageLog(ctx, straggler); err != nil {
+		t.Fatalf("insert straggler usage: %v", err)
+	}
+	if err := store.UpsertDailyUsage(ctx, straggler); err != nil {
+		t.Fatalf("upsert straggler daily: %v", err)
+	}
+	if err := store.UpsertUsageDailyStats(ctx, straggler); err != nil {
+		t.Fatalf("upsert straggler derived stats: %v", err)
+	}
+
+	resynced, err := billing.ResyncPriceUsage(ctx, store, p.ID, false)
+	if err != nil {
+		t.Fatalf("ResyncPriceUsage: %v", err)
+	}
+	if resynced != 1 {
+		t.Fatalf("resynced = %d, want 1", resynced)
+	}
+	if summary := findUsageSummary(t, store, m.ID, 3); summary.CostPlatformNanos != 400 {
+		t.Fatalf("daily summary = %d, want 400", summary.CostPlatformNanos)
+	}
+	for _, tc := range []struct {
+		table string
+		where string
+		args  []any
+	}{
+		{"daily_usage_models", "provider_model_id = ? AND service_model_id = ? AND endpoint = ?", []any{m.ID, 3, "/v1/chat/completions"}},
+		{"daily_usage_models", "provider_model_id = ? AND service_model_id = ? AND endpoint = ?", []any{m.ID, 3, "/v1/messages"}},
+		{"daily_usage_keys", "api_key_id = ? AND endpoint = ?", []any{2, "/v1/messages"}},
+		{"daily_usage_users", "user_id = ? AND endpoint = ?", []any{1, "/v1/messages"}},
+		{"daily_usage_groups", "group_id = ? AND endpoint = ?", []any{5, "/v1/messages"}},
+		{"daily_usage_agents", "agent = ? AND endpoint = ?", []any{"codex", "/v1/messages"}},
+	} {
+		if got := derivedUsageCost(t, raw, tc.table, tc.where, tc.args...); got != 200 {
+			t.Fatalf("%s cost (%s %v) = %d, want 200", tc.table, tc.where, tc.args, got)
+		}
 	}
 }

@@ -268,7 +268,8 @@ func TestRateLimit_BackgroundUpstreamFullNoRow(t *testing.T) {
 	rowsBefore := countRows(t, db, &model.ResponseState{})
 
 	resp := e.postResponses(t, token, `{"model":"mock-a","input":"hi","background":true}`)
-	assertUpstreamLimit429(t, resp)
+	assertRetryAfterSeconds(t, resp)
+	assertResponsesError(t, resp, http.StatusTooManyRequests, upstreamLimitMsg)
 	if got := e.rec.Calls(); got != calls {
 		t.Fatalf("upstream calls = %d, want %d (no background attempt)", got, calls)
 	}

@@ -30,13 +30,13 @@ import (
 )
 
 // maxRetentionDays 是「按天计的保留期」配置项的统一上界（100 年）：
-// -webhook-delivery-retention-days、-response-retention-days 与
-// -mcp-call-retention-days、-guardrail-run-retention-days 共用。
+// -webhook-delivery-retention-days、-response-retention-days、-mcp-call-retention-days、
+// -agent-call-retention-days、-guardrail-run-retention-days 与 -notification-retention-days 共用。
 //
 // 取它的理由不是业务上限，而是挡住 time.Duration 溢出：装配层统一用
 // time.Duration(days) * 24 * time.Hour 换算，超过 ~106751 天就溢出成负数，
 // 而负的保留期会被清理循环当成「≤0 = 永不清理」——一次写错的配置就静默关掉了数据清理，
-// 且没有任何报错。三个配置项是同一类缺陷，共用同一个上界与同一条校验。
+// 且没有任何报错。各保留期配置项是同一类缺陷，共用同一个上界与同一条校验。
 const maxRetentionDays = 36500
 
 // maxRequestBodyMB 是 -max-request-body-mb 的上界（MiB）。
@@ -50,25 +50,42 @@ const (
 	DBTypeMySQL = "mysql"
 )
 
+// AllowPrivateUpstreamsSource 的取值常量：记录 -allow-private-upstreams 生效值的来源，
+// 用于区分「显式设置」与「模式默认值」——解析后的布尔值无法回推这一点。
+const (
+	// AllowPrivateSourceFlag 值来自显式命令行 flag。
+	AllowPrivateSourceFlag = "flag"
+	// AllowPrivateSourceEnv 值来自显式环境变量 AIGATE_ALLOW_PRIVATE_UPSTREAMS。
+	AllowPrivateSourceEnv = "env"
+	// AllowPrivateSourceDefault 值来自模式默认（-dev 下 true，否则 false）。
+	AllowPrivateSourceDefault = "default"
+)
+
 // Config 网关运行配置。
 type Config struct {
 	Addr                         string        // 监听地址，如 127.0.0.1:8080
 	DBType                       string        // sqlite | mysql
 	DBDSN                        string        // SQLite 文件路径；MySQL DSN
 	Timezone                     string        // IANA 时区名（配额窗口与日聚合的业务口径）
-	UsageBuffer                  int           // 用量异步写入队列容量
+	Dev                          bool          // 开发模式（-dev / AIGATE_DEV，默认 false）：仅放宽缺主密钥与私网上游默认拒绝两项
+	UsageBuffer                  int           // 已废弃的异步用量队列容量；为兼容保留解析与 >= 1 校验（当前 no-op）
 	WebhookBuffer                int           // webhook 事件投递队列容量
 	WebhookDeliveryRetentionDays int           // webhook 投递记录保留天数（0 = 不清理）
 	AllowResponseStorage         bool          // Responses 站点级存储开关（默认 true；false 时有状态能力整体不可用）
 	ResponseRetentionDays        int           // Responses 会话状态保留天数（0 = 不清理）
 	MCPCallRetentionDays         int           // MCP 工具调用记录保留天数（默认 30；0 = 不清理）
+	AgentCallRetentionDays       int           // Agent 调用记录保留天数（默认 30；0 = 不清理）
 	ResponseBackgroundTimeout    time.Duration // Responses background:true 的后台执行超时（默认 30 分钟）
 	GuardrailRunRetentionDays    int           // 护栏运行记录保留天数（0 = 不清理）
+	NotificationRetentionDays    int           // 通知保留天数（默认 90；0 = 不清理）
 	MaxRequestBodyMB             int           // 数据面请求体上限（MiB，默认 200；Codex 等带完整历史与截图的客户端需调大）
 	QuotaExceededStatus          int           // 配额超限状态码（M2 使用；默认 429）
+	QuotaFailOpen                bool          // 配额预占基础设施失败时是否放行（默认 false = fail-closed）
 	InitAdminToken               string        // 初始管理员 token（为空时首次启动自动生成并打印一次）
-	AllowPrivateUpstreams        bool          // 是否放行私网/回环上游地址（SSRF 严格模式开关，默认 true；置 false 收紧）
-	MasterKey                    string        // 主密钥（64 位 hex 或 base64，解码后 32 字节）；空 = 禁用加密
+	AllowPrivateUpstreams        bool          // 是否放行私网/回环上游地址（SSRF 严格模式开关；默认 false，-dev 下默认 true；显式 true 才放行）
+	AllowPrivateUpstreamsSource  string        // AllowPrivateUpstreams 生效值的来源：flag / env / default（不能从布尔值回推）
+	MasterKey                    string        // 主密钥（64 位 hex 或 base64，解码后 32 字节）；空 = 禁用加密（仅 -dev 允许）
+	PreviousMasterKey            string        // 轮换期间的旧主密钥（-previous-master-key / AIGATE_PREVIOUS_MASTER_KEY）；需同时有主密钥
 	MigrateEncrypt               bool          // 启动开关：把存量明文密钥类字段加密后退出（需主密钥）
 	RequestLog                   string        // 请求日志实现名（-request-log / AIGATE_REQUEST_LOG，默认 "none"）
 	RequestLogConfig             string        // 请求日志插件内联配置（-request-log-config / AIGATE_REQUEST_LOG_CONFIG，JSON 对象）
@@ -77,6 +94,9 @@ type Config struct {
 	CallbackConfig               string        // 日志回调插件内联配置（-callback-config / AIGATE_CALLBACK_CONFIG，JSON 对象）
 	CallbackConfigFile           string        // 日志回调插件配置文件路径（-callback-config-file / AIGATE_CALLBACK_CONFIG_FILE）
 	RedisURL                     string        // Redis 连接串（-redis-url / AIGATE_REDIS_URL）；空 = 进程内限流与单实例路由指标
+	MetricsPublic                bool          // /metrics 是否免鉴权（-metrics-public / AIGATE_METRICS_PUBLIC，默认 false）
+	AlertConfig                  string        // 告警规则内联配置（-alert-config / AIGATE_ALERT_CONFIG，JSON 对象）
+	AlertConfigFile              string        // 告警规则配置文件路径（-alert-config-file / AIGATE_ALERT_CONFIG_FILE）
 }
 
 // Load 解析配置。args 为命令行参数（不含程序名）。
@@ -97,11 +117,23 @@ func Load(args []string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 自托管网关的常见上游就在本机或内网（Ollama / vLLM / one-api 等本地代理），
-	// 默认放行私网/回环，避免新建供应商时被 SSRF 防护拦死；需要收紧时显式置 false。
-	allowPrivateDefault, err := envBool("AIGATE_ALLOW_PRIVATE_UPSTREAMS", true)
+	// 开发模式开关：仅放宽「缺主密钥」与「私网/回环上游默认拒绝」两项默认值，
+	// 其余一律按生产规则校验；非法取值按环境变量解析错误拒绝启动。
+	devDefault, err := envBool("AIGATE_DEV", false)
 	if err != nil {
 		return nil, err
+	}
+	// -allow-private-upstreams 的显式 env 值：非空即视为显式配置（空值沿用 envBool 口径视为未设置），
+	// 合法性在此校验，优先级低于显式 flag、高于模式默认（来源判定见 fs.Parse 之后）。
+	allowPrivateEnvRaw, allowPrivateEnvSet := os.LookupEnv("AIGATE_ALLOW_PRIVATE_UPSTREAMS")
+	allowPrivateEnvSet = allowPrivateEnvSet && allowPrivateEnvRaw != ""
+	allowPrivateEnvValue := false
+	if allowPrivateEnvSet {
+		b, parseErr := strconv.ParseBool(allowPrivateEnvRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("invalid boolean in environment variable AIGATE_ALLOW_PRIVATE_UPSTREAMS: %q", allowPrivateEnvRaw)
+		}
+		allowPrivateEnvValue = b
 	}
 	allowResponseStorageDefault, err := envBool("AIGATE_ALLOW_RESPONSE_STORAGE", true)
 	if err != nil {
@@ -115,7 +147,15 @@ func Load(args []string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	agentCallRetentionDefault, err := envInt("AIGATE_AGENT_CALL_RETENTION_DAYS", 30)
+	if err != nil {
+		return nil, err
+	}
 	guardrailRunRetentionDefault, err := envInt("AIGATE_GUARDRAIL_RUN_RETENTION_DAYS", 0)
+	if err != nil {
+		return nil, err
+	}
+	notifyRetentionDefault, err := envInt("AIGATE_NOTIFICATION_RETENTION_DAYS", 90)
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +168,14 @@ func Load(args []string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	metricsPublicDefault, err := envBool("AIGATE_METRICS_PUBLIC", false)
+	if err != nil {
+		return nil, err
+	}
+	quotaFailOpenDefault, err := envBool("AIGATE_QUOTA_FAIL_OPEN", false)
+	if err != nil {
+		return nil, err
+	}
 
 	fs := flag.NewFlagSet("aigate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -135,13 +183,19 @@ func Load(args []string) (*Config, error) {
 	fs.StringVar(&cfg.Addr, "addr", envOr("AIGATE_ADDR", ":8080"), "listen address")
 	fs.StringVar(&cfg.DBType, "db-type", envOr("AIGATE_DB_TYPE", DBTypeSQLite), "database type: sqlite | mysql")
 	fs.StringVar(&cfg.DBDSN, "db-dsn", envOr("AIGATE_DB_DSN", "aigate.db"), "SQLite file path or MySQL DSN")
+	fs.BoolVar(
+		&cfg.Dev,
+		"dev",
+		devDefault,
+		"development mode: allow a missing master key and private/loopback upstreams by default (default false)",
+	)
 	fs.StringVar(
 		&cfg.Timezone,
 		"timezone",
 		envOr("AIGATE_TIMEZONE", "Asia/Shanghai"),
 		"IANA timezone name (quota windows and daily aggregation)",
 	)
-	fs.IntVar(&cfg.UsageBuffer, "usage-buffer", usageBufferDefault, "capacity of the async usage-write queue")
+	fs.IntVar(&cfg.UsageBuffer, "usage-buffer", usageBufferDefault, "deprecated no-op; retained for compatibility (must be >= 1)")
 	fs.IntVar(&cfg.WebhookBuffer, "webhook-buffer", webhookBufferDefault, "capacity of the webhook event queue")
 	fs.IntVar(
 		&cfg.WebhookDeliveryRetentionDays,
@@ -168,10 +222,22 @@ func Load(args []string) (*Config, error) {
 		"days to retain MCP tool call records (0 = keep forever)",
 	)
 	fs.IntVar(
+		&cfg.AgentCallRetentionDays,
+		"agent-call-retention-days",
+		agentCallRetentionDefault,
+		"days to retain agent call records (0 = keep forever)",
+	)
+	fs.IntVar(
 		&cfg.GuardrailRunRetentionDays,
 		"guardrail-run-retention-days",
 		guardrailRunRetentionDefault,
 		"days to retain guardrail run records (0 = keep forever)",
+	)
+	fs.IntVar(
+		&cfg.NotificationRetentionDays,
+		"notification-retention-days",
+		notifyRetentionDefault,
+		"days to retain notifications (0 = keep forever)",
 	)
 	fs.DurationVar(
 		&cfg.ResponseBackgroundTimeout,
@@ -191,6 +257,12 @@ func Load(args []string) (*Config, error) {
 		quotaStatusDefault,
 		"quota-exceeded status code (429 or 403)",
 	)
+	fs.BoolVar(
+		&cfg.QuotaFailOpen,
+		"quota-fail-open",
+		quotaFailOpenDefault,
+		"allow requests when quota reservation infrastructure fails (default false = fail-closed)",
+	)
 	fs.StringVar(
 		&cfg.InitAdminToken,
 		"init-admin-token",
@@ -200,14 +272,20 @@ func Load(args []string) (*Config, error) {
 	fs.BoolVar(
 		&cfg.AllowPrivateUpstreams,
 		"allow-private-upstreams",
-		allowPrivateDefault,
-		"allow private/loopback upstreams (default true; set false to enable SSRF strict mode)",
+		false,
+		"default false (true with -dev); set true to allow private/loopback upstreams",
 	)
 	fs.StringVar(
 		&cfg.MasterKey,
 		"master-key",
 		os.Getenv("AIGATE_MASTER_KEY"),
 		"AES-256-GCM master key (64 hex or base64, 32 bytes decoded; empty = plaintext storage)",
+	)
+	fs.StringVar(
+		&cfg.PreviousMasterKey,
+		"previous-master-key",
+		os.Getenv("AIGATE_PREVIOUS_MASTER_KEY"),
+		"previous AES-256-GCM master key for rotation (requires -master-key)",
 	)
 	fs.BoolVar(
 		&cfg.MigrateEncrypt,
@@ -237,6 +315,9 @@ func Load(args []string) (*Config, error) {
 	fs.StringVar(&cfg.CallbackConfig, "callback-config", envOr("AIGATE_CALLBACK_CONFIG", ""), "inline log callback plugin config (JSON object)")
 	fs.StringVar(&cfg.CallbackConfigFile, "callback-config-file", envOr("AIGATE_CALLBACK_CONFIG_FILE", ""), "path to log callback plugin config file (JSON object)")
 	fs.StringVar(&cfg.RedisURL, "redis-url", envOr("AIGATE_REDIS_URL", ""), "Redis URL for shared rate limiting and routing runtime state (empty = in-process)")
+	fs.BoolVar(&cfg.MetricsPublic, "metrics-public", metricsPublicDefault, "expose /metrics without admin authentication (default false)")
+	fs.StringVar(&cfg.AlertConfig, "alert-config", envOr("AIGATE_ALERT_CONFIG", ""), "inline alert rules config (JSON object)")
+	fs.StringVar(&cfg.AlertConfigFile, "alert-config-file", envOr("AIGATE_ALERT_CONFIG_FILE", ""), "path to alert rules config file (JSON object)")
 	if err := fs.Parse(args); err != nil {
 		// -h/--help：把用法与 flag 列表打印到 stdout，交给调用方以成功退出。
 		if errors.Is(err, flag.ErrHelp) {
@@ -246,6 +327,24 @@ func Load(args []string) (*Config, error) {
 			return nil, flag.ErrHelp
 		}
 		return nil, err
+	}
+	// allow-private-upstreams 的生效值与来源：显式 flag > 显式 env > 模式默认（Dev）。
+	// 来源必须按「是否显式设置」判定，不能从解析后的布尔值回推（显式 false 与缺省 false 语义不同）。
+	allowPrivateFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "allow-private-upstreams" {
+			allowPrivateFlagSet = true
+		}
+	})
+	switch {
+	case allowPrivateFlagSet:
+		cfg.AllowPrivateUpstreamsSource = AllowPrivateSourceFlag
+	case allowPrivateEnvSet:
+		cfg.AllowPrivateUpstreams = allowPrivateEnvValue
+		cfg.AllowPrivateUpstreamsSource = AllowPrivateSourceEnv
+	default:
+		cfg.AllowPrivateUpstreams = cfg.Dev
+		cfg.AllowPrivateUpstreamsSource = AllowPrivateSourceDefault
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -273,6 +372,7 @@ func (c *Config) validate() error {
 	if _, err := time.LoadLocation(c.Timezone); err != nil {
 		return fmt.Errorf("invalid timezone %q: %w", c.Timezone, err)
 	}
+	// usage-buffer 已废弃（用量改为同步记账），但仍保留解析与校验以兼容旧配置。
 	if c.UsageBuffer < 1 {
 		return fmt.Errorf("usage-buffer must be >= 1")
 	}
@@ -290,10 +390,16 @@ func (c *Config) validate() error {
 	if c.MCPCallRetentionDays < 0 {
 		return fmt.Errorf("mcp-call-retention-days must be >= 0")
 	}
+	if c.AgentCallRetentionDays < 0 {
+		return fmt.Errorf("agent-call-retention-days must be >= 0")
+	}
 	if c.GuardrailRunRetentionDays < 0 {
 		return fmt.Errorf("guardrail-run-retention-days must be >= 0")
 	}
-	// 上界校验（四个按天计的保留期共用，理由见 maxRetentionDays 的注释）：
+	if c.NotificationRetentionDays < 0 {
+		return fmt.Errorf("notification-retention-days must be >= 0")
+	}
+	// 上界校验（按天计的保留期共用，理由见 maxRetentionDays 的注释）：
 	// 把 time.Duration 溢出挡在启动期，而不是让它静默退化成「永不清理」。
 	if c.WebhookDeliveryRetentionDays > maxRetentionDays {
 		return fmt.Errorf("webhook-delivery-retention-days must be <= %d", maxRetentionDays)
@@ -304,8 +410,14 @@ func (c *Config) validate() error {
 	if c.MCPCallRetentionDays > maxRetentionDays {
 		return fmt.Errorf("mcp-call-retention-days must be <= %d", maxRetentionDays)
 	}
+	if c.AgentCallRetentionDays > maxRetentionDays {
+		return fmt.Errorf("agent-call-retention-days must be <= %d", maxRetentionDays)
+	}
 	if c.GuardrailRunRetentionDays > maxRetentionDays {
 		return fmt.Errorf("guardrail-run-retention-days must be <= %d", maxRetentionDays)
+	}
+	if c.NotificationRetentionDays > maxRetentionDays {
+		return fmt.Errorf("notification-retention-days must be <= %d", maxRetentionDays)
 	}
 	// 后台超时必须为正：0 会让每个 background 任务一启动即超时，
 	// 这类配置错误应当在启动期暴露，而不是变成一片 failed 行。
@@ -339,11 +451,27 @@ func (c *Config) validate() error {
 	if c.CallbackConfigFile != "" && strings.TrimSpace(c.CallbackConfigFile) == "" {
 		return fmt.Errorf("callback-config-file must be a non-empty path")
 	}
+	// 告警内联配置与文件路径：与请求日志/日志回调同口径，非法值启动期拒绝，禁止静默归一；
+	// -metrics-public 是布尔 flag，非法取值由 flag/envBool 解析阶段拒绝。
+	if c.AlertConfig != "" && !isJSONObject(c.AlertConfig) {
+		return fmt.Errorf("alert-config must be a valid JSON object")
+	}
+	if c.AlertConfigFile != "" && strings.TrimSpace(c.AlertConfigFile) == "" {
+		return fmt.Errorf("alert-config-file must be a non-empty path")
+	}
 	// Redis 连接串仅在非空时校验；空串表示进程内限流，无需 Redis。
 	if c.RedisURL != "" {
 		if _, err := redis.ParseURL(c.RedisURL); err != nil {
 			return fmt.Errorf("invalid redis-url: %w", err)
 		}
+	}
+	// 生产模式（未传 -dev）必须配置主密钥：缺主密钥时密钥类字段明文落库，不能默认接受。
+	// 只有显式 -dev 才允许缺省（保持明文 + 启动告警）；旧主密钥只有在存在当前主密钥时才有意义。
+	if !c.Dev && strings.TrimSpace(c.MasterKey) == "" {
+		return errors.New("master key is required unless -dev is set: pass -master-key or AIGATE_MASTER_KEY, or use -dev")
+	}
+	if strings.TrimSpace(c.PreviousMasterKey) != "" && strings.TrimSpace(c.MasterKey) == "" {
+		return errors.New("previous-master-key requires master-key")
 	}
 	return nil
 }

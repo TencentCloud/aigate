@@ -3,39 +3,46 @@
 [English API](API.md) | [中文 API](API.zh-CN.md) | [OpenAPI](openapi.yaml)
 
 护栏在数据面转发前后扫描文本，配置与运行记录都在数据库中，管理面 `/admin/guardrails*`、
-`/admin/guardrail-runs*` 与 WebUI「护栏」页提供配置入口。本文只讲部署、配置与运维口径；
-字段级契约以 [docs/API.zh-CN.md](API.zh-CN.md) §3.13 与
-[docs/openapi.yaml](openapi.yaml) 为准，完整设计见
-[护栏实现设计](plans/2026-12-14-guardrail-design.md)。
+`/admin/guardrail-runs*` 与 WebUI「安全 → 护栏」页提供配置入口。本文只讲部署、配置与运维口径；
+字段级契约以 [docs/API.zh-CN.md](API.zh-CN.md) §3.14 与
+[docs/openapi.yaml](openapi.yaml) 为准。
 
 ## 1. 数据库与升级
 
-护栏新增**三张表**，不改任何既有表结构：
+护栏涉及**三张表**，不依赖改动其他既有表结构：
 
 | 表 | 用途 |
 | --- | --- |
-| `guardrails` | 护栏定义：`name` 唯一，`kind`、`enabled`、`event_hooks`（JSON 数组）、`action`、`failure_mode`、`stream_mode`、`timeout_ms`、`config`（JSON TEXT）。`failure_mode` **刻意没有列默认值**：按类型不同，由管理面写入时显式落值。 |
-| `guardrail_bindings` | 绑定：`scope`（`site` / `model` / `key`）、`target_id`（`site` 为 0）、`enabled`，`(guardrail_id, scope, target_id)` 唯一。`scope=model` 的 `target_id` 指向**下游服务模型**（`down` 行的 `ai_model.id`）。删服务模型、删密钥时在同一事务内清理对应绑定。 |
+| `guardrails` | 护栏定义：活跃行 `name` 唯一，`kind`、`enabled`、`event_hooks`（JSON 数组）、`action`、`failure_mode`、`stream_mode`、`timeout_ms`、`config`（JSON TEXT）。`failure_mode` **刻意没有列默认值**：按类型不同，由管理面写入时显式落值。 |
+| `guardrail_bindings` | 绑定：`scope`（`site` / `model` / `key`）、`target_id`（`site` 为 0）、`enabled`，活跃绑定按 `(guardrail_id, scope, target_id)` 唯一。`scope=model` 的 `target_id` 指向**下游服务模型**（`down` 行的 `ai_model.id`）。删服务模型、删密钥时在同一事务内清理对应绑定。 |
 | `guardrail_runs` | 运行记录：身份维度、`stage`、`action`、`latency_ms`、`score`、`detail`（结构化 JSON，**绝不含原文**）、`created_at`；三个索引分别服务按 `request_id` 关联、按 `created_at` 清理与按 `guardrail_id` 查询。 |
 
-- **全新安装**：直接导入 `sql/init.sql`，其中已包含上述三张表；不要另跑增量脚本。
-- **已部署实例（MySQL 不自动迁移）**：执行一次 `sql/20261214-guardrails.sql`。该文件是三段
-  `CREATE TABLE IF NOT EXISTS`，幂等，DDL 与设计 §6.1 逐字一致
-  （注意：该增量脚本与其余 `sql/2026*.sql` 一样只适用于 **0.2.x**；升级到 v0.3.0 的模型路由
-  重构版本需用新版 `sql/init.sql` 全新安装，见 CHANGELOG）：
+- **软删除**：`guardrails` 与 `guardrail_bindings` 自 0.3.0 起带 `deleted_at`，
+  未删除行的哨兵值为 `1970-01-01 00:00:00`；删除配置为软删除，唯一键包含 `deleted_at`，
+  所以活跃行仍唯一、删除后可重新创建同名/同目标行。`guardrail_runs` 刻意不带软删除，
+  由保留期清理循环物理删除。
+- **全新安装**：直接导入当前 `sql/init.sql`，其中已包含上述三张表及其软删除列与唯一键；不要另跑历史增量脚本。
+- **历史升级**：`sql/20261214-guardrails.sql` 是 **0.2.x** 的增量脚本（三段
+  `CREATE TABLE IF NOT EXISTS`，幂等，DDL 与当初的设计 §6.1 一致）。
+  **0.3.0 不提供从 0.2.x 的就地升级**（模型路由重构）；0.4.0 也要求用更新后的 `sql/init.sql`
+  重建（`protocol_type` 改为 JSON 数组，见 CHANGELOG）。从旧版本升级的已部署 MySQL 实例请备份后按
+  新版 `sql/init.sql` 重新初始化；全新安装已含软删除列，**不得**再执行该历史脚本
+  （该脚本建表时不含 `deleted_at` 及当前唯一键）。其余 `sql/2026*.sql` 增量脚本须按所属版本与
+  CHANGELOG 判断，不能一概当作 0.2.x 脚本。
 
   ```bash
-  mysql -u<USER> -p <DBNAME> < sql/20261214-guardrails.sql
+  mysql -u<USER> -p <DBNAME> < sql/20261214-guardrails.sql   # 仅 0.2.x
   ```
 
 - **SQLite（本地开发）**：由启动时的 `AutoMigrate` 建表，无需手工脚本。
-- **回滚**：脚本只新增表，因此 `DROP TABLE guardrail_runs, guardrail_bindings, guardrails`
-  并回退二进制即可；数据回滚后未装配护栏的旧二进制行为与升级前一致。
+- **回滚**：若在 0.2.x 上执行过该脚本，`DROP TABLE guardrail_runs, guardrail_bindings, guardrails`
+  并回退二进制即可（旧二进制不装配护栏）。当前版本的护栏表参与软删除与业务数据，回滚应使用备份，
+  不适用这条历史路径。
 - 生产库改表前照例备份；三张表都没有外键约束（与仓库既有表一致），级联删除由数据层事务完成。
 
 ## 2. 配置项
 
-本次只新增一个配置项，其余行为全部由数据库配置驱动。
+护栏相关配置项只有一个，其余行为全部由数据库配置驱动。
 
 | 配置 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -52,10 +59,11 @@
 重解析、重定向校验），**与上游 URL 共用 `-allow-private-upstreams` /
 `AIGATE_ALLOW_PRIVATE_UPSTREAMS` 开关**：
 
-- 默认 `true`：私网/回环地址放行，内网自建的护栏服务可用。
-- 置 `false` 收紧为严格模式时，**内网护栏服务会一起被挡掉**（表现是护栏失败，`fail_closed`
-  下变成 503 `guardrail_unavailable`），不只是上游模型被挡。收紧前先确认所有
-  `http` 类型护栏 `config.url` 指向公网可达地址，或把该护栏停用/改成 `fail_open`。
+- 默认 `false`（仅 `-dev` 下默认 `true`）：私网/回环地址被拒绝。内网自建的护栏服务必须显式
+  opt-in 才能使用：`-allow-private-upstreams=true`（或 `AIGATE_ALLOW_PRIVATE_UPSTREAMS=true`）；
+  未放行时**内网护栏服务会一起被挡掉**（表现是护栏失败，`fail_closed` 下变成 503
+  `guardrail_unavailable`），不只是上游模型被挡。使用默认严格模式前，确认所有 `http`
+  类型护栏 `config.url` 指向公网可达地址，或把该护栏停用/改成 `fail_open`。
 - 永久拒绝集（云元数据、link-local、未指定、多播、TEST-NET、`0.0.0.0/8`、
   `192.0.0.0/24` 等）在任何配置下都拦截；`http` 类型的 `url` 还禁止指向本网关自身的
   `/v1/*` 数据面路径，防止护栏调用递归进入数据面。
@@ -131,7 +139,7 @@
    恒 fail-open，是唯一不在此列的远程类护栏。
 4. **内部调用先不记账**（设计裁决第 9 项）：裁判、决策与远程护栏的内部上游调用**先不记账**，
    只在 `guardrail_runs` 记录耗时与分数；这部分上游成本不可观测，与路由决策调用走
-   `logDecisionCall` 的既有口径不同，后续版本再评估是否补齐。
+   `logRoutingCall` 的既有口径不同，后续版本再评估是否补齐。
 5. 其他 v1 边界：流式响应固定 `block_only`（丢弃改写、原文本照常流出）；`buffer` 上限
    8 MiB、只支持 chat / messages，Responses 流式恒 `observe`；`during_call` 未实现；
    护栏只扫描文本，图片/音频/视频与 `tools[*].description` 不在扫描范围；降级到备用模型后

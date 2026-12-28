@@ -559,6 +559,52 @@ func TestDeleteBillingCalendarDay(t *testing.T) {
 	}
 }
 
+// 负偏移时区下日历按日期标签存取：登记、查询、删除都落在同一天，不再二次换算。
+func TestBillingCalendar_NegativeOffsetTimezone(t *testing.T) {
+	s := newTestStore(t)
+	ctx := testCtx()
+	prev := model.BusinessLocation()
+	model.SetLocation(time.FixedZone("UTC-5", -5*60*60))
+	t.Cleanup(func() { model.SetLocation(prev) })
+
+	day1, err := model.ParseDateLabel("2026-10-01")
+	if err != nil {
+		t.Fatalf("parse day1: %v", err)
+	}
+	day2, err := model.ParseDateLabel("2026-10-02")
+	if err != nil {
+		t.Fatalf("parse day2: %v", err)
+	}
+	if err := s.UpsertBillingCalendarDays(ctx, []model.BillingCalendarDay{
+		{Date: day1, IsWorkday: false, Note: "节假日"},
+		{Date: day2, IsWorkday: true},
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	got, err := s.ListBillingCalendarDays(ctx, day1, day2)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(got) != 2 || !got[0].Date.Equal(day1) || !got[1].Date.Equal(day2) {
+		t.Fatalf("days = %+v, want [%s %s]", got, day1, day2)
+	}
+	if got[0].IsWorkday || !got[1].IsWorkday {
+		t.Fatalf("is_workday = %v/%v, want false/true", got[0].IsWorkday, got[1].IsWorkday)
+	}
+
+	if err := s.DeleteBillingCalendarDay(ctx, day1); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	left, err := s.ListBillingCalendarDays(ctx, day1, day2)
+	if err != nil {
+		t.Fatalf("list after delete: %v", err)
+	}
+	if len(left) != 1 || !left[0].Date.Equal(day2) || !left[0].IsWorkday {
+		t.Fatalf("days after delete = %+v, want only %s", left, day2)
+	}
+}
+
 // 汇率往返；同一币种对同一生效时刻只允许一条。
 func TestCurrencyRate_RoundTrip(t *testing.T) {
 	s := newTestStore(t)
@@ -701,7 +747,11 @@ func TestSumUsageCostNanosInWindow(t *testing.T) {
 func TestCountTowardQuota_ExcludedFromAllQuotaSums(t *testing.T) {
 	s, dsn := newTestStoreAt(t)
 	ctx := testCtx()
-	base := time.Now().UTC().Add(-time.Hour)
+	// 以业务时区当天中午为基准：避免 UTC 零点后一小时内 time.Now().UTC().Add(-time.Hour)
+	// 落到前一天，使「模型日聚合」断言依赖测试运行时刻。
+	loc := model.BusinessLocation()
+	now := time.Now().In(loc)
+	base := time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, loc)
 
 	const (
 		userID  = 7

@@ -22,7 +22,7 @@ import (
 
 // serviceModelsCommands 返回 service-models 资源的 12 条子命令，即下游对外模型
 // （名称 + 路由策略 + 策略私有 JSON 配置 + 对外能力声明）及其候选边。本资源取代
-// 已删除的 `routers`：作用域下沉到 service model 的 targets 边，策略与预览随之迁入。
+// 已删除的 `routers`：路由策略与预览随之迁入 service model 及其 targets 边。
 // targets-* 四条命令对应 /admin/service-models/{id}/targets*，用 --sub-id 传目标 id。
 //
 // 路径与 docs/openapi.yaml 逐字对应：list/strategies 无 --id；get/update/delete/

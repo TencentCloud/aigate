@@ -11,7 +11,7 @@ test("aggregates 2 credentials × 2 models as 2 model rows and syncs one price",
   const credBId = await createCredential(request, credB);
 
   await login(page);
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   await page.getByRole("button", { name: "New provider" }).click();
   const provider = "multi-cred-" + suffix;
   await page.getByLabel("Provider", { exact: true }).fill(provider);
@@ -62,7 +62,7 @@ test("aggregates 2 credentials × 2 models as 2 model rows and syncs one price",
   await saved;
 
   // 真正追加一份价目快照：组内两个凭据变体必须共享同一份当前价目。
-  await priceDrawer.getByTestId("price-base-output_nanos").fill("8");
+  await priceDrawer.getByTestId("price-base-output").fill("8");
   const priceAdded = page.waitForResponse(
     (res) =>
       res.request().method() === "POST" &&

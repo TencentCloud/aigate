@@ -13,8 +13,8 @@
 
 package admin_test
 
-// 本文件覆盖决策模型在管理面的契约：新 model_type 的校验、billing_mode 的默认与校验、
-// 跨族修改 model_type 的守卫，以及决策模型的连通性探测口径。
+// 本文件覆盖决策模型在管理面的契约：protocol_types 的校验、billing_mode 的默认与校验、
+// 跨族修改 protocol_types 的守卫，以及决策模型的连通性探测口径。
 
 import (
 	"context"
@@ -60,19 +60,19 @@ func TestCreateModel_DecisionTypeDefaultsInputOnly(t *testing.T) {
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
 		"provider": "typesafe", "model_id": "jev-latest", "model_name": "Jev",
-		"url": "https://api.typesafe.ai/v1", "api_key": "ts-key", "model_type": "systemone",
+		"url": "https://api.typesafe.ai/v1", "api_key": "ts-key", "protocol_types": []string{"systemone"},
 	})
 	if status != http.StatusOK && status != http.StatusCreated {
 		t.Fatalf("create: status=%d body=%s", status, body)
 	}
 	var created struct {
-		ModelType   string `json:"protocol_type"`
-		BillingMode string `json:"billing_mode"`
+		ProtocolTypes []string `json:"protocol_types"`
+		BillingMode   string   `json:"billing_mode"`
 	}
 	if err := json.Unmarshal(body, &created); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if created.ModelType != "systemone" || created.BillingMode != model.BillingModeInputOnly {
+	if len(created.ProtocolTypes) != 1 || created.ProtocolTypes[0] != "systemone" || created.BillingMode != model.BillingModeInputOnly {
 		t.Fatalf("created = %+v", created)
 	}
 }
@@ -82,7 +82,7 @@ func TestCreateModel_ChatTypeDefaultsPerToken(t *testing.T) {
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
 		"model_id": "gpt-x", "url": "https://api.example.com/v1", "api_key": "k",
-		"model_type": "openai-completions",
+		"protocol_types": []string{"openai-completions"},
 	})
 	if status != http.StatusOK && status != http.StatusCreated {
 		t.Fatalf("create: status=%d body=%s", status, body)
@@ -101,7 +101,7 @@ func TestCreateModel_InvalidBillingMode(t *testing.T) {
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
 		"model_id": "m", "url": "https://api.example.com/v1", "api_key": "k",
-		"model_type": "systemone", "billing_mode": "tokens",
+		"protocol_types": []string{"systemone"}, "billing_mode": "tokens",
 	})
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d body=%s", status, body)
@@ -116,7 +116,7 @@ func TestCreateModel_AliasTypeRejected(t *testing.T) {
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
 		"model_id": "m", "url": "https://api.example.com/v1", "api_key": "k",
-		"model_type": "openai-decisions-alias",
+		"protocol_types": []string{"openai-decisions-alias"},
 	})
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d body=%s", status, body)
@@ -132,12 +132,12 @@ func TestCreateModel_ImagesBillingMode(t *testing.T) {
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
 		"provider": "mock", "model_id": "image-gen", "model_name": "Image Gen",
-		"url": "https://api.example.com/v1", "model_type": "openai-images",
+		"url": "https://api.example.com/v1", "protocol_types": []string{"openai-images"},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	created := mustDecode[modelResp](t, body)
-	if created.ModelType != "openai-images" {
-		t.Fatalf("model_type = %q, want openai-images", created.ModelType)
+	if created.firstProtocol() != "openai-images" {
+		t.Fatalf("model_type = %q, want openai-images", created.firstProtocol())
 	}
 	if created.BillingMode != model.BillingModeInputOnly {
 		t.Fatalf("billing_mode = %q, want input_only", created.BillingMode)
@@ -151,7 +151,7 @@ func TestValidModelType_OpenAIImages(t *testing.T) {
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
 		"model_id": "img-valid", "url": "https://api.example.com/v1", "api_key": "k",
-		"model_type": "bogus-model-type",
+		"protocol_types": []string{"bogus-model-type"},
 	})
 	assertStatus(t, status, http.StatusBadRequest, body)
 	if !strings.Contains(string(body), "openai-images") {
@@ -160,10 +160,10 @@ func TestValidModelType_OpenAIImages(t *testing.T) {
 
 	id := createModel(t, srv, token, "img-valid", model.ModelTypeOpenAI)
 	status, body = doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(id), token,
-		map[string]any{"model_type": "openai-images"})
+		map[string]any{"protocol_types": []string{"openai-images"}})
 	assertStatus(t, status, http.StatusOK, body)
-	if got := mustDecode[modelResp](t, body); got.ModelType != "openai-images" {
-		t.Fatalf("model_type = %q, want openai-images", got.ModelType)
+	if got := mustDecode[modelResp](t, body); got.firstProtocol() != "openai-images" {
+		t.Fatalf("model_type = %q, want openai-images", got.firstProtocol())
 	}
 }
 
@@ -184,7 +184,7 @@ func TestUpdateModel_CrossFamilyRejectedWhenReferenced(t *testing.T) {
 	}
 
 	status, body := doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(upstreamID), token,
-		map[string]any{"model_type": "openai-completions"})
+		map[string]any{"protocol_types": []string{"openai-completions"}})
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d body=%s, want 400 (upstream is a target of a service model)", status, body)
 	}
@@ -194,8 +194,8 @@ func TestUpdateModel_CrossFamilyRejectedWhenReferenced(t *testing.T) {
 	// 被拒后 model_type 未变。
 	status, body = doRequest(t, srv, http.MethodGet, "/admin/provider-models/"+itoa(upstreamID), token, nil)
 	assertStatus(t, status, http.StatusOK, body)
-	if got := mustDecode[modelResp](t, body); got.ModelType != model.ModelTypeSystemOne {
-		t.Fatalf("model_type changed by the rejected update: %q", got.ModelType)
+	if got := mustDecode[modelResp](t, body); got.firstProtocol() != model.ModelTypeSystemOne {
+		t.Fatalf("model_type changed by the rejected update: %q", got.firstProtocol())
 	}
 
 	// 解除关联（删边）后放行。生产写路径创建上游时会同时自动生成路由实例与自动候选边，
@@ -217,10 +217,10 @@ func TestUpdateModel_CrossFamilyRejectedWhenReferenced(t *testing.T) {
 	assertStatus(t, status, http.StatusNoContent, body)
 
 	status, body = doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(upstreamID), token,
-		map[string]any{"model_type": "openai-completions"})
+		map[string]any{"protocol_types": []string{"openai-completions"}})
 	assertStatus(t, status, http.StatusOK, body)
-	if got := mustDecode[modelResp](t, body); got.ModelType != model.ModelTypeOpenAI {
-		t.Fatalf("model_type after detach = %q, want openai-completions", got.ModelType)
+	if got := mustDecode[modelResp](t, body); got.firstProtocol() != model.ModelTypeOpenAI {
+		t.Fatalf("model_type after detach = %q, want openai-completions", got.firstProtocol())
 	}
 }
 
@@ -237,16 +237,16 @@ func TestUpdateModel_CrossFamilyAllowedWhenOnlyAutoEdgeExists(t *testing.T) {
 
 	// 无手工边：自动边不阻塞。
 	status, body := doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(upstreamID), token,
-		map[string]any{"model_type": "systemone"})
+		map[string]any{"protocol_types": []string{"systemone"}})
 	assertStatus(t, status, http.StatusOK, body)
-	if got := mustDecode[modelResp](t, body); got.ModelType != model.ModelTypeSystemOne {
-		t.Fatalf("model_type = %q, want systemone", got.ModelType)
+	if got := mustDecode[modelResp](t, body); got.firstProtocol() != model.ModelTypeSystemOne {
+		t.Fatalf("model_type = %q, want systemone", got.firstProtocol())
 	}
 
 	// 加一条手工候选边后阻塞。
 	manualSvc := createServiceModel(t, srv, token, "Manual-Auto-Family", upstreamID)
 	status, body = doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(upstreamID), token,
-		map[string]any{"model_type": "openai-completions"})
+		map[string]any{"protocol_types": []string{"openai-completions"}})
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d body=%s, want 400 (manual edge blocks family change)", status, body)
 	}
@@ -258,7 +258,7 @@ func TestUpdateModel_CrossFamilyAllowedWhenOnlyAutoEdgeExists(t *testing.T) {
 	status, body = doRequest(t, srv, http.MethodDelete, "/admin/service-models/"+itoa(manualSvc.ID), token, nil)
 	assertStatus(t, status, http.StatusNoContent, body)
 	status, body = doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(upstreamID), token,
-		map[string]any{"model_type": "openai-completions"})
+		map[string]any{"protocol_types": []string{"openai-completions"}})
 	assertStatus(t, status, http.StatusOK, body)
 }
 
@@ -271,7 +271,7 @@ func TestConnectivity_DecisionModel(t *testing.T) {
 	ctx := context.Background()
 
 	m := &model.AIModel{Provider: "typesafe", ModelID: "jev-latest", ModelName: "Jev",
-		URL: upstream.URL + "/v1", ProtocolType: model.ModelTypeSystemOne,
+		URL: upstream.URL + "/v1", Protocols: []string{model.ModelTypeSystemOne},
 		BillingMode: model.BillingModeInputOnly, QuotaDay: -1, Enabled: true}
 	if err := store.CreateProviderModel(ctx, m); err != nil {
 		t.Fatalf("create model: %v", err)

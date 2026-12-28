@@ -29,8 +29,11 @@ body:
       options:
         - Data plane (proxy / protocol)
         - Admin or user API
+        - Web UI
         - Quotas and usage accounting
+        - Billing and FinOps
         - Credentials and security
+        - MCP or A2A agent gateway
         - Deployment / operations
         - Documentation
         - Other

@@ -22,11 +22,12 @@
 | --- | --- | --- |
 | `policy_templates.json` | 3 个模板：基础 PII 保护、NSFW 内容过滤（基础版/全区域） | 数据源根 `policy_templates.json`，字段命名本地化并归一化 `category_file` |
 | `policy_templates_zh.json` | 3 条模板卡片展示字段的中文覆盖 | 本仓库新增，非数据源文件 |
-| `patterns.json` | 14 条模式 | `content_filter/patterns.json`（原文 85 条，保留被上述模板引用的 14 条，条目内容不改） |
+| `patterns.json` | 15 条模式 | `content_filter/patterns.json`（原文 85 条，保留被上述模板引用的 14 条，条目内容不改）；另含本仓库新增的 `sk_api_key`（裸 `sk-` 开头的 API Key） |
 | `categories/*.json` | 8 个分类 | `content_filter_data/categories/` 下 YAML 转 JSON、JSON 原样复制 |
 
 保留的 3 个模板共 15 条 `guardrailDefinitions`，全部是 `content_filter` + `pre_call`，引用
-14 条 prebuilt 模式与 8 个分类；没有自定义 regex、`blocked_words`、`category_file`、
+15 条 prebuilt 模式与 8 个分类；基础 PII 保护的 `credentials-api-keys` 额外引用本仓库新增的
+`sk_api_key`（动作 BLOCK）。没有自定义 regex、`blocked_words`、`category_file`、
 `parameters`、`llm_enrichment`、`mcp_security` 或 `post_call`。其中 `au_tfn` 是唯一带
 `keyword_pattern` 的上下文型模式；`bias_racial` 与 `harmful_child_safety` 通过
 `inherit_from` 继承 `harm_toxic_abuse.json`，继承链闭合在这 8 个文件内。

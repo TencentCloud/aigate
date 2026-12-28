@@ -138,6 +138,17 @@ func TestMCPServerCRUDAndPrefix(t *testing.T) {
 	if err := store.CreateMCPServer(ctx, credless); !model.IsValidationError(err) {
 		t.Errorf("CreateMCPServer(credential without id) = %v, want validation error", err)
 	}
+	bearerless := newMCPServer("bearerless")
+	bearerless.AuthMode = "bearer"
+	if err := store.CreateMCPServer(ctx, bearerless); !model.IsValidationError(err) {
+		t.Errorf("CreateMCPServer(bearer without id) = %v, want validation error", err)
+	}
+	bearerWithCred := newMCPServer("bearercred")
+	bearerWithCred.AuthMode = "bearer"
+	bearerWithCred.CredentialID = 7
+	if err := store.CreateMCPServer(ctx, bearerWithCred); err != nil {
+		t.Errorf("CreateMCPServer(bearer with credential id) = %v, want nil", err)
+	}
 	withCred := newMCPServer("withcred")
 	withCred.CredentialID = 7
 	if err := store.CreateMCPServer(ctx, withCred); !model.IsValidationError(err) {
@@ -387,5 +398,188 @@ func TestCountCredentialRefs(t *testing.T) {
 	}
 	if n, err := store.CountCredentialRefs(ctx, cred.ID); err != nil || n != 0 {
 		t.Fatalf("CountCredentialRefs after detach = (%d, %v), want 0", n, err)
+	}
+}
+
+// TestMCPServerEnumValidation 断言 auth_mode / transport 只接受白名单值，非法值在创建与更新都被拒绝。
+func TestMCPServerEnumValidation(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+	valid := mustCreateMCPServer(t, store, "valid")
+
+	cases := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{"auth_mode passthrough", "auth_mode", "passthrough"},
+		{"auth_mode oauth2_user", "auth_mode", "oauth2_user"},
+		{"auth_mode empty-ish", "auth_mode", "none "},
+		{"transport stdio", "transport", "stdio"},
+		{"transport websocket", "transport", "websocket"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newMCPServer("invalid_" + tc.field)
+			if tc.field == "auth_mode" {
+				srv.AuthMode = tc.value
+			} else {
+				srv.Transport = tc.value
+			}
+			if err := store.CreateMCPServer(ctx, srv); !model.IsValidationError(err) {
+				t.Errorf("CreateMCPServer(%s=%q) = %v, want validation error", tc.field, tc.value, err)
+			}
+			if _, err := store.UpdateMCPServer(ctx, valid.ID, map[string]any{tc.field: tc.value}); !model.IsValidationError(err) {
+				t.Errorf("UpdateMCPServer(%s=%q) = %v, want validation error", tc.field, tc.value, err)
+			}
+		})
+	}
+
+	got, err := store.GetMCPServer(ctx, valid.ID)
+	if err != nil {
+		t.Fatalf("GetMCPServer: %v", err)
+	}
+	if got.AuthMode != "none" || got.Transport != "http" {
+		t.Fatalf("rejected updates changed stored values: auth_mode=%q transport=%q", got.AuthMode, got.Transport)
+	}
+
+	// 缺省零值按列默认值补齐，保证直接经 model 层创建仍可用。
+	defaults := newMCPServer("defaults")
+	defaults.AuthMode = ""
+	defaults.Transport = ""
+	if err := store.CreateMCPServer(ctx, defaults); err != nil {
+		t.Fatalf("CreateMCPServer(defaults): %v", err)
+	}
+	got, err = store.GetMCPServer(ctx, defaults.ID)
+	if err != nil {
+		t.Fatalf("GetMCPServer(defaults): %v", err)
+	}
+	if got.AuthMode != "none" || got.Transport != "http" {
+		t.Errorf("zero values were not defaulted: auth_mode=%q transport=%q", got.AuthMode, got.Transport)
+	}
+}
+
+// TestMCPServerProbeCache 覆盖探测健康缓存的写入、连接字段快照条件写回与配置变更清空。
+func TestMCPServerProbeCache(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+	srv := mustCreateMCPServer(t, store, "github")
+	snap, err := store.GetMCPServer(ctx, srv.ID)
+	if err != nil {
+		t.Fatalf("GetMCPServer: %v", err)
+	}
+	at := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	ok := model.MCPProbeStatus{ProbedAt: at, OK: true, LatencyMS: 120, ToolCount: 3}
+
+	written, err := store.UpdateMCPServerProbe(ctx, srv.ID, snap, ok)
+	if err != nil || !written {
+		t.Fatalf("UpdateMCPServerProbe = (%v, %v), want (true, nil)", written, err)
+	}
+	got, _ := store.GetMCPServer(ctx, srv.ID)
+	if got.LastProbeAt == nil || !got.LastProbeAt.Equal(at) || !got.LastProbeOK ||
+		got.LastProbeLatencyMS != 120 || got.LastProbeToolCount != 3 || got.LastProbeErrorKind != "" {
+		t.Fatalf("probe cache = %+v", got)
+	}
+	if !got.UpdatedAt.Equal(snap.UpdatedAt) {
+		t.Fatalf("UpdatedAt changed by probe cache: %v vs %v", got.UpdatedAt, snap.UpdatedAt)
+	}
+
+	// 只改 enabled 不清缓存；旧快照的连接字段仍一致，仍可写回。
+	if _, err := store.UpdateMCPServer(ctx, srv.ID, map[string]any{"enabled": false}); err != nil {
+		t.Fatalf("UpdateMCPServer(enabled): %v", err)
+	}
+	again, _ := store.GetMCPServer(ctx, srv.ID)
+	if again.LastProbeAt == nil {
+		t.Fatal("enabled-only update cleared probe cache")
+	}
+	if written, err := store.UpdateMCPServerProbe(ctx, srv.ID, snap, ok); err != nil || !written {
+		t.Fatalf("probe after enabled toggle = (%v, %v), want (true, nil)", written, err)
+	}
+
+	// 改连接字段：清空缓存，旧快照写回被拒绝，新快照可写。
+	afterURL, err := store.UpdateMCPServer(ctx, srv.ID, map[string]any{"url": "https://changed.example/mcp"})
+	if err != nil {
+		t.Fatalf("UpdateMCPServer(url): %v", err)
+	}
+	if afterURL.LastProbeAt != nil || afterURL.LastProbeOK || afterURL.LastProbeLatencyMS != 0 ||
+		afterURL.LastProbeToolCount != 0 || afterURL.LastProbeErrorKind != "" {
+		t.Fatalf("connection change did not clear probe cache: %+v", afterURL)
+	}
+	if written, err := store.UpdateMCPServerProbe(ctx, srv.ID, snap, ok); err != nil || written {
+		t.Fatalf("stale snapshot probe write = (%v, %v), want (false, nil)", written, err)
+	}
+	fresh := *afterURL
+	if written, err := store.UpdateMCPServerProbe(ctx, srv.ID, &fresh, model.MCPProbeStatus{
+		ProbedAt: at, OK: false, ErrorKind: "unauthorized",
+	}); err != nil || !written {
+		t.Fatalf("fresh snapshot probe write = (%v, %v), want (true, nil)", written, err)
+	}
+	got, _ = store.GetMCPServer(ctx, srv.ID)
+	if got.LastProbeAt == nil || got.LastProbeOK || got.LastProbeErrorKind != "unauthorized" {
+		t.Fatalf("failed probe cache = %+v", got)
+	}
+
+	if err := store.DeleteMCPServer(ctx, srv.ID); err != nil {
+		t.Fatalf("DeleteMCPServer: %v", err)
+	}
+	if written, err := store.UpdateMCPServerProbe(ctx, srv.ID, &fresh, ok); err != nil || written {
+		t.Fatalf("probe after delete = (%v, %v), want (false, nil)", written, err)
+	}
+}
+
+// TestMCPServerConnectionFieldsClearProbeCache 逐项验证六个连接字段实际变化会清空探测缓存，
+// 而 alias / tool_allowlist 等非连接字段变化保留缓存。
+func TestMCPServerConnectionFieldsClearProbeCache(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+	at := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name   string
+		fields map[string]any
+		clear  bool
+	}{
+		{"url", map[string]any{"url": "https://new.example/mcp"}, true},
+		{"transport", map[string]any{"transport": "sse"}, true},
+		{"auth_mode", map[string]any{"auth_mode": "bearer", "credential_id": 1}, true},
+		{"credential_id", map[string]any{"credential_id": 2}, true},
+		{"custom_headers", map[string]any{"custom_headers": `{"X-Test":"1"}`}, true},
+		{"timeout_seconds", map[string]any{"timeout_seconds": 30}, true},
+		{"alias", map[string]any{"alias": "hub"}, false},
+		{"tool_allowlist", map[string]any{"tool_allowlist": `["echo"]`}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newMCPServer("probe_" + tc.name)
+			srv.AuthMode = "credential"
+			srv.CredentialID = 1
+			if err := store.CreateMCPServer(ctx, srv); err != nil {
+				t.Fatalf("CreateMCPServer: %v", err)
+			}
+			snap, err := store.GetMCPServer(ctx, srv.ID)
+			if err != nil {
+				t.Fatalf("GetMCPServer: %v", err)
+			}
+			if written, err := store.UpdateMCPServerProbe(ctx, srv.ID, snap, model.MCPProbeStatus{
+				ProbedAt: at, OK: true, LatencyMS: 10, ToolCount: 1,
+			}); err != nil || !written {
+				t.Fatalf("prime probe cache = (%v, %v), want (true, nil)", written, err)
+			}
+			updated, err := store.UpdateMCPServer(ctx, srv.ID, tc.fields)
+			if err != nil {
+				t.Fatalf("UpdateMCPServer(%v): %v", tc.fields, err)
+			}
+			if tc.clear {
+				if updated.LastProbeAt != nil || updated.LastProbeOK || updated.LastProbeLatencyMS != 0 ||
+					updated.LastProbeToolCount != 0 || updated.LastProbeErrorKind != "" {
+					t.Fatalf("connection field change did not clear probe cache: %+v", updated)
+				}
+				return
+			}
+			if updated.LastProbeAt == nil || !updated.LastProbeAt.Equal(at) || !updated.LastProbeOK ||
+				updated.LastProbeLatencyMS != 10 || updated.LastProbeToolCount != 1 {
+				t.Fatalf("non-connection field change cleared probe cache: %+v", updated)
+			}
+		})
 	}
 }

@@ -1,0 +1,11 @@
+[
+  {"pattern": "(?i)^(codex)(?:[-_]|[/;(\\s]|$)"},
+  {"pattern": "(?i)^(dsh)(?:[-_]|[/;(\\s]|$)"},
+  {"pattern": "(?i)^deepseek-harness(?:[-_]|[/;(\\s]|$)", "name": "dsh"},
+  {"pattern": "(?i)^codebuddy-code(?:[/;(\\s]|$)", "name": "codebuddy-code"},
+  {"pattern": "(?i)^codebuddy-ide(?:[/;(\\s]|$)", "name": "codebuddy-ide"},
+  {"pattern": "(?i)^(?:cli\\b.*codebuddy(?:[/_\\s-]|$)|codebuddy(?:[/_\\s-]|$).*\\bcli\\b)", "name": "codebuddy-code"},
+  {"pattern": "(?i)^(?:codebuddy[-_ ]?ide\\b|codebuddy(?:[/_\\s-]|$))", "name": "codebuddy-ide"},
+  {"pattern": "(?i)^workbuddy\\b|^cli\\b.*workbuddy(?:[/_\\s-]|$)", "name": "workbuddy"},
+  {"pattern": "^([^/;(\\s]+)"}
+]

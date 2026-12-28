@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -45,6 +46,7 @@ type Server struct {
 
 // Registry 持有进程内服务器快照；Reload 整体替换快照，读路径由 RWMutex 保护。
 type Registry struct {
+	reloadMu sync.Mutex // 串行化重载，避免较早读取的旧快照覆盖并发写入后的新快照
 	mu       sync.RWMutex
 	byID     map[uint]*Server
 	byName   map[string]*Server // Name 与 Alias 都进索引
@@ -63,13 +65,56 @@ func NewRegistry() *Registry {
 
 // Reload 从数据层加载启用服务器并原子替换快照；单次失败不影响旧快照。
 func (r *Registry) Reload(ctx context.Context, store *model.Store) error {
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
+	snap, err := loadRegistrySnapshot(ctx, store)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.byID, r.byName, r.byPrefix = snap.byID, snap.byName, snap.byPrefix
+	r.version++
+	r.mu.Unlock()
+	return nil
+}
+
+// Refresh 从数据层重新加载启用服务器；内容与当前快照一致时不重建、不递增版本。
+// 返回快照是否发生了替换，供周期刷新决定是否失效工具目录缓存。
+func (r *Registry) Refresh(ctx context.Context, store *model.Store) (bool, error) {
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
+	snap, err := loadRegistrySnapshot(ctx, store)
+	if err != nil {
+		return false, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if reflect.DeepEqual(r.byID, snap.byID) {
+		return false, nil
+	}
+	r.byID, r.byName, r.byPrefix = snap.byID, snap.byName, snap.byPrefix
+	r.version++
+	return true, nil
+}
+
+// registrySnapshot 是一次加载得到的按 id/name/prefix 索引的服务器快照。
+type registrySnapshot struct {
+	byID     map[uint]*Server
+	byName   map[string]*Server
+	byPrefix map[string]*Server
+}
+
+// loadRegistrySnapshot 从数据层加载启用服务器并建索引。
+func loadRegistrySnapshot(ctx context.Context, store *model.Store) (*registrySnapshot, error) {
 	rows, err := store.ListMCPServers(ctx, true)
 	if err != nil {
-		return fmt.Errorf("load enabled mcp servers: %w", err)
+		return nil, fmt.Errorf("load enabled mcp servers: %w", err)
 	}
-	byID := make(map[uint]*Server, len(rows))
-	byName := make(map[string]*Server, len(rows)*2)
-	byPrefix := make(map[string]*Server, len(rows))
+	snap := &registrySnapshot{
+		byID:     make(map[uint]*Server, len(rows)),
+		byName:   make(map[string]*Server, len(rows)*2),
+		byPrefix: make(map[string]*Server, len(rows)),
+	}
 	for i := range rows {
 		srv, err := serverFromModel(&rows[i])
 		if err != nil {
@@ -81,35 +126,31 @@ func (r *Registry) Reload(ctx context.Context, store *model.Store) error {
 			slog.Error("跳过前缀为空的 MCP 服务器", "id", srv.ID, "name", srv.Name)
 			continue
 		}
-		if existing, ok := byPrefix[srv.Prefix]; ok {
+		if existing, ok := snap.byPrefix[srv.Prefix]; ok {
 			slog.Error("MCP 服务器前缀冲突，跳过后来者", "prefix", srv.Prefix,
 				"name", srv.Name, "id", srv.ID, "existing_id", existing.ID)
 			continue
 		}
-		if existing, ok := byName[srv.Name]; ok {
+		if existing, ok := snap.byName[srv.Name]; ok {
 			slog.Error("MCP 服务器名称冲突，跳过后来者", "name", srv.Name,
 				"id", srv.ID, "existing_id", existing.ID)
 			continue
 		}
 		if srv.Alias != "" {
-			if existing, ok := byName[srv.Alias]; ok {
+			if existing, ok := snap.byName[srv.Alias]; ok {
 				slog.Error("MCP 服务器别名冲突，跳过后来者", "alias", srv.Alias,
 					"name", srv.Name, "id", srv.ID, "existing_id", existing.ID)
 				continue
 			}
 		}
-		byID[srv.ID] = srv
-		byName[srv.Name] = srv
+		snap.byID[srv.ID] = srv
+		snap.byName[srv.Name] = srv
 		if srv.Alias != "" {
-			byName[srv.Alias] = srv
+			snap.byName[srv.Alias] = srv
 		}
-		byPrefix[srv.Prefix] = srv
+		snap.byPrefix[srv.Prefix] = srv
 	}
-	r.mu.Lock()
-	r.byID, r.byName, r.byPrefix = byID, byName, byPrefix
-	r.version++
-	r.mu.Unlock()
-	return nil
+	return snap, nil
 }
 
 // serverFromModel 把 GORM 实体解码成运行时视图；坏 JSON 绝不退化成「不过滤」。

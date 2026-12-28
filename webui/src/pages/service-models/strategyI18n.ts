@@ -25,21 +25,17 @@ const STRATEGY_MESSAGES: Record<string, StrategyMessages> = {
         title: "strategy.decision.field.decision_model_id.title",
         description: "strategy.decision.field.decision_model_id.description",
       },
-      max_candidates: {
-        title: "strategy.decision.field.max_candidates.title",
-        description: "strategy.decision.field.max_candidates.description",
+      tiers: {
+        title: "strategy.decision.field.tiers.title",
+        description: "strategy.decision.field.tiers.description",
       },
-      short_circuit_enabled: {
-        title: "strategy.decision.field.short_circuit_enabled.title",
-        description: "strategy.decision.field.short_circuit_enabled.description",
+      fallback_tier: {
+        title: "strategy.decision.field.fallback_tier.title",
+        description: "strategy.decision.field.fallback_tier.description",
       },
-      max_short_tokens: {
-        title: "strategy.decision.field.max_short_tokens.title",
-        description: "strategy.decision.field.max_short_tokens.description",
-      },
-      max_context_tokens: {
-        title: "strategy.decision.field.max_context_tokens.title",
-        description: "strategy.decision.field.max_context_tokens.description",
+      default_model_id: {
+        title: "strategy.decision.field.default_model_id.title",
+        description: "strategy.decision.field.default_model_id.description",
       },
       max_chars: {
         title: "strategy.decision.field.max_chars.title",
@@ -66,6 +62,42 @@ const STRATEGY_MESSAGES: Record<string, StrategyMessages> = {
       default_weight: {
         title: "strategy.simple-shuffle.field.default_weight.title",
         description: "strategy.simple-shuffle.field.default_weight.description",
+      },
+    },
+  },
+  llm: {
+    title: "strategy.llm.title",
+    description: "strategy.llm.description",
+    fields: {
+      llm_model_id: {
+        title: "strategy.llm.field.llm_model_id.title",
+        description: "strategy.llm.field.llm_model_id.description",
+      },
+      max_candidates: {
+        title: "strategy.llm.field.max_candidates.title",
+        description: "strategy.llm.field.max_candidates.description",
+      },
+      max_chars: {
+        title: "strategy.llm.field.max_chars.title",
+        description: "strategy.llm.field.max_chars.description",
+      },
+      timeout_ms: {
+        title: "strategy.llm.field.timeout_ms.title",
+        description: "strategy.llm.field.timeout_ms.description",
+      },
+      cooldown_seconds: {
+        title: "strategy.llm.field.cooldown_seconds.title",
+        description: "strategy.llm.field.cooldown_seconds.description",
+      },
+    },
+  },
+  keyword: {
+    title: "strategy.keyword.title",
+    description: "strategy.keyword.description",
+    fields: {
+      rules: {
+        title: "strategy.keyword.field.rules.title",
+        description: "strategy.keyword.field.rules.description",
       },
     },
   },

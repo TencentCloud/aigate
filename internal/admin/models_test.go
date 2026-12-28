@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"reflect"
 	"testing"
 
 	"aigate/internal/model"
@@ -27,11 +28,11 @@ func TestCreateModel_DefaultsAndNoKeyEcho(t *testing.T) {
 	srv, _, adminToken := newAdminServer(t)
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider":   "mock",
-		"model_id":   "gpt-test",
-		"model_name": "GPT Test",
-		"url":        "https://upstream.example/v1",
-		"model_type": "openai-completions",
+		"provider":       "mock",
+		"model_id":       "gpt-test",
+		"model_name":     "GPT Test",
+		"url":            "https://upstream.example/v1",
+		"protocol_types": []string{"openai-completions"},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 
@@ -61,16 +62,16 @@ func TestCreateModel_OpenAIResponsesType(t *testing.T) {
 	srv, _, adminToken := newAdminServer(t)
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider":   "openai",
-		"model_id":   "gpt-5-responses",
-		"url":        "https://upstream.example/v1",
-		"model_type": model.ModelTypeResponses,
+		"provider":       "openai",
+		"model_id":       "gpt-5-responses",
+		"url":            "https://upstream.example/v1",
+		"protocol_types": []string{model.ModelTypeResponses},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 
 	got := mustDecode[modelResp](t, body)
-	if got.ModelType != "openai-responses" {
-		t.Errorf("model_type want openai-responses, got %q", got.ModelType)
+	if got.firstProtocol() != "openai-responses" {
+		t.Errorf("model_type want openai-responses, got %q", got.firstProtocol())
 	}
 }
 
@@ -79,16 +80,16 @@ func TestCreateModel_GeminiType(t *testing.T) {
 	srv, _, adminToken := newAdminServer(t)
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider":   "google",
-		"model_id":   "gemini-2.5-flash",
-		"url":        "https://generativelanguage.googleapis.com/v1beta",
-		"model_type": "gemini-generate-content",
+		"provider":       "google",
+		"model_id":       "gemini-2.5-flash",
+		"url":            "https://generativelanguage.googleapis.com/v1beta",
+		"protocol_types": []string{"gemini-generate-content"},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 
 	got := mustDecode[modelResp](t, body)
-	if got.ModelType != "gemini-generate-content" {
-		t.Errorf("model_type want gemini-generate-content, got %q", got.ModelType)
+	if got.firstProtocol() != "gemini-generate-content" {
+		t.Errorf("model_type want gemini-generate-content, got %q", got.firstProtocol())
 	}
 }
 
@@ -99,7 +100,7 @@ func TestCreateModel_CustomHeaders(t *testing.T) {
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
 		"model_id":            "gpt-headers",
 		"url":                 "https://upstream.example/v1",
-		"model_type":          "openai-completions",
+		"protocol_types":      []string{"openai-completions"},
 		"custom_http_headers": map[string]string{"X-Trace": "on"},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
@@ -115,11 +116,11 @@ func TestCreateModel_ExplicitZeroValues(t *testing.T) {
 	srv, store, adminToken := newAdminServer(t)
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"model_id":   "gpt-zero",
-		"url":        "https://upstream.example/v1",
-		"model_type": "openai-completions",
-		"quota_day":  0,
-		"enabled":    false,
+		"model_id":       "gpt-zero",
+		"url":            "https://upstream.example/v1",
+		"protocol_types": []string{"openai-completions"},
+		"quota_day":      0,
+		"enabled":        false,
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 
@@ -148,11 +149,11 @@ func TestCreateModel_RequiredFields(t *testing.T) {
 	}{
 		{
 			name: "missing model_id",
-			body: map[string]any{"url": "https://upstream.example/v1", "model_type": "openai-completions"},
+			body: map[string]any{"url": "https://upstream.example/v1", "protocol_types": []string{"openai-completions"}},
 		},
 		{
 			name: "missing url",
-			body: map[string]any{"model_id": "gpt-x", "model_type": "openai-completions"},
+			body: map[string]any{"model_id": "gpt-x", "protocol_types": []string{"openai-completions"}},
 		},
 		{
 			name: "missing model_type",
@@ -160,7 +161,7 @@ func TestCreateModel_RequiredFields(t *testing.T) {
 		},
 		{
 			name: "invalid model_type",
-			body: map[string]any{"model_id": "gpt-x", "url": "https://upstream.example/v1", "model_type": "gemini"},
+			body: map[string]any{"model_id": "gpt-x", "url": "https://upstream.example/v1", "protocol_types": []string{"gemini"}},
 		},
 	}
 
@@ -198,7 +199,7 @@ func TestListAndGetModel(t *testing.T) {
 	status, body = doRequest(t, srv, http.MethodGet, "/admin/provider-models/"+itoa(secondID), adminToken, nil)
 	assertStatus(t, status, http.StatusOK, body)
 	got := mustDecode[modelResp](t, body)
-	if got.ID != secondID || got.ModelID != "claude-b" || got.ModelType != model.ModelTypeAnthropic {
+	if got.ID != secondID || got.ModelID != "claude-b" || got.firstProtocol() != model.ModelTypeAnthropic {
 		t.Errorf("detail mismatch with create: %+v", got)
 	}
 
@@ -211,12 +212,12 @@ func TestUpdateModel_PartialUpdate(t *testing.T) {
 	srv, _, adminToken := newAdminServer(t)
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider":   "mock",
-		"model_id":   "gpt-original",
-		"model_name": "Original",
-		"url":        "https://upstream.example/v1",
-		"model_type": "openai-completions",
-		"quota_day":  100,
+		"provider":       "mock",
+		"model_id":       "gpt-original",
+		"model_name":     "Original",
+		"url":            "https://upstream.example/v1",
+		"protocol_types": []string{"openai-completions"},
+		"quota_day":      100,
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	id := mustDecode[modelResp](t, body).ID
@@ -255,7 +256,7 @@ func TestUpdateModel_PartialUpdate(t *testing.T) {
 
 	t.Run("invalid model_type 400", func(t *testing.T) {
 		status, body := doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(id), adminToken, map[string]any{
-			"model_type": "gemini",
+			"protocol_types": []string{"gemini"},
 		})
 		assertStatus(t, status, http.StatusBadRequest, body)
 	})
@@ -322,7 +323,7 @@ func TestDeleteModel_CascadesBindings(t *testing.T) {
 }
 
 // TestProviderModelResponseHasKindUp 断言 /admin/provider-models 的模型响应带 kind:"up"，
-// 协议值输出在 protocol_type 字段（请求体仍用 model_type 表示协议）。
+// 协议集合输出在 protocol_types 字段。
 func TestProviderModelResponseHasKindUp(t *testing.T) {
 	srv, _, adminToken := newAdminServer(t)
 	id := createModel(t, srv, adminToken, "gpt-kind", "openai-completions")
@@ -333,8 +334,8 @@ func TestProviderModelResponseHasKindUp(t *testing.T) {
 	if got.Kind != "up" {
 		t.Errorf("kind = %q, want up", got.Kind)
 	}
-	if got.ModelType != "openai-completions" {
-		t.Errorf("protocol_type = %q, want openai-completions", got.ModelType)
+	if got.firstProtocol() != "openai-completions" {
+		t.Errorf("protocol_type = %q, want openai-completions", got.firstProtocol())
 	}
 
 	status, body = doRequest(t, srv, http.MethodGet, "/admin/provider-models", adminToken, nil)
@@ -356,11 +357,11 @@ func TestProviderModelResponseMode(t *testing.T) {
 	}
 	for modelType, want := range cases {
 		status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-			"provider":   "mock",
-			"model_id":   "mode-" + modelType,
-			"model_name": "mode-" + modelType,
-			"url":        "https://upstream.example/v1",
-			"model_type": modelType,
+			"provider":       "mock",
+			"model_id":       "mode-" + modelType,
+			"model_name":     "mode-" + modelType,
+			"url":            "https://upstream.example/v1",
+			"protocol_types": []string{modelType},
 		})
 		assertStatus(t, status, http.StatusCreated, body)
 		created := mustDecode[modelResp](t, body)
@@ -391,5 +392,84 @@ func TestProviderModelResponseMode(t *testing.T) {
 		if m.Mode == "" {
 			t.Errorf("model %s has no mode", m.ModelID)
 		}
+	}
+}
+
+// TestCreateModel_ProtocolTypesList 覆盖多协议集合的创建回显（按优先级排序）与持久化。
+func TestCreateModel_ProtocolTypesList(t *testing.T) {
+	srv, store, adminToken := newAdminServer(t)
+
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
+		"provider":       "openai",
+		"model_id":       "gpt-multi",
+		"url":            "https://upstream.example/v1",
+		"protocol_types": []string{model.ModelTypeOpenAI, model.ModelTypeResponses},
+	})
+	assertStatus(t, status, http.StatusCreated, body)
+
+	got := mustDecode[modelResp](t, body)
+	want := []string{model.ModelTypeResponses, model.ModelTypeOpenAI}
+	if !reflect.DeepEqual(got.ProtocolTypes, want) {
+		t.Errorf("protocol_types = %v, want %v", got.ProtocolTypes, want)
+	}
+	stored, err := store.GetProviderModel(context.Background(), got.ID)
+	if err != nil {
+		t.Fatalf("get model: %v", err)
+	}
+	if !reflect.DeepEqual([]string(stored.Protocols), want) {
+		t.Errorf("stored protocols = %v, want %v", stored.Protocols, want)
+	}
+}
+
+// TestCreateModel_RejectsMixedProtocolFamilies 覆盖混族协议集合被拒绝。
+func TestCreateModel_RejectsMixedProtocolFamilies(t *testing.T) {
+	srv, _, adminToken := newAdminServer(t)
+
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
+		"model_id":       "gpt-mixed",
+		"url":            "https://upstream.example/v1",
+		"protocol_types": []string{model.ModelTypeOpenAI, model.ModelTypeEmbeddings},
+	})
+	assertStatus(t, status, http.StatusBadRequest, body)
+	if eb := decodeError(t, body); eb.Error.Message == "" {
+		t.Errorf("error response missing message, body: %s", body)
+	}
+}
+
+// TestUpdateModel_ProtocolTypesUpdate 覆盖 PUT 更新协议集合。
+func TestUpdateModel_ProtocolTypesUpdate(t *testing.T) {
+	srv, _, adminToken := newAdminServer(t)
+	id := createModel(t, srv, adminToken, "gpt-update-protocols", model.ModelTypeOpenAI)
+
+	status, body := doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(id), adminToken, map[string]any{
+		"protocol_types": []string{model.ModelTypeOpenAI, model.ModelTypeAnthropic},
+	})
+	assertStatus(t, status, http.StatusOK, body)
+	got := mustDecode[modelResp](t, body)
+	want := []string{model.ModelTypeAnthropic, model.ModelTypeOpenAI}
+	if !reflect.DeepEqual(got.ProtocolTypes, want) {
+		t.Errorf("protocol_types = %v, want %v", got.ProtocolTypes, want)
+	}
+}
+
+// TestModelWrite_MixedCaseModelTypeIgnored 覆盖旧单值 model_type 不再作为协议字段写入。
+func TestModelWrite_MixedCaseModelTypeIgnored(t *testing.T) {
+	srv, _, adminToken := newAdminServer(t)
+
+	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
+		"model_id":   "gpt-old-field",
+		"url":        "https://upstream.example/v1",
+		"model_type": model.ModelTypeResponses,
+	})
+	assertStatus(t, status, http.StatusBadRequest, body)
+
+	id := createModel(t, srv, adminToken, "gpt-old-field-2", model.ModelTypeOpenAI)
+	status, body = doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(id), adminToken, map[string]any{
+		"model_type": model.ModelTypeResponses,
+	})
+	assertStatus(t, status, http.StatusOK, body)
+	got := mustDecode[modelResp](t, body)
+	if !reflect.DeepEqual(got.ProtocolTypes, []string{model.ModelTypeOpenAI}) {
+		t.Errorf("protocol_types = %v, want unchanged [%s]", got.ProtocolTypes, model.ModelTypeOpenAI)
 	}
 }

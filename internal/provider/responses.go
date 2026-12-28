@@ -24,6 +24,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"aigate/internal/protocol"
 )
 
 // 本文件实现 OpenAI Responses API（/responses）上游适配器。
@@ -37,9 +39,6 @@ const (
 	// responsesStreamTimeout 是流式上游超时（与 anthropic 侧对齐）。
 	responsesStreamTimeout = 30 * time.Minute
 
-	// responsesPath 是 Responses 上游路径（apiBase 已含 /v1）。
-	responsesPath = "/responses"
-
 	// responsesSSE 单行上限：工具参数等大块 delta 会超过 bufio 默认 64 KiB。
 	responsesSSEMaxLineBytes = 1024 * 1024
 )
@@ -48,10 +47,6 @@ const (
 type OpenAIResponsesProvider struct{}
 
 var _ Provider = (*OpenAIResponsesProvider)(nil)
-
-func (p *OpenAIResponsesProvider) baseURL(apiBase string) string {
-	return strings.TrimRight(apiBase, "/")
-}
 
 // ChatCompletion 发送非流式请求，并把上游 Responses 响应转换为 chat 形状。
 func (p *OpenAIResponsesProvider) ChatCompletion(
@@ -64,7 +59,7 @@ func (p *OpenAIResponsesProvider) ChatCompletion(
 	if err != nil {
 		return nil, 0, err
 	}
-	httpReq, err := newUpstreamRequest(ctx, p.baseURL(apiBase)+responsesPath, body, func(h http.Header) {
+	httpReq, err := newUpstreamRequest(ctx, ChatEndpoint(apiBase, protocol.TypeOpenAIResponses), body, func(h http.Header) {
 		h.Set("Authorization", "Bearer "+apiKey)
 	}, customHeaders)
 	if err != nil {
@@ -106,7 +101,7 @@ func (p *OpenAIResponsesProvider) ChatCompletionStream(
 	if err != nil {
 		return nil, 0, err
 	}
-	httpReq, err := newUpstreamRequest(ctx, p.baseURL(apiBase)+responsesPath, body, func(h http.Header) {
+	httpReq, err := newUpstreamRequest(ctx, ChatEndpoint(apiBase, protocol.TypeOpenAIResponses), body, func(h http.Header) {
 		h.Set("Authorization", "Bearer "+apiKey)
 	}, customHeaders)
 	if err != nil {
@@ -148,7 +143,7 @@ func (p *OpenAIResponsesProvider) CheckConnectivityWithChat(
 	if err != nil {
 		return 0, ProbeOutcome{}, &ConnectivityError{Kind: ErrNetworkUnreachable, Cause: err}
 	}
-	httpReq, err := newProbeRequest(ctx, p.baseURL(apiBase)+responsesPath, body, func(h http.Header) {
+	httpReq, err := newProbeRequest(ctx, ChatEndpoint(apiBase, protocol.TypeOpenAIResponses), body, func(h http.Header) {
 		if apiKey != "" {
 			h.Set("Authorization", "Bearer "+apiKey)
 		}
@@ -203,7 +198,9 @@ func responsesProbeReply(body []byte) (ProbeOutcome, error) {
 //
 // 映射：messages → input（system/developer 提升为 instructions，其余转 item）、
 // max_tokens/max_completion_tokens → max_output_tokens、response_format → text.format、
-// 嵌套 tool → 扁平 tool。Responses 不需要 stream_options；store 恒为 false。
+// reasoning_effort → reasoning.effort、嵌套 tool → 扁平 tool。
+// Responses 不需要 stream_options 与 thinking（后者是 Anthropic 参数）；
+// store 恒为 false。
 func buildResponsesRequest(model string, reqBody []byte, stream bool) ([]byte, error) {
 	var chat map[string]interface{}
 	if err := json.Unmarshal(reqBody, &chat); err != nil {
@@ -251,6 +248,17 @@ func buildResponsesRequest(model string, reqBody []byte, stream bool) ([]byte, e
 	if v, ok := chat["tools"]; ok {
 		req["tools"] = flattenResponsesTools(v)
 	}
+
+	// reasoning_effort → reasoning.effort：Responses 顶层没有 reasoning_effort，
+	// 原样透传会被上游以 unknown field 拒绝。已显式给出 reasoning 时以 reasoning 为准，
+	// 只丢弃 reasoning_effort；thinking 是 Anthropic 参数，chat→Responses 不翻译。
+	if v, ok := chat["reasoning_effort"]; ok {
+		if _, hasReasoning := req["reasoning"]; !hasReasoning {
+			req["reasoning"] = map[string]interface{}{"effort": v}
+		}
+		delete(req, "reasoning_effort")
+	}
+	delete(req, "thinking")
 
 	// Responses 不需要 stream_options；流式只下发 stream。
 	delete(req, "stream_options")
@@ -556,15 +564,19 @@ func responsesStreamToChat(w http.ResponseWriter, flusher http.Flusher, r io.Rea
 			continue
 		}
 		state.handleData(data)
+		if state.terminalSeen {
+			// 终态事件（completed/incomplete/failed）即本流结束：处理完立刻停止读取，
+			// 不等上游关闭连接；后续 [DONE] 与 usage 直接由 state 累计值交出。
+			break
+		}
 	}
-	// 读取中断（连接重置、单行超限等）必须显式报错：否则调用方会把截断当作正常结束。
-	if err := scanner.Err(); err != nil {
-		return nil, richErrorf(err, "failed to read upstream stream")
-	}
-
-	// 上游流没有终止事件时必须告警：否则调用方会把「截断/失败」当作成功，
-	// 用量静默记 0（这正是 extractResponsesUsage 要防的情形）。
 	if !state.terminalSeen {
+		// 读取中断（连接重置、单行超限等）必须显式报错：否则调用方会把截断当作正常结束。
+		if err := scanner.Err(); err != nil {
+			return nil, richErrorf(err, "failed to read upstream stream")
+		}
+		// 上游流没有终止事件时必须告警：否则调用方会把「截断/失败」当作成功，
+		// 用量静默记 0（这正是 extractResponsesUsage 要防的情形）。
 		slog.Warn("responses upstream stream ended without terminal event",
 			slog.String("message_id", state.messageID),
 			slog.Bool("usage_seen", state.usageSeen),
@@ -876,4 +888,14 @@ func (p *OpenAIResponsesProvider) ImageGenerations(
 	customHeaders map[string]string,
 ) (*CompletionResult, int, error) {
 	return nil, 0, ErrImageGenerationNotSupported
+}
+
+// Rerank 不支持该协议的重排请求（/v1/rerank 只接受 cohere-rerank 模型）。
+func (p *OpenAIResponsesProvider) Rerank(
+	ctx context.Context,
+	apiKey, apiBase, model string,
+	reqBody []byte,
+	customHeaders map[string]string,
+) (*CompletionResult, int, error) {
+	return nil, 0, ErrRerankNotSupported
 }

@@ -13,7 +13,7 @@
 
 package proxy
 
-// 本文件实现嵌入入口 POST /v1/embeddings：鉴权 → 读取并解析请求体 → 模型解析 + 配额 →
+// 本文件实现嵌入入口 POST /v1/embeddings：鉴权 → 读取并解析请求体 → 模型解析 → 配额准入 →
 // 协议守卫（只接受 openai-embeddings）→ 限流准入 → 上游转发（限流桶 + 熔断 + fallback）→ 记账。
 // 精简管线：不做 chat 专属的 max_tokens 强制与护栏 pre/post；非流式；2xx 响应才回显下游名。
 
@@ -35,6 +35,7 @@ import (
 
 // handleEmbeddings 处理 POST /v1/embeddings。
 func (h *Handler) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(withEndpoint(r.Context(), "/v1/embeddings"))
 	start := time.Now()
 
 	// 1. 密钥鉴权。
@@ -59,8 +60,8 @@ func (h *Handler) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. 模型解析 + 配额。
-	resolved, ok := h.resolveAndCheckQuota(w, r, key, reqBody, KindEmbedding)
+	// 3. 模型解析。
+	resolved, ok := h.resolveAndCheckQuota(w, r, key, reqBody, KindEmbedding, model.ModelTypeEmbeddings)
 	if !ok {
 		return
 	}
@@ -81,6 +82,14 @@ func (h *Handler) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 配额准入（预占）：body 定型之后、限流准入之前。
+	qst, ok := h.admitQuota(w, r, key, resolved, reqBody, KindEmbedding)
+	if !ok {
+		return
+	}
+	r = r.WithContext(withQuotaState(r.Context(), qst))
+	defer qst.refundUnsettled()
+
 	// 6. 限流准入。
 	st, ok := h.admitKeyRateLimit(w, r, key, resolved, reqBody, KindEmbedding)
 	if !ok {
@@ -90,7 +99,7 @@ func (h *Handler) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	defer st.refundUnsettled()
 
 	// 7. 上游转发（fallback + 熔断 + 上游桶）。
-	h.forwardEmbeddings(w, r, key, resolved, reqBody, modifiedBody, start)
+	h.forwardEmbeddings(w, r, key, resolved, reqBody, modifiedBody, start, model.ModelTypeEmbeddings)
 }
 
 // forwardEmbeddings 在嵌入入口按 L1 重试 → L3 fallback 的顺序尝试候选（非流式、无护栏）。
@@ -102,9 +111,15 @@ func (h *Handler) forwardEmbeddings(
 	reqBody map[string]any,
 	modifiedBody []byte,
 	start time.Time,
+	desiredProtocol string,
 ) {
 	ctx := r.Context()
-	chain := h.fallbackChainFor(ctx, key, primary, reqBody, KindEmbedding)
+	chain, ferr := h.fallbackChainFor(ctx, key, primary, reqBody, KindEmbedding, desiredProtocol)
+	if ferr != nil {
+		// fallback 链解析中的路由判定记账失败：转发前按入口协议返回 503。
+		h.writeUsageRecordError(w, r, ferr)
+		return
+	}
 	tried := map[uint]bool{}
 	sel := &fallbackSelection{}
 	st := rateLimitStateFromContext(ctx)
@@ -112,10 +127,21 @@ func (h *Handler) forwardEmbeddings(
 	if st != nil {
 		reserved = st.reserve()
 	}
+	quotaTarget := attemptQuotaTarget{primary: primary, estimate: reserveTokenEstimateFor(KindEmbedding, reqBody)}
 
 	for attempt := 0; ; attempt++ {
-		target := h.nextAttemptTarget(ctx, chain, tried, sel, reserved)
+		target, quotaErr := h.nextAttemptTarget(ctx, chain, tried, sel, reserved, quotaTarget)
+		if quotaErr != nil {
+			// 降级目标的模型日预占基础设施失败：按入口协议 503 立即终止。
+			h.writeUsageRecordError(w, r, quotaErr)
+			return
+		}
 		if target == nil {
+			// 一次尝试都没发出、且曾因模型日配额跳过候选：配额响应优先于限流 429。
+			if !sel.attempted && sel.quotaSkipped {
+				h.writeIngressQuotaExceeded(w, r, key, primary, sel.quotaStatus)
+				return
+			}
 			if !sel.attempted && sel.rateLimited {
 				h.writeRateLimitExceeded(w, r, msgUpstreamRateLimit, sel.effectiveRetryAfter())
 				return
@@ -157,25 +183,32 @@ func (h *Handler) forwardEmbeddings(
 			}
 			slog.Error("upstream request error", "error", outcome.err, "model", target.ModelID)
 			if isUpstreamBodyReadError(outcome.err) {
-				h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start)
+				if lerr := h.logUsage(ctx, key, target, nil, http.StatusInternalServerError, start); lerr != nil {
+					h.writeUsageRecordError(w, r, lerr)
+					return
+				}
 			}
 			httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(statusCode)
 		out := result.Body
 		if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 			out = rewriteJSONModelField(result.Body, primary.ServiceModelName)
 		}
-		_, _ = w.Write(out)
 		usage := result.Usage
 		if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices && usage != nil {
 			// 嵌入没有输出 token：completion 恒 0、total 等于 prompt（UpsertDailyUsage 要求 total>0）。
 			usage.CompletionTokens = 0
 			usage.TotalTokens = usage.PromptTokens
 		}
-		h.logUsage(ctx, key, target, usage, statusCode, start)
+		// 非流式：先同步记账成功再写响应状态与响应体。
+		if lerr := h.logUsage(ctx, key, target, usage, statusCode, start); lerr != nil {
+			h.writeUsageRecordError(w, r, lerr)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = w.Write(out)
 		return
 	}
 }

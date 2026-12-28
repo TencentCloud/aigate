@@ -66,7 +66,8 @@ const (
 
 	// healthPollTimeout 是等待网关 /healthz 就绪的上限。
 	healthPollTimeout = 20 * time.Second
-	// usagePollTimeout 是等待用量异步落库的上限（设计 D7：用量为异步写入，需要轮询）。
+	// usagePollTimeout 是等待异步派生副作用（如 outbox 投影出的日聚合）的上限；
+	// 账本行本身在成功终态前同步入账，新用例直接查库即可。
 	usagePollTimeout = 5 * time.Second
 	// webhookPollTimeout 是等待 webhook 事件投递到达 mock 接收端的上限。
 	webhookPollTimeout = 10 * time.Second
@@ -77,6 +78,8 @@ const (
 	// 每次都从池里随机取一个空闲端口，绝不使用 8080 等默认端口，避免与本机常驻服务冲突。
 	gatewayPortMin = 20000
 	gatewayPortMax = 60999
+	// e2eUserPassword 是 e2e 用例创建用户时统一使用的登录口令。
+	e2eUserPassword = "e2e-user-password"
 )
 
 // e2eHTTPClient 是全部网关请求复用的客户端；超时覆盖连接 + 读取整个响应体。
@@ -149,7 +152,7 @@ func doRequest(t *testing.T, method, url, bearer string, body []byte) (int, []by
 	return resp.StatusCode, respBody
 }
 
-// waitFor 轮询 probe 直到返回 nil 或超时；用于等待异步副作用（健康检查、用量落库）。
+// waitFor 轮询 probe 直到返回 nil 或超时；用于等待异步副作用（健康检查、outbox 派生投影）。
 func waitFor(t *testing.T, desc string, timeout time.Duration, probe func() error) {
 	t.Helper()
 
@@ -248,13 +251,13 @@ func createServiceModel(
 //
 // aigatectl 目前没有 targets 子命令（变更边属于管理面独有能力），因此这里走原生 HTTP；
 // 与其它夹具一样断言 201，失败即 Fatal。
-func createTarget(t *testing.T, baseURL string, serviceModelID, providerModelID int64, scope string, priority int) int64 {
+func createTarget(t *testing.T, baseURL string, serviceModelID, providerModelID int64, priority int) int64 {
 	t.Helper()
 
 	payload := map[string]any{
 		"provider_model_id": providerModelID,
-		"scope":             scope,
 		"priority":          priority,
+		"tier":              "medium",
 		"enabled":           true,
 	}
 	status, body := doRequest(t, http.MethodPost,
@@ -265,21 +268,20 @@ func createTarget(t *testing.T, baseURL string, serviceModelID, providerModelID 
 			serviceModelID, status, body)
 	}
 	var out struct {
-		ID              int64  `json:"id"`
-		ServiceModelID  int64  `json:"service_model_id"`
-		ProviderModelID int64  `json:"provider_model_id"`
-		Scope           string `json:"scope"`
+		ID              int64 `json:"id"`
+		ServiceModelID  int64 `json:"service_model_id"`
+		ProviderModelID int64 `json:"provider_model_id"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil || out.ID == 0 {
 		t.Fatalf("failed to parse the created target: %v, response: %s", err, body)
 	}
-	if out.ServiceModelID != serviceModelID || out.ProviderModelID != providerModelID || out.Scope != scope {
+	if out.ServiceModelID != serviceModelID || out.ProviderModelID != providerModelID {
 		t.Fatalf("the created target does not match the request: %+v", out)
 	}
 	return out.ID
 }
 
-// newDownstream 建「一个上游 + 一个下游名 + 一条 global 边」，返回 (provider id, 下游 id, 下游名)。
+// newDownstream 建「一个上游 + 一个下游名 + 一条关联边」，返回 (provider id, 下游 id, 下游名)。
 //
 // url / modelType 写进 provider-models 载荷，extra 覆盖其它默认字段（如 credential_id、
 // currency、上下文能力等）。下游名按 baseName 生成本进程内唯一值。
@@ -291,13 +293,13 @@ func newDownstream(
 	t.Helper()
 
 	payload := map[string]any{
-		"provider":   "mock",
-		"model_id":   baseName,
-		"model_name": baseName,
-		"url":        url,
-		"model_type": modelType,
-		"quota_day":  -1,
-		"enabled":    true,
+		"provider":       "mock",
+		"model_id":       baseName,
+		"model_name":     baseName,
+		"url":            url,
+		"protocol_types": []string{modelType},
+		"quota_day":      -1,
+		"enabled":        true,
 	}
 	for k, v := range extra {
 		payload[k] = v
@@ -305,7 +307,8 @@ func newDownstream(
 	providerModelID := createModel(t, baseURL, adminToken, payload)
 
 	name := uniqueServiceModelName(baseName)
-	// decision 是当前唯一注册的策略，decision_model_id 是它唯一的必填项。
+	// decision 是当前唯一注册的策略；除 decision_model_id 外 tiers 与 fallback_tier 也是必填项，
+	// 由 decisionTierArgs 统一补齐。
 	// 这里刻意指向候选里的某个 chat 上游：候选只有一个时 selectCandidate 直接短路、
 	// 根本不看配置；候选多于一个时决策调用会因「目标不是决策协议」立刻失败（无网络请求），
 	// 按策略不变量兜底到 (priority, provider_model_id) 最小的候选。两种情形都可预期。
@@ -313,18 +316,30 @@ func newDownstream(
 	// 能力声明（context_window 等）只影响对外的 /v1/models 与预览提示，这里不重复配置：
 	// 默认全为「未声明」，需要能力声明的用例自己建下游名。
 	serviceModelID := createServiceModel(t, baseURL, name, "decision",
-		map[string]any{"decision_model_id": providerModelID}, nil)
-	createTarget(t, baseURL, serviceModelID, providerModelID, "global", 0)
+		decisionTierArgs(providerModelID), nil)
+	createTarget(t, baseURL, serviceModelID, providerModelID, 0)
 	return providerModelID, serviceModelID, name
+}
+
+// decisionTierArgs 返回合法的层级化 decision 策略配置；关联边夹具默认落在 medium 层。
+func decisionTierArgs(decisionModelID int64) map[string]any {
+	return map[string]any{
+		"decision_model_id": decisionModelID,
+		"tiers": []map[string]any{
+			{"id": "simple", "name": "SIMPLE"},
+			{"id": "medium", "name": "MEDIUM"},
+			{"id": "complex", "name": "COMPLEX"},
+		},
+		"fallback_tier": "medium",
+	}
 }
 
 // serviceModelTarget 是关联边列表里本夹具需要的字段。
 type serviceModelTarget struct {
-	ID              int64  `json:"id"`
-	ServiceModelID  int64  `json:"service_model_id"`
-	ProviderModelID int64  `json:"provider_model_id"`
-	Scope           string `json:"scope"`
-	Priority        int    `json:"priority"`
+	ID              int64 `json:"id"`
+	ServiceModelID  int64 `json:"service_model_id"`
+	ProviderModelID int64 `json:"provider_model_id"`
+	Priority        int   `json:"priority"`
 }
 
 // listTargets 读取某下游名的关联边（服务端按 (priority, provider_model_id) 排序）。
@@ -610,16 +625,93 @@ func createGroupWith(t *testing.T, baseURL, name string, extra map[string]any) i
 	return out.ID
 }
 
-// createUser 经 aigatectl 创建用户并返回 id 与一次性访问 token（gk-…）。
+// issueUserToken 以邮箱密码直接走 HTTP 登录，再调用 POST /api/user/token 返回访问
+// token（gk-…）；这两个接口没有对应的 aigatectl 命令，所以不经 CLI 夹具。
+// 新建用户不再由管理员签发 token，用户 token 只能由本人登录后自助生成。
+func issueUserToken(t *testing.T, baseURL, email, password string) string {
+	t.Helper()
+	loginBody := mustJSON(t, map[string]string{"email": email, "password": password})
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/auth/login", bytes.NewReader(loginBody))
+	if err != nil {
+		t.Fatalf("build login request for %q: %v", email, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e2eHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("login %q: %v", email, err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read login response for %q: %v", email, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login %q expected 200, got %d, response: %s", email, resp.StatusCode, body)
+	}
+	var login struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(body, &login); err != nil || login.CSRFToken == "" {
+		t.Fatalf("login response for %q missing csrf_token: %s (err=%v)", email, body, err)
+	}
+	var session *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "aigate_session" {
+			session = c
+			break
+		}
+	}
+	if session == nil {
+		t.Fatalf("login response for %q missing aigate_session cookie", email)
+	}
+
+	tokReq, err := http.NewRequest(http.MethodPost, baseURL+"/api/user/token", nil)
+	if err != nil {
+		t.Fatalf("build user token request for %q: %v", email, err)
+	}
+	tokReq.AddCookie(session)
+	tokReq.Header.Set("X-CSRF-Token", login.CSRFToken)
+	tokResp, err := e2eHTTPClient.Do(tokReq)
+	if err != nil {
+		t.Fatalf("issue user token for %q: %v", email, err)
+	}
+	tokBody, err := io.ReadAll(tokResp.Body)
+	tokResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read user token response for %q: %v", email, err)
+	}
+	if tokResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/user/token for %q expected 200, got %d, response: %s", email, tokResp.StatusCode, tokBody)
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(tokBody, &out); err != nil || !strings.HasPrefix(out.Token, "gk-") {
+		t.Fatalf("POST /api/user/token for %q expected gk- token, got %s (err=%v)", email, tokBody, err)
+	}
+	return out.Token
+}
+
+// createUserEmail 返回 createUser 为用户分配的登录邮箱。
+func createUserEmail(username string) string { return username + "@e2e.test" }
+
+// createUser 经 aigatectl 创建用户，再经 issueUserToken 登录并生成一次性访问 token。
 func createUser(t *testing.T, baseURL, username string, groupID int64) m2UserResponse {
 	t.Helper()
-	payload := map[string]any{"username": username, "role": "user", "group_id": groupID}
+	payload := map[string]any{
+		"username": username, "role": "user", "group_id": groupID,
+		"email": createUserEmail(username), "password": e2eUserPassword,
+	}
 	var u m2UserResponse
 	adminCLI(t, requireEnv(t, envCLIBinKey), baseURL, &u,
 		"users", "create", "--data", "@"+cliDataFile(t, "user.json", payload))
-	if u.ID == 0 || u.Token == "" {
-		t.Fatalf("users create response is missing id/token for %q", username)
+	if u.ID == 0 {
+		t.Fatalf("users create response is missing id for %q", username)
 	}
+	if u.Token != "" {
+		t.Fatalf("users create response must not include a token for %q", username)
+	}
+	u.Token = issueUserToken(t, baseURL, createUserEmail(username), e2eUserPassword)
 	return u
 }
 

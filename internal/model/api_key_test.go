@@ -191,6 +191,44 @@ func TestDeleteAPIKey_CascadesBindings(t *testing.T) {
 	}
 }
 
+// 删除密钥清理其 MCP 服务器与 Agent 授权行，其他密钥的授权不受影响。
+func TestDeleteAPIKey_CleansMCPAndAgentGrants(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+
+	owner := mustCreateUser(t, store, "grant-owner")
+	mcp := mustCreateMCPServer(t, store, "grant_mcp")
+	agent := mustCreateAgent(t, store, "grant-agent")
+	deletedKey, _ := mustCreateAPIKey(t, store, owner.ID)
+	keptKey, _ := mustCreateAPIKey(t, store, owner.ID)
+	for _, keyID := range []uint{deletedKey.ID, keptKey.ID} {
+		if err := store.ReplaceKeyMCPServers(ctx, keyID, []model.APIKeyMCPServer{
+			{MCPServerID: mcp.ID, AllowedTools: "[]"},
+		}); err != nil {
+			t.Fatalf("ReplaceKeyMCPServers(%d): %v", keyID, err)
+		}
+		if err := store.ReplaceKeyAgents(ctx, keyID, []model.APIKeyAgent{{AgentID: agent.ID}}); err != nil {
+			t.Fatalf("ReplaceKeyAgents(%d): %v", keyID, err)
+		}
+	}
+
+	if err := store.DeleteAPIKey(ctx, deletedKey.ID); err != nil {
+		t.Fatalf("DeleteAPIKey: %v", err)
+	}
+	if rows, err := store.ListKeyMCPServers(ctx, deletedKey.ID); err != nil || len(rows) != 0 {
+		t.Fatalf("被删密钥的 MCP 授权 = (%+v, %v), want none", rows, err)
+	}
+	if ok, err := store.HasKeyAgent(ctx, deletedKey.ID, agent.ID); err != nil || ok {
+		t.Fatalf("被删密钥的 Agent 授权 = (%v, %v), want false", ok, err)
+	}
+	if rows, err := store.ListKeyMCPServers(ctx, keptKey.ID); err != nil || len(rows) != 1 {
+		t.Fatalf("其他密钥的 MCP 授权 = (%+v, %v), want 1 row", rows, err)
+	}
+	if ok, err := store.HasKeyAgent(ctx, keptKey.ID, agent.ID); err != nil || !ok {
+		t.Fatalf("其他密钥的 Agent 授权 = (%v, %v), want true", ok, err)
+	}
+}
+
 // ReplaceKeyServiceModels 整体替换（旧绑定清空、新绑定生效），非法绑定被拒绝时保留原绑定。
 func TestReplaceKeyServiceModels(t *testing.T) {
 	store := newTestStore(t)

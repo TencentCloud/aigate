@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	// defaultCallBuffer 是队列容量下限的默认值，与 UsageWriter 口径一致。
+	// defaultCallBuffer 是队列容量下限的默认值，与其它异步写入队列的 256 口径一致。
 	defaultCallBuffer = 256
 	// defaultPruneInterval 是审计行清理周期（保留期见 -mcp-call-retention-days）。
 	defaultPruneInterval = time.Hour
@@ -190,7 +190,7 @@ func connectErrorKind(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return ErrorKindUpstreamTimeout
-	case errors.Is(err, errUpstreamCredential):
+	case errors.Is(err, errUpstreamCredential), errors.Is(err, errUpstreamUnauthorized):
 		return ErrorKindUpstreamError
 	default:
 		return ErrorKindUpstreamUnreachable

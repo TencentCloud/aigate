@@ -61,17 +61,17 @@ func (h *Handler) decideRoute(
 	shape RequestShape,
 	reqBody map[string]any,
 	kind IngressKind,
-) (chosen model.Candidate, result RouteResult, judged bool) {
+) (chosen model.Candidate, result RouteResult, judged bool, err error) {
 	freq := classifyFrequency(router.ClassificationFrequency)
 	if h.routeCache == nil || freq == model.ClassificationFrequencyEveryRequest {
-		chosen, result = h.judgeRoute(ctx, strategy, router, candidates, shape, nil)
-		return chosen, result, true
+		chosen, result, err = h.judgeRoute(ctx, strategy, router, candidates, shape, nil)
+		return chosen, result, true, err
 	}
 	// 无会话头：无法定位会话条目，按每次请求判定（不读写缓存）。
 	session := routeSessionKey(r)
 	if session == "" {
-		chosen, result = h.judgeRoute(ctx, strategy, router, candidates, shape, nil)
-		return chosen, result, true
+		chosen, result, err = h.judgeRoute(ctx, strategy, router, candidates, shape, nil)
+		return chosen, result, true, err
 	}
 
 	// per_message 的轮次判断：续跑才读决策缓存，新一轮直接重判并记录本轮。
@@ -86,18 +86,24 @@ func (h *Handler) decideRoute(
 		if turnID != "" {
 			if prev, ok := h.routeCache.GetTurn(ctx, router.ID, session); !ok || prev != turnID {
 				// 新一轮：不读决策缓存；判定后写回决策与本轮 ID。
-				chosen, result = h.judgeRoute(ctx, strategy, router, candidates, shape, nil)
+				chosen, result, err = h.judgeRoute(ctx, strategy, router, candidates, shape, nil)
+				if err != nil {
+					return chosen, result, true, err
+				}
 				h.routeCache.Set(ctx, router.ID, session, candidateKey(chosen))
 				h.routeCache.SetTurn(ctx, router.ID, session, turnID)
-				return chosen, result, true
+				return chosen, result, true, nil
 			}
 			// 同轮次：续跑，刷新轮次 TTL 后读决策缓存。
 			h.routeCache.SetTurn(ctx, router.ID, session, turnID)
 		} else if newestTurnIsHumanAsk(reqBody) {
 			// 无请求 ID 时按最新活动消息判断：新真人提问视为新一轮。
-			chosen, result = h.judgeRoute(ctx, strategy, router, candidates, shape, nil)
+			chosen, result, err = h.judgeRoute(ctx, strategy, router, candidates, shape, nil)
+			if err != nil {
+				return chosen, result, true, err
+			}
 			h.routeCache.Set(ctx, router.ID, session, candidateKey(chosen))
-			return chosen, result, true
+			return chosen, result, true, nil
 		}
 	}
 
@@ -119,16 +125,20 @@ func (h *Handler) decideRoute(
 				ProviderModelID: c.ProviderModelID,
 				Cause:           "cache_replay",
 				Detail:          map[string]any{"cached_candidate_key": cached},
-			}, false
+			}, false, nil
 		}
 	}
 
-	chosen, result = h.judgeRoute(ctx, strategy, router, candidates, shape, runtime)
+	chosen, result, err = h.judgeRoute(ctx, strategy, router, candidates, shape, runtime)
+	if err != nil {
+		return chosen, result, true, err
+	}
 	h.routeCache.Set(ctx, router.ID, session, candidateKey(chosen))
-	return chosen, result, true
+	return chosen, result, true, nil
 }
 
-// judgeRoute 跑一次策略：按 selectCandidate 的兜底不变量返回候选与结果。
+// judgeRoute 跑一次策略：按 selectCandidate 的兜底不变量返回候选与结果；
+// 记账基础设施失败（errQuotaUnavailable）作为 error 由调用方向上传递。
 // runtime 为 nil 时由本函数按策略是否需要运行态快照现取（判断路径）；调用方已持有快照
 // （缓存命中校验后重判）时直接传入复用，不再重复查询。
 func (h *Handler) judgeRoute(
@@ -138,11 +148,11 @@ func (h *Handler) judgeRoute(
 	candidates []model.Candidate,
 	shape RequestShape,
 	runtime map[uint]CandidateRuntime,
-) (model.Candidate, RouteResult) {
+) (model.Candidate, RouteResult, error) {
 	if runtime == nil {
 		runtime = h.fetchRuntime(ctx, strategy, candidates)
 	}
-	return selectCandidate(ctx, strategy, jsonRaw(router.RoutingStrategyArgs), RouteInput{
+	return selectCandidateWithError(ctx, strategy, jsonRaw(router.RoutingStrategyArgs), RouteInput{
 		ServiceModel: router,
 		Candidates:   candidates,
 		Request:      shape,

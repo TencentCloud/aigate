@@ -32,7 +32,7 @@ func TestDeleteEmptyAutoServiceModelTx(t *testing.T) {
 	t.Run("auto service model with zero edges is deleted", func(t *testing.T) {
 		store := newInternalTestStore(t)
 		m := &AIModel{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-			ProtocolType: ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+			Protocols: []string{ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 		if err := store.CreateProviderModelWithAutoServiceModel(ctx, m, nil); err != nil {
 			t.Fatalf("create provider model: %v", err)
 		}
@@ -84,7 +84,7 @@ func TestDeleteEmptyAutoServiceModelTx(t *testing.T) {
 	t.Run("service model with incoming edge is kept", func(t *testing.T) {
 		store := newInternalTestStore(t)
 		m := &AIModel{Provider: "p", ModelID: "m", ModelName: "M", URL: "https://up/v1",
-			ProtocolType: ModelTypeOpenAI, QuotaDay: -1, Enabled: true}
+			Protocols: []string{ModelTypeOpenAI}, QuotaDay: -1, Enabled: true}
 		if err := store.CreateProviderModelWithAutoServiceModel(ctx, m, nil); err != nil {
 			t.Fatalf("create provider model: %v", err)
 		}
@@ -97,7 +97,7 @@ func TestDeleteEmptyAutoServiceModelTx(t *testing.T) {
 			t.Fatalf("create other service model: %v", err)
 		}
 		if err := store.CreateAIModelTarget(ctx, &AIModelTarget{
-			RouterID: other.ID, UpstreamID: svc.ID, Scope: RouterScopeGlobal, Enabled: true,
+			RouterID: other.ID, UpstreamID: svc.ID, Enabled: true,
 		}); err != nil {
 			t.Fatalf("create incoming target: %v", err)
 		}

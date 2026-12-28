@@ -143,7 +143,7 @@ func responsesRequestToChatWithTools(body []byte) (map[string]any, *messagesTool
 	// text.format → response_format。
 	if text, ok := req["text"].(map[string]any); ok {
 		if format, exists := text["format"]; exists && format != nil {
-			out["response_format"] = format
+			out["response_format"] = responsesTextFormatToChat(format)
 		}
 	}
 	// 扁平 tool → 嵌套 {type:function, function:{...}}（namespace 展平、custom 投影，见上）。
@@ -162,6 +162,23 @@ func responsesRequestToChatWithTools(body []byte) (map[string]any, *messagesTool
 		out["stream_options"] = map[string]any{"include_usage": true}
 	}
 	return out, tools, nil
+}
+
+// responsesTextFormatToChat 把 Responses 的 text.format 转成 Chat Completions 的
+// response_format。json_schema 在 Responses 里是扁平结构（name/schema/strict/description
+// 与 type 同级），Chat Completions 要求把它们收进 json_schema 子对象；其余类型保持原样。
+func responsesTextFormatToChat(format any) any {
+	obj, ok := format.(map[string]any)
+	if !ok || obj["type"] != "json_schema" {
+		return format
+	}
+	schema := map[string]any{}
+	for _, key := range []string{"name", "schema", "strict", "description"} {
+		if v, exists := obj[key]; exists {
+			schema[key] = v
+		}
+	}
+	return map[string]any{"type": "json_schema", "json_schema": schema}
 }
 
 // responsesItemsToMessages 把 Responses input item 数组转换为 chat messages。
@@ -577,14 +594,14 @@ func responsesToolChoiceToChat(v any, tools *messagesToolContext) any {
 // --- 响应方向：chat → responses ---
 
 // chatResponseToResponses 把 chat completion 响应体转换为 Responses 响应体。
-// requestedModel 是客户端请求的模型名（回显）；respID 是网关生成的 resp_... ID。
-func chatResponseToResponses(chatBody []byte, requestedModel, respID string) ([]byte, error) {
-	return chatResponseToResponsesWithTools(chatBody, requestedModel, respID, nil)
+// meta 提供网关身份字段（id/model/store）与需回显的请求字段。
+func chatResponseToResponses(chatBody []byte, meta responsesMeta) ([]byte, error) {
+	return chatResponseToResponsesWithTools(chatBody, meta, nil)
 }
 
 // chatResponseToResponsesWithTools 同 chatResponseToResponses；tools 是请求转换时建立的工具映射，
 // 用于把上游 tool_calls 的扁平名还原成带 namespace 的 function_call 或 custom_tool_call（nil 时按名字原样输出 function_call）。
-func chatResponseToResponsesWithTools(chatBody []byte, requestedModel, respID string, tools *messagesToolContext) ([]byte, error) {
+func chatResponseToResponsesWithTools(chatBody []byte, meta responsesMeta, tools *messagesToolContext) ([]byte, error) {
 	if tools == nil {
 		tools = newMessagesToolContext(nil, true)
 	}
@@ -594,22 +611,10 @@ func chatResponseToResponsesWithTools(chatBody []byte, requestedModel, respID st
 	}
 
 	finishReason, _ := choice["finish_reason"].(string)
-	out := map[string]any{
-		"id":     respID,
-		"object": respObjectResponse,
-		"model":  requestedModel,
-		"status": respStatusCompleted,
-		"output": []any{},
-	}
-	// finish_reason="length" → incomplete（截断必须显式告知，不静默当作成功）。
-	if finishReason == "length" {
-		out["status"] = respStatusIncomplete
-		out["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
-	}
-
+	status, incompleteReason := responsesFinishReasonStatus(finishReason)
+	output := []any{}
 	message, _ := choice["message"].(map[string]any)
 	if message != nil {
-		output := []any{}
 		if text := responsesMessageText(message["content"]); text != "" {
 			output = append(output, responsesMessageItem(text))
 		}
@@ -631,12 +636,28 @@ func chatResponseToResponsesWithTools(chatBody []byte, requestedModel, respID st
 			}
 			output = append(output, tools.responseToolCallItem(prefix+randomHex(), callID, name, arguments))
 		}
-		out["output"] = output
 	}
+	var outUsage map[string]any
 	if usage != nil {
-		out["usage"] = responsesUsageFromChat(usage)
+		outUsage = responsesUsageFromChat(usage)
+	}
+	out := buildResponsesResponse(meta, status, output, outUsage)
+	if incompleteReason != "" {
+		out["incomplete_details"] = map[string]any{"reason": incompleteReason}
 	}
 	return json.Marshal(out)
+}
+
+// responsesFinishReasonStatus 把 chat 的 finish_reason 映射为 Responses 终态与
+// incomplete_details.reason；正常结束返回 completed 与空原因。
+func responsesFinishReasonStatus(finishReason string) (status, incompleteReason string) {
+	switch finishReason {
+	case "length":
+		return respStatusIncomplete, "max_output_tokens"
+	case "content_filter":
+		return respStatusIncomplete, "content_filter"
+	}
+	return respStatusCompleted, ""
 }
 
 // responsesChatChoice 解析 chat 响应并取首个 choice。
@@ -704,7 +725,7 @@ func responsesUsageFromChat(usage map[string]any) map[string]any {
 	if details, ok := usage["completion_tokens_details"].(map[string]any); ok {
 		out["output_tokens_details"] = map[string]any{"reasoning_tokens": responsesInt(details, "reasoning_tokens")}
 	}
-	return out
+	return normalizeResponsesUsage(out)
 }
 
 // responsesInt 取对象中的整数字段，缺失或非数值时返回 0。
@@ -746,6 +767,10 @@ type responsesStreamTranslator struct {
 	flusher http.Flusher
 	model   string
 	respID  string
+	// meta 保存本请求的身份字段与回显字段，事件与终态 response 都据此归一化。
+	meta responsesMeta
+	// seq 是下一个写出事件使用的 sequence_number（每个流从 0 开始递增）。
+	seq int
 	// tools 是请求转换时建立的工具映射，用于把 tool_calls 的扁平名还原成
 	// 带 namespace 的 function_call 或 custom_tool_call（永不为 nil）。
 	tools *messagesToolContext
@@ -830,20 +855,20 @@ type responsesStreamItem struct {
 // responsesMissingToolIndex 是「chat tool_calls[] 未带 index」时使用的合成键（真实 index 恒 >= 0）。
 const responsesMissingToolIndex = -1
 
-// newResponsesStreamTranslator 创建流式翻译器；model 为客户端请求的模型名，respID 为网关生成的响应 ID。
+// newResponsesStreamTranslator 创建流式翻译器；meta 提供响应 id/model/store 与回显字段。
 func newResponsesStreamTranslator(
 	w http.ResponseWriter,
 	flusher http.Flusher,
-	model, respID string,
+	meta responsesMeta,
 ) *responsesStreamTranslator {
-	return newResponsesStreamTranslatorWithTools(w, flusher, model, respID, nil)
+	return newResponsesStreamTranslatorWithTools(w, flusher, meta, nil)
 }
 
 // newResponsesStreamTranslatorWithTools 同 newResponsesStreamTranslator，附带请求的工具映射（可为 nil）。
 func newResponsesStreamTranslatorWithTools(
 	w http.ResponseWriter,
 	flusher http.Flusher,
-	model, respID string,
+	meta responsesMeta,
 	tools *messagesToolContext,
 ) *responsesStreamTranslator {
 	if tools == nil {
@@ -852,8 +877,9 @@ func newResponsesStreamTranslatorWithTools(
 	return &responsesStreamTranslator{
 		w:         w,
 		flusher:   flusher,
-		model:     model,
-		respID:    respID,
+		model:     meta.Model,
+		respID:    meta.ID,
+		meta:      meta,
 		tools:     tools,
 		callItems: map[int]*responsesStreamItem{},
 	}
@@ -1181,7 +1207,12 @@ func (t *responsesStreamTranslator) finalize() {
 		slog.Warn("responses stream: finish_reason=tool_calls but no function_call item was synthesized",
 			"response_id", t.respID, "model", t.model)
 	}
-	t.emitTerminal("response.completed", t.responseBody(t.finalStatus(), output))
+	status := t.finalStatus()
+	eventType := "response.completed"
+	if status == respStatusIncomplete {
+		eventType = "response.incomplete"
+	}
+	t.emitTerminal(eventType, t.responseBody(status, output))
 }
 
 // emitTerminal 缓存并写出终态事件（response.completed / response.failed）。
@@ -1197,6 +1228,8 @@ func (t *responsesStreamTranslator) finalize() {
 // 编码失败**不能静默**（C-1）：否则这一轮既不落库也没有任何日志，previous_response_id
 // 表现为莫名其妙的 404。失败时记 Error，并把该轮标记为合成收尾（保证不被当作正常轮落库）。
 func (t *responsesStreamTranslator) emitTerminal(eventType string, response map[string]any) {
+	// 终态 response 先归一化再序列化：落库体与客户端看到的事件同源且满足契约。
+	normalizeResponsesResponse(response, t.meta)
 	// 先缓存**原始** response 的 JSON 原文供有状态路径落库（与写出的事件同源，避免二次构造漂移）。
 	//
 	// 两条写入约束（不变式：落库内容必须等于客户端所见）：
@@ -1239,8 +1272,11 @@ func (t *responsesStreamTranslator) emitTerminal(eventType string, response map[
 
 // responsesTerminalStatusOf 把终态事件名映射为 status 取值。
 func responsesTerminalStatusOf(eventType string) string {
-	if eventType == "response.failed" {
+	switch eventType {
+	case "response.failed":
 		return respStatusFailed
+	case "response.incomplete":
+		return respStatusIncomplete
 	}
 	return respStatusCompleted
 }
@@ -1356,12 +1392,11 @@ func (t *responsesStreamTranslator) callItemFull(item *responsesStreamItem, args
 	return t.tools.responseToolCallItem(item.id, item.callID, item.name, args)
 }
 
-// finalStatus 返回终态：finish_reason="length" → incomplete，其余（含 tool_calls）→ completed。
+// finalStatus 返回终态：finish_reason 为 length / content_filter → incomplete，
+// 其余（含 tool_calls）→ completed。
 func (t *responsesStreamTranslator) finalStatus() string {
-	if t.finishReason == "length" {
-		return respStatusIncomplete
-	}
-	return respStatusCompleted
+	status, _ := responsesFinishReasonStatus(t.finishReason)
+	return status
 }
 
 // finalOutput 按 output_index 顺序返回终态 output 数组（无 item 时为空数组）。
@@ -1391,19 +1426,16 @@ func responsesMessageItemFull(id, text, status string) map[string]any {
 
 // responseBody 构造事件载荷里的 response 对象。
 func (t *responsesStreamTranslator) responseBody(status string, output []any) map[string]any {
-	body := map[string]any{
-		"id":     t.respID,
-		"object": respObjectResponse,
-		"model":  t.model,
-		"status": status,
-		"output": output,
-	}
-	if status == respStatusIncomplete {
-		body["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
-	}
-	// usage 只在终态可用（上游末片才有），进行中事件不携带。
+	// usage 只在终态可用（上游末片才有），进行中事件由 buildResponsesResponse 置为 null。
+	var usage map[string]any
 	if t.usage != nil {
-		body["usage"] = responsesUsageFromChat(t.usage)
+		usage = responsesUsageFromChat(t.usage)
+	}
+	body := buildResponsesResponse(t.meta, status, output, usage)
+	if status == respStatusIncomplete {
+		if _, reason := responsesFinishReasonStatus(t.finishReason); reason != "" {
+			body["incomplete_details"] = map[string]any{"reason": reason}
+		}
 	}
 	return body
 }
@@ -1443,6 +1475,9 @@ func (t *responsesStreamTranslator) emit(eventType string, payload map[string]an
 
 // writeEvent 是唯一的事件写出路径：设响应头 → 写 event/data 行 → flush → 按需置 wrote。
 func (t *responsesStreamTranslator) writeEvent(eventType string, payload map[string]any, markWrote bool) {
+	// 所有事件统一在这里归一化（补 sequence_number / 必填字段 / 嵌套 response 字段），
+	// 并为每个实际写出的事件递增编号。
+	normalizeResponsesEvent(payload, t.seq, t.meta)
 	data, err := json.Marshal(payload)
 	if err != nil {
 		// 不能静默丢事件：至少留下可定位的日志。终态事件的额外降级见 emitTerminal。
@@ -1452,6 +1487,7 @@ func (t *responsesStreamTranslator) writeEvent(eventType string, payload map[str
 	}
 	t.ensureSSEHeaders()
 	fmt.Fprintf(t.w, "event: %s\ndata: %s\n\n", eventType, data)
+	t.seq++
 	if markWrote {
 		t.wrote = true
 	}

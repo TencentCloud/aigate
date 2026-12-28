@@ -14,11 +14,14 @@
 package provider
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestSSRFSafeClientForMCP 校验 MCP 上游所需的 client 形态：不设 client 级超时
@@ -92,5 +95,63 @@ func TestSSRFSafeClientRedirectStrip(t *testing.T) {
 	resp.Body.Close()
 	if crossHostAuth != "" {
 		t.Fatalf("cross-host redirect leaked Authorization: %q", crossHostAuth)
+	}
+}
+
+// TestSSRFSafeDialContextExport 覆盖导出的安全拨号器：严格模式拒绝回环目标，
+// 放行私网后可连到 loopback 监听，永久拒绝集（云元数据）在任何配置下都拒绝。
+func TestSSRFSafeDialContextExport(t *testing.T) {
+	SetAllowPrivateUpstreams(false)
+	t.Cleanup(func() { SetAllowPrivateUpstreams(false) })
+
+	// 严格模式：回环目标在拨号层被拒绝。
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	conn, err := SSRFSafeDialContext(ctx, "tcp", "127.0.0.1:1")
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if err == nil || !errors.Is(err, errSSRFBlocked) {
+		t.Fatalf("strict dial error = %v, want errSSRFBlocked", err)
+	}
+
+	// 永久拒绝集：即使放行私网也必须拦截（云元数据地址）。
+	SetAllowPrivateUpstreams(true)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel2()
+	conn, err = SSRFSafeDialContext(ctx2, "tcp", "169.254.169.254:25")
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if err == nil || !errors.Is(err, errSSRFBlocked) {
+		t.Fatalf("metadata dial error = %v, want errSSRFBlocked", err)
+	}
+
+	// 放行私网：loopback 监听应可连通。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		accepted <- c
+	}()
+	ctx3, cancel3 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel3()
+	conn, err = SSRFSafeDialContext(ctx3, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("allow-private dial: %v", err)
+	}
+	defer conn.Close()
+	select {
+	case c := <-accepted:
+		if c == nil {
+			t.Fatal("listener accept returned nil connection")
+		}
+		_ = c.Close()
+	case <-time.After(time.Second):
+		t.Fatal("listener did not accept dialed connection")
 	}
 }

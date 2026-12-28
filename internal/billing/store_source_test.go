@@ -172,6 +172,63 @@ func TestStoreSource_CalendarFromRows(t *testing.T) {
 	}
 }
 
+// 负偏移时区下计费日历按日期标签生效，峰谷工作日判断不因二次换算错位。
+func TestStoreSource_CalendarWorkdayNegativeOffsetTimezone(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	prev := model.BusinessLocation()
+	model.SetLocation(loc)
+	t.Cleanup(func() { model.SetLocation(prev) })
+
+	holiday, err := model.ParseDateLabel("2026-10-01") // 周四
+	if err != nil {
+		t.Fatalf("parse holiday: %v", err)
+	}
+	makeup, err := model.ParseDateLabel("2026-10-03") // 周六
+	if err != nil {
+		t.Fatalf("parse makeup: %v", err)
+	}
+	if err := store.UpsertBillingCalendarDays(ctx, []model.BillingCalendarDay{
+		{Date: holiday, IsWorkday: false},
+		{Date: makeup, IsWorkday: true},
+	}); err != nil {
+		t.Fatalf("upsert calendar: %v", err)
+	}
+
+	sched, err := billing.ParsePeakSchedule(`{"timezone":"America/New_York","windows":[{"workdays":true,"start":"09:00","end":"12:00"}]}`)
+	if err != nil {
+		t.Fatalf("ParsePeakSchedule: %v", err)
+	}
+	src := billing.NewStoreSource(store)
+	cases := []struct {
+		label    string
+		day      int
+		wantPeak bool
+	}{
+		{label: "周四登记为节假日", day: 1, wantPeak: false},
+		{label: "周五未登记工作日", day: 2, wantPeak: true},
+		{label: "周六登记为调休上班", day: 3, wantPeak: true},
+		{label: "周日未登记", day: 4, wantPeak: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			when := time.Date(2026, time.October, tc.day, 10, 0, 0, 0, loc)
+			cal, err := src.Calendar(ctx, when.Add(-48*time.Hour), when)
+			if err != nil {
+				t.Fatalf("Calendar: %v", err)
+			}
+			peak, evaluable := billing.IsPeak(when, sched, cal)
+			if !evaluable || peak != tc.wantPeak {
+				t.Fatalf("IsPeak(%s) = (%v, %v), want (%v, true)", when.Format(time.RFC3339), peak, evaluable, tc.wantPeak)
+			}
+		})
+	}
+}
+
 // 失效粒度：清模型行缓存必须同时清价目缓存，且互不牵连其他模型。
 func TestStoreSource_InvalidateModelClearsRowAndPrices(t *testing.T) {
 	store := newTestStore(t)
@@ -299,6 +356,151 @@ func TestStoreSource_PlatformCurrencyCacheAndInvalidate(t *testing.T) {
 	src.InvalidatePlatformCurrency()
 	if got, _ := src.PlatformCurrency(ctx); got != "USD" {
 		t.Fatalf("platform after invalidate = %q, want USD", got)
+	}
+}
+
+// 多副本收敛：TTL 内命中本地缓存（其它副本的管理面写入不可见），过期后重新读取存储；
+// 本进程显式 Invalidate* 仍立即生效（由上面各用例覆盖）。
+func TestStoreSource_CacheExpiresAfterTTL(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	src := billing.NewStoreSource(store, billing.WithStoreSourceClock(clock))
+
+	m := &model.AIModel{ModelType: model.AIModelKindUp, ModelID: "m", URL: "https://x", Currency: "CNY",
+		EnablePeakPricing: false, UseUpstreamCost: true}
+	if err := store.CreateProviderModel(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateProviderModelPrice(ctx, &model.AIModelPrice{ProviderModelID: m.ID, Currency: "CNY",
+		EffectiveAt: now, BaseOutputNanos: 1_000_000}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateCurrencyRate(ctx, &model.CurrencyRate{FromCurrency: "USD", ToCurrency: "CNY",
+		EffectiveAt: now, RateMicros: 7_000_000}); err != nil {
+		t.Fatal(err)
+	}
+	day := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	if err := store.UpsertBillingCalendarDays(ctx, []model.BillingCalendarDay{{Date: day, IsWorkday: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 预热四个缓存。
+	mi, err := src.Model(ctx, m.ID)
+	if err != nil || mi.Currency != "CNY" || mi.EnablePeak || !mi.UseUpstreamCost {
+		t.Fatalf("initial model = %+v err=%v", mi, err)
+	}
+	if got, _ := src.Prices(ctx, m.ID); len(got) != 1 {
+		t.Fatalf("initial prices = %d", len(got))
+	}
+	if got, _ := src.Rate(ctx, "USD", "CNY"); len(got) != 1 {
+		t.Fatalf("initial rates = %d", len(got))
+	}
+	if got, err := src.Calendar(ctx, day.AddDate(0, 0, -1), day.AddDate(0, 0, 1)); err != nil || !got.IsWorkday(day) {
+		t.Fatalf("initial calendar workday=%v err=%v", got.IsWorkday(day), err)
+	}
+	if got, err := src.PlatformCurrency(ctx); err != nil || got != "CNY" {
+		t.Fatalf("initial platform = %q err=%v", got, err)
+	}
+
+	// 模拟另一副本直接写存储：本副本无 Invalidate* 调用。
+	if _, err := store.UpdateProviderModel(ctx, m.ID, map[string]any{
+		"currency": "USD", "enable_peak_pricing": true, "use_upstream_cost": false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateProviderModelPrice(ctx, &model.AIModelPrice{ProviderModelID: m.ID, Currency: "USD",
+		EffectiveAt: now.Add(time.Hour), BaseOutputNanos: 2_000_000}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateCurrencyRate(ctx, &model.CurrencyRate{FromCurrency: "USD", ToCurrency: "CNY",
+		EffectiveAt: now.Add(24 * time.Hour), RateMicros: 7_100_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertBillingCalendarDays(ctx, []model.BillingCalendarDay{{Date: day, IsWorkday: false}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSettings(ctx, map[string]any{"platform_currency": "USD"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 过期前：仍命中本地缓存。
+	now = now.Add(billing.DefaultStoreSourceTTL - time.Second)
+	if mi, _ := src.Model(ctx, m.ID); mi.Currency != "CNY" || mi.EnablePeak || !mi.UseUpstreamCost {
+		t.Fatalf("model must stay cached before TTL, got %+v", mi)
+	}
+	if got, _ := src.Prices(ctx, m.ID); len(got) != 1 {
+		t.Fatalf("prices must stay cached before TTL, got %d", len(got))
+	}
+	if got, _ := src.Rate(ctx, "USD", "CNY"); len(got) != 1 {
+		t.Fatalf("rates must stay cached before TTL, got %d", len(got))
+	}
+	if got, _ := src.Calendar(ctx, day.AddDate(0, 0, -1), day.AddDate(0, 0, 1)); !got.IsWorkday(day) {
+		t.Fatal("calendar must stay cached before TTL")
+	}
+	if got, _ := src.PlatformCurrency(ctx); got != "CNY" {
+		t.Fatalf("platform must stay cached before TTL, got %q", got)
+	}
+
+	// 过期后：重新读取存储，看到另一副本的写入。
+	now = now.Add(2 * time.Second)
+	if mi, _ := src.Model(ctx, m.ID); mi.Currency != "USD" || !mi.EnablePeak || mi.UseUpstreamCost {
+		t.Fatalf("model after expiry = %+v, want USD/peak/no-upstream", mi)
+	}
+	if got, _ := src.Prices(ctx, m.ID); len(got) != 2 {
+		t.Fatalf("prices after expiry = %d, want 2", len(got))
+	}
+	if got, _ := src.Rate(ctx, "USD", "CNY"); len(got) != 2 {
+		t.Fatalf("rates after expiry = %d, want 2", len(got))
+	}
+	if got, _ := src.Calendar(ctx, day.AddDate(0, 0, -1), day.AddDate(0, 0, 1)); got.IsWorkday(day) {
+		t.Fatal("calendar after expiry must see holiday override")
+	}
+	if got, _ := src.PlatformCurrency(ctx); got != "USD" {
+		t.Fatalf("platform after expiry = %q, want USD", got)
+	}
+}
+
+// 短 TTL 与 ttl<=0 的收敛语义：TTL 内命中本地缓存，过期后重读；非正 TTL 写入即过期，
+// 等价于不缓存，每次读取都能看到其它进程刚写入的值。
+func TestStoreSource_ShortTTLAndNonPositiveTTL(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	m := &model.AIModel{ModelType: model.AIModelKindUp, ModelID: "m", URL: "https://x", Currency: "CNY"}
+	if err := store.CreateProviderModel(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	setCurrency := func(cur string) {
+		t.Helper()
+		if _, err := store.UpdateProviderModel(ctx, m.ID, map[string]any{"currency": cur}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	short := billing.NewStoreSource(store, billing.WithStoreSourceClock(clock), billing.WithStoreSourceTTL(time.Second))
+	if mi, err := short.Model(ctx, m.ID); err != nil || mi.Currency != "CNY" {
+		t.Fatalf("short TTL initial model = %+v err=%v", mi, err)
+	}
+	setCurrency("USD")
+	now = now.Add(500 * time.Millisecond)
+	if mi, err := short.Model(ctx, m.ID); err != nil || mi.Currency != "CNY" {
+		t.Fatalf("short TTL within cache model = %+v err=%v, want CNY", mi, err)
+	}
+	now = now.Add(time.Second)
+	if mi, err := short.Model(ctx, m.ID); err != nil || mi.Currency != "USD" {
+		t.Fatalf("short TTL after expiry model = %+v err=%v, want USD", mi, err)
+	}
+
+	zero := billing.NewStoreSource(store, billing.WithStoreSourceClock(clock), billing.WithStoreSourceTTL(0))
+	if mi, err := zero.Model(ctx, m.ID); err != nil || mi.Currency != "USD" {
+		t.Fatalf("zero TTL initial model = %v err=%v", mi, err)
+	}
+	setCurrency("CNY")
+	if mi, err := zero.Model(ctx, m.ID); err != nil || mi.Currency != "CNY" {
+		t.Fatalf("zero TTL after write model = %+v err=%v, want CNY (must not cache)", mi, err)
 	}
 }
 

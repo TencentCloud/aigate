@@ -11,7 +11,19 @@ import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
 
-const EVENT_TYPES = ["request.completed", "quota.exceeded", "key.disabled", "key.expired"];
+// 与后端 internal/event/event.go 定义的事件类型保持一致，供管理端按需订阅。
+const EVENT_TYPES = [
+  "request.completed",
+  "quota.exceeded",
+  "quota.soft_exceeded",
+  "key.disabled",
+  "key.expired",
+  "guardrail.blocked",
+  "guardrail.flagged",
+  "guardrail.error",
+  "alert.triggered",
+  "alert.resolved",
+];
 
 export function WebhooksPage() {
   const { t } = useI18n();
@@ -45,7 +57,7 @@ export function WebhooksPage() {
           <Button variant="ghost" onClick={() => setEditing(w)}>
             {t("common.edit")}
           </Button>
-          <Button variant="ghost" className="text-red-600" onClick={() => setDeleting(w)}>
+          <Button variant="danger-ghost" onClick={() => setDeleting(w)}>
             {t("common.delete")}
           </Button>
         </div>
@@ -65,12 +77,7 @@ export function WebhooksPage() {
           columns={columns}
           rows={list.data?.webhooks ?? []}
           rowKey={(w) => w.id}
-          empty={
-            <EmptyState
-              title={t("webhook.emptyTitle")}
-              action={<Button onClick={() => setCreating(true)}>{t("webhook.new")}</Button>}
-            />
-          }
+          empty={<EmptyState title={t("webhook.emptyTitle")} />}
         />
       )}
 
@@ -103,15 +110,24 @@ function WebhookDrawer({ webhook, onClose }: { webhook: Webhook | null; onClose:
   const { t } = useI18n();
   const [name, setName] = useState(webhook?.name ?? "");
   const [url, setUrl] = useState(webhook?.url ?? "");
-  const [secret, setSecret] = useState(webhook?.secret ?? "");
+  // secret 只写不读回：GET 返回的是掩码，不能回填进输入框，否则保存时会覆盖真实密钥。
+  const [secret, setSecret] = useState("");
   const [events, setEvents] = useState<string[]>(webhook?.event_types ?? []);
   const [enabled, setEnabled] = useState(webhook?.enabled ?? true);
 
-  const save = useApiMutation([["webhooks"]], () =>
-    api(webhook ? "/admin/webhooks/" + webhook.id : "/admin/webhooks", {
-      method: webhook ? "PUT" : "POST",
-      body: JSON.stringify({ name, url, secret, event_types: events, enabled }),
-    }), { onSuccess: onClose });
+  const save = useApiMutation(
+    [["webhooks"]],
+    () => {
+      const body: Record<string, unknown> = { name, url, event_types: events, enabled };
+      // 留空表示保持原密钥（后端把空串/缺省视为保留），仅在显式输入时提交新值。
+      if (secret !== "") body.secret = secret;
+      return api(webhook ? "/admin/webhooks/" + webhook.id : "/admin/webhooks", {
+        method: webhook ? "PUT" : "POST",
+        body: JSON.stringify(body),
+      });
+    },
+    { onSuccess: onClose },
+  );
 
   return (
     <Drawer
@@ -136,8 +152,18 @@ function WebhookDrawer({ webhook, onClose }: { webhook: Webhook | null; onClose:
         <Field label={t("webhook.url")}>
           <Input value={url} onChange={(e) => setUrl(e.target.value)} />
         </Field>
-        <Field label={t("webhook.secret")}>
-          <Input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} />
+        <Field
+          label={t("webhook.secret")}
+          hint={webhook ? t("webhook.secretEditHint") : undefined}
+          hintId={webhook ? "webhook-secret-hint" : undefined}
+        >
+          <Input
+            type="password"
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+            data-testid="webhook-secret"
+            aria-describedby={webhook ? "webhook-secret-hint" : undefined}
+          />
         </Field>
         <div>
           <div className="mb-1 text-sm font-medium text-slate-700">{t("webhook.events")}</div>

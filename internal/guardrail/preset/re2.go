@@ -36,7 +36,7 @@ package preset
 //     再在扫描期用 Unicode 语义在每个命中的起止位置重放边界判定；结尾边界不成立时
 //     按 Python 的回溯语义枚举更短的结尾（见 boundaryPattern.FindAll）。
 //
-//     该做法的前提是「模式里所有 `\b` 都只出现在最外层分支的首/尾」——这正是保留的 14 条
+//     该做法的前提是「模式里所有 `\b` 都只出现在最外层分支的首/尾」——这正是保留的 15 条
 //     数据的形状（credit_card 的分支都位于交替分支
 //     两端）。newBoundaryPattern 在加载期逐分支校验这个不变式，不满足就 panic，
 //     因此上游数据变化时不会静默退化。
@@ -128,7 +128,7 @@ func unwrapOuterGroup(pattern string) string {
 			return pattern
 		}
 		// 去掉 "(?:)" 或 "()" 包装；开括号内部若带 (?i) 这类全局标志则不能剥，
-		// 这 14 条数据里没有出现，直接保留（保守处理：只有 `(?:` 或 `(` 开头才剥）。
+		// 这 15 条数据里没有出现，保守处理：只有 `(?:` 或 `(` 开头才剥。
 		inner := pattern[1:end]
 		switch {
 		case strings.HasPrefix(inner, "?:"):
@@ -240,7 +240,7 @@ func translatePythonClasses(pattern string) string {
 			}
 			if inClass {
 				// 字符类内部要用不含方括号的形式；反义写在类里没有意义，
-				// 这 14 条数据里也没有出现，遇到时保持原样交给 RE2 报错。
+				// 这 15 条数据里也没有出现，遇到时保持原样交给 RE2 报错。
 				switch esc {
 				case 'd':
 					out.WriteString(`\p{Nd}`)
@@ -290,6 +290,10 @@ type boundaryBranch struct {
 // 分支顺序与 Python 交替式的 leftmost-first 语义一致。
 type boundaryPattern struct {
 	branches []boundaryBranch
+	// allRequireLead 表示每个分支在起点都有 `\b`。此时只有满足边界的位置才可能
+	// 成为有效起点，扫描失败后可直接跳到下一个边界位置，不必逐字节枚举中间位置
+	// （超长连续数字/字母串里中间每个位置边界都不成立）。
+	allRequireLead bool
 }
 
 // newBoundaryPattern 编译一条 patterns.json 里的正则。
@@ -324,12 +328,14 @@ func newBoundaryPattern(name, pattern string) *boundaryPattern {
 	}
 
 	branches := make([]boundaryBranch, 0, len(branchNodes))
+	allRequireLead := true
 	for idx, node := range branchNodes {
 		branchSource := sources[idx]
 		lead, trail, ok := branchBoundaries(node)
 		if !ok {
 			panic(fmt.Sprintf("preset: pattern %q 的 \\b 不在分支首/尾，无法用扫描期边界重放等价实现", name))
 		}
+		allRequireLead = allRequireLead && lead
 		source := strings.ReplaceAll(translatePythonClasses(branchSource), `\b`, "")
 		compiled, cerr := regexp.Compile("(?i)" + source)
 		if cerr != nil {
@@ -346,7 +352,7 @@ func newBoundaryPattern(name, pattern string) *boundaryPattern {
 			requireTrail: trail,
 		})
 	}
-	return &boundaryPattern{branches: branches}
+	return &boundaryPattern{branches: branches, allRequireLead: allRequireLead}
 }
 
 // branchBoundaries 返回一个分支首 / 尾是否有 \b；ok=false 表示存在「不在首 / 尾」的 \b。
@@ -463,40 +469,91 @@ func (b *boundaryPattern) FindAll(text string) []Span {
 //     例如 au_medicare 的 `\d{4}\s?\d{5}\s?\d{1}|\d{11}` 失败后落到 11 位分支）。
 //
 // 前缀边界不成立时该起点对整条分支都不成立（\b 是零宽断言），换下一分支。
+//
+// 某个起点所有分支都不成立时，起点至少后移一个字节再试。这里用循环推进起点而不是
+// 尾递归：Go 没有尾调用优化，逐字节递归在超长数字串上会不断加深调用栈直到溢出崩溃。
+// 循环每轮 start 至少递增 1，最多 len(text)-pos 轮，内存占用恒定。每个分支缓存
+// 「当前 pos 之后的最左命中起点」：pos 未越过该起点时复用，避免每轮重复扫描整段
+// 剩余文本；pos 越过它或首次扫描时才重算，且已无命中的分支之后也不会再有命中。
+// 若全部分支都要求前导 `\b`（15 条预置数据均如此），失败后可跳到下一个边界位置，
+// 跳过不可能成为有效起点的中间位置。
 func (b *boundaryPattern) findFrom(text string, pos int) (start, end int, ok bool) {
-	start = -1
-	for _, br := range b.branches {
-		loc := br.re.FindStringIndex(text[pos:])
-		if loc == nil {
-			continue
-		}
-		if candidate := pos + loc[0]; start < 0 || candidate < start {
-			start = candidate
-		}
+	// 每个分支的缓存：start<0 表示从已扫描位置起再无命中。
+	type branchMatch struct {
+		start, end int
+		known      bool
 	}
-	if start < 0 {
-		return 0, 0, false
-	}
+	matches := make([]branchMatch, len(b.branches))
+	for pos < len(text) {
+		start = -1
+		for i, br := range b.branches {
+			if !matches[i].known || (matches[i].start >= 0 && matches[i].start < pos) {
+				if loc := br.re.FindStringIndex(text[pos:]); loc != nil {
+					matches[i] = branchMatch{start: pos + loc[0], end: pos + loc[1], known: true}
+				} else {
+					matches[i] = branchMatch{start: -1, end: -1, known: true}
+				}
+			}
+			if matches[i].start >= 0 && (start < 0 || matches[i].start < start) {
+				start = matches[i].start
+			}
+		}
+		if start < 0 {
+			return 0, 0, false
+		}
 
-	for _, br := range b.branches {
-		loc := br.re.FindStringIndex(text[start:])
-		if loc == nil || loc[0] != 0 {
-			continue
+		for i, br := range b.branches {
+			if matches[i].start != start {
+				continue
+			}
+			if br.requireLead && !wordBoundaryAt(text, start) {
+				continue
+			}
+			firstEnd := matches[i].end
+			if !br.requireTrail || wordBoundaryAt(text, firstEnd) {
+				return start, firstEnd, true
+			}
+			if other, found := b.backtrackEnd(br, text, start); found {
+				return start, other, true
+			}
 		}
-		if br.requireLead && !wordBoundaryAt(text, start) {
-			continue
-		}
-		firstEnd := start + loc[1]
-		if !br.requireTrail || wordBoundaryAt(text, firstEnd) {
-			return start, firstEnd, true
-		}
-		if other, found := b.backtrackEnd(br, text, start); found {
-			return start, other, true
+
+		// 该起点无分支成立：推进到下一个可成为有效起点的位置。
+		pos = start + 1
+		if b.allRequireLead {
+			// 剩余分支都要求前导 `\b`，非边界位置不可能命中，直接跳过。
+			pos = nextWordBoundary(text, pos)
 		}
 	}
+	return 0, 0, false
+}
 
-	// 该起点无分支成立：后移一个字节继续。
-	return b.findFrom(text, start+1)
+// nextWordBoundary 返回 >= pos 的首个满足 `\b` 的字节位置；之后不存在则返回 len(text)。
+func nextWordBoundary(text string, pos int) int {
+	for pos < len(text) {
+		before, after := byte(0), text[pos]
+		if pos > 0 {
+			before = text[pos-1]
+		}
+		// 两侧都是 ASCII 字节时直接按 ASCII 单词字符判断，避开 rune 解码。
+		if before < utf8.RuneSelf && after < utf8.RuneSelf {
+			if isASCIIWordByte(before) != isASCIIWordByte(after) {
+				return pos
+			}
+			pos++
+			continue
+		}
+		if wordBoundaryAt(text, pos) {
+			return pos
+		}
+		pos++
+	}
+	return len(text)
+}
+
+// isASCIIWordByte 判断 ASCII 字节是否属于 Python \w（字母、数字、下划线）。
+func isASCIIWordByte(b byte) bool {
+	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
 // backtrackEnd 在 [start, runEnd] 内按结尾从长到短找第一个「能完整匹配该分支且
@@ -555,8 +612,12 @@ func isWordRuneAfter(text string, pos int) bool {
 }
 
 // isWordRune 对应 Python 的 \w：Unicode 字母、数字、下划线。
+// ASCII 分支直接复用 isASCIIWordByte，与 nextWordBoundary 的快路径共用同一份判定。
 func isWordRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+	if r < utf8.RuneSelf {
+		return isASCIIWordByte(byte(r))
+	}
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 // mergeSpans 按起点排序并合并重叠或相接的区间，返回新切片。

@@ -48,8 +48,8 @@ const (
 
 // esRowColumns 是 _search 的 _source 显式列清单：只取 Row 的列，排除四个正文/头列（R8/R15）。
 var esRowColumns = []string{
-	"id", "created_at", "method", "path", "model", "api_key_hash",
-	"status_code", "latency_ms", "stream", "error", "truncated",
+	"id", "created_at", "method", "path", "model", "provider_model_id", "api_key_hash",
+	"status_code", "latency_ms", "ttft_ms", "stream", "error", "truncated",
 }
 
 var (
@@ -76,9 +76,11 @@ type esDoc struct {
 	Method          string    `json:"method"`
 	Path            string    `json:"path"`
 	Model           string    `json:"model"`
+	ProviderModelID uint      `json:"provider_model_id"`
 	APIKeyHash      string    `json:"api_key_hash"`
 	StatusCode      int       `json:"status_code"`
 	LatencyMS       int       `json:"latency_ms"`
+	TTFTMS          int       `json:"ttft_ms"`
 	Stream          bool      `json:"stream"`
 	RequestBody     string    `json:"request_body"`
 	ResponseBody    string    `json:"response_body"`
@@ -99,9 +101,11 @@ func esDocFromEntry(e Entry) esDoc {
 		Method:          e.Method,
 		Path:            e.Path,
 		Model:           e.Model,
+		ProviderModelID: e.ProviderModelID,
 		APIKeyHash:      e.APIKeyHash,
 		StatusCode:      e.StatusCode,
 		LatencyMS:       e.LatencyMS,
+		TTFTMS:          e.TTFTMS,
 		Stream:          e.Stream,
 		RequestBody:     e.RequestBody,
 		ResponseBody:    e.ResponseBody,
@@ -114,17 +118,19 @@ func esDocFromEntry(e Entry) esDoc {
 
 func (d esDoc) toRow() Row {
 	return Row{
-		ID:         d.ID,
-		CreatedAt:  d.CreatedAt,
-		Method:     d.Method,
-		Path:       d.Path,
-		Model:      d.Model,
-		APIKeyHash: d.APIKeyHash,
-		StatusCode: d.StatusCode,
-		LatencyMS:  d.LatencyMS,
-		Stream:     d.Stream,
-		Error:      d.Error,
-		Truncated:  d.Truncated,
+		ID:              d.ID,
+		CreatedAt:       d.CreatedAt,
+		Method:          d.Method,
+		Path:            d.Path,
+		Model:           d.Model,
+		ProviderModelID: d.ProviderModelID,
+		APIKeyHash:      d.APIKeyHash,
+		StatusCode:      d.StatusCode,
+		LatencyMS:       d.LatencyMS,
+		TTFTMS:          d.TTFTMS,
+		Stream:          d.Stream,
+		Error:           d.Error,
+		Truncated:       d.Truncated,
 	}
 }
 
@@ -135,9 +141,11 @@ func (d esDoc) toEntry() Entry {
 		Method:          d.Method,
 		Path:            d.Path,
 		Model:           d.Model,
+		ProviderModelID: d.ProviderModelID,
 		APIKeyHash:      d.APIKeyHash,
 		StatusCode:      d.StatusCode,
 		LatencyMS:       d.LatencyMS,
+		TTFTMS:          d.TTFTMS,
 		Stream:          d.Stream,
 		RequestBody:     d.RequestBody,
 		ResponseBody:    d.ResponseBody,
@@ -267,21 +275,23 @@ func esIndexMapping() ([]byte, error) {
 		Type string `json:"type"`
 	}
 	properties := map[string]field{
-		"id":               {Type: "keyword"},
-		"created_at":       {Type: "date_nanos"},
-		"method":           {Type: "keyword"},
-		"path":             {Type: "keyword"},
-		"model":            {Type: "keyword"},
-		"api_key_hash":     {Type: "keyword"},
-		"status_code":      {Type: "integer"},
-		"latency_ms":       {Type: "integer"},
-		"stream":           {Type: "boolean"},
-		"truncated":        {Type: "boolean"},
-		"request_body":     {Type: "text"},
-		"response_body":    {Type: "text"},
-		"request_headers":  {Type: "text"},
-		"response_headers": {Type: "text"},
-		"error":            {Type: "text"},
+		"id":                {Type: "keyword"},
+		"created_at":        {Type: "date_nanos"},
+		"method":            {Type: "keyword"},
+		"path":              {Type: "keyword"},
+		"model":             {Type: "keyword"},
+		"provider_model_id": {Type: "long"},
+		"api_key_hash":      {Type: "keyword"},
+		"status_code":       {Type: "integer"},
+		"latency_ms":        {Type: "integer"},
+		"ttft_ms":           {Type: "integer"},
+		"stream":            {Type: "boolean"},
+		"truncated":         {Type: "boolean"},
+		"request_body":      {Type: "text"},
+		"response_body":     {Type: "text"},
+		"request_headers":   {Type: "text"},
+		"response_headers":  {Type: "text"},
+		"error":             {Type: "text"},
 	}
 	return json.Marshal(map[string]any{
 		"mappings": map[string]any{"properties": properties},
@@ -385,6 +395,9 @@ func buildESFilters(q Query) []any {
 	}
 	if q.Model != "" {
 		filters = append(filters, esTerm("model", q.Model))
+	}
+	if q.ProviderModelID > 0 {
+		filters = append(filters, esTerm("provider_model_id", q.ProviderModelID))
 	}
 	if q.Path != "" {
 		filters = append(filters, esTerm("path", q.Path))

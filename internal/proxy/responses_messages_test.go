@@ -14,11 +14,13 @@
 package proxy_test
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"aigate/internal/model"
 	"aigate/internal/proxy"
@@ -212,6 +214,28 @@ func TestResponsesMessagesRoute_ContextLengthBecomesStreamFailure(t *testing.T) 
 	}
 }
 
+// TestResponsesMessagesRoute_FailureErrorShape 校验 messages 路线上游错误事件经归一化后，
+// response.failed 里的 error 同时具备 message/type 字符串与 param/code 字段。
+func TestResponsesMessagesRoute_FailureErrorShape(t *testing.T) {
+	stream := anthropicSSE(`{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`)
+	e := newEnv(t, respondSSE(stream))
+	m := mustCreateProviderModel(t, e.store, newMessagesRouteModel("claude-x", e.upstream.URL))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+	resp := e.postResponses(t, token, `{"model":"claude-x","stream":true,"input":"hello"}`)
+	assertStatus(t, resp, http.StatusOK)
+	errObj := assertResponseFailedErrorShape(t, sseEventPayloads(t, readStreamBody(t, resp)))
+	if errObj["message"] != "busy" || errObj["code"] != "overloaded_error" {
+		t.Fatalf("response.failed error = %v, want message=busy code=overloaded_error", errObj)
+	}
+	if errObj["type"] != "upstream_error" {
+		t.Fatalf("response.failed error.type = %v, want upstream_error fallback", errObj["type"])
+	}
+	if errObj["param"] != nil {
+		t.Fatalf("response.failed error.param = %v, want null", errObj["param"])
+	}
+}
+
 // TestResponsesMessagesRoute_DefaultRouteUnchanged 覆盖未配置 compat_options 的 Anthropic 模型
 // 仍走 chat 转换路线（行为不变）。
 func TestResponsesMessagesRoute_DefaultRouteUnchanged(t *testing.T) {
@@ -291,5 +315,170 @@ func TestResponsesPassthrough_RetryBeforeFirstByte(t *testing.T) {
 	_ = readBody(t, resp)
 	if calls.Load() != 2 {
 		t.Fatalf("upstream calls = %d, want 2", calls.Load())
+	}
+}
+
+// sseEventPayloads 按出现顺序返回 SSE 流中每个 data 帧的 JSON 对象。
+func sseEventPayloads(t *testing.T, stream string) []map[string]any {
+	t.Helper()
+	var events []map[string]any
+	for _, line := range strings.Split(stream, "\n") {
+		rest, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		var ev map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(rest)), &ev) != nil {
+			continue
+		}
+		events = append(events, ev)
+	}
+	return events
+}
+
+// assertResponseFailedErrorShape 在 SSE 事件里找 response.failed，并断言其 response.error
+// 满足协议 Error 形状：message/type 为非空字符串，param/code 字段存在且为 string 或 null。
+func assertResponseFailedErrorShape(t *testing.T, events []map[string]any) map[string]any {
+	t.Helper()
+	for _, ev := range events {
+		if typ, _ := ev["type"].(string); typ != "response.failed" {
+			continue
+		}
+		resp, _ := ev["response"].(map[string]any)
+		if resp == nil {
+			t.Fatalf("response.failed event missing response object: %v", ev)
+		}
+		errObj, ok := resp["error"].(map[string]any)
+		if !ok {
+			t.Fatalf("response.failed response.error = %v, want object", resp["error"])
+		}
+		if msg, _ := errObj["message"].(string); msg == "" {
+			t.Fatalf("response.failed error.message = %v, want non-empty string", errObj["message"])
+		}
+		if typ, _ := errObj["type"].(string); typ == "" {
+			t.Fatalf("response.failed error.type = %v, want non-empty string", errObj["type"])
+		}
+		for _, field := range []string{"param", "code"} {
+			v, exists := errObj[field]
+			if !exists {
+				t.Fatalf("response.failed error missing %q: %v", field, errObj)
+			}
+			if v != nil {
+				if _, ok := v.(string); !ok {
+					t.Fatalf("response.failed error.%s = %v (%T), want string or null", field, v, v)
+				}
+			}
+		}
+		return errObj
+	}
+	t.Fatalf("no response.failed event found in %v", events)
+	return nil
+}
+
+// TestResponsesMessagesRoute_EchoUsageAndSequence 校验 messages 路线回显请求标准字段、
+// 事件 sequence_number 连续，且 usage 归一化后包含 cache_write_tokens。
+func TestResponsesMessagesRoute_EchoUsageAndSequence(t *testing.T) {
+	stream := anthropicSSE(
+		`{"type":"message_start","message":{"usage":{"input_tokens":11,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+		`{"type":"message_stop"}`,
+	)
+	e := newEnv(t, respondSSE(stream))
+	m := mustCreateProviderModel(t, e.store, newMessagesRouteModel("claude-x", e.upstream.URL))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+	resp := e.postResponses(t, token, `{"model":"claude-x","stream":true,"instructions":"echo me",`+
+		`"temperature":0.3,"top_p":0.8,"parallel_tool_calls":false,"metadata":{"trace":"m1"},`+
+		`"input":"hello"}`)
+	assertStatus(t, resp, http.StatusOK)
+	events := sseEventPayloads(t, readStreamBody(t, resp))
+	if len(events) == 0 {
+		t.Fatal("no SSE events received")
+	}
+	for i, ev := range events {
+		if got, _ := ev["sequence_number"].(float64); got != float64(i) {
+			t.Fatalf("event %d sequence_number = %v, want %d", i, ev["sequence_number"], i)
+		}
+	}
+	if typ, _ := events[0]["type"].(string); typ != "response.created" {
+		t.Fatalf("first event type = %q, want response.created", typ)
+	}
+	created, _ := events[0]["response"].(map[string]any)
+	last := events[len(events)-1]
+	if typ, _ := last["type"].(string); typ != "response.completed" {
+		t.Fatalf("last event type = %q, want response.completed", typ)
+	}
+	terminal, _ := last["response"].(map[string]any)
+	for _, payload := range []map[string]any{created, terminal} {
+		if payload["instructions"] != "echo me" || payload["temperature"] != 0.3 ||
+			payload["top_p"] != 0.8 || payload["parallel_tool_calls"] != false {
+			t.Fatalf("echo fields not preserved: %v", payload)
+		}
+		meta, _ := payload["metadata"].(map[string]any)
+		if meta["trace"] != "m1" {
+			t.Fatalf("metadata = %v", payload["metadata"])
+		}
+	}
+	usage, _ := terminal["usage"].(map[string]any)
+	if usage["input_tokens"] != float64(17) || usage["output_tokens"] != float64(3) || usage["total_tokens"] != float64(20) {
+		t.Fatalf("usage = %v", usage)
+	}
+	details, _ := usage["input_tokens_details"].(map[string]any)
+	if details["cache_write_tokens"] != float64(2) || details["cached_tokens"] != float64(4) {
+		t.Fatalf("input_tokens_details = %v", details)
+	}
+}
+
+// TestResponsesMessagesRoute_BackgroundEchoMeta 校验后台 messages 路径同样用 reqBody 构建 meta，
+// 落库终态带请求回显字段与归一化 usage。
+func TestResponsesMessagesRoute_BackgroundEchoMeta(t *testing.T) {
+	release := make(chan struct{})
+	e := newEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		respondSSE(claudeTextStream)(w, r)
+	})
+	m := mustCreateProviderModel(t, e.store, newMessagesRouteModel("claude-x", e.upstream.URL))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+	resp := e.postResponses(t, token, `{"model":"claude-x","background":true,"instructions":"bg-inst",`+
+		`"temperature":0.4,"top_p":0.7,"parallel_tool_calls":false,"metadata":{"trace":"bg"},`+
+		`"input":"hello"}`)
+	assertStatus(t, resp, http.StatusOK)
+	queued := decodeResponsesBody(t, readBody(t, resp))
+	id, _ := queued["id"].(string)
+	if !strings.HasPrefix(id, "resp_") {
+		t.Fatalf("queued response id = %q", id)
+	}
+	queuedCreatedAt, ok := queued["created_at"].(float64)
+	if !ok {
+		t.Fatalf("queued response missing numeric created_at: %v", queued)
+	}
+	// 跨过秒边界再放行上游：终态若重新构造 meta，created_at 会漂移到下一拍。
+	for time.Now().Unix() <= int64(queuedCreatedAt) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	out := waitTerminal(t, e, token, id)
+	if out["status"] != "completed" {
+		t.Fatalf("terminal status = %v, want completed", out["status"])
+	}
+	if out["created_at"] != queued["created_at"] {
+		t.Fatalf("created_at drifted: queued=%v terminal=%v", queued["created_at"], out["created_at"])
+	}
+	meta, _ := out["metadata"].(map[string]any)
+	if out["instructions"] != "bg-inst" || out["temperature"] != 0.4 ||
+		out["top_p"] != 0.7 || out["parallel_tool_calls"] != false || meta["trace"] != "bg" {
+		t.Fatalf("background terminal meta = %v", out)
+	}
+	if out["id"] != id || out["model"] != "claude-x" {
+		t.Fatalf("background terminal identity = %v / %v, want %s / claude-x", out["id"], out["model"], id)
+	}
+	usage, _ := out["usage"].(map[string]any)
+	details, _ := usage["input_tokens_details"].(map[string]any)
+	if _, ok := details["cache_write_tokens"]; !ok {
+		t.Fatalf("background usage missing cache_write_tokens: %v", usage)
 	}
 }

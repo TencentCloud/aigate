@@ -220,6 +220,11 @@ func (p *GeminiProvider) ChatCompletionStream(
 			}
 			return nil, status, err
 		}
+		if translator.finished {
+			// finishReason 已写出终止分片：立即停止读取，不再等上游关闭连接；
+			// 下方照常补 [DONE] 并返回累计 usage。
+			break
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, 0, richErrorf(err, "failed to read upstream stream")
@@ -307,4 +312,14 @@ func (p *GeminiProvider) ImageGenerations(
 	customHeaders map[string]string,
 ) (*CompletionResult, int, error) {
 	return nil, 0, ErrImageGenerationNotSupported
+}
+
+// Rerank 不支持该协议的重排请求（/v1/rerank 只接受 cohere-rerank 模型）。
+func (p *GeminiProvider) Rerank(
+	ctx context.Context,
+	apiKey, apiBase, model string,
+	reqBody []byte,
+	customHeaders map[string]string,
+) (*CompletionResult, int, error) {
+	return nil, 0, ErrRerankNotSupported
 }

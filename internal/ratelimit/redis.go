@@ -84,13 +84,83 @@ end
 return 1
 `
 
+// parallelAcquireScript 是并发租约的原子占用脚本：先清理 score<=now 的过期成员，
+// 再逐个检查活跃租约数，全部通过后才 ZADD 新成员并刷新键 TTL（毫秒）。
+// KEYS 按 scopes 顺序为 KeyPrefix+"conc:"+Scope.Key；
+// ARGV[1]=nowMs，ARGV[2]=ttlMs，ARGV[3]=leaseID，ARGV[4..3+n]=各 scope 的 limit。
+// 返回 {允许(1/0), 命中序号(1 起), 当前活跃租约数}。
+const parallelAcquireScript = `
+local nowMs = tonumber(ARGV[1])
+local ttlMs = tonumber(ARGV[2])
+local leaseID = ARGV[3]
+local n = #KEYS
+
+-- 阶段一：清理过期成员。
+for i = 1, n do
+  if tonumber(ARGV[3 + i]) > 0 then
+    redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', nowMs)
+  end
+end
+
+-- 阶段二：检查全部上限，任一超限即拒绝，不占用任何 scope。
+for i = 1, n do
+  local limit = tonumber(ARGV[3 + i])
+  if limit > 0 then
+    local cur = tonumber(redis.call('ZCARD', KEYS[i]))
+    if cur >= limit then
+      return {0, i, cur}
+    end
+  end
+end
+
+-- 阶段三：全部通过后才写入租约，并刷新键过期时间。
+for i = 1, n do
+  if tonumber(ARGV[3 + i]) > 0 then
+    redis.call('ZADD', KEYS[i], nowMs + ttlMs, leaseID)
+    redis.call('PEXPIRE', KEYS[i], ttlMs)
+  end
+end
+return {1, 0, 0}
+`
+
+// parallelRefreshScript 只续期已存在的租约（更新 score 并刷新 TTL），不新建成员；
+// 先清理 score<=now 的过期成员，避免把已过期租约复活。
+// KEYS 为各 scope 的并发租约键；ARGV[1]=nowMs，ARGV[2]=ttlMs，ARGV[3]=leaseID。
+const parallelRefreshScript = `
+local nowMs = tonumber(ARGV[1])
+local ttlMs = tonumber(ARGV[2])
+local leaseID = ARGV[3]
+local expireMs = nowMs + ttlMs
+for i = 1, #KEYS do
+  redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', nowMs)
+  if redis.call('ZSCORE', KEYS[i], leaseID) then
+    redis.call('ZADD', KEYS[i], expireMs, leaseID)
+    redis.call('PEXPIRE', KEYS[i], ttlMs)
+  end
+end
+return 1
+`
+
+// parallelReleaseScript 移除各 scope 上的租约成员；成员不存在视为成功。
+// KEYS 为各 scope 的并发租约键；ARGV[1]=leaseID。
+const parallelReleaseScript = `
+local leaseID = ARGV[1]
+for i = 1, #KEYS do
+  redis.call('ZREM', KEYS[i], leaseID)
+end
+return 1
+`
+
 // reserveTimeout 限制占用命令的等待时间：Redis 网络分区（丢包而非拒绝连接）时
 // go-redis 默认重试与读超时会拖住每个推理请求，必须先超时再由 proxy 侧 fail-open。
 const reserveTimeout = 500 * time.Millisecond
 
 var (
-	reserveLua = redis.NewScript(reserveScript)
-	settleLua  = redis.NewScript(settleScript)
+	reserveLua         = redis.NewScript(reserveScript)
+	settleLua          = redis.NewScript(settleScript)
+	parallelAcquireLua = redis.NewScript(parallelAcquireScript)
+	parallelRefreshLua = redis.NewScript(parallelRefreshScript)
+	parallelReleaseLua = redis.NewScript(parallelReleaseScript)
 )
 
 // redisLimiter 是多实例共享计数的 Redis 实现；命令错误原样上抛，由调用方 fail-open。
@@ -223,6 +293,82 @@ func (r *redisLimiter) Close() error {
 		return nil
 	}
 	return r.client.Close()
+}
+
+// parallelKeys 返回各 scope 的并发租约键：KeyPrefix+"conc:"+Scope.Key。
+func parallelKeys(scopes []ParallelScope) []string {
+	keys := make([]string, len(scopes))
+	for i, s := range scopes {
+		keys[i] = KeyPrefix + "conc:" + s.Key
+	}
+	return keys
+}
+
+// AcquireParallel 在单个 Lua 脚本内完成过期清理、上限检查与租约占用；
+// now 由调用方注入并转为毫秒作为租约 score，Limit<=0 的 scope 忽略。
+func (r *redisLimiter) AcquireParallel(ctx context.Context, scopes []ParallelScope, leaseID string, now time.Time) (ParallelDecision, error) {
+	if len(scopes) == 0 {
+		return ParallelDecision{Allowed: true}, nil
+	}
+
+	keys := parallelKeys(scopes)
+	args := make([]any, 0, 3+len(scopes))
+	args = append(args, now.UnixMilli(), int(ParallelLeaseTTL/time.Millisecond), leaseID)
+	for _, s := range scopes {
+		args = append(args, s.Limit)
+	}
+
+	// 命令错误原样返回，由 proxy 侧 fail-open，本包不吞错、不放行。
+	ctx, cancel := context.WithTimeout(ctx, reserveTimeout)
+	defer cancel()
+	res, err := parallelAcquireLua.Run(ctx, r.client, keys, args...).Result()
+	if err != nil {
+		return ParallelDecision{}, err
+	}
+	arr, ok := res.([]interface{})
+	if !ok || len(arr) < 3 {
+		return ParallelDecision{}, fmt.Errorf("ratelimit: unexpected parallel acquire reply: %v", res)
+	}
+	allowed, err := scriptInt(arr[0])
+	if err != nil {
+		return ParallelDecision{}, err
+	}
+	if allowed == 1 {
+		return ParallelDecision{Allowed: true}, nil
+	}
+
+	hit, err := scriptInt(arr[1])
+	if err != nil {
+		return ParallelDecision{}, err
+	}
+	if hit < 1 || hit > int64(len(scopes)) {
+		return ParallelDecision{}, fmt.Errorf("ratelimit: unexpected hit index: %d", hit)
+	}
+	used, err := scriptInt(arr[2])
+	if err != nil {
+		return ParallelDecision{}, err
+	}
+	s := scopes[hit-1]
+	return ParallelDecision{Scope: s.Key, Class: s.Class, Limit: s.Limit, Used: int(used)}, nil
+}
+
+// RefreshParallel 只更新已存在的租约；未占用的 scope 视为成功。
+func (r *redisLimiter) RefreshParallel(ctx context.Context, scopes []ParallelScope, leaseID string, now time.Time) error {
+	if len(scopes) == 0 {
+		return nil
+	}
+	keys := parallelKeys(scopes)
+	return parallelRefreshLua.Run(ctx, r.client, keys,
+		now.UnixMilli(), int(ParallelLeaseTTL/time.Millisecond), leaseID).Err()
+}
+
+// ReleaseParallel 移除各 scope 上的租约；缺失成员视为成功。
+func (r *redisLimiter) ReleaseParallel(ctx context.Context, scopes []ParallelScope, leaseID string) error {
+	if len(scopes) == 0 {
+		return nil
+	}
+	keys := parallelKeys(scopes)
+	return parallelReleaseLua.Run(ctx, r.client, keys, leaseID).Err()
 }
 
 // scriptInt 兼容 go-redis 脚本数组里的 int64 与字符串元素。

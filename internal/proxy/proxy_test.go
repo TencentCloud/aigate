@@ -91,6 +91,44 @@ func TestChatCompletions_Authentication(t *testing.T) {
 	})
 }
 
+// TestDataPlaneRejectsDisabledUserKey 覆盖属主用户被禁用后 /v1/* 各入口返回 401，重新启用后恢复。
+func TestDataPlaneRejectsDisabledUserKey(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, okChatBody))
+	m := mustCreateProviderModel(t, e.store, newProviderModel("mock-a", e.upstream.URL))
+	owner := mustCreateUser(t, e.store, "disabled-owner")
+	_, token := mustCreateKey(t, e.store, owner.ID, 0, primary(m.ID, 0))
+	if _, err := e.store.UpdateUser(ctx(), owner.ID, map[string]any{"enabled": false}); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+
+	t.Run("chat rejects disabled user key", func(t *testing.T) {
+		resp := e.postChat(t, token, reqWithModel("mock-a"), nil)
+		assertErrorResponse(t, resp, http.StatusUnauthorized, "invalid API key")
+	})
+	t.Run("models rejects disabled user key", func(t *testing.T) {
+		resp := e.getModels(t, token)
+		assertErrorResponse(t, resp, http.StatusUnauthorized, "invalid API key")
+	})
+	t.Run("messages rejects disabled user key", func(t *testing.T) {
+		resp := e.postMessagesAPIKey(t, token, anthropicReq("mock-a", 64))
+		if msg := assertAnthropicError(t, resp, http.StatusUnauthorized, "authentication_error"); msg != "invalid API key" {
+			t.Fatalf("error.message = %q, want %q", msg, "invalid API key")
+		}
+	})
+	if got := e.rec.Calls(); got != 0 {
+		t.Fatalf("禁用用户密钥不应触达上游，实际调用 %d 次", got)
+	}
+
+	if _, err := e.store.UpdateUser(ctx(), owner.ID, map[string]any{"enabled": true}); err != nil {
+		t.Fatalf("enable user: %v", err)
+	}
+	t.Run("re-enabled user key passes", func(t *testing.T) {
+		resp := e.postChat(t, token, reqWithModel("mock-a"), nil)
+		assertStatus(t, resp, http.StatusOK)
+		_ = readBody(t, resp)
+	})
+}
+
 // ---------------------------------------------------------------------------
 // 2. 解析 / 解析模型错误分支
 // ---------------------------------------------------------------------------
@@ -1026,6 +1064,7 @@ func TestChatCompletions_UsageLogged(t *testing.T) {
 
 	// 排空异步队列后再做表侧断言。
 	e.stopUsage()
+	e.drainUsageOutbox(t)
 	read := openReadDB(t, e.dsn)
 
 	var row model.LLMUsageLog

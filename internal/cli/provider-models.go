@@ -21,13 +21,13 @@ import (
 )
 
 // providerModelsCommands 返回 provider-models 资源（上游模型部署，原 models）的全部
-// 子命令。路径与管理面契约逐字对应 `/admin/provider-models`；带 id 的命令经
-// execIDRequest 校验 --id 后把 ctx.ID 格式化进路径，create/update/discover 以
-// ctx.Data 作为请求体，其余命令不带请求体；全部经 execRequest 统一解析 flag、
+// 8 条子命令。路径与管理面契约逐字对应 `/admin/provider-models`；带 id 的命令经
+// execIDRequest 校验 --id 后把 ctx.ID 格式化进路径，create/update/discover/probe-protocols
+// 以 ctx.Data 作为请求体，其余命令不带请求体；全部经 execRequest 统一解析 flag、
 // 编排退出码与输出。
 //
-// discover 是本轮新增的第 7 条子命令：`POST /admin/provider-models/discover` 用
-// 临时明文或凭据向上游拉取可用模型 ID 清单，原先未被 aigatectl 暴露。
+// discover 用临时明文或凭据向上游拉取可用模型 ID 清单；probe-protocols 对三种对话协议
+// 端点各探测一次，返回确认支持的协议集合与逐端点结果。
 func providerModelsCommands() map[string]Command {
 	return map[string]Command{
 		"list": {
@@ -103,6 +103,17 @@ func providerModelsCommands() map[string]Command {
 					Plane:  client.PlaneAdmin,
 					Method: http.MethodPost,
 					Path:   "/admin/provider-models/discover",
+					Body:   ctx.Data,
+				})
+			},
+		},
+		"probe-protocols": {
+			Usage: "provider-models probe-protocols",
+			Run: func(ctx *Context, argv []string) int {
+				return execRequest(ctx, argv, client.Request{
+					Plane:  client.PlaneAdmin,
+					Method: http.MethodPost,
+					Path:   "/admin/provider-models/probe-protocols",
 					Body:   ctx.Data,
 				})
 			},

@@ -151,7 +151,7 @@ func TestRateLimit_KeyRPM_Responses(t *testing.T) {
 
 	resp := e.postResponses(t, token, `{"model":"mock-a","input":"hi"}`)
 	assertRetryAfterSeconds(t, resp)
-	assertErrorResponse(t, resp, http.StatusTooManyRequests, "Key rate limit exceeded (rpm)")
+	assertResponsesError(t, resp, http.StatusTooManyRequests, "Key rate limit exceeded (rpm)")
 	if got := e.rec.Calls(); got != 1 {
 		t.Fatalf("upstream calls = %d, want 1 (rate-limited request must not reach upstream)", got)
 	}
@@ -289,7 +289,7 @@ func TestRateLimit_EarlyReturnRefunds(t *testing.T) {
 func TestRateLimit_DecisionsUnaffected(t *testing.T) {
 	e := newEnvWithLimiter(t, respondConstantJSON(http.StatusOK, decisionSystemOneReply), ratelimit.NewMemory())
 	m := newProviderModel("up-decision", e.upstream.URL+"/v1")
-	m.ProtocolType = model.ModelTypeSystemOne
+	m.Protocols = []string{model.ModelTypeSystemOne}
 	m.BillingMode = model.BillingModeInputOnly
 	mustCreateProviderModel(t, e.store, m)
 	key, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))

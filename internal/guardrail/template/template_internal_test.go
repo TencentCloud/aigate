@@ -142,7 +142,7 @@ func newEnrichmentFixture(t *testing.T) (*model.Store, uint, *enrichmentUpstream
 	m := &model.AIModel{
 		Provider: "test-provider", ModelID: "enrich-model", ModelName: "enrich-model",
 		URL:       u.server.URL + "/v1",
-		ModelType: model.AIModelKindUp, ProtocolType: protocol.TypeOpenAICompletions,
+		ModelType: model.AIModelKindUp, Protocols: []string{protocol.TypeOpenAICompletions},
 		BillingMode: model.BillingModePerToken, Enabled: true,
 	}
 	if err := store.CreateProviderModel(context.Background(), m); err != nil {
@@ -358,8 +358,8 @@ func TestTemplateFieldMapping(t *testing.T) {
 		{"definitions", definitions, 15}, {"content filters", contentFilters, 15},
 		{"mcp_security", mcpSecurity, 0}, {"pre_call modes", preCall, 15},
 		{"post_call modes", postCall, 0}, {"patterns keys", patternKeys, 3},
-		{"prebuilt refs", prebuiltRefs, 14}, {"regex refs", regexRefs, 0},
-		{"distinct prebuilt names", len(prebuiltNames), 14},
+		{"prebuilt refs", prebuiltRefs, 15}, {"regex refs", regexRefs, 0},
+		{"distinct prebuilt names", len(prebuiltNames), 15},
 		{"pattern_redaction_format", redactionFormats, 3},
 		{"{pattern_name} formats", withPatternNamePlaceholder, 3},
 		{"blocked_words keys", blockedWordsKeys, 0}, {"blocked_words placeholders", placeholderWords, 0},
@@ -372,8 +372,8 @@ func TestTemplateFieldMapping(t *testing.T) {
 			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
 		}
 	}
-	if wordsRules != 0 || patternsRules != 14 || categoriesRules != 12 {
-		t.Errorf("mapped rules: words=%d patterns=%d categories=%d, want 0/14/12", wordsRules, patternsRules, categoriesRules)
+	if wordsRules != 0 || patternsRules != 15 || categoriesRules != 12 {
+		t.Errorf("mapped rules: words=%d patterns=%d categories=%d, want 0/15/12", wordsRules, patternsRules, categoriesRules)
 	}
 }
 
@@ -401,6 +401,16 @@ func TestTemplateFieldMappingKeys(t *testing.T) {
 			func(t *testing.T, _ *definition, cfg keywordConfig, _ []string) {
 				if len(cfg.Patterns) != 3 || cfg.Patterns[0].Preset != "au_tfn" || cfg.Patterns[0].Action != "mask" {
 					t.Errorf("patterns = %+v", cfg.Patterns)
+				}
+			}},
+		{"patterns/prebuilt-credentials", "baseline-pii-protection", "credentials-api-keys",
+			func(t *testing.T, _ *definition, cfg keywordConfig, _ []string) {
+				if len(cfg.Patterns) != 6 {
+					t.Fatalf("patterns = %+v, want 6 patterns", cfg.Patterns)
+				}
+				last := cfg.Patterns[len(cfg.Patterns)-1]
+				if last.Preset != "sk_api_key" || last.Action != "block" {
+					t.Errorf("last credential pattern = %+v, want sk_api_key/block", last)
 				}
 			}},
 		{"pattern_redaction_format", "baseline-pii-protection", "au-pii-tax-identifiers",

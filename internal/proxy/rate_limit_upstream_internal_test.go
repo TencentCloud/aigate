@@ -122,7 +122,7 @@ func TestUnlimitedUpstream_NextAttemptTargetCountsWithoutBlocking(t *testing.T) 
 
 	const attempts = 3
 	for i := 1; i <= attempts; i++ {
-		if got := h.nextAttemptTarget(ctx, chain, map[uint]bool{}, &fallbackSelection{}, 10); got != primary {
+		if got, err := h.nextAttemptTarget(ctx, chain, map[uint]bool{}, &fallbackSelection{}, 10, attemptQuotaTarget{}); err != nil || got != primary {
 			t.Fatalf("attempt #%d target = %+v, want primary (Limit=0 never blocks)", i, got)
 		}
 		if st.upstream == nil || len(st.upstream.scopes) != 2 {

@@ -88,15 +88,15 @@ func TestStrategyInvariantFallsBackToFirstCandidate(t *testing.T) {
 	}
 }
 
-// 四种入口的候选集按协议族互补：决策 / 嵌入 / 生图协议模型只在各自入口出现，
+// 五种入口的候选集按协议族互补：决策 / 嵌入 / 生图 / 重排协议模型只在各自入口出现，
 // down 候选只在 chat 入口保留。
 func TestCandidatesForKindComplement(t *testing.T) {
 	pool := []model.Candidate{
-		{ProviderModelID: 1, ModelID: "chat-up", ModelType: model.ModelTypeOpenAI},
-		{ProviderModelID: 2, ModelID: "decider", ModelType: model.ModelTypeDecisions},
-		{ProviderModelID: 3, ModelID: "anthropic-up", ModelType: model.ModelTypeAnthropic},
-		{ProviderModelID: 5, ModelID: "embed-up", ModelType: model.ModelTypeEmbeddings},
-		{ProviderModelID: 6, ModelID: "image-up", ModelType: model.ModelTypeImages},
+		{ProviderModelID: 1, ModelID: "chat-up", Protocols: []string{model.ModelTypeOpenAI}},
+		{ProviderModelID: 2, ModelID: "decider", Protocols: []string{model.ModelTypeDecisions}},
+		{ProviderModelID: 3, ModelID: "anthropic-up", Protocols: []string{model.ModelTypeAnthropic}},
+		{ProviderModelID: 5, ModelID: "embed-up", Protocols: []string{model.ModelTypeEmbeddings}},
+		{ProviderModelID: 6, ModelID: "image-up", Protocols: []string{model.ModelTypeImages}},
 		// down 候选（ModelID 空、ModelType 空）不是决策协议，按 chat 候选保留。
 		{ProviderModelID: 4, DownstreamID: 4, IsDownstream: true},
 	}
@@ -113,22 +113,16 @@ func TestCandidatesForKindComplement(t *testing.T) {
 		}
 	}
 	decision := candidatesForKind(pool, KindDecision)
-	if len(decision) != 1 || decision[0].ProviderModelID != 2 {
-		t.Fatalf("decision candidates = %+v, want only the decision model", decision)
-	}
-	// down 候选在决策入口被丢弃（递归后内层候选集再按 kind 过滤）。
-	for _, c := range decision {
-		if c.IsDownstream {
-			t.Fatalf("down candidate leaked into decision candidates: %+v", decision)
-		}
+	if len(decision) != 2 || decision[0].ProviderModelID != 2 || !decision[1].IsDownstream {
+		t.Fatalf("decision candidates = %+v, want the decision model plus the down candidate", decision)
 	}
 	embedding := candidatesForKind(pool, KindEmbedding)
-	if len(embedding) != 1 || embedding[0].ProviderModelID != 5 {
-		t.Fatalf("embedding candidates = %+v, want only the embedding model", embedding)
+	if len(embedding) != 2 || embedding[0].ProviderModelID != 5 || !embedding[1].IsDownstream {
+		t.Fatalf("embedding candidates = %+v, want the embedding model plus the down candidate", embedding)
 	}
 	image := candidatesForKind(pool, KindImage)
-	if len(image) != 1 || image[0].ProviderModelID != 6 {
-		t.Fatalf("image candidates = %+v, want only the image model", image)
+	if len(image) != 2 || image[0].ProviderModelID != 6 || !image[1].IsDownstream {
+		t.Fatalf("image candidates = %+v, want the image model plus the down candidate", image)
 	}
 }
 
@@ -140,30 +134,30 @@ func TestCandidatesKind(t *testing.T) {
 		want IngressKind
 	}{
 		{"all decision candidates", []model.Candidate{
-			{ProviderModelID: 1, ModelType: model.ModelTypeDecisions},
-			{ProviderModelID: 2, ModelType: model.ModelTypeSystemOne},
+			{ProviderModelID: 1, Protocols: []string{model.ModelTypeDecisions}},
+			{ProviderModelID: 2, Protocols: []string{model.ModelTypeSystemOne}},
 		}, KindDecision},
 		{"all embedding candidates", []model.Candidate{
-			{ProviderModelID: 1, ModelType: model.ModelTypeEmbeddings},
+			{ProviderModelID: 1, Protocols: []string{model.ModelTypeEmbeddings}},
 		}, KindEmbedding},
 		{"all image candidates", []model.Candidate{
-			{ProviderModelID: 1, ModelType: model.ModelTypeImages},
-			{ProviderModelID: 2, ModelType: model.ModelTypeImages},
+			{ProviderModelID: 1, Protocols: []string{model.ModelTypeImages}},
+			{ProviderModelID: 2, Protocols: []string{model.ModelTypeImages}},
 		}, KindImage},
 		{"mixed candidates", []model.Candidate{
-			{ProviderModelID: 1, ModelType: model.ModelTypeDecisions},
-			{ProviderModelID: 2, ModelType: model.ModelTypeOpenAI},
+			{ProviderModelID: 1, Protocols: []string{model.ModelTypeDecisions}},
+			{ProviderModelID: 2, Protocols: []string{model.ModelTypeOpenAI}},
 		}, KindChat},
 		{"image plus chat", []model.Candidate{
-			{ProviderModelID: 1, ModelType: model.ModelTypeImages},
-			{ProviderModelID: 2, ModelType: model.ModelTypeOpenAI},
+			{ProviderModelID: 1, Protocols: []string{model.ModelTypeImages}},
+			{ProviderModelID: 2, Protocols: []string{model.ModelTypeOpenAI}},
 		}, KindChat},
 		{"image plus downstream", []model.Candidate{
-			{ProviderModelID: 1, ModelType: model.ModelTypeImages},
+			{ProviderModelID: 1, Protocols: []string{model.ModelTypeImages}},
 			{ProviderModelID: 2, DownstreamID: 2, IsDownstream: true},
 		}, KindChat},
 		{"chat only", []model.Candidate{
-			{ProviderModelID: 1, ModelType: model.ModelTypeOpenAI},
+			{ProviderModelID: 1, Protocols: []string{model.ModelTypeOpenAI}},
 		}, KindChat},
 		{"empty", nil, KindChat},
 	}

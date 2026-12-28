@@ -5,9 +5,876 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-27
+
+### ⚠️ Breaking
+
+**Provider protocols are stored as a JSON array, with no compatibility for old bare-string
+rows.** `ai_model.protocol_type` now holds a JSON string array (for example
+`["anthropic-messages","openai-completions"]`; `down` rows stay `""`). A legacy bare-string,
+unknown, mixed-family or otherwise malformed value is ignored on read, so the row does not enter
+any candidate set; rebuild the database from the updated `sql/init.sql` when upgrading.
+
+- **Admin API.** Model create/update/list, model-group and import payloads use the
+  `protocol_types` array instead of the scalar `model_type` field; empty, unknown and mixed-family
+  arrays are rejected, and duplicate values are deduplicated. Upstream `discover` keeps its scalar
+  `model_type` probe parameter.
+- **Data plane.** Forwarding selects a protocol from the row's list for each ingress; the three
+  chat protocols share one base URL, a trailing `/` is trimmed, and a trailing version segment
+  (`/v1`, `/v4`, ...) is kept while bare hosts get `/v1` before the protocol path is appended.
+
+**Routing target scope removed.** Candidate edges no longer carry `scope` / `scope_id`; a
+downstream name resolves over all its enabled target edges, with `priority` only as an ordering
+hint. The fields are gone from admin target responses and requests (unknown fields in old
+payloads are ignored, so existing callers keep working), from the import contract, and from
+`sql/init.sql`. MySQL upgrades must stop the old binary, run
+`sql/20261223-remove-routing-scope.sql` (it first keeps one edge per
+`(router_id, upstream_id, deleted_at)` group: lowest `priority`, then lowest `id`, and renumbers
+active priorities per router before rebuilding the unique key), then start the new binary.
+
+**User access tokens are self-service.** `POST /admin/users` now requires both `email` and
+`password` and no longer issues or returns an access token; `POST /admin/users/{id}/rotate` and
+`api_token_prefix` are removed from the API, user responses and the schema. Users query and
+regenerate their own `gk-…` token through `GET /api/user/token` and `POST /api/user/token`
+(CLI: `aigatectl self token get` / `self token rotate`); existing tokens stay valid until their
+owner regenerates them. MySQL upgrades must run `sql/20261225-user-access-token.sql` (drops
+`users.api_token_prefix` and replaces the unique `uk_users_api_token_hash` index with the
+non-unique `idx_users_api_token_hash` index) before starting the new binary. The CLI subcommand
+`users rotate` is removed; use `self token get` / `self token rotate` for your own token.
+
+**Global budget metering unit.** `settings` gains a `quota_unit` column
+(`token` | `cost`, effective default `token`). MySQL upgrades must stop the old binary, run
+`sql/20261225-quota-unit.sql`, then start the new binary (fresh installs use `sql/init.sql`;
+SQLite auto-migrates). On startup the program scans every budget rule scope and resolves the
+unit: no rules → `token`, all rules sharing one unit → that unit; rules in both units, or rules
+conflicting with an already-set value, fail startup with an error listing the conflicting
+fields as `field(unit)` — limits are never silently rewritten. Switching the unit while any
+budget rule still exists outside the settings rule fields supplied in the same request returns
+`400 quota_unit cannot be changed while quota rules exist in <field list>` (a `limit=-1` rule
+counts; `[]` and empty strings do not): clear the existing budget rules first, or replace the
+settings rules in the same request. Token and amount limits are never converted. The model
+daily quota `quota_day` is unchanged and remains a token count.
+
+**Personal usage logs expose only the service-model-safe view.** `GET /api/user/usage/logs` now
+returns only `count_toward_quota=true` rows and exactly the 17 user-safe fields `id`, `user_id`,
+`group_id`, `api_key_id`, `service_model_id`, `service_model_name`, `agent`, `prompt_tokens`,
+`completion_tokens`, `total_tokens`, `prompt_cache_read_tokens`, `prompt_cache_write_tokens`,
+`status_code`, `latency`, `currency`, `cost_platform_nanos`, and `created_at`. The
+provider-side fields `provider_model_id`, `provider`, `model`, `cost_vendor_nanos`, and
+`count_toward_quota` are removed and `service_model_name` is added (resolved from the service
+model table, empty when not found). The `provider_model_id` query filter, `page`/`page_size`
+pagination, newest-first ordering, and row-level isolation are unchanged. `/admin/usage/logs`,
+`summary`, and `by-model` keep their existing contracts; clients that read the removed fields
+must switch to the service-model fields.
+
+**Secure-by-default startup.** Without `-dev`, a missing master key refuses startup
+(`master key is required unless -dev is set: ...`), and `-allow-private-upstreams` defaults to
+`false` unless the flag or `AIGATE_ALLOW_PRIVATE_UPSTREAMS` is explicitly set. Previously a
+missing master key fell back to plaintext storage and private/loopback upstreams were allowed by
+default; deployments relying on those defaults must pass `-dev` (or set `AIGATE_DEV=true`) or
+configure `-master-key` and `-allow-private-upstreams=true` explicitly.
+
+**Key-versioned ciphertexts (`enc:v2:`).** New and re-sealed secret values are written as
+`enc:v2:<key-id>:...` and only open with the matching current or previous master key. Existing
+`enc:v1:` values remain readable with the configured master key. Mixed 0.3.0/0.4.0 deployments are
+not supported because 0.3.0 cannot read `enc:v2:` values: upgrade every instance to 0.4.0 first,
+then rotate the master key.
+
+**Compose has no default tokens and requires a master key.** `docker-compose.yml` now uses
+`ghcr.io/tencentcloud/aigate:0.4.0`, requires `AIGATE_MASTER_KEY`
+(`${AIGATE_MASTER_KEY:?set AIGATE_MASTER_KEY (openssl rand -hex 32)}`), and drops the
+`dev-admin-token` default of `AIGATE_INIT_ADMIN_TOKEN` (`${AIGATE_INIT_ADMIN_TOKEN:-}`), so a
+first start with an empty init token generates and prints one instead of accepting a known token.
+
+### Added
+
+- **Usage reconciliation report and dead-letter retry.** New admin endpoint
+  `GET /admin/usage/reconciliation` returns a JSON report over the durable usage ledger
+  (`llm_usage_logs`), quota reservations (`quota_reservations` / `quota_reservation_items`) and
+  the projection outbox (`usage_outbox`): ledger row counts (total / counted toward quota /
+  excluding quota), token and platform-amount totals, unpriced (`price_id = 0`) row count;
+  reservation status counts, in-flight reserved amount, estimation overshoot count and total,
+  and overdue active leases; pending/dead outbox counts with up to 20 dead-letter samples
+  (`usage_id`, `attempts`, `last_error`, `updated_at`); and consistency anomalies (`settled`
+  missing `usage_id` or its ledger row, `released`/`expired` still linked to a ledger row,
+  `active` past `expires_at`). Optional `start`/`end` query parameters (half-open UTC;
+  `YYYY-MM-DD` in the business time zone or RFC 3339) filter only the ledger section; the
+  reservation and outbox sections reflect the current state. New admin endpoint
+  `POST /admin/usage/outbox/retry` moves matching `dead` outbox rows back to `pending`
+  (resetting `attempts` and scheduling them now); the optional JSON body
+  `{"usage_ids": [...]}` limits the retry, and an omitted body, empty array or `null` retries
+  all dead rows; it returns `{"retried": n}`. Wrapped by `aigatectl usage reconciliation`
+  (`--start`/`--end`) and `aigatectl usage outbox-retry` (`--data`), documented in the API/CLI
+  references and `docs/openapi.yaml`.
+
+
+- **Durable usage ledger and hard-budget reservations.** Successful requests are now booked
+  before their success terminal: the `llm_usage_logs` row (including the pricing result) and
+  the settlement of the request's quota reservation commit in one database transaction before
+  a non-streaming success body is written, before the final SSE success event is released, and
+  before a background Responses job is marked `completed`. Accounting failures make
+  non-streaming requests return `503`, keep streaming requests from emitting a success
+  terminal, and mark background jobs failed. Hard budgets (Org `global`, model daily, group
+  ancestor chain, user/project, key; `token` and `cost` units) are reserved at admission as
+  `booked + in-flight reservations + estimate <= limit`, serialized on shared
+  `quota_buckets` row locks so concurrent replicas on MySQL do not oversell; the estimate is
+  input estimate plus the request's `max_tokens` output reserve (default `1024`) and is not
+  capped by the limit. New tables `quota_buckets`, `quota_reservations`,
+  `quota_reservation_items` and `usage_outbox`; `llm_usage_logs` gains nullable `usage_id`
+  (`VARCHAR(64)`, unique idempotency key; legacy rows keep `NULL`). Derived projections (daily
+  dimension tables, legacy daily summary, User-Agent sample) run asynchronously through the
+  outbox with idempotent claim/`done` transactions, exponential retry
+  (`min(5s * 2^(attempts-1), 5m)`), a 10-attempt dead-letter limit and admin/CLI re-drive.
+  Fixed defaults: reservation lease TTL `2m` with heartbeat renewal every TTL/3 (~40s);
+  admission/release/settlement transaction retries `3`; outbox poll `1s`, batch `50`, claim
+  lease `1m`, maintenance `1m`, bucket/terminal-reservation/`done`-outbox retention `7d`.
+  Amounts that cannot be computed are still booked as zero/partial values (never dropped): no
+  effective price or a pricing failure gives zero amounts and `price_id = 0` (the reconciliation
+  report's unpriced rows), while a missing FX rate keeps the model-currency amount and sets only
+  the platform amount to zero (the row may keep a non-zero `price_id`).
+
+- **FinOps cost alerts (burn rate and daily spike).** `GET/PUT /admin/settings` gain four fields:
+  `cost_alert_enabled` (bool, default `true`), `cost_burn_threshold_percent` (1..100, default
+  `90`), `cost_spike_multiplier` (1..1000, default `2`) and `cost_spike_min_amount` (whole
+  settlement-currency units, `>= 0`, default `1`); invalid values reject the whole settings update
+  (`400 cost_burn_threshold_percent must be between 1 and 100`,
+  `cost_spike_multiplier must be between 1 and 1000`,
+  `cost_spike_min_amount must not be negative`). A new evaluator starts with the gateway (one
+  immediate pass, then every 5 minutes, fixed and off the request path) and emits the existing
+  `alert.triggered` / `alert.resolved` events with `kind = cost_burn_rate` or `kind = cost_spike`
+  on the signed webhook channel, turning the same payload into admin in-site notifications (and
+  the email mirror when SMTP is configured) with dedicated cost titles. Burn-rate alerts cover
+  only two scopes' `cost` budget rules (`user_groups.global_token_quota_rules` over the subtree,
+  project `users.token_quota_rules` over the project; site global/default, ordinary-user, group
+  member default and key rules are not evaluated), wait for 10% of the window, trigger when
+  projected end-of-window spend reaches `budget × threshold_percent / 100`, notify once per
+  window, and resolve when a later evaluation no longer hits or the window/rule disappears. Spike
+  alerts compare the previous complete business day with the 7-day average baseline for every
+  active group and project (`baseline > 0`, target strictly above `baseline × multiplier`, target
+  at least `min_amount`), stay active across consecutive hit days without re-notifying, and
+  reopen only on a later hitting day. Groups and projects gain nullable `cost_spike_multiplier` /
+  `cost_spike_min_amount` override fields (omitted keeps, explicit `null` clears, a number
+  replaces; admin-only with `403 only admin can update cost alert overrides`; stored in the new
+  `finops_alert_overrides` table), and alert dedup state lives in the new `finops_alert_states`
+  table. With `cost_alert_enabled=false` both evaluations are skipped without touching existing
+  state rows or emitting resolve events; on graceful shutdown the evaluator stops before the
+  webhook/notification machinery is torn down. MySQL upgrades must stop the old binary, run
+  `sql/20261227-finops.sql` (adds the four `settings` columns and the two tables; the
+  `ALTER TABLE` is not idempotent, the two `CREATE TABLE IF NOT EXISTS` statements are), then
+  start the new binary; fresh installs use the updated `sql/init.sql`, and SQLite picks the
+  changes up at startup through AutoMigrate. No new CLI command or configuration flag is added
+  for alerting.
+- **Monthly project and group showback report.** New admin-only `GET /admin/finops/showback`
+  (`scope=project|group`, optional `period=YYYY-MM` defaulting to the current business month,
+  optional `format=json|csv` defaulting to `json`) returns the settlement-currency cost of the
+  business-time-zone natural month `[period_start, period_end)` as UTC RFC3339 bounds with
+  `generated_at` and `currency`: project rows (`project_id`, `project_name`, `cost`) for current
+  projects with nonzero cost ordered by id, and group rows in group-tree preorder with
+  `direct_cost` and `subtree_cost` plus a final `group_id=0` `"未归属"` row for unallocated cost.
+  Amounts are fixed 9-decimal strings covering the full usage ledger (including rows with
+  `count_toward_quota=false`); `format=csv` returns the same rows as a
+  `showback-projects-<period>.csv` / `showback-groups-<period>.csv` attachment with the period
+  bounds, generation time and currency repeated per row. Parameters validate in `scope` →
+  `period` → `format` order with `400 scope must be project or group` / `400 period must be
+  YYYY-MM` / `400 format must be json or csv` before any download header is written.
+  `aigatectl finops showback` wraps the endpoint (159 commands in total). The WebUI adds a FinOps
+  cost report page under Billing (`/ui/finops`) with a month picker, project and group tables and
+  two CSV export buttons; the Settings page gains a cost-alert card (switch, threshold,
+  multiplier, minimum) and the project/group edit dialogs gain the spike override inputs for
+  admins (showing the inherited global values while an override is blank). API details are in
+  docs/API.md §3.19 and docs/API.zh-CN.md §3.19; schema is in
+  docs/er-diagram.md.
+- **Agent summary page.** Clicking an Agent name in `/ui/agents` opens a read-only summary at
+  `/ui/agents/:agentId`: basic info, card skills, the latest card-probe health, the current key
+  authorizations (whole-Agent granularity, no tool scope), and interval call totals (default last
+  7 days; tabs by method, by error kind, and the recent 50 failures; a failure row is
+  `is_error = true OR error_kind <> ''`). The small refresh icon on the health card re-runs
+  `POST /admin/agents/{id}/refresh`; a failed refresh keeps the old card snapshot while recording
+  the failed health. The Agent detail and the summary are fetched separately so either reports
+  its own error and can be retried independently, while the health, call totals, and key
+  authorizations in the summary response come from the same request and fail together; the raw
+  card JSON and credential values are never shown. Backed by the new read-only
+  `GET /admin/agents/{id}/summary` endpoint
+  (optional `start` / `end`, `YYYY-MM-DD` in the business time zone or RFC 3339; both omitted
+  means no time bound; `health` is `null` until the first probe), wrapped by the new
+  `aigatectl agent summary` command. `agents` gains the five `last_probe_*` columns
+  (`last_probe_at` / `last_probe_ok` / `last_probe_latency_ms` / `last_probe_skill_count` /
+  `last_probe_error_kind`) plus the `agent_calls (agent_id, created_at)` index; health is written
+  in the same INSERT on create (a failed health write fails the whole create) and cleared in the
+  same UPDATE when a connection field changes (so a failed write fails that update too); the
+  conditional health write-back after the update and the success/failure health writes on refresh
+  are best-effort — a failed write only logs and never changes the response or status code — and
+  refresh failures record failed health unless the request was cancelled. MySQL upgrades must run
+  `sql/20261226-agent-summary.sql` (adds the five `agents` columns and the `agent_calls` index);
+  the script is not idempotent — re-running it fails on the already-existing column or index.
+  Fresh installs use the updated `sql/init.sql`, and SQLite picks the changes up at startup
+  through AutoMigrate.
+- **MCP server summary page.** Clicking an MCP server name in `/ui/mcp` opens a read-only summary
+  at `/ui/mcp/:serverId`: basic info, the latest probe health, the full tool catalog, current key
+  authorizations (empty `allowed_tools` = all tools), and interval call totals (default last 7
+  days; tabs by tool, by error kind, and recent 50 failures; a failure row is
+  `is_error = true OR error_kind <> ''`). The summary blocks and the tool catalog load and fail
+  independently, and `custom_headers` and credential values are never shown. It is backed by the
+  new read-only `GET /admin/mcp/servers/{id}/summary` endpoint (`health` is `null` until the first
+  probe and an object thereafter; optional `start` / `end`, `YYYY-MM-DD` in the business time zone
+  or RFC 3339; both omitted means no time bound; date-form `end` includes that day, so the range
+  is half-open `[start, end)`), wrapped by the new `aigatectl mcp summary`
+  command. Saved-server probes (`POST /admin/mcp/servers/{id}/test`) now persist the latest probe
+  health (`last_probe_at` / `last_probe_ok` / `last_probe_latency_ms` / `last_probe_tool_count` /
+  `last_probe_error_kind`); the cache write is best-effort and never changes the probe response,
+  unsaved-form probes and tool catalog fetches do not write it, and changing a connection field
+  clears it back to "never probed". MySQL upgrades must run `sql/20261226-mcp-summary.sql` (adds
+  the five `mcp_servers` columns and the `mcp_tool_calls (mcp_server_id, created_at)` index); the
+  script is not idempotent — re-running it fails on the already-existing column or index. Fresh
+  installs use the updated `sql/init.sql`, and SQLite picks the changes up at startup through
+  AutoMigrate.
+- **Audit log CSV export and WebUI viewer.** Admin write-operation audit logs can be streamed as
+  a CSV attachment through `GET /admin/audit-logs/export` and `aigatectl audit-logs export`, and
+  viewed in the WebUI audit log page at `/ui/audit-logs`.
+- **MCP tool catalog shortcuts.** The MCP server drawer adds "Allow all" and "Deny all"
+  buttons that write every fetched tool into `tool_allowlist` or `tool_denylist` and clear the
+  other list.
+- **MCP page shows the downstream endpoint.** The MCP servers page displays the Agent connection
+  URL (`<current origin>/mcp`) together with the `x-api-key` / Bearer key hint and the
+  `/mcp/<name>` single-server form.
+- **MCP upstream Bearer authentication.** MCP servers accept `auth_mode=bearer`: it resolves the
+  first header secret from the referenced credential and sends `Authorization: Bearer <value>`
+  (an existing `Bearer ` prefix is kept, and the secret item's `key` name is ignored), so a
+  credential created from the WebUI API Key form works directly with GitHub Copilot and other
+  Bearer-only upstreams. `credential` remains for custom header names. The WebUI MCP server form
+  adds the "Bearer token" auth mode. Upstream HTTP 401/403 responses are now classified as
+  `unauthorized` with the message `upstream rejected credential` instead of `unreachable`.
+- **Monthly quota increase requests.** Users and project administrators can request an extra
+  amount for the current month's monthly quota; the new `quota_requests` table stores requests
+  targeting a user or project row with the submitted unit, amount, reason, business month and
+  routed approval group. User-plane endpoints `GET/POST /api/user/quota-requests` list requests
+  together with the current-month `monthly_increase` eligibility (`eligible`, `unit`, `limit`,
+  `approved_amount`) and create a request, and `POST /api/user/quota-requests/{id}/withdraw`
+  withdraws the caller's still-pending request; `project_admin` targets a bound project with
+  `?project_id=` and `admin` may read another user's requests with `?user_id=`, while creation
+  targets the caller or that project. Admin endpoints `GET /admin/quota-requests` and
+  `POST /admin/quota-requests/{id}/approve|reject` list requests and approve or reject them with
+  an optional `note`; `admin` sees every request while `group_admin` sees only
+  requests routed to a group it currently administers (exact match, no subtree), and a request can
+  never be decided by its own requester. Approving makes the requested amount count toward the
+  target's current-month monthly quota without rewriting the stored rules, and records an audit
+  entry; previous-month pending requests report as `expired`. CLI adds
+  `aigatectl quota-requests list/approve/reject` and
+  `aigatectl self quota-requests list/create/withdraw`. WebUI adds the request/withdraw section to
+  My quota (also reused on the project detail page) and an admin "Quota requests" review page at
+  `/ui/quota-requests`, exposed to `group_admin` as well. MySQL upgrades must run
+  `sql/20261225-quota-increase-request.sql` before upgrading the binary; fresh installs from the
+  updated `sql/init.sql` already contain the new table and must not run it (SQLite picks it up at
+  startup through AutoMigrate).
+- **Provider logos in the WebUI.** Provider rows on `/ui/providers` show the brand logo of
+  recognized vendors instead of the two-letter initials tile; unrecognized names keep the
+  initials fallback. Four official brand SVGs (Groq, Together AI, Fireworks AI, OpenRouter)
+  join the brand icon set so every built-in catalog provider resolves to an icon.
+- **Global budget metering unit.** New `settings.quota_unit` (`token` | `cost`, effective
+  default `token`) fixes the metering unit of every budget rule; all rule write paths
+  (settings, groups including member/shared caps, users, projects, keys and import) reject
+  rules of another unit with 400 (`token` rules store no `unit`, `cost` rules must explicitly
+  carry `"unit":"cost"`). `GET /admin/settings` returns `quota_unit`; `PUT /admin/settings`
+  accepts it (`400 quota_unit must be token or cost` for other values), enforces the switching
+  guard, accepts replacement settings rules in the same request, and records `quota_unit` in
+  the settings audit entry (`aigatectl settings update` passes it through the request body).
+  New `GET /api/user/me` field `quota_unit` (read-only, `token` fallback) lets the settings
+  page choose the global unit and the rule editor (`QuotaRuleEditor`) follow it without a
+  per-rule unit choice.
+- **Notification center and email notifications.** A new `notifications` table stores in-site
+  notifications per recipient; users read only their own through `GET /api/user/notifications`
+  (`status=all|unread`, `page`, `page_size`), mark one as read with
+  `POST /api/user/notifications/{id}/read`, and mark all as read with
+  `POST /api/user/notifications/read-all`. Threshold alert trigger/resolve events notify admins
+  through this channel. Email is an asynchronous mirror sent over SMTP: `GET/PUT /admin/settings`
+  gain `smtp_host`, `smtp_port`, `smtp_username`, `smtp_password_set` (read-only), `smtp_from`,
+  `smtp_security` (`none`/`starttls`/`tls`) and `public_base_url`, while `smtp_password` is
+  write-only and encrypted at rest. Configure SMTP in the admin console under Settings → Email
+  notifications with no restart, and verify with `POST /admin/settings/test-email`; in-site
+  notifications keep working without SMTP. SMTP connections use the outbound SSRF protection, so
+  strict mode (`-allow-private-upstreams=false`) rejects private relays.
+  `-notification-retention-days` / `AIGATE_NOTIFICATION_RETENTION_DAYS` (default 90, `0` = keep
+  forever) prunes old rows. MySQL upgrades must run `sql/20261225-notifications.sql`. CLI adds
+  `aigatectl self notifications list/read/read-all` and `aigatectl settings test-email`  (153
+  commands in total); the WebUI adds the personal notification page, the header bell with an unread
+  badge, and the email-notification settings section with test email.
+- **Project admin RBAC.** A new `project_admin` role (accepted by admin user create/update and
+  import role validation) lets an ordinary account manage the API keys and read the quota, usage
+  and allowed models of projects it is bound to. New admin-only endpoints
+  `GET/PUT /admin/projects/{id}/admins` query and replace (`{"user_ids": [...]}`) the binding list;
+  bindings live in the new `user_project_admins` table (MySQL upgrade:
+  `sql/20261225-project-admin-rbac.sql`). New `GET /api/user/projects` lists the caller's bound
+  projects, and the user-plane quota, usage, key and model endpoints accept an optional
+  `project_id` selector so a `project_admin` acts on a bound project with the same validation and
+  key ownership rules as the personal workspace; `project_admin` tokens cannot access any
+  `/admin/*` path. CLI adds `aigatectl project-admins get/set`, `aigatectl self projects`, and
+  `--project-id` on the `self quota`, `self models`, `self usage *` and `self keys *` commands.
+  The WebUI adds the `project_admin` role option, the personal "My Projects" list/detail pages,
+  and the admin project-administrator drawer.
+- **Self-service user access token.** New user-plane endpoints `GET /api/user/token` (returns
+  `{"has_token": bool}`) and `POST /api/user/token` (issues a fresh `gk-…` token and invalidates
+  the previous one, returning plaintext once) let each user manage their own access token.
+  `aigatectl self token get` and `aigatectl self token rotate` wrap them; the CLI now has 153
+  commands.
+- **Group admin RBAC.** A new `group_admin` role manages its bound groups and all descendant
+  groups. New endpoints: `GET/PUT /admin/user-groups/{id}/admins` (system admin only) and
+  `POST/DELETE /admin/user-groups/{id}/members`; `GET /admin/users` accepts `q` and
+  `unassigned=1` for scoped searches. Groups and users gain `allowed_model_ids`; groups gain
+  admin-controlled ceilings (`allowed_model_ids_cap`, `member_token_quota_cap`,
+  `shared_token_quota_cap`, `rpm_limit_cap`, `tpm_limit_cap`, `max_parallel_requests_cap`).
+  The data plane enforces `group allow list ∩ member allow list ∩ key binding`, and quota and
+  rate limits are additionally capped by the new group ceiling columns. `group_admin` tokens can
+  manage in-scope projects and project keys, while global routes stay admin-only. New CLI
+  commands `aigatectl group-members add/remove` and `aigatectl group-admins get/set`, plus the
+  MySQL upgrade script `sql/20261224-group-admin-rbac.sql`.
+- **User login and personal console.** `users` now carry an `email` (trimmed/lowercased,
+  unique across active rows) and a PBKDF2-HMAC-SHA256 `password_hash`; the new
+  `user_sessions` table stores SHA-256 session token hashes with a CSRF token and 24-hour
+  expiry. New endpoints: `POST /api/auth/login` (HttpOnly `aigate_session` cookie plus a
+  CSRF token in the body), `POST /api/auth/logout`, `PUT /api/user/password` (change the
+  password; a cookie-authenticated change keeps the current session, a Bearer change
+  revokes all sessions), and `GET /api/user/models` (enabled downstream models the
+  caller's keys can bind). Cookie sessions authenticate `/api/user/*` and `/admin/*`;
+  `POST`/`PUT`/`PATCH`/`DELETE` require `X-CSRF-Token`. Login accepts a username or email identifier and failures share one
+  `401 invalid username or password` response, rate limited per IP and per IP+identifier.
+  Active regular-user usernames are unique case-insensitively; users also carry an optional
+  `display_name` exposed through admin, `/api/user/me` and login responses
+  (MySQL upgrade: `sql/20261225-user-profile.sql`).
+  Admin user create/update accept `email`/`password` (write-only; non-clearable) and
+  user responses expose `email` and `has_password`; disabling a user or changing the
+  password revokes existing sessions. `aigatectl self models` and `aigatectl self password`
+  wrap the new self-service endpoints. MySQL upgrades must run
+  `sql/20261224-user-login.sql` before upgrading the binary.
+- **Budget and usage page.** New `GET /admin/usage/budgets` returns the live window and
+  consumed amount of every periodic budget rule across the site, group, user and key tiers in
+  one response; `aigatectl usage budgets` wraps it. The WebUI adds a Budget & usage page under
+  Billing (`/ui/budget-usage`) with four tabs, an editable site-level budget and
+  RPM/TPM/concurrency form, and per-group/user/key dialogs that update their budget rules,
+  rate limits and concurrency through the existing admin endpoints. Admin key list responses
+  now include `max_parallel_requests`.
+- **Agent context prompt policies.** New `agent_context_policies` table and `/admin/agent-context/policies`
+  admin API (list/create plus detail/update/delete by id) store per-agent or global-default prompt
+  rewrites: `config.prompt.system` (`keep` / `append` / `replace` / `clear`) and
+  `config.prompt.user_message_suffix`. Policies apply in the data plane to
+  `POST /v1/chat/completions`, `POST /v1/messages` and `POST /v1/responses` once per request,
+  before routing, token budget estimation, TPM reservation and the guardrail `pre_call` stage; an
+  agent-specific row takes precedence over the global default and `enabled: false` disables
+  rewriting for that agent. `aigatectl agent-context list/create/get/update/delete` wrap the API
+  and the WebUI gains an Agent context page. MySQL upgrades must run
+  `sql/20261224-agent-context-prompts.sql` before upgrading the binary.
+- **Agent context tool filtering.** Policy `config` gains optional `tools.disabled`,
+  `mcp.disabled_servers` and `skills.disabled` lists. Matching tool definitions, paired
+  historical calls/results, MCP server tools and skill catalog markup are trimmed from the
+  upstream request context before routing, token budget estimation, TPM reservation and the
+  guardrail `pre_call` stage; the admin API rejects unknown config sections or fields and blank
+  list entries (`400`), and stores lists deduplicated in first-seen order. Filtering only trims
+  the context sent upstream and never blocks or rejects model calls.
+- **Configurable User-Agent normalization rules.** User-Agent normalization now reads the ordered
+  `settings.agent_ua_rules` array (returned by `GET /admin/settings`, accepted by
+  `PUT /admin/settings`) instead of hard-coded families. Each rule is `{pattern, name?}`: with no
+  `name` the pattern's single capture group provides the agent canonical name; a non-empty `name`
+  is a fixed name and the pattern must contain no capture groups. Rules match the full
+  `User-Agent` in array order and the first rule that yields a non-empty name wins, so the
+  mapping can be changed without a release. The previous built-in recognition rules ship as the
+  nine initial rules seeded on the
+  first startup (the column's empty string means "not yet initialized"; `[]` marks an explicit
+  clear and is never re-seeded), keeping default behaviour unchanged. Invalid arrays, unknown
+  fields, invalid regexes, capture-group count mismatches and non-canonical fixed names return
+  `400` without storing anything; a save takes effect immediately on the writing instance and
+  other instances converge within 30 seconds. The WebUI Settings page gains a rule editor.
+  MySQL upgrades must run `sql/20261225-agent-ua-rules.sql` before upgrading the binary.
+- **Observed User-Agent samples.** The data plane now records raw `User-Agent` strings in the new
+  `agent_ua_samples` table (deduplicated byte-exactly, up to 2000 distinct values, with request
+  count and first/last seen timestamps); requests predating the upgrade are not backfilled. New
+  admin endpoint `GET /admin/settings/agent-ua-samples` returns
+  `{"samples": [...], "rule_count": N, "limit": 2000}`, classifying every row live against the
+  current `agent_ua_rules` snapshot: `match_kind` is `rule` (ordinary rule), `prefix` (the default
+  catch-all rule `^([^/;(\s]+)`, i.e. the first product token) or `none`, and
+  `matched_rule_index` is 0-based (`-1` for `none`). `samples` is always an array; classification
+  is never stored, so saving new rules changes the next read immediately without rewriting
+  history. CLI adds `aigatectl settings agent-ua-samples` (153 commands in total). MySQL upgrades
+  must run `sql/20261225-agent-ua-samples.sql` before upgrading the binary; the script uses
+  `CREATE TABLE IF NOT EXISTS` and is repeatable, while fresh installs from the updated
+  `sql/init.sql` must not run it (SQLite auto-migrates at startup).
+- **Group hierarchy.** `user_groups` gains `parent_group_id` (`0` = root group). The admin
+  group API returns the field; `POST` defaults it to `0` and `PUT` omits it to keep the current
+  parent or accepts `0` to root the group. A missing parent, self/descendant parent or deleting
+  a group that still has active children is rejected with `400`. Group quota rules now follow
+  the tree: each ancestor's `global_token_quota_rules` layer is checked root to leaf against
+  that ancestor's whole-subtree usage, and user rules fall back up the chain to the first
+  configured `token_quota_rules`. Group `rpm_limit`, `tpm_limit` and `max_parallel_requests`
+  are member default caps inherited along the active ancestor chain instead of independent
+  group-wide buckets. New `GET /admin/usage/group-tree?start=&end=` returns every active group
+  with its own `direct` usage and `subtree` usage, wrapped by `aigatectl usage group-tree
+  --start --end`. MySQL upgrades must run `sql/20261224-group-hierarchy.sql` before upgrading
+  the binary.
+- **Project summary page.** Clicking a project name in the Projects table opens a per-project
+  summary showing range usage, quota balance and rule source, project-level RPM/TPM/concurrency
+  limits, and a drawer to adjust the project-level quota policy; no API or database changes are
+  required.
+- **Group summary page.** Clicking a group name in the Groups table opens a per-group summary at
+  route `/ui/groups/:groupId`, with range usage switchable between direct members and the whole
+  subtree (`GET /admin/usage/summary?group_id=N&include_descendants=true`), the group's shared
+  quota usage (`GET /admin/user-groups/{id}/quota`), member default policies, and a drawer that
+  updates `global_token_quota_rules`, `token_quota_rules`, `rpm_limit`, `tpm_limit` and
+  `max_parallel_requests` through `PUT /admin/user-groups/{id}`.
+- **Administrator user summary page.** Clicking a username in the Users table opens a per-user
+  summary showing periodic quota usage and rule source, user-level RPM/TPM/concurrency limits,
+  range spend, request and token totals, cache hit rate, a trend chart, and daily/model/key
+  breakdowns. The quota drawer edits the user's policy (inherit defaults, explicit unlimited, or
+  custom token/cost rules including soft thresholds) plus RPM, TPM and concurrency; no API or
+  database changes are required.
+- **Service models as auto-routing judges.** The `decision` strategy's `decision_model_id` and the
+  `llm` strategy's `llm_model_id` may now point at an enabled `down` service model instead of only
+  an enabled `up` row. The data plane resolves the judge through that service model's own routing
+  strategy to a leaf `up` row of the protocol family the strategy needs, reusing the existing depth
+  and loop guards and credential fallback; judge resolution runs without a user key (no user/key
+  admission rate limit, no routing decision cache), is billed with `count_toward_quota = 0`, and the
+  strategy timeout covers the whole resolution. Strategy descriptors document service models as
+  judges, and the WebUI judge dropdowns list all service models alongside the `model_mode`-filtered
+  `up` rows.
+- **Global aliases for downstream service models.** `down` rows now carry an `aliases` JSON
+  string array, maintainable through `POST` / `PUT /admin/service-models` and `POST /admin/import`
+  (`service_models[].aliases`; PUT omits the field to keep it, `[]` clears it). The data plane
+  resolves a request `model` by `name_key` first, then by a normalized alias; routing, key
+  bindings, rate limits, billing, usage logs and the response `model` all keep using the canonical
+  `name`, while the request log's `model` keeps the raw name sent by the client (alias or
+  canonical) — `GET /admin/request-logs?model=<canonical-name>` does not match alias requests.
+  `GET /v1/models` lists the canonical name and each alias as separate entries with the
+  same capability fields and mode. Canonical names and aliases share one namespace (including
+  disabled rows): empty, overlong, normalized-duplicate and conflicting aliases return 400.
+  MySQL upgrades must run `sql/20261223-service-model-alias.sql` before upgrading the binary.
+- **Project management API and CLI.** New `GET/POST /admin/projects` and
+  `PUT/DELETE /admin/projects/{id}` manage the `type='project'` rows of `users` (no schema
+  change). The `Project` object exposes `id`, `name`, `group_id`, `enabled`,
+  `token_quota_rules`, `rpm_limit`, `tpm_limit`, `max_parallel_requests`, `created_at`
+  and `updated_at`; data-plane keys belong to a project through `api_keys.user_id`.
+  Projects never receive a usable token and cannot rotate. `aigatectl projects
+  list/create/update/delete` wrap the four endpoints, and the WebUI gains a Projects page
+  under Access plus a project count KPI and a Top projects ranking on the dashboard;
+  key and usage owner mappings include projects.
+- **Prometheus metrics and built-in threshold alerting.** New `GET /metrics` endpoint
+  (admin token by default; `-metrics-public=true` / `AIGATE_METRICS_PUBLIC=true` opens it for
+  internal scrapes) exposes nine `aigate_` metrics — requests, duration, inflight, tokens,
+  cost, upstream attempts and latency, alert state and trigger count — with low-cardinality
+  labels only. Threshold rules (`-alert-config` / `AIGATE_ALERT_CONFIG` and
+  `-alert-config-file` / `AIGATE_ALERT_CONFIG_FILE`) drive a cooldown state machine that
+  evaluates `error_rate`, `slow_request`, `latency` and `upstream_failure_rate`; with
+  `-redis-url` set, window deltas are aggregated across pods and one instance is elected
+  per rule, while Redis failures fail open to local evaluation. Triggers and recoveries emit
+  `alert.triggered` / `alert.resolved` through the existing signed webhook channel.
+  `aigatectl metrics` wraps the endpoint with the admin token; `docs/prometheus-alert-rules.yaml`
+  provides cluster-level error-rate and P99-latency rule examples.
+- **Admin audit log API and CLI.** New `GET /admin/audit-logs` returns the append-only audit log
+  (`admin_audit_logs`) of admin-plane write operations: actor, action, resource, method/path,
+  status code, client IP and field-level before/after changes with secrets, tokens, header maps
+  and credential-bearing URLs redacted. Query filters cover `actor_id`, `action`,
+  `resource_type`, `resource_id`, `start`/`end` and pagination; `aigatectl audit-logs list`
+  wraps the endpoint. MySQL upgrades must run `sql/20261222-admin-audit-log.sql` before
+  upgrading the binary.
+- **Peak hours `workdays` windows.** `peak_hours` windows may now set `workdays: true`
+  instead of an explicit `days` list; the window then matches whichever days the billing
+  calendar treats as working days (registered holidays do not count, registered make-up
+  working days do, unregistered days fall back to Monday–Friday). `workdays: true` with a
+  non-empty `days` list is rejected on write.
+- **Provider protocol endpoint probing.** New `POST /admin/provider-models/probe-protocols`
+  sends `POST {}` once to the Responses, Messages and Chat endpoints and returns per-endpoint
+  `supported` / `status` / `error` with the confirmed protocols in priority order. A new CLI
+  command `aigatectl provider-models probe-protocols` wraps it, and the provider drawer probes
+  automatically when the URL and credential are set (it does not overwrite manually selected
+  protocols; "Re-probe" forces the result back in).
+- **Usage agent dimension.** Usage detail rows and CSV exports (`GET /admin/usage/logs`,
+  `GET /admin/usage/export`) now carry an `agent` field (CSV column right after
+  `provider`) normalized from the request `User-Agent` (leading product token,
+  lowercased and truncated to 64 bytes; `codex*` and `deepseek-harness`/`dsh`
+  families collapse to `codex` and `dsh`, `CLI/… CodeBuddy/…` collapses to
+  `codebuddy-code`, `CodeBuddy`/`CodeBuddyIDE` to `codebuddy-ide`, and
+  `WorkBuddy`/`CLI/… WorkBuddy/…` to `workbuddy`, while other product tokens such as
+  `curl` are kept as-is; empty when the `User-Agent` is missing/unparseable or for
+  historical rows).
+  `GET /admin/usage/dashboard` gains
+  `group_by=agent` and an `agent` filter accepted with `group_by=agent` or
+  `group_by=date` (either may also combine with `endpoint`; other combinations return
+  400), backed by the new `daily_usage_agents` daily aggregate table. `aigatectl usage
+  dashboard` gains `--agent`, and the WebUI usage page adds an Agents tab (no "view logs"
+  drill-down) and an Agent column in request logs. MySQL upgrades must run
+  `sql/20261222-usage-agent.sql` before upgrading the binary.
+- **Tenant hierarchy budgets, rate limits and concurrency caps.** Admin API now exposes
+  Org-level `settings.global_token_quota_rules` / `global_rpm_limit` / `global_tpm_limit` /
+  `global_max_parallel_requests`, per-group `global_token_quota_rules` / `rpm_limit` /
+  `tpm_limit` / `max_parallel_requests`, per-user (or project) `token_quota_rules` /
+  `rpm_limit` / `tpm_limit` / `max_parallel_requests`, and per-key `max_parallel_requests`.
+  Usage quotas are enforced in Org → model daily → Group → User/Project → Key order, and
+  RPM/TPM/concurrency caps at each tier are independent scopes that all apply. Quota rules
+  accept an optional `soft_limit` that emits a `quota.soft_exceeded` webhook event (deduplicated
+  per rule + window) without rejecting the request. `User.type` (`user` / `project`) adds
+  project principals that cannot hold `admin` role or rotate tokens. MySQL upgrades must run
+  `sql/20261222-tenant-hierarchy-quota.sql` before upgrading the binary.
+- **A2A Agent gateway.** The admin API exposes `/admin/agents` (list, create, discover, get,
+  update, delete, refresh) for registering upstream A2A Agents: the Agent card is discovered from
+  `card_url` (a bare base URL tries `/.well-known/agent-card.json`, then
+  `/.well-known/agent.json`) with `auth_mode` `none` or `credential` and a per-Agent timeout.
+  The data plane publishes rewritten cards at `/a2a/{name}/.well-known/agent-card.json` and
+  `.well-known/agent.json`, and forwards A2A JSON-RPC 2.0 requests at `POST /a2a/{name}` with
+  `sk-ag-` key authentication, per-key Agent grants (`agents` on `PUT /admin/keys/{id}` and on
+  self-service key create/update), and asynchronous call audit. `aigatectl agent
+  list/create/discover/get/update/delete/refresh` mirrors the admin API. MySQL upgrades must run
+  `sql/20261223-agent-gateway.sql`; `agent_calls` retention is controlled by
+  `-agent-call-retention-days` (default 30, `0` = keep forever).
+- **Tiered `decision` routing.** The `decision` strategy config replaces `max_candidates` with
+  an ordered `tiers` list (1–32 entries of `{id, name, description}`), `fallback_tier` (a
+  declared tier `id`) and optional `default_model_id` (an upstream model id). Candidate edges
+  carry an optional `tier` label (target create/update/read and import `targets`); saving a
+  service model validates that every enabled edge names a declared tier and that
+  `default_model_id` is one of the route's edges. The decision model picks a tier (matched by
+  `id`, then `name`, both case-insensitively), the cheapest candidate in that tier's pool wins
+  (`llm_classifier`, `detail.tier`), an unknown tier or an empty pool falls back to
+  `fallback_tier` (`tier_fallback`), and a failed decision call or an empty fallback pool uses
+  `default_model` (`default_model`), otherwise `first_candidate`. A legacy config that still
+  carries `max_candidates` fails with `400` (`invalid config: unknown field "max_candidates"`),
+  and a config without `tiers` fails with `invalid config: tiers is required`. The WebUI service-model
+  routing drawer edits tiers, fallback tier, and default model in place of the flat edge table.
+  MySQL upgrades must run `sql/20261223-tiered-auto-routing.sql` before upgrading the binary.
+- **Derived candidate edges for `keyword` routes.** Strategy descriptors now expose
+  `candidate_source` (`manual` / `derived`); `keyword` is `derived`. Saving a `keyword` route
+  (`POST /admin/service-models`, `PUT /admin/service-models/{id}`) derives candidate edges from the
+  rules' `provider_model_id` values, deduplicated in first-appearance order
+  (`priority` = 0-based first-appearance index), and replaces the previous edges; switching the route to another strategy
+  keeps those edges as ordinary candidates. Rule targets must exist (soft-deleted rows count as
+  missing) and must not be the route's own id, otherwise the save fails with `400`
+  (`invalid config: rule target upstream model <id> not found` /
+  `invalid config: rule target cannot be the router itself`). On `POST /admin/import`, explicit
+  `targets` entries naming a derived route are skipped (`details` action `skipped`, message
+  `candidate targets are derived from keyword rules`). The WebUI routing and new-service drawers
+  hide candidate-edge editors for derived strategies and only edit the rules; saving refreshes the
+  target list. No schema change.
+- **Version feature switches and request-log UI gating.** `GET /version` now returns a
+  `features` object alongside the existing build fields; `features.request_logs` is `true` when
+  the request-log plugin is enabled (`-request-log` other than `none`) and `false` otherwise.
+  The WebUI hides the request-log entry when it is `false` and shows an unavailable notice when
+  `/ui/request-logs` is opened directly; the theme anti-flash script now loads from the external
+  `/ui/theme-init.js` file so the page CSP stays `script-src 'self'`.
+- **Built-in provider and model catalog.** New `GET /admin/provider-catalog` returns the read-only
+  provider and model catalog compiled into the binary: a snapshot version plus providers with their
+  default BaseUrl, protocols, models, context window, maximum output tokens, image support, effort
+  levels and optional reference pricing (official CNY prices for seven mainland-China providers;
+  USD with context tiers elsewhere). The endpoint neither reads the database nor makes outbound
+  requests and uses the same admin authentication as the other `/admin/provider-*` routes;
+  `aigatectl provider-catalog list` wraps it, bringing the CLI to 137 commands. The WebUI provider
+  drawer surfaces the catalog: when creating a provider it can pick a built-in provider to prefill
+  the name, default endpoint and protocols, and built-in models can be ticked alongside manual and
+  pulled models, saving each with its own catalog protocols. Selecting a built-in model previews its
+  currency, base/off-peak price, peak price, context tiers and peak hours; when the import switch
+  is enabled, creating the model writes its currency and peak-pricing flag and posts the full price
+  snapshot (base, rates and peak_hours). A model creation and its price request count separately in
+  the batch result, and a price failure does not roll back the created model. The snapshot keeps
+  future-deprecated models and prefers priced duplicates; mainland-China models without official
+  CNY pricing carry no reference price rather than falling back to USD.
+  Models that already exist or are pending manual creation are disabled and never submitted twice.
+  A failed catalog load shows a notice above the protocol fields without blocking the manual or
+  upstream-pull flows. No schema change.
+- **Usage turns and request-log drill-down.** `/ui/usage?tab=logs` (`Turns` / `轮次`) now lists
+  turns instead of individual calls: one row per user prompt with the call count, aggregated
+  tokens, cost and duration, the agent and models involved, and a `header` / `inferred` /
+  `single` source badge; expanding a row shows each call and links it to
+  `/ui/request-logs?request_log_id=<request_id>` when a request-log id was captured. New
+  `GET /admin/usage/turns` returns turns ordered by latest call (paged) with the same filters as
+  `/admin/usage/logs`: `user_id` / `group_id` / `api_key_id` select whole turns (including their
+  internal routing calls), while `start` / `end` / `provider_model_id` / `service_model_id`
+  select calls and recompute the turn summary; `aigatectl usage turns` wraps it (CLI now 141
+  commands). Usage rows now store `turn_key`, `turn_source`, `turn_id` and `request_id`: a turn
+  is keyed by the `X-Conversation-Request-ID` request header when present, otherwise inferred
+  from the dsh session and the latest human question, otherwise a fresh single turn per request.
+  Legacy rows without a `turn_key` come back as `single` turns keyed `r:<usage row id>` and are
+  not backfilled. MySQL upgrades must run `sql/20261225-usage-turns.sql` before upgrading the
+  binary; the new columns default to empty, so an old binary stays compatible with them.
+
+- **Personal dashboard and user-safe usage logs.** Regular users and project administrators now
+  land on the personal dashboard at `/ui/my` after login; `/ui/my/keys`, `/ui/my/usage`, and the
+  other personal pages stay available, and the personal sidebar starts with the "Overview" entry
+  for `/ui/my`. The dashboard defaults to the current month and offers today, yesterday, this
+  week, this month, last 30 days, and custom ranges; it shows the current month's quota, an
+  activity heatmap, and Agent / API key / service model / cost trend tabs with quota-counted
+  request details paged 25 at a time. New `GET /api/user/usage/dashboard` returns quota-counted
+  breakdowns (`group_by=agent` default, or `key` / `service_model`) with `group_by`,
+  `platform_currency`, `rows`, and `totals`, resolving `service_model_name` from the service model
+  table and never exposing provider-side fields; row-level isolation and `project_id` selection
+  match the other user usage endpoints, and `provider_model_id` does not filter the dashboard.
+  `GET /api/user/usage/logs` returns only quota-counted rows in the 17-field user-safe view with
+  `service_model_name` and `agent` (see Breaking). `aigatectl self usage dashboard` wraps the new
+  endpoint.
+- **Development mode.** `-dev` / `AIGATE_DEV` restores the permissive startup defaults: a missing
+  master key is allowed (with the existing plaintext-storage warning) and
+  `-allow-private-upstreams` defaults to `true`. An explicit flag or
+  `AIGATE_ALLOW_PRIVATE_UPSTREAMS` still takes precedence over the mode default, and the startup
+  security report records whether the effective value came from a flag, the environment, or the
+  mode default.
+- **Master key rotation.** `-previous-master-key` / `AIGATE_PREVIOUS_MASTER_KEY` keeps an old key
+  alongside the current master key (requires `-master-key`): reads open ciphertexts sealed with
+  either key, writes always use the current key, and a background job started when a previous key
+  is configured re-seals legacy `enc:v1:` and older-key `enc:v2:` rows in
+  `credentials.secrets_json`, `webhooks.secret`, and `settings.smtp_password`, retrying every
+  minute while a run fails or any row fails to update. A completed run logs `migrated`, `skipped`,
+  and `unrecoverable` (damaged or unknown-key values are left unchanged with a warning) counts, and
+  the completion message reminds operators to clean up old tokenvault entries before removing
+  `-previous-master-key`. Every replica must switch its key ring together: take all old-ring
+  replicas out of service before any new-ring replica serves requests.
+- **Startup security self-check.** Startup logs `security self-check` findings for `mode`
+  (`dev`), `encryption` (`enabled`, `key_id`, `previous_key_id`), `ssrf`
+  (`allow_private_upstreams`, `source`), `admin_bootstrap` (`outcome`: `existing` / `configured`
+  / `generated`), per-column stored secret counts (`plaintext`, `current_key`, `legacy_v1`,
+  `unknown_key` for `credentials.secrets_json`, `webhooks.secret`, `settings.smtp_password`), and
+  `risky_flags` (`metrics_public`), followed by a warning total; rows with plaintext, legacy
+  `enc:v1:`, or unknown-key values are reported as warnings.
+- **Legacy `enc:v1:` ciphertexts remain readable.** Values sealed by 0.3.0 open with the current
+  master key and are re-sealed to `enc:v2:` by the rotation above; `Version` is now `0.4.0`.
+
+### Changed
+
+- **Usage accounting is synchronous; hard budgets fail closed by default.**
+  `llm_usage_logs.created_at` is now the admission time (quota-window attribution, peak/off-peak
+  pricing and daily grouping follow admission; requests crossing midnight belong to the
+  admission day), and window keys are fixed at admission and stored on reservation items.
+  Successful responses wait for the accounting transaction, so streaming requests add one
+  database transaction before the terminal frame and non-streaming requests before the body.
+  Database failures while reading quota rules or summing ledger usage, cost estimation without a
+  usable platform amount, bucket/deadlock failures, and reservation/settlement/accounting
+  transaction failures now reject the request with `503` instead of admitting it (malformed
+  quota-rule JSON already stored in the database keeps the legacy "treated as unconfigured"
+  semantics; API writes validate rules); `-quota-fail-open` (`AIGATE_QUOTA_FAIL_OPEN`, default
+  `false`) restores the old warn-and-admit behavior without a reservation, which no longer
+  guarantees no oversell. Quota
+  admissions reserve every hard rule (including a model daily candidate's own bucket before
+  switching candidates) and settle or release the whole reservation atomically. `-usage-buffer`
+  is deprecated/no-op (still parsed and must be `>= 1`); the `usage_dropped` field in the stopped
+  log line and the asynchronous usage queue are removed. Quota limit rejections keep
+  `-quota-exceeded-status` and the existing messages/Retry-After. Public APIs and the user/display
+  usage views still read from the ledger; soft-budget alerts keep their semantics.
+- **Responses API protocol field alignment.** `/v1/responses` output (sync, SSE, background, and
+  the `GET` / `DELETE` / `cancel` lifecycle endpoints) now follows the official OpenAI Responses
+  field shape so official SDK clients can parse it. Every SSE event carries a monotonically
+  increasing `sequence_number`; `response.output_text.delta` / `.done` carry `logprobs`; terminal
+  `usage` always includes `input_tokens_details.cached_tokens`,
+  `input_tokens_details.cache_write_tokens`, and `output_tokens_details.reasoning_tokens`; required
+  `Response` fields are populated and request echo fields (`instructions`, `tools`, `tool_choice`,
+  `temperature`, `top_p`, `parallel_tool_calls`, `metadata`, `previous_response_id`) are returned.
+  All three upstream paths agree on the gateway `id` / `model` / `store` (including
+  `response.created`); incomplete/refusal stops end as `response.incomplete` with the matching
+  `incomplete_details.reason`, and an `error` event is followed by a unique `response.failed`.
+  Passthrough normalizes official events while relaying unknown extension frames byte-for-byte,
+  and prioritizes gateway identity and request echo fields over conflicting upstream values.
+  Local Responses errors now use the official `{"error":{"message","type","param","code"}}` schema
+  with nullable `code` and `param` instead of a numeric `code`; other endpoints are unchanged.
+  `reasoning` and `include` are accepted without gateway-side semantics.
+- **The user API no longer exposes projects.** `GET /admin/users` lists only `type=user`
+  rows; `POST /admin/users` rejects `type=project` with `400 type must be user`; and
+  update/delete/rotate return `404 user not found` when the id names a project row.
+  Project management moved to `/admin/projects`.
+- **Any `ai_model` can be a routing upstream, recursively.** Service-model candidates may now
+  target another service model (`down` row) as well as a provider model (`up` row); every
+  ingress family routes through the chain and the deepest candidate set now drives fallback
+  retries before unwinding outward. Candidate selectors in WebUI (target edges, `weights`,
+  `keyword` rules) merge provider and service-model catalogs and exclude the model itself; the
+  API rejects self-targeting edges with a 400. Remaining limits: recursive hops still read only
+  `global` candidate edges, and leaf cost/runtime metrics are not aggregated back onto a
+  routing candidate.
+
+- **Data-plane keys now use the `sk-ag-` prefix.** Newly generated keys start with
+  `sk-ag-` (the `sk-` prefix is kept for OpenAI-compatible clients), and
+  `proxy_token_prefix` shows the new format (e.g. `sk-ag-12…wxyz`). Authentication
+  hashes the full token and never parses the prefix, so already-issued `sk-` keys
+  remain valid without migration.
+- **Group budget no longer overrides the site budget.** `settings.global_token_quota_rules`
+  is always enforced as the Org tier and `user_groups.global_token_quota_rules` applies as an
+  additional per-group (key group snapshot) budget; `settings.global_quota_scope` is kept for
+  API compatibility but ignored. User quota resolution now checks personal rules
+  (`users.token_quota_rules`) before group member defaults and the site default. Rate-limit
+  rejections name the limiting tier (`Org` / `Group` / `User` / `Key`), and concurrency
+  rejections return `Max parallel requests exceeded`.
+- **Usage logs read API and export semantics are unchanged.** Only `/ui/usage?tab=logs` switched
+  to turns; `/admin/usage/logs`, `/admin/usage/export` and `/api/user/usage/logs` keep their
+  rows, fields, filters and export behavior, and legacy usage rows keep their history.
+- **WebUI label wording.** The FinOps menu entry and page title now read `Cost report`
+  (`成本报表` in Chinese); the Chinese UI consistently uses `智能体` in place of `Agent`
+  (the English labels remain `Agents` / `Agent context`).
+
+### Fixed
+
+- **Baseline PII protection now covers bare `sk-` API keys.** The embedded preset library gains
+  `sk_api_key` (`\bsk-[A-Za-z0-9_\-]{16,}\b`, Credential Patterns), and the
+  `baseline-pii-protection` template's `credentials-api-keys` guardrail references it (action
+  `BLOCK`). Keyword guardrails and templates that already referenced `generic_api_key` alone no
+  longer miss `sk-`-prefixed keys. `GET /admin/guardrails/presets` now lists 15 presets.
+- **A2A 协议标准兼容性。** 下游 Agent 卡片不再混用两代字段：由登记时算出的声明版本决定形状
+  （0.3 输出 `url` / `preferredTransport` / `security` 与 OpenAPI 3.0 的 `securitySchemes`；
+  1.0 输出 `supportedInterfaces` / `securityRequirements` 与判别联合形状的 `securitySchemes`），
+  版本号统一规范化为 `Major.Minor`；此前把 1.0 的 `supportedInterfaces` 混写进 0.3 卡片的上游
+  会被误判为 1.0，且版本取自接口条目而非卡片声明，导致对 0.3 Agent 宣称 1.0。
+  `POST /a2a/{name}` 的鉴权/授权/未找到错误改为 JSON-RPC 2.0 错误对象
+  （自定义码 `-32010`，`id: null`），401 附 `WWW-Authenticate: Bearer`；空 `A2A-Version` 按
+  `0.3` 解释，与接口声明不符返回 `400` / `-32009` `VersionNotSupportedError`，patch 段不参与协商；
+  全部 `A2A-*` service parameter 头（含 `A2A-Extensions`）透传，`A2A-Version` 规范化后转发；
+  卡片端点补 `ETag` / `Cache-Control` 并支持 `If-None-Match` 返回 304。
+- **MCP 工具目录被当前放行规则过滤。** 编辑 MCP 服务器并重新拉取工具目录时，抽屉改为展示上游返回的全部工具（不再只保留 `allowed=true` 的项）；此前一旦保存过白名单，后续重新拉取只显示已白名单工具，无法勾选其他工具。
+- **禁用用户的数据面密钥不再可用。** 数据面密钥鉴权现在同时校验属主用户存在且启用；
+  用户（或项目）被禁用后，其名下 `sk-…` 密钥访问 `/v1/*`、`/mcp` 与 `/a2a/*` 均返回
+  `401 invalid API key`，重新启用后恢复。此前管理员禁用用户只吊销其 `gk-` 访问令牌与会话，
+  已签发（含自助签发）的 `sk-` 密钥仍可继续调用数据面。
+- **DSH 请求的轮次识别。** DSH 的 `/v1/responses` 与 `/v1/chat/completions` 请求不再全部落成
+  `single`：会话键从 DSH 实际发送的 `session-id` / `session_id` / `x-client-request-id` /
+  `x-session-id` 及请求体 `prompt_cache_key` 取得，推断时忽略 DSH 注入的 `<system-reminder>`、
+  skill / 记忆上下文、子代理通知、代理消息、模型切换、压缩检查点等非提问消息，以会话内最新
+  开轮消息分组（模型最终回复之后的通知或代理消息开启新一轮，工具续跑保持同一轮）；会话标题、
+  修复摘要与压缩摘要等辅助请求按单条处理。AIGate 自行维护的 `X-Conversation-ID`、
+  会话头与其他客户端的推断行为不变。
+- **WebUI 亮/暗主题与可访问性修复。** 登录页英雄区在暗色主题下恢复可读；暗色链接、活动
+  Tab、进度条、图表图例与亮色弱化文本、占位符、状态提示的对比度达到阈值；表格行内危险
+  操作按钮恢复红色文案与正确悬停态；移动端顶栏语言/主题选择器不再被截断并保留图标，顶部
+  面包屑去重，侧栏底部版本信息不再重复截断；用量页 KPI 网格在各断点铺满，请求日志移动端
+  起止时间完整显示；补充统一焦点环、表头 `scope`、图表可访问名称与减少动态效果支持。
+- **WebUI 请求日志行高不再被长单元格撑开。** 用量页 Request logs 标签的表头与数据单元格
+  不再换行，数据行固定为单行高度，列超出屏幕时保持横向滚动；独立请求日志页继续为等高的
+  两行设计并补回归测试。
+- **Request-log request bodies are no longer truncated at 1 MiB.** The capture limit now
+  follows the data-plane request body limit (`-max-request-body-mb`, default 200 MiB), so
+  requests the gateway accepts are stored in full; `truncated` also stays set when PII
+  masking shortens an oversized body. The response body keeps its 1 MiB capture cap.
+- **Exhausted fallback now returns the upstream error instead of an empty `200`.** With
+  `fallback` enabled but no further candidate available (single candidate, or every later
+  candidate has an open breaker), `/v1/chat/completions`, `/v1/messages` and `/v1/responses`
+  write the error status and body on both streaming and non-streaming paths. Also fixed:
+  editing a webhook without entering a new secret preserves the existing signing secret;
+  guardrail regex boundary scanning is iterative so long inputs cannot overflow the stack;
+  billing price/currency/calendar caches expire after a finite TTL so multi-replica updates
+  converge; switching a guardrail binding's scope clears its stale `target_id`.
+- **MCP/Agent registry convergence and session cleanup.** The in-process MCP server registry
+  and Agent registry now reload from the database every 30 seconds (unchanged snapshots are not
+  rebuilt, and a changed MCP snapshot invalidates the tool catalog cache). MCP session bindings
+  expire after 30 minutes without an authenticated request and are capped at 4096 entries;
+  invalid `auth_mode` / `transport` values on MCP server writes return HTTP 400 instead of
+  silently behaving as `none` / `http`.
+- **Active downstream service model names are unique at the database level.** `ai_model`
+  gains a generated column `active_name_key` (equal to `name_key` only for active `down`
+  rows, otherwise `NULL`) with unique index `uk_ai_model_active_name_key`, closing the
+  unlocked check-then-insert race. `up` rows and soft-deleted rows are `NULL`, so they never
+  collide and a deleted name can be reused. MySQL upgrades must run
+  `sql/20261224-service-model-name-key.sql` before upgrading the binary; pre-existing active
+  duplicate `name_key` rows must be resolved first (the preflight query in the script reports
+  their ids).
+- **Accounting is persisted when the client cancels.** The usage transaction (ledger row,
+  outbox payload and reservation settlement) now runs with a 5-second timeout detached from the
+  request/background context, so a client disconnect, background `cancel` or request timeout
+  after upstream tokens were produced still books usage and settles the reservation instead of
+  failing accounting and releasing the quota; a real storage failure still returns the
+  accounting error.
+- **Price corrections handle usage that is not yet projected.** Correcting a price snapshot
+  while referenced usage rows still have pending or dead outbox entries no longer fails: the
+  correction rewrites those outbox payloads with the corrected cost fields and peak period
+  (keeping other fields), and the later projection applies them once. The
+  projection transaction now locks and re-reads the latest outbox payload so it cannot overwrite
+  a correction with a stale snapshot; price correction and resync transactions retry transient
+  lock conflicts up to 3 times.
+
+
+### Database migration
+
+- **MySQL: `sql/20261226-quota-accounting.sql`.** Adds the nullable
+  `llm_usage_logs.usage_id` (`VARCHAR(64) NULL DEFAULT NULL`) with unique key
+  `uk_llm_usage_logs_usage_id` (legacy rows stay `NULL`; both MySQL and SQLite unique indexes
+  allow multiple `NULL`s) and creates the four tables `quota_buckets`,
+  `quota_reservations`, `quota_reservation_items` and `usage_outbox` with their indexes. The
+  `ALTER TABLE` part is upgrade-only and non-idempotent (a second run fails with
+  `Duplicate column name` / `Duplicate key name`); the `CREATE TABLE IF NOT EXISTS` statements
+  are repeatable. Run it before starting the new binary on a MySQL instance whose schema
+  predates this change; fresh installs from the updated `sql/init.sql` already include all of
+  them and must not run it. SQLite picks them up through AutoMigrate.
+- **MySQL: `sql/20261227-finops.sql`.** Adds the four FinOps settings columns and the
+  `finops_alert_overrides` / `finops_alert_states` tables (see the FinOps entry above; the
+  `ALTER TABLE` is non-idempotent, the `CREATE TABLE IF NOT EXISTS` statements are repeatable).
+  Fresh installs from `sql/init.sql` already include them.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added
+
+- **Usage dashboard API and CLI.** New `GET /admin/usage/dashboard` endpoint queries
+  per-dimension daily aggregates (`date`, `model`, `key`, `user`, `group`, `endpoint`,
+  `status_code`) with `start`/`end`, id filters, `endpoint`, `sort`/`order`,
+  `limit`/`offset`, returning rows, totals and `coverage_start`. Five new tables
+  (`daily_usage_models`, `daily_usage_keys`, `daily_usage_users`, `daily_usage_groups`,
+  `daily_usage_errors`) are maintained on the accounting path, and `llm_usage_logs` gains
+  an `endpoint` column. `aigatectl usage dashboard` wraps the endpoint, and MySQL upgrades
+  must run `sql/20261222-usage-dashboard.sql` before upgrading the binary.
+- **Request logs record and filter by upstream provider model.** Every request-log row
+  (SQLite, Elasticsearch and CLS) now carries `provider_model_id`, the `ai_model.id` of
+  the upstream model actually used or last attempted for the request (a routing fallback
+  records the last attempt); `0` means no upstream was attempted — including requests
+  rejected before forwarding — as well as old logs written before this field existed.
+  `model` still holds the requested model name parsed from the request body.
+  `GET /admin/request-logs` accepts `provider_model_id` as an exact integer filter
+  (`0` / absent means no filter), `aigatectl request-logs list` gains
+  `--provider-model-id`, and the WebUI request-log page shows and filters the upstream
+  model.
+
+- **LLM and keyword routing strategies.** Two new auto-routing strategies
+  (`category: auto`) join `decision`: `llm` asks a configured upstream chat model
+  (`llm_model_id`, an `up` row in the chat protocol family) to pick a candidate and
+  returns JSON `{"choice": "<candidate key>"}` (config: `llm_model_id`,
+  `max_candidates` default 8, `max_chars` default 8000, `timeout_ms` default 3000,
+  `cooldown_seconds` default 30; causes `llm_route`, failure/timeout/unknown choice
+  falls back to the first candidate with `first_candidate`; the routing call is
+  metered but does not count toward user quota; preview really calls the chat model),
+  and `keyword` matches the latest human input against `rules`
+  (`[{"keywords": [...], "provider_model_id": N}]`, at least one rule) without
+  calling any model: matching is case-insensitive — substring for keywords with
+  whitespace or non-ASCII characters, Unicode word boundaries for pure-ASCII
+  keywords otherwise — several matches resolve by candidate order
+  `(priority, provider_model_id)`, a match returns `keyword_match` with
+  `detail.keyword` (the keyword's configured original case), no match returns the
+  first candidate with `keyword_no_match`. Both strategies accept the `/v1/responses`
+  ingress (routed by the latest human input) and are available in
+  `GET /admin/service-models/strategies` with `category`, field `model_mode` and the
+  new `keyword_rules` field type.
+
+- **Simple / auto routing tabs on the model-services page.** The model-services page
+  splits into a Simple routing tab (`category: simple`: `simple-shuffle`, `least-busy`,
+  `latency-based`, `usage-based`, `cost-based`) and an Auto routing tab
+  (`category: auto`: `decision`, `llm`, `keyword`); creating a service model only
+  offers the current tab's strategies (defaults: `simple-shuffle` / `decision`), while
+  the routing-settings drawer can switch a model across categories. `model` fields
+  are filtered by their declared `model_mode` (`decisions` vs `chat`), and `keyword`
+  rules get a row editor (comma-separated keywords + target upstream select).
+
+- **Responses ingress for the auto-routing strategies.** `decision`, `llm` and
+  `keyword` now evaluate `/v1/responses` requests by the latest human input
+  (`instructions` + `input`) instead of skipping them as non-chat; embedding, image
+  and rerank ingresses still short-circuit (`non-chat request`) and `keyword` takes
+  its `keyword_no_match` path. Known limitation: `per_message` turn detection without
+  `X-Conversation-Request-ID` only recognises the `messages` shape, so native
+  Responses requests should carry that header.
+
+- **Strategy descriptors gain `category`, `model_mode` and `keyword_rules`.**
+  `GET /admin/service-models/strategies` now publishes each strategy's `category`
+  (`simple` / `auto`), `model_mode` on `model` fields (`chat` / `decisions`), and the
+  new `keyword_rules` field type; `RouterPreview.cause` adds `llm_route`,
+  `keyword_match` and `keyword_no_match`.
+
+- **Rerank support.** New `POST /v1/rerank` data-plane ingress for Cohere-compatible
+  rerank requests, backed by the new `cohere-rerank` upstream protocol (registered with a
+  `url` including `/v1` and called at `<url>/rerank`). Rerank models are accepted by the
+  admin API, default to `input_only` billing, surface as `mode: rerank` on service models
+  and `/v1/models`, and get a minimal real `/rerank` connectivity probe (valid JSON with
+  non-empty `results`; it may incur upstream charges). Requests preserve the raw body
+  except the top-level `model`, 2xx responses only echo the downstream `model` name,
+  non-2xx errors pass through, fallback stays within rerank candidates, and TPM
+  reservation estimates query/document text only. Billing maps
+  `usage.input_tokens`/`prompt_tokens`/`total_tokens` and `usage.cost` while ignoring
+  `search_units`; rerank is not captured by request logs or callbacks and has no
+  streaming or guardrails. The console exposes `cohere-rerank` in the protocol select
+  and a Rerank mode label.
+
+- **WebUI favicon.** The management console now declares the AIGate brand mark as its
+  favicon, so the browser tab shows an icon instead of the default globe.
 
 - **Soft delete for config entities.** Deleting a user, group, credential, key, model, target
   edge, guardrail, MCP server, webhook, or any of their bindings is now a logical delete:
@@ -19,7 +886,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restore API or UI is included.
 
 - **CLI parity with the control plane.** `aigatectl` now wraps every control-plane
-  operation in `docs/openapi.yaml` — 106 commands, one per admin, user-plane, `/healthz`
+  operation in `docs/openapi.yaml` — 107 commands, one per admin, user-plane, `/healthz`
   and `/version` endpoint. The previously unwrapped endpoints gain commands:
   `guardrails` (12), `guardrail-runs` (2), `mcp` (8), `request-logs` (2),
   `provider-model-groups` (7), `service-models targets-*` (4), `prices correct` (1).
@@ -43,6 +910,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only), and both WebUI model lists show a "Model type" column. The value domain matches
   `GET /v1/models.mode`. The provider drawer's protocol selector is relabelled
   "Protocol type" so "Model type" now unambiguously means the derived `mode` column.
+
+- **Request-log list columns.** The request-logs console table is reorganised into
+  12 columns (time, model, input/output/cache-hit tokens, cost, total latency, provider,
+  TTF, username, key name, status); method, path, key hash, stream and error columns are
+  dropped from the table, and status shows success or the error classification. Rows gain
+  `username` / `key_name` (resolved from `api_key_hash`), `prompt_tokens` /
+  `completion_tokens` / `prompt_cache_read_tokens` / `cost_platform_nanos` / `provider`
+  (enriched from the matching usage log by completion time and latency), and `ttft_ms`.
+  `ttft_ms` is a new `requestlog.Entry` / `Row` field captured as the streaming
+  first-byte latency and persisted by the sqlite, ES and CLS plugins.
 
 ### ⚠️ Breaking
 
@@ -270,7 +1147,7 @@ affected tables) and SQLite picks the schema up through AutoMigrate.
   explicit `service_models` / `targets` win over auto-created entries. Target edges imported by
   any path carry no weight; weights are only in `routing_strategy_args`.
 - **Service model strategy contract.** `docs/API.md`, `docs/API.zh-CN.md` and
-  `docs/openapi.yaml` now document the six strategies, the per-strategy
+  `docs/openapi.yaml` now document the eight strategies, the per-strategy
   `routing_strategy_args` schemas, the reservation-based upstream limit filter, the
   cooldown/inflight context, the new preview causes and the read-only `auto_created` target
   field.

@@ -48,6 +48,17 @@ vi.mock("@/lib/api", () => ({
             created_at: "",
             updated_at: "",
           },
+          {
+            id: 3,
+            name: "longkey",
+            description: "",
+            secrets: [{ key: "api_key", value: "sk" + "*".repeat(120) + "90", location: "header" }],
+            enabled: true,
+            model_refs: 0,
+            mcp_refs: 0,
+            created_at: "",
+            updated_at: "",
+          },
         ],
       });
     }
@@ -132,6 +143,15 @@ describe("CredentialsPage", () => {
       expect(screen.queryByTestId("credential-row-primary")).toBeNull();
     });
     expect(screen.getByTestId("credential-row-secondary")).toBeTruthy();
+  });
+
+  it("truncates long masked keys while keeping the full mask in title", async () => {
+    renderPage();
+    const row = await screen.findByTestId("credential-row-longkey");
+    const fullMask = "sk" + "*".repeat(120) + "90";
+    const display = within(row).getByTitle(fullMask);
+
+    expect(display.textContent).toBe("sk**…90");
   });
 
   it("creates a credential from the dialog", async () => {

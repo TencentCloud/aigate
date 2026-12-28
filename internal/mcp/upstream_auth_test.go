@@ -129,6 +129,158 @@ func TestNoneModeOnlyCustomHeaders(t *testing.T) {
 	}
 }
 
+// TestBearerModeInjectsAuthorization 校验 bearer 模式取首条 header 密钥值作为
+// Authorization: Bearer，不按凭据项的 key 名注入其它头。
+func TestBearerModeInjectsAuthorization(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	store := newUpstreamTestStore(t)
+	credID := mustCreateUpstreamCredential(t, store, true,
+		model.SecretItem{Key: "api_key", Value: "ghp_token", Location: model.SecretLocationHeader},
+		model.SecretItem{Key: "X-Extra", Value: "not-injected", Location: model.SecretLocationHeader},
+		model.SecretItem{Key: "X-Query", Value: "not-injected", Location: "query"},
+	)
+
+	var got http.Header
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	srv := &Server{
+		ID:            21,
+		Transport:     "http",
+		URL:           up.URL,
+		AuthMode:      "bearer",
+		CredentialID:  credID,
+		CustomHeaders: map[string]string{"X-Custom": "v"},
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, up.URL, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	tr := &authTransport{base: provider.SSRFSafeHTTPClient().Transport, srv: srv, store: store}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got.Get("Authorization") != "Bearer ghp_token" {
+		t.Errorf("Authorization = %q, want Bearer ghp_token", got.Get("Authorization"))
+	}
+	if got.Get("X-Custom") != "v" {
+		t.Errorf("X-Custom = %q, want v", got.Get("X-Custom"))
+	}
+	for _, key := range []string{"api_key", "X-Extra", "X-Query"} {
+		if v := got.Get(key); v != "" {
+			t.Errorf("bearer mode injected %s = %q", key, v)
+		}
+	}
+	if v := req.Header.Get("Authorization"); v != "" {
+		t.Errorf("original request polluted: Authorization = %q", v)
+	}
+}
+
+// TestBearerModeKeepsExistingPrefix 校验凭据值已带 Bearer 前缀（大小写不敏感）时不重复添加。
+func TestBearerModeKeepsExistingPrefix(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	for _, tc := range []struct {
+		name, raw, want string
+	}{
+		{name: "uppercase prefix", raw: "Bearer ghp_token", want: "Bearer ghp_token"},
+		{name: "lowercase prefix", raw: "bearer ghp_token", want: "bearer ghp_token"},
+		{name: "padded prefix", raw: "  Bearer ghp_token  ", want: "Bearer ghp_token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newUpstreamTestStore(t)
+			credID := mustCreateUpstreamCredential(t, store, true,
+				model.SecretItem{Key: "api_key", Value: tc.raw, Location: model.SecretLocationHeader},
+			)
+			var got http.Header
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.Header.Clone()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer up.Close()
+			srv := &Server{ID: 22, Transport: "http", URL: up.URL, AuthMode: "bearer", CredentialID: credID}
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, up.URL, nil)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			tr := &authTransport{base: provider.SSRFSafeHTTPClient().Transport, srv: srv, store: store}
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("RoundTrip: %v", err)
+			}
+			_ = resp.Body.Close()
+			if got.Get("Authorization") != tc.want {
+				t.Errorf("Authorization = %q, want %q", got.Get("Authorization"), tc.want)
+			}
+		})
+	}
+}
+
+// TestBearerModeWithoutHeaderSecret 校验凭据没有可用 header 密钥值时失败且不发请求。
+func TestBearerModeWithoutHeaderSecret(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	store := newUpstreamTestStore(t)
+	credID := mustCreateUpstreamCredential(t, store, true,
+		model.SecretItem{Key: "Authorization", Value: "  ", Location: model.SecretLocationHeader},
+		model.SecretItem{Key: "X-Query", Value: "not-a-header", Location: "query"},
+	)
+	var hits atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+	srv := &Server{ID: 23, Transport: "http", URL: up.URL, AuthMode: "bearer", CredentialID: credID}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, up.URL, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	tr := &authTransport{base: provider.SSRFSafeHTTPClient().Transport, srv: srv, store: store}
+	resp, err := tr.RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, errUpstreamCredential) {
+		t.Fatalf("RoundTrip err = %v, want errUpstreamCredential", err)
+	}
+	if hits.Load() != 0 {
+		t.Error("bearer mode sent a request without a header secret")
+	}
+}
+
+// TestUpstreamAuthRejectionReturnsUnauthorized 校验上游返回 401/403 时不会误归为 unreachable。
+func TestUpstreamAuthRejectionReturnsUnauthorized(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer up.Close()
+			srv := &Server{ID: 24, Transport: "http", URL: up.URL, AuthMode: "none"}
+			tr := &authTransport{base: provider.SSRFSafeHTTPClient().Transport, srv: srv}
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, up.URL, nil)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			resp, err := tr.RoundTrip(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if !errors.Is(err, errUpstreamUnauthorized) {
+				t.Fatalf("RoundTrip err = %v, want errUpstreamUnauthorized", err)
+			}
+			if resp != nil {
+				t.Error("RoundTrip returned a response together with the sentinel error")
+			}
+		})
+	}
+}
+
 // TestCredentialResolutionFailure 校验凭据不存在、停用、密文不可解时返回哨兵错误且不回落。
 func TestCredentialResolutionFailure(t *testing.T) {
 	allowLoopbackUpstreams(t)
@@ -235,6 +387,48 @@ func TestCrossOriginRedirectNoReinject(t *testing.T) {
 		if v := targetHeader.Get(key); v != "" {
 			t.Errorf("redirect target received leaked %s = %q", key, v)
 		}
+	}
+}
+
+// TestBearerCrossOriginRedirectStripsAuthorization 校验 bearer 注入的 Authorization
+// 同样不会被带到跨源重定向目标。
+func TestBearerCrossOriginRedirectStripsAuthorization(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	store := newUpstreamTestStore(t)
+	credID := mustCreateUpstreamCredential(t, store, true,
+		model.SecretItem{Key: "api_key", Value: "ghp_token", Location: model.SecretLocationHeader},
+	)
+
+	targetRec := &headerRecorder{}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetRec.record(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	originRec := &headerRecorder{}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originRec.record(r)
+		http.Redirect(w, r, target.URL+"/landed", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	srv := &Server{ID: 25, Transport: "http", URL: origin.URL, AuthMode: "bearer", CredentialID: credID}
+	client := newUpstreamHTTPClient(srv, store)
+	resp, err := client.Get(origin.URL)
+	if err != nil {
+		t.Fatalf("follow cross-origin redirect: %v", err)
+	}
+	_ = resp.Body.Close()
+	originHeader, _ := originRec.snapshot()
+	if got := originHeader.Get("Authorization"); got != "Bearer ghp_token" {
+		t.Fatalf("origin Authorization = %q, want Bearer ghp_token", got)
+	}
+	targetHeader, hits := targetRec.snapshot()
+	if hits != 1 {
+		t.Fatalf("redirect target hits = %d, want 1", hits)
+	}
+	if got := targetHeader.Get("Authorization"); got != "" {
+		t.Errorf("redirect target received leaked Authorization = %q", got)
 	}
 }
 

@@ -71,6 +71,13 @@
       "description": "Detects generic API key patterns"
     },
     {
+      "name": "sk_api_key",
+      "display_name": "API Key (sk- prefix)",
+      "pattern": "\\bsk-[A-Za-z0-9_\\-]{16,}\\b",
+      "category": "Credential Patterns",
+      "description": "Detects bare sk- prefixed API keys"
+    },
+    {
       "name": "au_tfn",
       "display_name": "TFN (Australian Tax File Number)",
       "pattern": "\\b\\d{8,9}\\b",

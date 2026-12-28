@@ -42,8 +42,29 @@ func createGroupReq(credIDs []uint) map[string]any {
 func createGroupReqForModel(modelID string, credIDs []uint) map[string]any {
 	return map[string]any{
 		"provider": "openai", "model_id": modelID, "model_name": "GPT Group",
-		"url": "https://up.example/v1", "model_type": "openai-completions",
+		"url": "https://up.example/v1", "protocol_types": []string{"openai-completions"},
 		"credential_ids": credIDs, "context_window": 128000,
+	}
+}
+
+func TestCreateProviderModelGroup_CohereRerank(t *testing.T) {
+	srv, _, adminToken := newAdminServer(t)
+	cred := createCredential(t, srv, adminToken, "rerank-group-cred", []map[string]any{
+		headerSecret("api_key", "sk-1"),
+	}, nil)
+	req := createGroupReqForModel("rerank-group", []uint{cred.ID})
+	req["protocol_types"] = []string{"cohere-rerank"}
+
+	status, raw := doRequest(t, srv, http.MethodPost, "/admin/provider-model-groups", adminToken, req)
+	assertStatus(t, status, http.StatusCreated, raw)
+	created := mustDecode[modelGroupResp](t, raw)
+	if len(created.Models) != 1 {
+		t.Fatalf("created models = %+v", created.Models)
+	}
+	m := created.Models[0]
+	if m.firstProtocol() != "cohere-rerank" || m.Mode != "rerank" || m.BillingMode != model.BillingModeInputOnly {
+		t.Fatalf("created = (model_type=%q mode=%q billing_mode=%q), want (cohere-rerank rerank input_only)",
+			m.firstProtocol(), m.Mode, m.BillingMode)
 	}
 }
 
@@ -380,18 +401,18 @@ func TestModelGroups_CrossFamilyAllowedWhenOnlyAutoEdgesExist(t *testing.T) {
 
 	// 只有自动边：整组改到决策族放行。
 	status, raw = doRequest(t, srv, http.MethodPut, groupPath, adminToken,
-		map[string]any{"model_type": "systemone"})
+		map[string]any{"protocol_types": []string{"systemone"}})
 	assertStatus(t, status, http.StatusOK, raw)
 	for _, m := range mustDecode[modelGroupResp](t, raw).Models {
-		if m.ModelType != model.ModelTypeSystemOne {
-			t.Fatalf("model_type = %q, want systemone", m.ModelType)
+		if m.firstProtocol() != model.ModelTypeSystemOne {
+			t.Fatalf("model_type = %q, want systemone", m.firstProtocol())
 		}
 	}
 
 	// 给其中一行加手工候选边后，整组改回 chat 族被拒绝。
 	manualSvc := createServiceModel(t, srv, adminToken, "Manual-Group-Family", group[0].ID)
 	status, raw = doRequest(t, srv, http.MethodPut, groupPath, adminToken,
-		map[string]any{"model_type": "openai-completions"})
+		map[string]any{"protocol_types": []string{"openai-completions"}})
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d body=%s, want 400 (manual edge blocks family change)", status, raw)
 	}
@@ -403,7 +424,7 @@ func TestModelGroups_CrossFamilyAllowedWhenOnlyAutoEdgesExist(t *testing.T) {
 	status, raw = doRequest(t, srv, http.MethodDelete, "/admin/service-models/"+itoa(manualSvc.ID), adminToken, nil)
 	assertStatus(t, status, http.StatusNoContent, raw)
 	status, raw = doRequest(t, srv, http.MethodPut, groupPath, adminToken,
-		map[string]any{"model_type": "openai-completions"})
+		map[string]any{"protocol_types": []string{"openai-completions"}})
 	assertStatus(t, status, http.StatusOK, raw)
 }
 
@@ -433,7 +454,7 @@ func TestModelGroups_UpdateCrossFamilyChecksAllRows(t *testing.T) {
 	c1 := createCredential(t, srv, adminToken, "cross-c1", []map[string]any{headerSecret("api_key", "sk-1")}, nil)
 	c2 := createCredential(t, srv, adminToken, "cross-c2", []map[string]any{headerSecret("api_key", "sk-2")}, nil)
 	body := createGroupReqForModel("gpt-cross", []uint{c1.ID, c2.ID})
-	body["model_type"] = "openai-decisions"
+	body["protocol_types"] = []string{"openai-decisions"}
 	status, raw := doRequest(t, srv, http.MethodPost, "/admin/provider-model-groups", adminToken, body)
 	assertStatus(t, status, http.StatusCreated, raw)
 	group := mustDecode[modelGroupResp](t, raw).Models
@@ -441,15 +462,15 @@ func TestModelGroups_UpdateCrossFamilyChecksAllRows(t *testing.T) {
 
 	// 非法 model_type 必须先返回纯字段校验错误，而不是跨族 target 错误。
 	status, raw = doRequest(t, srv, http.MethodPut, "/admin/provider-model-groups/"+itoa(group[0].ID), adminToken, map[string]any{
-		"model_type": "not-a-model-type",
+		"protocol_types": []string{"not-a-model-type"},
 	})
 	assertStatus(t, status, http.StatusBadRequest, raw)
-	if !strings.Contains(string(raw), "model_type must be one of") {
+	if !strings.Contains(string(raw), "protocol_types must be one of") {
 		t.Fatalf("invalid model_type should fail validation first: %s", raw)
 	}
 
 	status, raw = doRequest(t, srv, http.MethodPut, "/admin/provider-model-groups/"+itoa(group[0].ID), adminToken, map[string]any{
-		"model_type": "openai-completions",
+		"protocol_types": []string{"openai-completions"},
 	})
 	assertStatus(t, status, http.StatusBadRequest, raw)
 	if !strings.Contains(string(raw), "target") {
@@ -458,7 +479,7 @@ func TestModelGroups_UpdateCrossFamilyChecksAllRows(t *testing.T) {
 	for _, m := range group {
 		status, raw = doRequest(t, srv, http.MethodGet, "/admin/provider-models/"+itoa(m.ID), adminToken, nil)
 		assertStatus(t, status, http.StatusOK, raw)
-		if got := mustDecode[modelResp](t, raw); got.ModelType != "openai-decisions" {
+		if got := mustDecode[modelResp](t, raw); got.firstProtocol() != "openai-decisions" {
 			t.Fatalf("model %d model_type changed after rejected update: %+v", m.ID, got)
 		}
 	}

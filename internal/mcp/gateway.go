@@ -19,6 +19,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -31,7 +32,12 @@ import (
 
 // streamableSessionTimeout 是下游 Streamable HTTP 会话的空闲关闭时长：
 // SDK 的 SessionTimeout 零值表示永不关闭，会话与绑定表条目会一直留在内存里。
-const streamableSessionTimeout = 30 * time.Minute
+const (
+	streamableSessionTimeout = 30 * time.Minute
+	// registryRefreshInterval 是注册表周期重载间隔：多副本下写操作只发生在写副本，
+	// 其它副本依靠周期刷新收敛到数据库最新状态。
+	registryRefreshInterval = 30 * time.Second
+)
 
 // Scope 是单次 MCP 请求可访问的服务器集合与会话绑定所需身份。
 type Scope struct {
@@ -46,23 +52,36 @@ type Scope struct {
 type Gateway struct {
 	store    *model.Store
 	registry *Registry
-	server   *mcp.Server // 一份进程级 SDK server，两种传输的 getServer 共用
-	writer   *CallWriter // 非阻塞工具调用审计
-	sessions sync.Map    // sessionID -> sessionBinding；建连时绑定，逐请求复核身份
+	server   *mcp.Server      // 一份进程级 SDK server，两种传输的 getServer 共用
+	writer   *CallWriter      // 非阻塞工具调用审计
+	sessions *sessionBindings // sessionID -> sessionBinding；建连时绑定，逐请求复核身份
+
+	// 周期注册表重载的装配状态：Start 启动，Close 取消并等待退出。
+	refreshInterval time.Duration
+	refreshStart    sync.Once
+	refreshMu       sync.Mutex
+	refreshCancel   context.CancelFunc
+	refreshDone     chan struct{}
 }
 
 // NewGateway 创建网关骨架；注册表为空，需显式调用 ReloadRegistry 加载。
 func NewGateway(store *model.Store) *Gateway {
-	g := &Gateway{store: store, registry: NewRegistry(), writer: NewCallWriter(store, defaultCallBuffer)}
+	g := &Gateway{
+		store:    store,
+		registry: NewRegistry(),
+		sessions: newSessionBindings(),
+		writer:   NewCallWriter(store, defaultCallBuffer),
+	}
 	g.server = g.newMCPServer()
 	return g
 }
 
-// Start 启动审计写入器与保留期清理循环（retentionDays <= 0 表示永久保留）。
+// Start 启动审计写入器、保留期清理循环与注册表周期重载（retentionDays <= 0 表示永久保留）。
 // 写入器的 Start/清理循环各用 sync.Once，重复调用为空操作。
 func (g *Gateway) Start(retentionDays int) {
 	g.writer.Start()
 	g.writer.StartPruneLoop(context.Background(), retentionDays)
+	g.startRegistryRefresh()
 }
 
 // Dropped 返回累计丢弃的审计行数，供装配点的停机 slog.Info 打印。
@@ -76,6 +95,68 @@ func (g *Gateway) ReloadRegistry(ctx context.Context) error {
 		return fmt.Errorf("reload mcp registry: %w", err)
 	}
 	return nil
+}
+
+// startRegistryRefresh 启动周期重载；重复调用为空操作。
+func (g *Gateway) startRegistryRefresh() {
+	g.refreshStart.Do(func() {
+		interval := g.refreshInterval
+		if interval <= 0 {
+			interval = registryRefreshInterval
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		g.refreshMu.Lock()
+		g.refreshCancel = cancel
+		g.refreshDone = done
+		g.refreshMu.Unlock()
+		go g.registryRefreshLoop(ctx, interval, done)
+	})
+}
+
+func (g *Gateway) registryRefreshLoop(ctx context.Context, interval time.Duration, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if _, err := g.refreshRegistry(ctx); err != nil {
+				slog.Warn("MCP 注册表周期刷新失败", "error", err)
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// refreshRegistry 从数据层重载注册表，仅内容变化时替换快照并失效工具目录缓存。
+// 返回是否发生替换，供周期循环与测试判断。
+func (g *Gateway) refreshRegistry(ctx context.Context) (bool, error) {
+	changed, err := g.registry.Refresh(ctx, g.store)
+	if err != nil {
+		return false, fmt.Errorf("refresh mcp registry: %w", err)
+	}
+	if changed {
+		g.invalidateCatalog()
+	}
+	return changed, nil
+}
+
+// stopRegistryRefresh 通知周期重载退出并等待其结束；未启动时直接返回。
+func (g *Gateway) stopRegistryRefresh(ctx context.Context) {
+	g.refreshMu.Lock()
+	cancel := g.refreshCancel
+	done := g.refreshDone
+	g.refreshMu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // Register 在 mux 上注册 §8.8 的下游路由；调用方始终调用本方法。

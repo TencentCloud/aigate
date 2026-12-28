@@ -28,10 +28,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             key={t.id}
             role={t.kind === "error" ? "alert" : "status"}
             className={
-              "pointer-events-auto rounded-lg px-4 py-2 text-sm text-[rgb(var(--c-on-accent))] shadow-lg " +
+              "pointer-events-auto flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium text-[rgb(var(--c-on-accent))] shadow-pop " +
               (t.kind === "error" ? "bg-red-600" : "bg-emerald-600")
             }
           >
+            <svg viewBox="0 0 16 16" aria-hidden="true" className="h-4 w-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.8">
+              {t.kind === "error" ? (
+                <path d="M4 4l8 8M12 4l-8 8" strokeLinecap="round" />
+              ) : (
+                <path d="M3.2 8.4l3 3 6.6-6.8" strokeLinecap="round" strokeLinejoin="round" />
+              )}
+            </svg>
             {t.message}
           </div>
         ))}

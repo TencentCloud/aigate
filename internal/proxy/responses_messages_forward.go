@@ -34,7 +34,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"aigate/internal/httpx"
 	"aigate/internal/model"
 	"aigate/internal/provider"
 	"aigate/internal/routemetrics"
@@ -86,17 +85,18 @@ func (h *Handler) forwardViaMessages(
 	start time.Time,
 	state *responsesStatefulInput,
 	ctx context.Context,
+	canFallback bool,
 ) attemptOutcome {
 	respID := newResponsesID()
 	if respID == "" {
-		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
+		writeResponsesError(w, http.StatusInternalServerError, msgInternalError)
 		return attemptOutcome{committed: true}
 	}
 	var flusher http.Flusher
 	if isStream {
 		f, ok := w.(http.Flusher)
 		if !ok {
-			httpx.WriteError(w, http.StatusInternalServerError, msgStreamNotSupported)
+			writeResponsesError(w, http.StatusInternalServerError, msgStreamNotSupported)
 			return attemptOutcome{committed: true}
 		}
 		flusher = f
@@ -118,11 +118,12 @@ func (h *Handler) forwardViaMessages(
 		flusher.Flush()
 	}
 
-	run := h.runMessagesStream(ctx, resolved, reqBody, requestedModel, respID, state.store,
+	meta := newResponsesMeta(reqBody, respID, requestedModel, state.store)
+	run := h.runMessagesStream(ctx, resolved, reqBody, meta,
 		upstreamHeaders(r, resolved), sink)
 	switch {
 	case run.convertErr != nil:
-		httpx.WriteError(w, http.StatusBadRequest, run.convertErr.Error())
+		writeResponsesError(w, http.StatusBadRequest, run.convertErr.Error())
 		return attemptOutcome{committed: true}
 	case run.connectErr != nil:
 		slog.Error("messages upstream connect error", "error", run.connectErr, "model", resolved.ModelID)
@@ -131,20 +132,36 @@ func (h *Handler) forwardViaMessages(
 			// 首字节之前的连接失败：交给调用方决定是否换模型（不记账——没有任何计费依据）。
 			return attemptOutcome{failure: &failure, err: run.connectErr}
 		}
-		h.logUsage(ctx, key, resolved, nil, http.StatusBadGateway, start)
-		httpx.WriteError(w, http.StatusBadGateway, msgUpstreamConnect)
+		if !isStream {
+			if !h.respondAfterUsage(ctx, w, r, key, resolved, nil, http.StatusBadGateway, start, func() {
+				writeResponsesError(w, http.StatusBadGateway, msgUpstreamConnect)
+			}) {
+				return attemptOutcome{committed: true}
+			}
+			return attemptOutcome{committed: true}
+		}
+		_ = h.logUsageDeferred(ctx, w, key, resolved, nil, http.StatusBadGateway, start)
+		writeResponsesError(w, http.StatusBadGateway, msgUpstreamConnect)
 		return attemptOutcome{committed: true}
 	case run.upstreamErr != nil:
 		failure := upstreamFailure{
 			retryable: provider.IsRetryableStatus(run.upstreamErr.status),
 			status:    run.upstreamErr.status,
 		}
-		if failure.retryable && !committed && fallbackEnabled(resolved) {
+		if failure.retryable && !committed && canFallback {
 			return attemptOutcome{failure: &failure}
 		}
-		h.logUsage(ctx, key, resolved, nil, run.upstreamErr.status, start)
+		if !isStream {
+			if !h.respondAfterUsage(ctx, w, r, key, resolved, nil, run.upstreamErr.status, start, func() {
+				h.writeMessagesUpstreamError(w, run, false, sink)
+			}) {
+				return attemptOutcome{committed: true, failure: &failure}
+			}
+			return attemptOutcome{committed: true, failure: &failure}
+		}
+		_ = h.logUsageDeferred(ctx, w, key, resolved, nil, run.upstreamErr.status, start)
 		h.writeMessagesUpstreamError(w, run, isStream, sink)
-		return attemptOutcome{committed: true}
+		return attemptOutcome{committed: true, failure: &failure}
 	}
 
 	conv := run.conv
@@ -152,21 +169,35 @@ func (h *Handler) forwardViaMessages(
 	if conv.outcome == messagesOutcomeFailed {
 		statusCode = http.StatusBadGateway
 	}
-	if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
-		h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
-	}
-	h.logUsage(ctx, key, resolved, conv.providerUsage(), statusCode, start)
 	if isStream {
+		if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
+			// 状态行落库延后到记账成功、放行终态之前：记账失败不得留下 completed 行。
+			registerAccountingSuccess(ctx, func() {
+				h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
+			})
+		}
+		_ = h.logUsageDeferred(ctx, w, key, resolved, conv.providerUsage(), statusCode, start)
 		return attemptOutcome{committed: true}
 	}
 	body, err := json.Marshal(conv.terminal)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
+		writeResponsesError(w, http.StatusInternalServerError, msgInternalError)
 		return attemptOutcome{committed: true}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	_, _ = w.Write(body)
+	// 非流式：sink 路径先写入缓冲、Commit 在 post_call 最终状态码后记账再写客户端；
+	// 无 sink 时先同步记账成功再写响应体，记账失败 503 且不泄漏响应体。
+	if conv.terminal != nil && conv.outcome != messagesOutcomeFailed {
+		registerAccountingSuccess(ctx, func() {
+			h.persistMessagesState(r.Context(), key, respID, state, requestedModel, reqBody, conv)
+		})
+	}
+	if !h.respondAfterUsage(ctx, w, r, key, resolved, conv.providerUsage(), statusCode, start, func() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = w.Write(body)
+	}) {
+		return attemptOutcome{committed: true}
+	}
 	return attemptOutcome{committed: true}
 }
 
@@ -182,7 +213,7 @@ func (h *Handler) writeMessagesUpstreamError(w http.ResponseWriter, run *message
 	}
 	body := upstream.body
 	if len(body) == 0 || !json.Valid(body) {
-		if encoded, err := json.Marshal(openAIErrorBody(upstreamStatusMessage(upstream.status), upstream.status)); err == nil {
+		if encoded, err := json.Marshal(responsesUpstreamErrorBody(upstream.status)); err == nil {
 			body = encoded
 		}
 	}
@@ -209,7 +240,7 @@ func (h *Handler) persistMessagesState(
 		slog.Error("marshal messages terminal response failed", "error", err, "response_id", respID)
 		return
 	}
-	items := buildResponsesItemsSnapshot(state.history, reqBody, conv.sortedOutput())
+	items := buildResponsesItemsSnapshot(reqBody, conv.sortedOutput())
 	h.persistResponsesState(ctx, key, respID, state, requestedModel, items, body)
 }
 
@@ -220,11 +251,11 @@ func (h *Handler) runResponseBackgroundMessages(
 	bg *responsesBackgroundRequest,
 	start time.Time,
 ) {
-	run := h.runMessagesStream(ctx, bg.resolved, bg.reqBody, bg.requestedModel, bg.respID, true,
+	run := h.runMessagesStream(ctx, bg.resolved, bg.reqBody, bg.meta,
 		bg.customHeaders, func([][]byte) {})
 	fail := func(reason string) {
 		h.finishResponseBackground(persist, bg.respID, model.ResponseStateStatusFailed, reason,
-			nil, failedResponseBody(bg.respID, reason))
+			nil, failedResponseBody(bg.meta, reason))
 	}
 	switch {
 	case run.convertErr != nil:
@@ -238,7 +269,11 @@ func (h *Handler) runResponseBackgroundMessages(
 		return
 	}
 	conv := run.conv
-	h.logUsage(ctx, bg.key, bg.resolved, conv.providerUsage(), http.StatusOK, start)
+	if lerr := h.logUsage(ctx, bg.key, bg.resolved, conv.providerUsage(), http.StatusOK, start); lerr != nil {
+		// 成功终态不得早于记账：记账失败按既有 failed 路径收口，不写 completed。
+		fail(msgQuotaUnavailable)
+		return
+	}
 	body, err := json.Marshal(conv.terminal)
 	if err != nil || conv.terminal == nil {
 		fail(msgResponsesInvalidUpstream)
@@ -254,7 +289,7 @@ func (h *Handler) runResponseBackgroundMessages(
 		h.finishResponseBackground(persist, bg.respID, model.ResponseStateStatusFailed, reason, nil, body)
 		return
 	}
-	items := marshalResponseItems(buildResponsesItemsSnapshot(bg.state.history, bg.reqBody, conv.sortedOutput()))
+	items := marshalResponseItems(buildResponsesItemsSnapshot(bg.reqBody, conv.sortedOutput()))
 	h.finishResponseBackground(persist, bg.respID, responsesStatusOf(conv.terminal), "", items, body)
 }
 
@@ -267,8 +302,7 @@ func (h *Handler) runMessagesStream(
 	ctx context.Context,
 	resolved *model.Resolved,
 	reqBody map[string]any,
-	requestedModel, respID string,
-	store bool,
+	meta responsesMeta,
 	headers map[string]string,
 	sink messagesFrameSink,
 ) *messagesStreamRun {
@@ -276,11 +310,12 @@ func (h *Handler) runMessagesStream(
 	cleanMessagesHistory(reqBody)
 	opts := messagesConvertOptions{upstreamModel: resolved.ModelID, compat: compat}
 	// 首字节前的重试统一交给 provider 层（L1）：ctx 里的重试预算来自 compat_options.max_retries。
-	// 本层只保留两条**语义性**重试：思考签名失效（丢弃历史思考块再试一次）与
-	// 「上游在产出内容前断流」（换一次连接），两者都不属于可用性问题。
+	// 本层另保留两条**语义性**重试：思考签名失效（丢弃历史思考块再试一次）与
+	// 「上游在产出内容前断流」（同样受 compat.max_retries 约束，耗尽后补发 response.failed）。
 	ctx = provider.WithRetryBudget(ctx, compat.MaxRetries)
 	clientStreaming, _ := reqBody["stream"].(bool)
 	signatureRetried := false
+	earlyEOFRetries := 0
 	for {
 		conversion, err := convertResponsesToMessages(reqBody, opts)
 		if err != nil {
@@ -290,7 +325,7 @@ func (h *Handler) runMessagesStream(
 		if err != nil {
 			return &messagesStreamRun{convertErr: errResponsesInvalidBody}
 		}
-		conv := newMessagesStreamConverter(conversion.tools, requestedModel, respID, store)
+		conv := newMessagesStreamConverter(conversion.tools, meta)
 		am := h.beginAttemptMetrics(ctx, resolved, clientStreaming)
 		attemptSink := sink
 		if clientStreaming && am != nil {
@@ -334,13 +369,15 @@ func (h *Handler) runMessagesStream(
 			outcome = attemptHealthOutcome(http.StatusOK, nil, true, ctx)
 		}
 		am.finish(outcome)
-		if retry && ctx.Err() == nil && sleepCtx(ctx, time.Second) {
-			slog.Warn("messages upstream stream broke before content, retrying", "model", resolved.ModelID)
+		if retry && ctx.Err() == nil && earlyEOFRetries < compat.MaxRetries && sleepCtx(ctx, time.Second) {
+			earlyEOFRetries++
+			slog.Warn("messages upstream stream broke before content, retrying",
+				"model", resolved.ModelID, "attempt", earlyEOFRetries, "max_retries", compat.MaxRetries)
 			continue
 		}
 		if retry {
 			// 重试耗尽：sink 尚未收到任何帧（被缓存的 created 已随断流丢弃），用新翻译器补发完整的失败终态。
-			conv = newMessagesStreamConverter(conversion.tools, requestedModel, respID, store)
+			conv = newMessagesStreamConverter(conversion.tools, meta)
 			sink(conv.interrupt("upstream stream ended before any content"))
 		}
 		if conversion.thinkingDropped > 0 || conversion.imagesMoved > 0 {
@@ -424,7 +461,9 @@ func (h *Handler) pumpMessagesStream(
 	case ctx.Err() != nil:
 		message = "request cancelled"
 	case scanner.Err() != nil:
-		message = "upstream stream read error: " + scanner.Err().Error()
+		// 原始读错误可能包含上游地址等内部细节，只写服务端日志，客户端只看到固定文案。
+		slog.Error("messages upstream stream read error", "error", scanner.Err(), "response_id", conv.meta.ID)
+		message = msgUpstreamStreamReadError
 	}
 	emit(conv.interrupt(message))
 	return false

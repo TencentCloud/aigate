@@ -48,17 +48,28 @@ export function parsePeakHours(raw: string): PeakSchedule {
   try {
     const parsed = JSON.parse(raw) as Partial<PeakSchedule> | null;
     if (!parsed || typeof parsed !== "object") return EMPTY;
-    const windows = Array.isArray(parsed.windows) ? parsed.windows : [];
+    const windows = (Array.isArray(parsed.windows) ? parsed.windows : []).map((w) => {
+      const raw = w as PeakWindow;
+      const days = Array.isArray(raw.days) ? raw.days : [];
+      return raw.workdays === true
+        ? { workdays: true, start: raw.start, end: raw.end }
+        : { days, start: raw.start, end: raw.end };
+    });
     return { timezone: parsed.timezone ?? "", windows };
   } catch {
     return EMPTY;
   }
 }
 
-/** serializePeakHours 产出入库文本：无时段落 "{}"，有时段时按服务端结构序列化。 */
+/** serializePeakHours 产出入库文本：无时段落 "{}"，工作日窗口只写 workdays，普通窗口只写 days。 */
 export function serializePeakHours(schedule: PeakSchedule): string {
   if (!schedule.timezone && schedule.windows.length === 0) return "{}";
-  return JSON.stringify({ timezone: schedule.timezone, windows: schedule.windows });
+  const windows = schedule.windows.map((w) =>
+    w.workdays === true
+      ? { workdays: true, start: w.start, end: w.end }
+      : { days: w.days ?? [], start: w.start, end: w.end },
+  );
+  return JSON.stringify({ timezone: schedule.timezone, windows });
 }
 
 /** PeakHoursEditor 编辑模型的峰谷时段：时区下拉 + 窗口列表（星期多选、起止时刻）。 */
@@ -79,14 +90,19 @@ export function PeakHoursEditor({ value, onChange }: { value: string; onChange: 
 
   function toggleDay(index: number, day: number) {
     const window = schedule.windows[index];
-    const days = window.days.includes(day) ? window.days.filter((d) => d !== day) : [...window.days, day].sort();
-    update(index, { days });
+    const days = window.days ?? [];
+    update(index, { days: days.includes(day) ? days.filter((d) => d !== day) : [...days, day].sort() });
+  }
+
+  function toggleWorkdays(index: number) {
+    const workdays = schedule.windows[index].workdays === true;
+    update(index, { workdays: !workdays, days: [] });
   }
 
   // 未选时区却已有窗口时，服务端会拒绝写入：这里先给出同样的提示。
   const needsTimezone = schedule.windows.length > 0 && schedule.timezone === "";
-  // 一个窗口都没勾星期时，该窗口在运行期不可评估，服务端同样会拒。
-  const emptyWindow = schedule.windows.some((w) => w.days.length === 0);
+  // 普通窗口一个都没勾星期时，该窗口在运行期不可评估，服务端同样会拒；工作日窗口不算空。
+  const emptyWindow = schedule.windows.some((w) => w.workdays !== true && (w.days ?? []).length === 0);
 
   return (
     <div className="space-y-2">
@@ -111,6 +127,15 @@ export function PeakHoursEditor({ value, onChange }: { value: string; onChange: 
       {schedule.windows.map((window, index) => (
         <div key={index} className="space-y-2 rounded-lg border border-line p-3" data-testid={"peak-window-" + index}>
           <div className="flex flex-wrap gap-1">
+            <label className="flex items-center gap-1 rounded-md border border-line px-2 py-1 text-xs">
+              <input
+                type="checkbox"
+                checked={window.workdays === true}
+                onChange={() => toggleWorkdays(index)}
+                data-testid={"peak-window-" + index + "-workdays"}
+              />
+              {t("peak.workdays")}
+            </label>
             {DAYS.map((day) => (
               <label
                 key={day.value}
@@ -118,7 +143,8 @@ export function PeakHoursEditor({ value, onChange }: { value: string; onChange: 
               >
                 <input
                   type="checkbox"
-                  checked={window.days.includes(day.value)}
+                  checked={window.workdays !== true && (window.days ?? []).includes(day.value)}
+                  disabled={window.workdays === true}
                   onChange={() => toggleDay(index, day.value)}
                 />
                 {t(day.key)}
@@ -134,20 +160,19 @@ export function PeakHoursEditor({ value, onChange }: { value: string; onChange: 
             </Field>
             <div className="flex items-end">
               <Button
-                variant="ghost"
-                className="text-red-600"
+                variant="danger-ghost"
                 onClick={() => commit({ ...schedule, windows: schedule.windows.filter((_, i) => i !== index) })}
               >
                 {t("common.delete")}
               </Button>
             </div>
           </div>
-          {wrapsMidnight(window) ? <p className="text-xs text-amber-600">{t("peak.crossMidnight")}</p> : null}
+          {wrapsMidnight(window) ? <p className="text-xs text-amber-700">{t("peak.crossMidnight")}</p> : null}
         </div>
       ))}
 
-      {needsTimezone ? <p className="text-xs text-red-600">{t("peak.timezoneRequired")}</p> : null}
-      {emptyWindow ? <p className="text-xs text-red-600">{t("peak.daysRequired")}</p> : null}
+      {needsTimezone ? <p className="text-xs text-red-600 dark:text-red-400">{t("peak.timezoneRequired")}</p> : null}
+      {emptyWindow ? <p className="text-xs text-red-600 dark:text-red-400">{t("peak.daysRequired")}</p> : null}
 
       <Button variant="secondary" onClick={addWindow}>
         {t("peak.addWindow")}

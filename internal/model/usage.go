@@ -35,16 +35,32 @@ const (
 // LLMUsageLog 请求级用量日志（append-only）。
 // 禁止加 gorm.DeletedAt：保留期清理循环依赖物理删（软删会让清理永远扫不到旧行）。
 type LLMUsageLog struct {
-	ID       uint `gorm:"primaryKey"`
-	APIKeyID uint `gorm:"not null;default:0;index"`
-	UserID   uint `gorm:"not null;default:0;index"`
-	GroupID  uint `gorm:"not null;default:0;index"`
+	ID uint `gorm:"primaryKey"`
+	// UsageID 是记账幂等键（32 字节随机数的 64 位十六进制）；历史行为 NULL。
+	UsageID  *string `gorm:"size:64;uniqueIndex:uk_llm_usage_logs_usage_id"`
+	APIKeyID uint    `gorm:"not null;default:0;index"`
+	UserID   uint    `gorm:"not null;default:0;index"`
+	GroupID  uint    `gorm:"not null;default:0;index"`
 	// ProviderModelID 是本次请求实际转发到的上游模型（价目与成本按它归属）。
 	ProviderModelID uint `gorm:"not null;default:0"`
 	// ServiceModelID 是本次请求命中的下游对外模型（0 表示未经过下游名，如护栏内部直连）。
-	ServiceModelID         uint   `gorm:"not null;default:0"`
-	Model                  string `gorm:"size:191;not null;default:''"`
-	Provider               string `gorm:"size:64;not null;default:''"`
+	ServiceModelID uint   `gorm:"not null;default:0"`
+	Model          string `gorm:"size:191;not null;default:''"`
+	Provider       string `gorm:"size:64;not null;default:''"`
+	// Endpoint 本次请求命中的数据面端点（如 /v1/chat/completions）；无法归类时为空串。
+	// 仅供派生日表按端点聚合，不在旧的明细/导出接口中透出。
+	Endpoint string `gorm:"size:64;not null;default:''"`
+	// Agent 从请求 User-Agent 解析出的客户端 Agent（如 codex / dsh）；无法识别时为空串。
+	// 仅供派生日表按 Agent 聚合，不在旧的明细/导出接口中透出。
+	Agent string `gorm:"size:64;not null;default:''"`
+	// TurnKey 是轮次分组键（64 位十六进制）；空表示历史行，查询时按单条轮回退。
+	TurnKey string `gorm:"size:64;not null;default:'';index"`
+	// TurnSource 是轮次来源：header / inferred；空表示单条。
+	TurnSource string `gorm:"size:16;not null;default:''"`
+	// TurnID 是请求头 X-Conversation-Request-ID 的原始标识（仅 header 来源有值）。
+	TurnID string `gorm:"size:191;not null;default:''"`
+	// RequestID 是请求日志行 ID（X-AIGate-Request-Id），仅 requestlog 实际采集时写入。
+	RequestID              string `gorm:"size:64;not null;default:'';index"`
 	PromptTokens           int    `gorm:"not null;default:0"`
 	CompletionTokens       int    `gorm:"not null;default:0"`
 	TotalTokens            int    `gorm:"not null;default:0"`
@@ -75,11 +91,17 @@ type LLMUsageLog struct {
 	CountTowardQuota *bool     `gorm:"not null;default:true;column:count_toward_quota"`
 	CreatedAt        time.Time `gorm:"not null;index"`
 	// ReportedCost 是上游自报的本次请求成本（usage.cost），非持久化：
-	// logUsage 用它把自报值带给 UsageWriter 计价，不落库。
+	// logUsage 用它把自报值带给记账入口计价，不落库。
 	ReportedCost *float64 `gorm:"-"`
 	// Currency 是本次请求计价所用币种，非持久化（明细表不冗余币种）：
 	// 仅用于把模型币种带给日聚合的 Currency 列，日聚合按聚合键币种唯一。
 	Currency string `gorm:"-"`
+	// ServiceModelName 是本次请求命中的下游对外服务模型名，非持久化：
+	// logUsage 用它把指标标签带到记账入口与 request.completed 事件，两侧回显口径一致。
+	ServiceModelName string `gorm:"-"`
+	// RawUserAgent 是请求的原始 User-Agent，非持久化：
+	// 随用量 outbox 由派生投影侧写入观察列表，请求路径不访问数据库。
+	RawUserAgent string `gorm:"-"`
 }
 
 // CountsTowardQuota 报告该用量是否计入配额；未显式设置时按 true（与列默认值一致）。
@@ -350,10 +372,17 @@ type UsageFilter struct {
 	EndDate   *time.Time
 	UserID    uint
 	GroupID   uint
-	APIKeyID  uint
+	// GroupIDs 非空时按分组 ID 集合过滤（含子组场景），优先于 GroupID 的单组等值过滤。
+	GroupIDs []uint
+	APIKeyID uint
 	// ProviderModelID 按上游模型过滤；ServiceModelID 按下游对外模型过滤。
 	ProviderModelID uint
 	ServiceModelID  uint
+	// QuotaCounted 为 true 时 ListUsageLogs 只返回计入配额（count_toward_quota = true）的明细。
+	// 该字段只由 ListUsageLogs 读取，不要放进公共 applyUsageFilter：
+	// daily_usage_summaries 没有该列，且既有聚合口径不应被改变。
+	// QueryUserUsageBreakdown 固定只统计计入配额的明细，不依赖本字段取值（显式追加条件）。
+	QuotaCounted bool
 }
 
 // UsageSummaryRow 聚合行（按 groupBy 填充对应维度字段）。
@@ -428,6 +457,9 @@ func (s *Store) QueryUsageSummary(ctx context.Context, f UsageFilter, groupBy st
 // ListUsageLogs 分页查询用量明细（按时间倒序）。
 func (s *Store) ListUsageLogs(ctx context.Context, f UsageFilter, page, pageSize int) ([]LLMUsageLog, int64, error) {
 	base := s.applyUsageFilter(s.db.WithContext(ctx).Model(&LLMUsageLog{}), f, "created_at")
+	if f.QuotaCounted {
+		base = base.Where("count_toward_quota = ?", true)
+	}
 	var total int64
 	if err := base.Count(&total).Error; err != nil {
 		return nil, 0, fmt.Errorf("count usage logs: %w", err)
@@ -444,6 +476,97 @@ func (s *Store) ListUsageLogs(ctx context.Context, f UsageFilter, page, pageSize
 		return nil, 0, fmt.Errorf("list usage logs: %w", err)
 	}
 	return logs, total, nil
+}
+
+// 个人看板维度常量（不是查询参数解析器的既有 GroupBy 集合）。
+const (
+	UsageBreakdownAgent        = "agent"
+	UsageBreakdownKey          = "key"
+	UsageBreakdownServiceModel = "service_model"
+)
+
+// UserUsageBreakdownRow 是按个人看板维度聚合的一行；只填充所选维度字段。
+type UserUsageBreakdownRow struct {
+	Agent             string
+	APIKeyID          uint
+	ServiceModelID    uint
+	RequestCount      int64
+	PromptTokens      int64
+	CompletionTokens  int64
+	TotalTokens       int64
+	CostPlatformNanos int64
+}
+
+// UserUsageBreakdownTotals 是个人看板聚合的合计。
+type UserUsageBreakdownTotals struct {
+	RequestCount      int64
+	PromptTokens      int64
+	CompletionTokens  int64
+	TotalTokens       int64
+	CostPlatformNanos int64
+}
+
+// UserUsageBreakdown 是个人看板维度聚合结果：Rows 无数据时为空切片。
+type UserUsageBreakdown struct {
+	Rows   []UserUsageBreakdownRow
+	Totals UserUsageBreakdownTotals
+}
+
+// QueryUserUsageBreakdown 聚合 llm_usage_logs 中计入配额的明细：
+// 强制 count_toward_quota = true；groupBy 只接受 agent/key/service_model。
+// 排序：SUM(cost_platform_nanos) DESC, <维度列> ASC；Rows 无数据时为空切片。
+func (s *Store) QueryUserUsageBreakdown(ctx context.Context, f UsageFilter, groupBy string) (UserUsageBreakdown, error) {
+	var dimCol string
+	switch groupBy {
+	case UsageBreakdownAgent:
+		dimCol = "agent"
+	case UsageBreakdownKey:
+		dimCol = "api_key_id"
+	case UsageBreakdownServiceModel:
+		dimCol = "service_model_id"
+	default:
+		return UserUsageBreakdown{}, fmt.Errorf("invalid usage breakdown group_by %q", groupBy)
+	}
+	// 个人看板口径固定只统计计入配额的明细：显式追加过滤条件，同时置位本字段保持语义一致
+	// （applyUsageFilter 不读取 QuotaCounted，不会因此重复过滤）。
+	f.QuotaCounted = true
+	const sumSelect = "COUNT(*) AS request_count, " +
+		"COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, " +
+		"COALESCE(SUM(completion_tokens), 0) AS completion_tokens, " +
+		"COALESCE(SUM(total_tokens), 0) AS total_tokens, " +
+		"COALESCE(SUM(cost_platform_nanos), 0) AS cost_platform_nanos"
+
+	var result UserUsageBreakdown
+	rowsQuery := s.applyUsageFilter(s.db.WithContext(ctx).Model(&LLMUsageLog{}), f, "created_at").
+		Where("count_toward_quota = ?", true)
+	err := rowsQuery.Select(sumSelect + ", " + dimCol + " AS " + dimCol).
+		Group(dimCol).
+		Order("SUM(cost_platform_nanos) DESC, " + dimCol + " ASC").
+		Scan(&result.Rows).Error
+	if err != nil {
+		return UserUsageBreakdown{}, fmt.Errorf("query user usage breakdown by %s: %w", groupBy, err)
+	}
+	totalQuery := s.applyUsageFilter(s.db.WithContext(ctx).Model(&LLMUsageLog{}), f, "created_at").
+		Where("count_toward_quota = ?", true)
+	if err := totalQuery.Select(sumSelect).Scan(&result.Totals).Error; err != nil {
+		return UserUsageBreakdown{}, fmt.Errorf("query user usage breakdown by %s: %w", groupBy, err)
+	}
+	if result.Rows == nil {
+		result.Rows = []UserUsageBreakdownRow{}
+	}
+	return result, nil
+}
+
+// ListUsageLogsInWindow 查询时间窗口内的用量明细，供请求日志列表按时间补齐 token、费用与服务商。
+func (s *Store) ListUsageLogsInWindow(ctx context.Context, from, to time.Time) ([]LLMUsageLog, error) {
+	var logs []LLMUsageLog
+	err := s.db.WithContext(ctx).Model(&LLMUsageLog{}).
+		Where("created_at >= ? AND created_at <= ?", from, to).
+		Order("created_at ASC").Find(&logs).Error
+	if err != nil {
+		return nil, fmt.Errorf("list usage logs in window: %w", err)
+	}
+	return logs, nil
 }
 
 // ExportUsageLogs 以 id 游标分批（正序）遍历符合条件的用量明细，每批回调一次；
@@ -485,7 +608,9 @@ func (s *Store) applyUsageFilter(q *gorm.DB, f UsageFilter, dateCol string) *gor
 	if f.UserID > 0 {
 		q = q.Where("user_id = ?", f.UserID)
 	}
-	if f.GroupID > 0 {
+	if len(f.GroupIDs) > 0 {
+		q = q.Where("group_id IN ?", f.GroupIDs)
+	} else if f.GroupID > 0 {
 		q = q.Where("group_id = ?", f.GroupID)
 	}
 	if f.APIKeyID > 0 {
@@ -511,4 +636,51 @@ func ParseDateLabel(s string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("parse date %q: %w", s, err)
 	}
 	return localDate(t), nil
+}
+
+// usageSummaryMaxFillDays 是按日聚合补齐缺失日期的最大跨度（含首尾），
+// 避免超大区间（如 2020-2099）被展开成海量零值行。
+const usageSummaryMaxFillDays = 366
+
+// FillMissingUsageSummaryDates 在显式且合法的 start/end 区间内，为按日聚合结果补齐缺失日期：
+// 已有日期保留原值，缺失日期返回零值行，结果按日期升序；缺少任一端点、
+// 区间倒置或跨度超过 usageSummaryMaxFillDays 时保持原行为（只返回已有行）。
+//
+// start/end 与 rows[i].Date 都按 UTC 日期标签处理（取 UTC 日历日归一为 UTC 午夜），
+// 不再经业务时区二次换算，避免负偏移时区整体提前一天。
+func FillMissingUsageSummaryDates(rows []UsageSummaryRow, f UsageFilter) []UsageSummaryRow {
+	if f.StartDate == nil || f.EndDate == nil {
+		return rows
+	}
+	start := utcDateLabel(*f.StartDate)
+	end := utcDateLabel(*f.EndDate)
+	if start.After(end) {
+		return rows
+	}
+	days := int(end.Sub(start)/(24*time.Hour)) + 1
+	if days > usageSummaryMaxFillDays {
+		return rows
+	}
+	existing := make(map[time.Time]UsageSummaryRow, len(rows))
+	for i := range rows {
+		if rows[i].Date != nil {
+			existing[utcDateLabel(*rows[i].Date)] = rows[i]
+		}
+	}
+	filled := make([]UsageSummaryRow, 0, days)
+	for day := start; !day.After(end); day = day.AddDate(0, 0, 1) {
+		if row, ok := existing[day]; ok {
+			filled = append(filled, row)
+			continue
+		}
+		d := day
+		filled = append(filled, UsageSummaryRow{Date: &d})
+	}
+	return filled
+}
+
+// utcDateLabel 把日期标签归一为 UTC 午夜（丢弃时分秒与原始时区偏移）。
+func utcDateLabel(t time.Time) time.Time {
+	u := t.UTC()
+	return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
 }

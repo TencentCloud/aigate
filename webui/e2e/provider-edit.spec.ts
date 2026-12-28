@@ -26,7 +26,7 @@ async function createProvider(
 
 test("lists the provider's existing models and edits them in place", async ({ page }) => {
   await login(page);
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   await createProvider(page, "edit-provider", [
     { id: "edit-model-a", context: "1M", output: "8K", effort: "high" },
     { id: "edit-model-b" },
@@ -74,7 +74,7 @@ test("lists the provider's existing models and edits them in place", async ({ pa
 
 test("blocks saving when an existing model's token value is invalid", async ({ page }) => {
   await login(page);
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   await createProvider(page, "edit-invalid", [{ id: "invalid-model" }]);
 
   const row = page.getByTestId("provider-row-edit-invalid");
@@ -107,7 +107,7 @@ test("keeps each existing model's own endpoint when saving", async ({ page, requ
         model_id: id,
         model_name: "Multi " + id,
         url,
-        model_type: "openai-completions",
+        protocol_types: ["openai-completions"],
         credential_id: credentialID,
       },
     });
@@ -115,7 +115,7 @@ test("keeps each existing model's own endpoint when saving", async ({ page, requ
   }
 
   await login(page);
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   const row = page.getByTestId("provider-row-edit-multi");
   await expect(row).toBeVisible();
   // 什么都不改直接保存：统一 patch 不能把各模型的端点压平。
@@ -136,7 +136,7 @@ test("does not roll back fields the user never touched", async ({ page, request 
       model_id: "untouched-model",
       model_name: "Untouched",
       url: "http://127.0.0.1:19090/v1",
-      model_type: "openai-completions",
+      protocol_types: ["openai-completions"],
       credential_id: credentialID,
     },
   });
@@ -144,7 +144,7 @@ test("does not roll back fields the user never touched", async ({ page, request 
   const modelId = (await created.json()).id as number;
 
   await login(page);
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   const row = page.getByTestId("provider-row-edit-untouched");
   await expect(row).toBeVisible();
 

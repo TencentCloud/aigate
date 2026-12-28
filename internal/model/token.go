@@ -21,10 +21,10 @@ import (
 )
 
 // Token 前缀：
-//   - sk- 数据面密钥（OpenAI 生态惯例，客户端 SDK 直接使用）
+//   - sk-ag- 数据面密钥（保留 sk- 生态前缀便于 OpenAI 兼容客户端识别，ag 标识 AIGate）
 //   - gk- 用户/管理员访问 token（管理面与用户面 Bearer）
 const (
-	TokenPrefixKey    = "sk-"
+	TokenPrefixKey    = "sk-ag-"
 	TokenPrefixAccess = "gk-"
 )
 

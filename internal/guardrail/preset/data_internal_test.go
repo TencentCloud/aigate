@@ -56,11 +56,11 @@ func mustCategoryNames(t *testing.T) []string {
 	return categories
 }
 
-// TestEmbeddedPatternCounts 断言 14 条保留模式的分布与裁剪后的数据一致。
+// TestEmbeddedPatternCounts 断言 15 条预置模式（14 条保留 + 本仓库新增 sk_api_key）的分布。
 func TestEmbeddedPatternCounts(t *testing.T) {
 	patterns := mustPatterns(t)
-	if len(patterns) != 14 {
-		t.Fatalf("patterns = %d, want 14", len(patterns))
+	if len(patterns) != 15 {
+		t.Fatalf("patterns = %d, want 15", len(patterns))
 	}
 
 	var keywordPatterns, allowWordNumbersKey, withAction, withHoldback int
@@ -95,7 +95,7 @@ func TestEmbeddedPatternCounts(t *testing.T) {
 				p.Name, p.AllowWordNumbers != nil, p.KeywordPattern != "")
 		}
 	}
-	// 保留的 14 条都没有模式级 action 与 streaming_holdback_chars。
+	// 15 条都没有模式级 action 与 streaming_holdback_chars。
 	if withAction != 0 {
 		t.Errorf("patterns with action = %d, want 0", withAction)
 	}
@@ -103,7 +103,7 @@ func TestEmbeddedPatternCounts(t *testing.T) {
 		t.Errorf("patterns with streaming_holdback_chars = %d, want 0", withHoldback)
 	}
 
-	// 纯正则 = 14 - 1（上下文型）= 13；裁剪后不再有 RE2 不兼容的断言型模式。
+	// 纯正则 = 15 - 1（上下文型）= 14；裁剪后不再有 RE2 不兼容的断言型模式。
 	pure := 0
 	for _, p := range patterns {
 		if p.KeywordPattern != "" {
@@ -111,8 +111,8 @@ func TestEmbeddedPatternCounts(t *testing.T) {
 		}
 		pure++
 	}
-	if pure != 13 {
-		t.Errorf("pure regex patterns = %d, want 13", pure)
+	if pure != 14 {
+		t.Errorf("pure regex patterns = %d, want 14", pure)
 	}
 }
 
@@ -192,8 +192,8 @@ func TestEmbeddedTemplateCounts(t *testing.T) {
 	if preCall != 15 {
 		t.Errorf("pre_call 定义 = %d, want 15", preCall)
 	}
-	if len(prebuiltRefs) != 14 {
-		t.Errorf("被模板引用的 prebuilt 名 = %d, want 14", len(prebuiltRefs))
+	if len(prebuiltRefs) != 15 {
+		t.Errorf("被模板引用的 prebuilt 名 = %d, want 15", len(prebuiltRefs))
 	}
 	if customRegexes != 0 || blockedWordsBlocks != 0 {
 		t.Errorf("自定义 regex = %d、blocked_words = %d, want 0 + 0", customRegexes, blockedWordsBlocks)
@@ -212,7 +212,7 @@ func TestEmbeddedTemplateCounts(t *testing.T) {
 		}
 	}
 
-	// 14 个 prebuilt 名必须全部存在于 patterns.json，且恰好构成全部保留模式。
+	// 15 个 prebuilt 名必须全部存在于 patterns.json，且恰好构成全部预置模式。
 	known := map[string]bool{}
 	for _, p := range mustPatterns(t) {
 		known[p.Name] = true

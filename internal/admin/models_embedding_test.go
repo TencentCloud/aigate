@@ -29,12 +29,12 @@ func TestCreateEmbeddingModelDefaultsInputOnly(t *testing.T) {
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", token, map[string]any{
 		"provider": "mock", "model_id": "embed-e", "model_name": "Embed E",
-		"url": "https://api.example.com/v1", "model_type": "openai-embeddings",
+		"url": "https://api.example.com/v1", "protocol_types": []string{"openai-embeddings"},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	created := mustDecode[modelResp](t, body)
-	if created.ModelType != model.ModelTypeEmbeddings {
-		t.Fatalf("model_type = %q, want openai-embeddings", created.ModelType)
+	if created.firstProtocol() != model.ModelTypeEmbeddings {
+		t.Fatalf("model_type = %q, want openai-embeddings", created.firstProtocol())
 	}
 	if created.BillingMode != model.BillingModeInputOnly {
 		t.Fatalf("billing_mode = %q, want input_only", created.BillingMode)
@@ -49,7 +49,7 @@ func TestModelTypeFamilyChangeBlockedForEmbedding(t *testing.T) {
 	createServiceModel(t, srv, token, "Manual-Chat-To-Embed", upstreamID)
 
 	status, body := doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(upstreamID), token,
-		map[string]any{"model_type": "openai-embeddings"})
+		map[string]any{"protocol_types": []string{"openai-embeddings"}})
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d body=%s, want 400 (manual edge blocks chat->embedding family change)", status, body)
 	}
@@ -58,17 +58,17 @@ func TestModelTypeFamilyChangeBlockedForEmbedding(t *testing.T) {
 	}
 	status, body = doRequest(t, srv, http.MethodGet, "/admin/provider-models/"+itoa(upstreamID), token, nil)
 	assertStatus(t, status, http.StatusOK, body)
-	if got := mustDecode[modelResp](t, body); got.ModelType != model.ModelTypeOpenAI {
-		t.Fatalf("model_type changed by rejected update: %q", got.ModelType)
+	if got := mustDecode[modelResp](t, body); got.firstProtocol() != model.ModelTypeOpenAI {
+		t.Fatalf("model_type changed by rejected update: %q", got.firstProtocol())
 	}
 
 	// 无手工边时可改（只是一个未挂手工边的模型）。
 	otherID := createModel(t, srv, token, "free-chat", model.ModelTypeOpenAI)
 	status, body = doRequest(t, srv, http.MethodPut, "/admin/provider-models/"+itoa(otherID), token,
-		map[string]any{"model_type": "openai-embeddings"})
+		map[string]any{"protocol_types": []string{"openai-embeddings"}})
 	assertStatus(t, status, http.StatusOK, body)
-	if got := mustDecode[modelResp](t, body); got.ModelType != model.ModelTypeEmbeddings {
-		t.Fatalf("model_type = %q, want openai-embeddings", got.ModelType)
+	if got := mustDecode[modelResp](t, body); got.firstProtocol() != model.ModelTypeEmbeddings {
+		t.Fatalf("model_type = %q, want openai-embeddings", got.firstProtocol())
 	}
 }
 
@@ -85,7 +85,7 @@ func TestModelGroupUpdateCrossFamilyBlocksEmbedding(t *testing.T) {
 	createServiceModel(t, srv, adminToken, "embed-family-svc", group[0].ID)
 
 	status, raw = doRequest(t, srv, http.MethodPut, "/admin/provider-model-groups/"+itoa(group[0].ID), adminToken,
-		map[string]any{"model_type": "openai-embeddings"})
+		map[string]any{"protocol_types": []string{"openai-embeddings"}})
 	if status != http.StatusBadRequest {
 		t.Fatalf("status = %d body=%s, want 400 (manual edge blocks chat->embedding group change)", status, raw)
 	}
@@ -101,7 +101,7 @@ func TestImportEmbeddingModelDefaultsInputOnly(t *testing.T) {
 		"dry_run": false,
 		"provider_models": []map[string]any{{ // renamed:asserts-absence
 			"provider": "acme", "model_id": "m-embed", "model_name": "Embed",
-			"url": "http://upstream.example/v1", "model_type": "openai-embeddings",
+			"url": "http://upstream.example/v1", "protocol_types": []string{"openai-embeddings"},
 		}},
 	}
 	resp, _ := runImport(t, srv, token, payload)

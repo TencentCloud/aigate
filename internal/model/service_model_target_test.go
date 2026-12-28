@@ -20,7 +20,7 @@ import (
 	"aigate/internal/model"
 )
 
-// matchTargetsFixture 是分档取候选测试的共享夹具：一个下游模型与一个带用户/分组的密钥。
+// matchTargetsFixture 是候选选择语义测试的共享夹具：一个下游模型与一个带用户/分组的密钥。
 type matchTargetsFixture struct {
 	store *model.Store
 	svc   *model.AIModel
@@ -83,15 +83,13 @@ func mustCreateRouteTarget(
 	t *testing.T,
 	store *model.Store,
 	svcID, upstreamID uint,
-	scope string,
-	scopeID uint,
 	priority int,
 	enabled bool,
 ) *model.AIModelTarget {
 	t.Helper()
 	target := &model.AIModelTarget{
 		RouterID: svcID, UpstreamID: upstreamID,
-		Scope: scope, ScopeID: scopeID, Priority: priority, Enabled: enabled,
+		Priority: priority, Enabled: enabled,
 	}
 	if err := store.CreateAIModelTarget(testCtx(), target); err != nil {
 		t.Fatalf("create target: %v", err)
@@ -108,76 +106,68 @@ func candidateIDs(got []model.Candidate) []uint {
 	return out
 }
 
-// TestMatchTargetsMostSpecificScopeWins key 档命中后只返回该档的边，不掺入 global 档。
-func TestMatchTargetsMostSpecificScopeWins(t *testing.T) {
+// TestMatchTargetsReturnsAllEnabledEdges 同一路由下返回全部启用边，按 priority 升序；
+// 上游名称不参与候选筛选。
+func TestMatchTargetsReturnsAllEnabledEdges(t *testing.T) {
 	f := newMatchTargetsFixture(t)
+	otherUp := mustCreateRouteUpstream(t, f.store, "other-up", nil)
 	keyUp := mustCreateRouteUpstream(t, f.store, "key-up", nil)
-	globalUp := mustCreateRouteUpstream(t, f.store, "global-up", nil)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, globalUp.ID, model.RouterScopeGlobal, 0, 1, true)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, keyUp.ID, model.RouterScopeKey, f.key.ID, 9, true)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, keyUp.ID, 9, true)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, otherUp.ID, 1, true)
 
-	got, err := f.store.MatchTargets(testCtx(), f.svc.ID, f.key)
+	got, err := f.store.MatchTargets(testCtx(), f.svc.ID)
 	if err != nil {
 		t.Fatalf("MatchTargets: %v", err)
 	}
-	if len(got) != 1 {
-		t.Fatalf("got %d candidates %v, want only the key-scope one", len(got), candidateIDs(got))
+	want := []uint{otherUp.ID, keyUp.ID}
+	ids := candidateIDs(got)
+	if len(ids) != len(want) {
+		t.Fatalf("got %d candidates %v, want %v", len(ids), ids, want)
 	}
-	if got[0].ProviderModelID != keyUp.ID {
-		t.Errorf("candidate = %+v, want upstream %d", got[0], keyUp.ID)
-	}
-	if got[0].Scope != model.RouterScopeKey || got[0].Priority != 9 {
-		t.Errorf("scope = %q, priority = %d, want key/9", got[0].Scope, got[0].Priority)
-	}
-}
-
-// TestMatchTargetsDoesNotFallBackToWiderScope 最具体档内上游停用时返回 ErrNoUsableTarget，不降档。
-func TestMatchTargetsDoesNotFallBackToWiderScope(t *testing.T) {
-	f := newMatchTargetsFixture(t)
-	keyUp := mustCreateRouteUpstream(t, f.store, "disabled-up", nil)
-	globalUp := mustCreateRouteUpstream(t, f.store, "healthy-global-up", nil)
-	mustDisableRouteUpstream(t, f.store, keyUp.ID)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, keyUp.ID, model.RouterScopeKey, f.key.ID, 1, true)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, globalUp.ID, model.RouterScopeGlobal, 0, 1, true)
-
-	got, err := f.store.MatchTargets(testCtx(), f.svc.ID, f.key)
-	if !errors.Is(err, model.ErrNoUsableTarget) {
-		t.Fatalf("err = %v, want ErrNoUsableTarget", err)
-	}
-	if len(got) != 0 {
-		t.Errorf("got candidates %v, want none (no global fallback)", candidateIDs(got))
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Errorf("candidate order = %v, want %v", ids, want)
+			break
+		}
 	}
 }
 
-// TestMatchTargetsFiltersDisabledTarget 停用的边不进候选，但仍参与定档。
+// TestMatchTargetsFiltersDisabledTarget 停用的边不进候选，两条启用边按 priority 升序全部返回；
+// 只有停用边的路由返回 ErrNoUsableTarget。
 func TestMatchTargetsFiltersDisabledTarget(t *testing.T) {
 	f := newMatchTargetsFixture(t)
 	disabledUp := mustCreateRouteUpstream(t, f.store, "disabled-target-up", nil)
 	keyUp := mustCreateRouteUpstream(t, f.store, "key-up", nil)
-	globalUp := mustCreateRouteUpstream(t, f.store, "global-up", nil)
-	// 同档内一条停用边、一条启用边；global 档另有启用边。
-	mustCreateRouteTarget(t, f.store, f.svc.ID, disabledUp.ID, model.RouterScopeKey, f.key.ID, 1, false)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, keyUp.ID, model.RouterScopeKey, f.key.ID, 2, true)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, globalUp.ID, model.RouterScopeGlobal, 0, 1, true)
+	otherUp := mustCreateRouteUpstream(t, f.store, "other-up", nil)
+	// 同路由一条停用边、两条启用边。
+	mustCreateRouteTarget(t, f.store, f.svc.ID, disabledUp.ID, 1, false)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, keyUp.ID, 3, true)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, otherUp.ID, 2, true)
 
-	got, err := f.store.MatchTargets(testCtx(), f.svc.ID, f.key)
+	got, err := f.store.MatchTargets(testCtx(), f.svc.ID)
 	if err != nil {
 		t.Fatalf("MatchTargets: %v", err)
 	}
-	if len(got) != 1 || got[0].ProviderModelID != keyUp.ID {
-		t.Fatalf("got candidates %v, want only the enabled key-scope upstream %d", candidateIDs(got), keyUp.ID)
+	want := []uint{otherUp.ID, keyUp.ID}
+	ids := candidateIDs(got)
+	if len(ids) != len(want) {
+		t.Fatalf("got candidates %v, want %v", ids, want)
+	}
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Fatalf("candidate order = %v, want %v", ids, want)
+		}
 	}
 
-	// 只有停用边的 key 档仍然定档：不降档到 global 档。
+	// 只有停用边的路由返回 ErrNoUsableTarget。
 	other := mustCreateRouteServiceModel(t, f.store, "disabled-only")
-	mustCreateRouteTarget(t, f.store, other.ID, disabledUp.ID, model.RouterScopeKey, f.key.ID, 1, false)
-	mustCreateRouteTarget(t, f.store, other.ID, globalUp.ID, model.RouterScopeGlobal, 0, 1, true)
-	got, err = f.store.MatchTargets(testCtx(), other.ID, f.key)
+	mustCreateRouteTarget(t, f.store, other.ID, disabledUp.ID, 1, false)
+	got, err = f.store.MatchTargets(testCtx(), other.ID)
 	if !errors.Is(err, model.ErrNoUsableTarget) {
-		t.Fatalf("disabled-only key scope: err = %v, want ErrNoUsableTarget", err)
+		t.Fatalf("disabled-only route: err = %v, want ErrNoUsableTarget", err)
 	}
 	if len(got) != 0 {
-		t.Errorf("disabled-only key scope got candidates %v, want none", candidateIDs(got))
+		t.Errorf("disabled-only route got candidates %v, want none", candidateIDs(got))
 	}
 }
 
@@ -188,11 +178,11 @@ func TestMatchTargetsStableOrder(t *testing.T) {
 	second := mustCreateRouteUpstream(t, f.store, "up-2", nil)
 	third := mustCreateRouteUpstream(t, f.store, "up-3", nil)
 	// 插入顺序与期望顺序相反；两条边同 priority，按上游 ID 升序打破并列。
-	mustCreateRouteTarget(t, f.store, f.svc.ID, second.ID, model.RouterScopeGlobal, 0, 5, true)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, third.ID, model.RouterScopeGlobal, 0, 1, true)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, first.ID, model.RouterScopeGlobal, 0, 5, true)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, second.ID, 5, true)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, third.ID, 1, true)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, first.ID, 5, true)
 
-	got, err := f.store.MatchTargets(testCtx(), f.svc.ID, f.key)
+	got, err := f.store.MatchTargets(testCtx(), f.svc.ID)
 	if err != nil {
 		t.Fatalf("MatchTargets: %v", err)
 	}
@@ -208,19 +198,56 @@ func TestMatchTargetsStableOrder(t *testing.T) {
 	}
 }
 
-// TestMatchTargetsJoinsUpstreamFields 候选必须带上游字段与边上的作用域/顺序元数据。
+// TestAIModelTargetRejectsSelfReference 校验候选边不能指向自身：
+// 创建与更新都必须返回参数错误且不落库。
+func TestAIModelTargetRejectsSelfReference(t *testing.T) {
+	f := newMatchTargetsFixture(t)
+	self := &model.AIModelTarget{
+		RouterID: f.svc.ID, UpstreamID: f.svc.ID,
+		Enabled: true,
+	}
+	err := f.store.CreateAIModelTarget(testCtx(), self)
+	if err == nil {
+		t.Fatal("CreateAIModelTarget with self reference succeeded, want validation error")
+	}
+	if !model.IsValidationError(err) {
+		t.Fatalf("err = %v, want validation error", err)
+	}
+	if self.ID != 0 {
+		t.Errorf("self target ID = %d, want 0 (not persisted)", self.ID)
+	}
+
+	up := mustCreateRouteUpstream(t, f.store, "target-up", nil)
+	edge := mustCreateRouteTarget(t, f.store, f.svc.ID, up.ID, 0, true)
+	_, err = f.store.UpdateAIModelTarget(testCtx(), edge.ID, map[string]any{"upstream_id": f.svc.ID})
+	if err == nil {
+		t.Fatal("UpdateAIModelTarget to self succeeded, want validation error")
+	}
+	if !model.IsValidationError(err) {
+		t.Fatalf("update err = %v, want validation error", err)
+	}
+	got, lerr := f.store.GetAIModelTarget(testCtx(), edge.ID)
+	if lerr != nil {
+		t.Fatalf("GetAIModelTarget: %v", lerr)
+	}
+	if got.UpstreamID != up.ID {
+		t.Fatalf("upstream_id = %d, want unchanged %d", got.UpstreamID, up.ID)
+	}
+}
+
+// TestMatchTargetsJoinsUpstreamFields 候选必须带上游字段与边上的顺序元数据。
 func TestMatchTargetsJoinsUpstreamFields(t *testing.T) {
 	f := newMatchTargetsFixture(t)
 	up := mustCreateRouteUpstream(t, f.store, "gpt-4o", func(m *model.AIModel) {
 		m.ModelName = "GPT-4o"
 		m.Provider = "openai"
-		m.ProtocolType = model.ModelTypeAnthropic
+		m.Protocols = []string{model.ModelTypeAnthropic}
 		m.Currency = "USD"
 		m.ContextWindow = 128000
 	})
-	mustCreateRouteTarget(t, f.store, f.svc.ID, up.ID, model.RouterScopeUser, f.key.UserID, 3, true)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, up.ID, 3, true)
 
-	got, err := f.store.MatchTargets(testCtx(), f.svc.ID, f.key)
+	got, err := f.store.MatchTargets(testCtx(), f.svc.ID)
 	if err != nil {
 		t.Fatalf("MatchTargets: %v", err)
 	}
@@ -233,27 +260,12 @@ func TestMatchTargetsJoinsUpstreamFields(t *testing.T) {
 		t.Errorf("provider_model_id = %d, want %d", c.ProviderModelID, up.ID)
 	case c.ModelID != "gpt-4o" || c.ModelName != "GPT-4o" || c.Provider != "openai":
 		t.Errorf("upstream names = %q/%q/%q", c.ModelID, c.ModelName, c.Provider)
-	case c.ModelType != model.ModelTypeAnthropic || c.Currency != "USD":
-		t.Errorf("model_type = %q, currency = %q", c.ModelType, c.Currency)
+	case len(c.Protocols) != 1 || c.Protocols[0] != model.ModelTypeAnthropic || c.Currency != "USD":
+		t.Errorf("protocols = %v, currency = %q", c.Protocols, c.Currency)
 	case c.ContextWindow != 128000:
 		t.Errorf("context_window = %d, want 128000", c.ContextWindow)
-	case c.Priority != 3 || c.Scope != model.RouterScopeUser:
-		t.Errorf("priority = %d, scope = %q, want 3/user", c.Priority, c.Scope)
-	}
-}
-
-// TestMatchTargetsNoScopeHit 没有任何档命中时同样返回 ErrNoUsableTarget。
-func TestMatchTargetsNoScopeHit(t *testing.T) {
-	f := newMatchTargetsFixture(t)
-	up := mustCreateRouteUpstream(t, f.store, "other-key-up", nil)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, up.ID, model.RouterScopeKey, f.key.ID+1000, 1, true)
-
-	got, err := f.store.MatchTargets(testCtx(), f.svc.ID, f.key)
-	if !errors.Is(err, model.ErrNoUsableTarget) {
-		t.Fatalf("err = %v, want ErrNoUsableTarget", err)
-	}
-	if len(got) != 0 {
-		t.Errorf("got candidates %v, want none", candidateIDs(got))
+	case c.Priority != 3:
+		t.Errorf("priority = %d, want 3", c.Priority)
 	}
 }
 
@@ -266,7 +278,7 @@ func TestAIModelTargetRequiresDownRouter(t *testing.T) {
 
 	target := &model.AIModelTarget{
 		RouterID: up.ID, UpstreamID: upstream.ID,
-		Scope: model.RouterScopeGlobal, Enabled: true,
+		Enabled: true,
 	}
 	err := f.store.CreateAIModelTarget(testCtx(), target)
 	if err == nil {
@@ -287,7 +299,7 @@ func TestAIModelTargetRequiresDownRouter(t *testing.T) {
 	// down 行当 router 正常通过，边指向 up 行。
 	edge := &model.AIModelTarget{
 		RouterID: f.svc.ID, UpstreamID: upstream.ID,
-		Scope: model.RouterScopeGlobal, Enabled: true,
+		Enabled: true,
 	}
 	if err := f.store.CreateAIModelTarget(testCtx(), edge); err != nil {
 		t.Fatalf("CreateAIModelTarget with down router: %v", err)
@@ -304,7 +316,7 @@ func TestAIModelTargetRejectsUnknownRouterAndUpstream(t *testing.T) {
 	up := mustCreateRouteUpstream(t, f.store, "existing-up", nil)
 
 	// router 不存在。
-	unknownRouter := &model.AIModelTarget{RouterID: 999999, UpstreamID: up.ID, Scope: model.RouterScopeGlobal, Enabled: true}
+	unknownRouter := &model.AIModelTarget{RouterID: 999999, UpstreamID: up.ID, Enabled: true}
 	if err := f.store.CreateAIModelTarget(testCtx(), unknownRouter); err == nil {
 		t.Fatal("CreateAIModelTarget with unknown router succeeded, want error")
 	} else if !model.IsValidationError(err) {
@@ -315,7 +327,7 @@ func TestAIModelTargetRejectsUnknownRouterAndUpstream(t *testing.T) {
 	}
 
 	// upstream 不存在。
-	unknownUpstream := &model.AIModelTarget{RouterID: f.svc.ID, UpstreamID: 999999, Scope: model.RouterScopeGlobal, Enabled: true}
+	unknownUpstream := &model.AIModelTarget{RouterID: f.svc.ID, UpstreamID: 999999, Enabled: true}
 	if err := f.store.CreateAIModelTarget(testCtx(), unknownUpstream); err == nil {
 		t.Fatal("CreateAIModelTarget with unknown upstream succeeded, want error")
 	} else if !model.IsValidationError(err) {
@@ -337,15 +349,15 @@ func TestAIModelTargetRejectsUnknownRouterAndUpstream(t *testing.T) {
 func TestMatchTargetsJoinsAIModel(t *testing.T) {
 	f := newMatchTargetsFixture(t)
 	up := mustCreateRouteUpstream(t, f.store, "gpt-4o", func(m *model.AIModel) {
-		m.ProtocolType = model.ModelTypeAnthropic
+		m.Protocols = []string{model.ModelTypeAnthropic}
 	})
 	down := mustCreateRouteServiceModel(t, f.store, "nested-downstream")
 
 	// 一条边指向 up 行，一条边指向 down 行；priority 决定顺序。
-	mustCreateRouteTarget(t, f.store, f.svc.ID, up.ID, model.RouterScopeGlobal, 0, 1, true)
-	mustCreateRouteTarget(t, f.store, f.svc.ID, down.ID, model.RouterScopeGlobal, 0, 2, true)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, up.ID, 1, true)
+	mustCreateRouteTarget(t, f.store, f.svc.ID, down.ID, 2, true)
 
-	got, err := f.store.MatchTargets(testCtx(), f.svc.ID, f.key)
+	got, err := f.store.MatchTargets(testCtx(), f.svc.ID)
 	if err != nil {
 		t.Fatalf("MatchTargets: %v", err)
 	}
@@ -356,40 +368,128 @@ func TestMatchTargetsJoinsAIModel(t *testing.T) {
 	switch {
 	case upCand.ProviderModelID != up.ID || upCand.IsDownstream || upCand.DownstreamID != 0:
 		t.Errorf("up candidate = %+v, want upstream %d / not downstream", upCand, up.ID)
-	case upCand.ModelType != model.ModelTypeAnthropic:
-		t.Errorf("up candidate model_type = %q, want protocol %q", upCand.ModelType, model.ModelTypeAnthropic)
+	case len(upCand.Protocols) != 1 || upCand.Protocols[0] != model.ModelTypeAnthropic:
+		t.Errorf("up candidate protocols = %v, want protocol %q", upCand.Protocols, model.ModelTypeAnthropic)
 	case downCand.ProviderModelID != down.ID || !downCand.IsDownstream || downCand.DownstreamID != down.ID:
 		t.Errorf("down candidate = %+v, want downstream %d", downCand, down.ID)
-	case downCand.ModelType != "":
-		t.Errorf("down candidate model_type = %q, want empty string", downCand.ModelType)
+	case len(downCand.Protocols) != 0:
+		t.Errorf("down candidate protocols = %v, want empty", downCand.Protocols)
 	}
 }
 
-// TestTargetsMatchScope 固定边作用域的命中口径，尤其是 group 档下未分组密钥不匹配。
-func TestTargetsMatchScope(t *testing.T) {
-	key := &model.APIKey{ID: 7, UserID: 8, GroupID: 9}
-	cases := []struct {
-		name   string
-		target model.AIModelTarget
-		key    *model.APIKey
-		want   bool
-	}{
-		{"key hit", model.AIModelTarget{Scope: model.RouterScopeKey, ScopeID: 7}, key, true},
-		{"key miss", model.AIModelTarget{Scope: model.RouterScopeKey, ScopeID: 70}, key, false},
-		{"user hit", model.AIModelTarget{Scope: model.RouterScopeUser, ScopeID: 8}, key, true},
-		{"user miss", model.AIModelTarget{Scope: model.RouterScopeUser, ScopeID: 80}, key, false},
-		{"group hit", model.AIModelTarget{Scope: model.RouterScopeGroup, ScopeID: 9}, key, true},
-		{"group miss", model.AIModelTarget{Scope: model.RouterScopeGroup, ScopeID: 90}, key, false},
-		{"group ungrouped key", model.AIModelTarget{Scope: model.RouterScopeGroup, ScopeID: 0},
-			&model.APIKey{ID: 7, UserID: 8}, false},
-		{"global ignores scope id", model.AIModelTarget{Scope: model.RouterScopeGlobal, ScopeID: 99}, key, true},
-		{"unknown scope", model.AIModelTarget{Scope: "elsewhere", ScopeID: 7}, key, false},
+func TestSyncAIModelTargetsAlignsOrderAndDropsStale(t *testing.T) {
+	store := newTestStore(t)
+	svc := mustCreateRouteServiceModel(t, store, "sync-route")
+	a := mustCreateRouteUpstream(t, store, "sync-a", nil)
+	b := mustCreateRouteUpstream(t, store, "sync-b", nil)
+	c := mustCreateRouteUpstream(t, store, "sync-c", nil)
+
+	if err := store.SyncAIModelTargets(testCtx(), svc.ID, []uint{b.ID, a.ID}); err != nil {
+		t.Fatalf("sync: %v", err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := model.TargetsMatchScope(tc.target, tc.key); got != tc.want {
-				t.Errorf("TargetsMatchScope(%+v, %+v) = %v, want %v", tc.target, tc.key, got, tc.want)
+	rows, err := store.ListAIModelTargets(testCtx(), svc.ID)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(rows) != 2 || rows[0].UpstreamID != b.ID || rows[1].UpstreamID != a.ID {
+		t.Fatalf("rows = %+v, want order [%d %d]", rows, b.ID, a.ID)
+	}
+	if rows[0].Priority != 0 || rows[1].Priority != 1 || !rows[0].Enabled || !rows[1].Enabled ||
+		rows[0].AutoCreated || rows[1].AutoCreated || rows[0].Tier != "" {
+		t.Fatalf("edge fields = %+v, want priority 0/1 enabled manual edges", rows)
+	}
+	keptID := rows[1].ID
+	removedID := rows[0].ID
+
+	if err := store.SyncAIModelTargets(testCtx(), svc.ID, []uint{c.ID, a.ID}); err != nil {
+		t.Fatalf("resync: %v", err)
+	}
+	rows, err = store.ListAIModelTargets(testCtx(), svc.ID)
+	if err != nil {
+		t.Fatalf("list after resync: %v", err)
+	}
+	if len(rows) != 2 || rows[0].UpstreamID != c.ID || rows[1].UpstreamID != a.ID || rows[1].ID != keptID {
+		t.Fatalf("rows after resync = %+v, want [%d %d] keeping edge id %d", rows, c.ID, a.ID, keptID)
+	}
+
+	// 调换保留边的顺序：原地更新 priority，不新建行。
+	if err := store.SyncAIModelTargets(testCtx(), svc.ID, []uint{a.ID, c.ID}); err != nil {
+		t.Fatalf("reorder: %v", err)
+	}
+	rows, err = store.ListAIModelTargets(testCtx(), svc.ID)
+	if err != nil {
+		t.Fatalf("list after reorder: %v", err)
+	}
+	if len(rows) != 2 || rows[0].UpstreamID != a.ID || rows[0].Priority != 0 || rows[0].ID != keptID ||
+		rows[1].UpstreamID != c.ID || rows[1].Priority != 1 {
+		t.Fatalf("rows after reorder = %+v, want [%d(priority 0, id %d) %d(priority 1)]", rows, a.ID, keptID, c.ID)
+	}
+
+	// 被移除的边只做软删：普通查询不可见，Unscoped 仍能看到物理行。
+	var all []model.AIModelTarget
+	if err := store.UnscopedDB().Where("router_id = ?", svc.ID).Order("id ASC").Find(&all).Error; err != nil {
+		t.Fatalf("unscoped list targets: %v", err)
+	}
+	foundRemoved := false
+	for _, row := range all {
+		if row.ID == removedID {
+			foundRemoved = true
+			if !row.DeletedAt.Valid {
+				t.Fatalf("removed edge %d = %+v, want soft-deleted row", removedID, row)
 			}
-		})
+		}
+	}
+	if !foundRemoved {
+		t.Fatalf("removed edge %d not found in unscoped rows %+v", removedID, all)
+	}
+}
+
+func TestSyncAIModelTargetsDoesNotCascadeDeleteAutoServiceModel(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+	rows := []model.AIModel{{
+		Provider: "syncp", ModelID: "syncm", ModelName: "Sync M", URL: "https://upstream.test/v1",
+		CredentialID: 1, Protocols: []string{model.ModelTypeOpenAI}, QuotaDay: -1, Enabled: true,
+	}}
+	if err := store.CreateProviderModelGroup(ctx, rows, nil); err != nil {
+		t.Fatalf("create provider model group: %v", err)
+	}
+	svc, err := store.GetServiceModelByNameKey(ctx, "syncp-syncm")
+	if err != nil {
+		t.Fatalf("get auto service model: %v", err)
+	}
+	before, err := store.ListAIModelTargets(ctx, svc.ID)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("auto edges = %+v err=%v, want 1", before, err)
+	}
+
+	if err := store.SyncAIModelTargets(ctx, svc.ID, []uint{}); err != nil {
+		t.Fatalf("sync empty: %v", err)
+	}
+	if after, err := store.ListAIModelTargets(ctx, svc.ID); err != nil || len(after) != 0 {
+		t.Fatalf("edges after sync = %+v err=%v, want none", after, err)
+	}
+	// 同步直接软删边，自动下游路由实例不应被级联删除。
+	if _, err := store.GetServiceModel(ctx, svc.ID); err != nil {
+		t.Fatalf("auto service model should remain: %v", err)
+	}
+	var all []model.AIModelTarget
+	if err := store.UnscopedDB().Where("router_id = ?", svc.ID).Find(&all).Error; err != nil {
+		t.Fatalf("unscoped edges: %v", err)
+	}
+	if len(all) != 1 || !all[0].DeletedAt.Valid {
+		t.Fatalf("unscoped edges = %+v, want one soft-deleted row", all)
+	}
+}
+
+func TestSyncAIModelTargetsRejectsInvalidTargets(t *testing.T) {
+	store := newTestStore(t)
+	svc := mustCreateRouteServiceModel(t, store, "sync-bad")
+	// 未知上游、路由自身都应报错
+	if err := store.SyncAIModelTargets(testCtx(), svc.ID, []uint{999999}); err == nil {
+		t.Fatal("unknown upstream: want error")
+	}
+	if err := store.SyncAIModelTargets(testCtx(), svc.ID, []uint{svc.ID}); err == nil {
+		t.Fatal("self target: want error")
 	}
 }

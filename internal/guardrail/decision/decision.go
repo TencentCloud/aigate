@@ -10,7 +10,6 @@
 // A copy of the Apache 2.0 License is included in this file.
 //
 //
-//
 
 // Package decision 实现 decision_model 护栏：把每条 check 变成一道 predicate 提问，
 // 经既有决策模型出站链路打分，按阈值执行 check 自带的 block / log 动作（设计 §内置护栏规格 3）。

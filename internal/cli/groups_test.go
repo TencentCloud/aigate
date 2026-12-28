@@ -37,6 +37,12 @@ func TestGroupsCommands(t *testing.T) {
 			wantPath:   "/admin/user-groups/4",
 		},
 		{
+			name:       "groups quota --id 4",
+			args:       []string{"groups", "quota", "--id", "4"},
+			wantMethod: http.MethodGet,
+			wantPath:   "/admin/user-groups/4/quota",
+		},
+		{
 			name:       "groups create --data",
 			args:       []string{"groups", "create", "--data", string(groupsDataBody)},
 			wantMethod: http.MethodPost,

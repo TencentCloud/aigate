@@ -25,9 +25,9 @@ func TestModelCompatOptions_RoundTrip(t *testing.T) {
 	srv, store, adminToken := newAdminServer(t)
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"model_id":   "claude-compat",
-		"url":        "https://upstream.example",
-		"model_type": "anthropic-messages",
+		"model_id":       "claude-compat",
+		"url":            "https://upstream.example",
+		"protocol_types": []string{"anthropic-messages"},
 		"compat_options": map[string]any{
 			"responses_route":           "messages",
 			"default_max_output_tokens": 64000,
@@ -90,7 +90,7 @@ func TestModelCompatOptions_Rejected(t *testing.T) {
 			status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
 				"model_id":       "bad-" + strings.ReplaceAll(tc.name, " ", "-"),
 				"url":            "https://upstream.example",
-				"model_type":     "anthropic-messages",
+				"protocol_types": []string{"anthropic-messages"},
 				"compat_options": tc.compat,
 			})
 			assertStatus(t, status, http.StatusBadRequest, body)

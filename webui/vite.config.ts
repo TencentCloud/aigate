@@ -48,6 +48,7 @@ export default defineConfig({
       "/admin": "http://localhost:8080",
       "/api": "http://localhost:8080",
       "/v1": "http://localhost:8080",
+      "/version": "http://localhost:8080",
     },
   },
   test: {

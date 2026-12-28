@@ -59,14 +59,14 @@ func insertInternalCallModelSecret(
 ) uint {
 	t.Helper()
 	m := &model.AIModel{
-		Provider:     "test-provider",
-		ModelID:      "judge-model",
-		ModelName:    "judge-model",
-		URL:          "http://127.0.0.1:1/v1",
-		ModelType:    model.AIModelKindUp,
-		ProtocolType: protocol.TypeOpenAICompletions,
-		BillingMode:  model.BillingModePerToken,
-		Enabled:      true,
+		Provider:    "test-provider",
+		ModelID:     "judge-model",
+		ModelName:   "judge-model",
+		URL:         "http://127.0.0.1:1/v1",
+		ModelType:   model.AIModelKindUp,
+		Protocols:   []string{protocol.TypeOpenAICompletions},
+		BillingMode: model.BillingModePerToken,
+		Enabled:     true,
 	}
 	if mut != nil {
 		mut(m)
@@ -104,9 +104,9 @@ func TestResolveChatModelRejects(t *testing.T) {
 		mut  func(*model.AIModel)
 	}{
 		{"disabled", func(m *model.AIModel) { m.Enabled = false }},
-		{"decision protocol", func(m *model.AIModel) { m.ProtocolType = protocol.TypeOpenAIDecisions }},
-		{"embedding protocol", func(m *model.AIModel) { m.ProtocolType = protocol.TypeOpenAIEmbeddings }},
-		{"systemone protocol", func(m *model.AIModel) { m.ProtocolType = protocol.TypeSystemOne }},
+		{"decision protocol", func(m *model.AIModel) { m.Protocols = []string{protocol.TypeOpenAIDecisions} }},
+		{"embedding protocol", func(m *model.AIModel) { m.Protocols = []string{protocol.TypeOpenAIEmbeddings} }},
+		{"systemone protocol", func(m *model.AIModel) { m.Protocols = []string{protocol.TypeSystemOne} }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -159,7 +159,7 @@ func TestResolveChatModel_RejectsImageFamily(t *testing.T) {
 	store := newInternalCallStore(t)
 
 	id := insertInternalCallModel(t, store, func(m *model.AIModel) {
-		m.ProtocolType = protocol.TypeOpenAIImages
+		m.Protocols = []string{protocol.TypeOpenAIImages}
 	})
 	got, err := guardrail.ResolveChatModel(ctx, store, id)
 	if err == nil {
@@ -243,7 +243,7 @@ func TestResolveDecisionModelRejects(t *testing.T) {
 	})
 	t.Run("disabled decision rejected", func(t *testing.T) {
 		id := insertInternalCallModel(t, store, func(m *model.AIModel) {
-			m.ProtocolType = protocol.TypeSystemOne
+			m.Protocols = []string{protocol.TypeSystemOne}
 			m.Enabled = false
 		})
 		if _, err := guardrail.ResolveDecisionModel(ctx, store, id); err == nil {
@@ -252,7 +252,7 @@ func TestResolveDecisionModelRejects(t *testing.T) {
 	})
 	t.Run("decision protocol accepted", func(t *testing.T) {
 		id := insertInternalCallModel(t, store, func(m *model.AIModel) {
-			m.ProtocolType = protocol.TypeOpenAIDecisions
+			m.Protocols = []string{protocol.TypeOpenAIDecisions}
 		})
 		got, err := guardrail.ResolveDecisionModel(ctx, store, id)
 		if err != nil {

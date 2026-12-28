@@ -60,6 +60,7 @@ func (latencyStrategy) Describe() StrategyDescriptor {
 	minBuffer, maxBuffer := latencyMinBufferPercent, latencyMaxBufferPercent
 	return StrategyDescriptor{
 		Name:        strategyLatency,
+		Category:    StrategyCategorySimple,
 		Title:       "Latency based",
 		Description: "Picks randomly among the candidates whose average latency is within buffer_percent of the lowest; streaming uses TTFT and non-streaming uses total latency.",
 		Fields: []StrategyConfigField{

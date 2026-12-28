@@ -97,8 +97,8 @@ func TestAIModelDownRowKeepsEmptyProtocolType(t *testing.T) {
 }
 
 // TestAIModelMultipleUpRowsAllowed 钉住合并表的关键约束取舍：
-// up 行的 name_key 恒为空串，库级唯一索引会挡住第二条 up 行，因此 name_key 不做库级唯一；
-// 唯一性由 store 层 checkNameKeyUnique 只按 down 行校验（见 ai_model.go 的 NameKey 注释）。
+// up 行的 name_key 恒为空串，name_key 唯一性建在生成列 active_name_key 上（只有活跃 down
+// 行取 name_key，up 行与软删行为 NULL），因此多条 up 行不会互相冲突（见 ai_model.go 的 NameKey 注释）。
 func TestAIModelMultipleUpRowsAllowed(t *testing.T) {
 	store, err := Open(DBTypeSQLite, "file:"+filepath.Join(t.TempDir(), "up.db")+"?_pragma=foreign_keys(0)")
 	if err != nil {
@@ -112,7 +112,7 @@ func TestAIModelMultipleUpRowsAllowed(t *testing.T) {
 	for _, modelID := range []string{"m1", "m2"} {
 		up := AIModel{
 			ModelType: AIModelKindUp, Provider: "p", ModelID: modelID, ModelName: modelID,
-			Enabled: true, ProtocolType: ModelTypeOpenAI,
+			Enabled: true, Protocols: []string{ModelTypeOpenAI},
 			CreatedAt: time.Now(), UpdatedAt: time.Now(),
 		}
 		if err := store.CreateProviderModel(context.Background(), &up); err != nil {

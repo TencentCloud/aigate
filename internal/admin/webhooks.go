@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -107,6 +108,8 @@ func handleCreateWebhook(store *model.Store) http.HandlerFunc {
 			writeInternalError(w, err)
 			return
 		}
+		setAudit(r, auditActionCreate, auditResourceWebhook, hook.ID, hook.Name,
+			webhookCreateAuditChanges(hook)...)
 		// enabled 带 default 标签，显式 false 在 INSERT 时会被 GORM 跳过，创建后补一次定向更新。
 		if req.Enabled != nil && !*req.Enabled {
 			updated, err := store.UpdateWebhook(r.Context(), hook.ID, map[string]any{"enabled": false})
@@ -115,6 +118,8 @@ func handleCreateWebhook(store *model.Store) http.HandlerFunc {
 				return
 			}
 			hook = updated
+			setAudit(r, auditActionCreate, auditResourceWebhook, hook.ID, hook.Name,
+				webhookCreateAuditChanges(hook)...)
 		}
 		writeWebhookResponse(w, http.StatusCreated, hook)
 	}
@@ -163,7 +168,8 @@ func handleUpdateWebhook(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, "invalid webhook id")
 			return
 		}
-		if _, err := store.GetWebhook(r.Context(), id); err != nil {
+		before, err := store.GetWebhook(r.Context(), id)
+		if err != nil {
 			writeLookupError(w, err, "webhook")
 			return
 		}
@@ -214,6 +220,8 @@ func handleUpdateWebhook(store *model.Store) http.HandlerFunc {
 			writeLookupError(w, err, "webhook")
 			return
 		}
+		setAudit(r, auditActionUpdate, auditResourceWebhook, hook.ID, hook.Name,
+			webhookUpdateAuditChanges(before, fields)...)
 		writeWebhookResponse(w, http.StatusOK, hook)
 	}
 }
@@ -225,7 +233,8 @@ func handleDeleteWebhook(store *model.Store) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, "invalid webhook id")
 			return
 		}
-		if _, err := store.GetWebhook(r.Context(), id); err != nil {
+		target, err := store.GetWebhook(r.Context(), id)
+		if err != nil {
 			writeLookupError(w, err, "webhook")
 			return
 		}
@@ -233,6 +242,7 @@ func handleDeleteWebhook(store *model.Store) http.HandlerFunc {
 			writeInternalError(w, err)
 			return
 		}
+		setAudit(r, auditActionDelete, auditResourceWebhook, target.ID, target.Name)
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}
 }
@@ -353,4 +363,42 @@ func normalizeEventTypes(types []string) ([]string, error) {
 		out = append(out, v)
 	}
 	return out, nil
+}
+
+// webhookCreateAuditChanges 组装创建审计明细；secret 只记掩码，url 交给审计脱敏器处理。
+func webhookCreateAuditChanges(hook *model.Webhook) []auditChange {
+	return []auditChange{
+		{Field: "name", Before: nil, After: hook.Name},
+		{Field: "url", Before: nil, After: hook.URL},
+		{Field: "secret", Before: nil, After: "***"},
+		{Field: "event_types", Before: nil, After: jsonListAuditValue(hook.EventTypes)},
+		{Field: "enabled", Before: nil, After: hook.Enabled},
+	}
+}
+
+// webhookUpdateAuditChanges 只记录本次请求实际变更的字段；secret 仅记掩码。
+func webhookUpdateAuditChanges(before *model.Webhook, fields map[string]any) []auditChange {
+	changes := make([]auditChange, 0, len(fields))
+	if v, ok := fields["name"].(string); ok && v != before.Name {
+		changes = append(changes, auditChange{Field: "name", Before: before.Name, After: v})
+	}
+	if v, ok := fields["url"].(string); ok && v != before.URL {
+		changes = append(changes, auditChange{Field: "url", Before: before.URL, After: v})
+	}
+	if _, ok := fields["secret"]; ok {
+		changes = append(changes, auditChange{Field: "secret", Before: "***", After: "***"})
+	}
+	if v, ok := fields["event_types"].(string); ok {
+		beforeTypes := jsonListAuditValue(before.EventTypes)
+		afterTypes := jsonListAuditValue(v)
+		if !reflect.DeepEqual(beforeTypes, afterTypes) {
+			changes = append(changes, auditChange{
+				Field: "event_types", Before: beforeTypes, After: afterTypes,
+			})
+		}
+	}
+	if v, ok := fields["enabled"].(bool); ok && v != before.Enabled {
+		changes = append(changes, auditChange{Field: "enabled", Before: before.Enabled, After: v})
+	}
+	return changes
 }

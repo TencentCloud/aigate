@@ -14,13 +14,13 @@
 package proxy_test
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/callback"
 	"aigate/internal/model"
 	"aigate/internal/proxy"
@@ -58,7 +58,7 @@ func (s *fallbackEventSink) wait(t *testing.T) callback.Event {
 //
 // 两个模型都开启 fallback：链的建立由主模型开关决定，而每次尝试能否继续换模型
 // 由当前目标模型的开关决定，两者口径一致才能覆盖「失败一次、成功一次」的完整两跳。
-func newFallbackEnv(t *testing.T) (*httptest.Server, *fallbackEventSink, string) {
+func newFallbackEnv(t *testing.T, middleware ...func(http.Handler) http.Handler) (*httptest.Server, *fallbackEventSink, string, uint, uint) {
 	t.Helper()
 	allowPrivateUpstreams(t)
 	store, _ := newTestStore(t)
@@ -67,15 +67,17 @@ func newFallbackEnv(t *testing.T) (*httptest.Server, *fallbackEventSink, string)
 		`{"error":{"message":"primary down"}}`))
 	backupUp, _ := startUpstream(t, respondConstantJSON(http.StatusOK, okChatBody))
 
-	usage := proxy.NewUsageWriter(store, 0, nil)
-	usage.Start()
-	t.Cleanup(func() { usage.Stop(context.Background()) })
+	usage := accounting.NewRecorder(store, nil)
 
 	sink := newFallbackEventSink()
 	mux := http.NewServeMux()
 	handler := proxy.NewHandler(store, usage, 429)
 	handler.Register(mux)
-	server := httptest.NewServer(callback.Middleware(mux, sink))
+	var gateway http.Handler = mux
+	for i := len(middleware) - 1; i >= 0; i-- {
+		gateway = middleware[i](gateway)
+	}
+	server := httptest.NewServer(callback.Middleware(gateway, sink))
 	t.Cleanup(server.Close)
 
 	pm := mustCreateProviderModel(t, store, withCompat(newProviderModel("mock-a", primaryUp.URL),
@@ -85,7 +87,7 @@ func newFallbackEnv(t *testing.T) (*httptest.Server, *fallbackEventSink, string)
 	user := mustCreateUser(t, store, "tester")
 	key, token := mustCreateKey(t, store, user.ID, 0)
 	seedCandidateChain(t, store, key, "mock-a", pm, bm)
-	return server, sink, token
+	return server, sink, token, pm.ID, bm.ID
 }
 
 // postFallbackJSON 向被测网关发出一次 JSON 请求（三条采集入口共用 Bearer 鉴权）。
@@ -124,7 +126,7 @@ func TestLogUsageFallbackAttempts(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			server, sink, token := newFallbackEnv(t)
+			server, sink, token, _, _ := newFallbackEnv(t)
 
 			resp := postFallbackJSON(t, server, tc.path, token, tc.body)
 			if resp.StatusCode != http.StatusOK {

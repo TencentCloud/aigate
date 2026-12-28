@@ -31,7 +31,7 @@ func requestLogsCommands() map[string]Command {
 					Plane:  client.PlaneAdmin,
 					Method: http.MethodGet,
 					Path:   "/admin/request-logs",
-				}, "start", "end", "api-key-id", "api-key-hash", "model", "path",
+				}, "start", "end", "api-key-id", "api-key-hash", "model", "provider-model-id", "path",
 					"status-code", "stream", "min-latency-ms", "max-latency-ms",
 					"q", "page", "page-size")
 			},

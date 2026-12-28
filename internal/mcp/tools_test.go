@@ -144,6 +144,9 @@ func newToolsFixture(t *testing.T, specs ...toolsServerSpec) *toolsFixture {
 	t.Helper()
 	allowToolsLoopback(t)
 	store, _ := newTestStore(t)
+	for _, id := range []uint{7, 8} {
+		mustEnsureTestOwner(t, store, id)
+	}
 	f := &toolsFixture{
 		store: store, mux: newAssemblyMux(),
 		servers: map[string]*model.MCPServer{}, keyID: map[string]uint{},

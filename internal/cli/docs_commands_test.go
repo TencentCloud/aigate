@@ -86,8 +86,8 @@ func TestCLIPathsMatchDocs(t *testing.T) {
 	rows := parseDocsCommands(t)
 
 	// 总数与 docs/openapi.yaml 的控制面操作数一致（TestOpenAPICoverage 逐条断言覆盖）。
-	if len(rows) != 106 {
-		t.Fatalf("docs/CLI.md 命令总表 = %d 条, 期望 106", len(rows))
+	if len(rows) != 159 {
+		t.Fatalf("docs/CLI.md 命令总表 = %d 条, 期望 159", len(rows))
 	}
 
 	// 资源 → 文档声明的命令集合；同时拒绝退役命令名。
@@ -101,7 +101,7 @@ func TestCLIPathsMatchDocs(t *testing.T) {
 		case "models", "routers":
 			t.Fatalf("文档仍列退役命令 %q", row.command)
 		}
-		// 单 token 命令（health / build-info）走「默认 action」约定：命令名与资源同名。
+		// 单 token 命令（health / build-info / metrics）走「默认 action」约定：命令名与资源同名。
 		name := tokens[0]
 		if len(tokens) > 1 {
 			name = tokens[1]
@@ -142,7 +142,8 @@ func TestCLIPathsMatchDocs(t *testing.T) {
 					args = append(args, "--id", "7")
 				}
 			}
-			if strings.Contains(row.path, "{target_id}") || strings.Contains(row.path, "{price_id}") {
+			if strings.Contains(row.path, "{target_id}") || strings.Contains(row.path, "{price_id}") ||
+				strings.Contains(row.path, "{user_id}") {
 				args = append(args, "--sub-id", "9")
 			}
 			if row.method == http.MethodPost || row.method == http.MethodPut {
@@ -172,11 +173,12 @@ func expandDocPath(path string) string {
 	}
 	path = strings.ReplaceAll(path, "{target_id}", "9")
 	path = strings.ReplaceAll(path, "{price_id}", "9")
+	path = strings.ReplaceAll(path, "{user_id}", "9")
 	return path
 }
 
 // TestCLIDocsDeclareFullCoverage 钉住文档的「命令与 openapi 控制面操作 1:1」口径：
-// 两份 CLI 文档都必须声称 106 条命令，不再出现旧的「端点未暴露 / 故意不在表内」
+// 两份 CLI 文档都必须声称 159 条命令，不再出现旧的「端点未暴露 / 故意不在表内」
 // 之类的排除说明，也不得保留退役路径/命令。
 func TestCLIDocsDeclareFullCoverage(t *testing.T) {
 	for _, path := range []string{"../../docs/CLI.md", "../../docs/CLI.zh-CN.md"} {
@@ -193,8 +195,35 @@ func TestCLIDocsDeclareFullCoverage(t *testing.T) {
 				t.Errorf("%s 仍含旧的排除说明 %q", path, banned)
 			}
 		}
-		if !strings.Contains(doc, "106") {
-			t.Errorf("%s 缺少 106 条命令计数", path)
+		if !strings.Contains(doc, "159") {
+			t.Errorf("%s 缺少 159 条命令计数", path)
+		}
+		for _, cmd := range []string{
+			"agent list", "agent create", "agent discover", "agent get",
+			"agent update", "agent delete", "agent refresh", "agent summary",
+			"agent-context list", "agent-context create", "agent-context get",
+			"agent-context update", "agent-context delete",
+			"projects list", "projects create", "projects update", "projects delete",
+			"groups quota",
+			"group-members add", "group-members remove",
+			"group-admins get", "group-admins set",
+			"project-admins get", "project-admins set",
+			"self projects",
+			"self notifications list", "self notifications read", "self notifications read-all",
+			"self usage dashboard",
+			"settings test-email",
+			"usage budgets",
+			"usage turns",
+			"usage reconciliation",
+			"usage outbox-retry",
+			"quota-requests list", "quota-requests approve", "quota-requests reject",
+			"self quota-requests list", "self quota-requests create", "self quota-requests withdraw",
+			"audit-logs export",
+			"finops showback",
+		} {
+			if !strings.Contains(doc, "`"+cmd+"`") {
+				t.Errorf("%s 缺少命令 %q", path, cmd)
+			}
 		}
 		if strings.Contains(doc, "(70 commands)") || strings.Contains(doc, "（70 条）") {
 			t.Errorf("%s 命令总表标题仍为 70 条", path)

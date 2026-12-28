@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -51,6 +52,20 @@ func newUpstreamTestStore(t *testing.T) *model.Store {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+// mustEnsureTestOwner 保证固定 ID 的测试密钥属主用户存在且启用。
+func mustEnsureTestOwner(t *testing.T, store *model.Store, id uint) {
+	t.Helper()
+	if _, err := store.GetUserByID(context.Background(), id); err == nil {
+		return
+	} else if !model.IsNotFound(err) {
+		t.Fatalf("GetUserByID(%d): %v", id, err)
+	}
+	u := &model.User{ID: id, Username: "owner-" + strconv.Itoa(int(id))}
+	if err := store.CreateUser(context.Background(), u); err != nil {
+		t.Fatalf("CreateUser(%d): %v", id, err)
+	}
 }
 
 // mustCreateUpstreamCredential 入库一条凭据并返回其 ID。

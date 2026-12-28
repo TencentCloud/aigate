@@ -34,16 +34,16 @@ export function GuardrailsPage() {
   return (
     <section>
       <PageHeader title={t("guardrail.title")} />
-      <div className="mb-4 flex gap-2 border-b border-line">
+      <div className="mb-4 flex w-fit gap-1 rounded-xl border border-line bg-surface p-1 shadow-sm">
         {TABS.map((item) => (
           <button
             key={item.key}
             type="button"
             className={
-              "px-3 py-2 text-sm " +
+              "rounded-lg px-3 py-1.5 text-sm transition-colors " +
               (tab === item.key
-                ? "border-b-2 border-blue-600 font-medium text-blue-700"
-                : "text-slate-600 hover:text-slate-900")
+                ? "bg-blue-600 font-medium text-[rgb(var(--c-on-accent))] shadow-sm"
+                : "text-slate-600 hover:bg-surface-hover hover:text-slate-900")
             }
             onClick={() => setTab(item.key)}
           >

@@ -49,10 +49,11 @@ const (
 	// emptyScopeHeaderValue 表示本次范围为空；与「未提供收窄通道」的空串区分。
 	emptyScopeHeaderValue = "-"
 	// 对外 API 错误文案统一用英文；固定文案绝不拼接上游错误链（可能含 URL/响应体/token）。
-	msgMCPScopeUnavailable  = "request scope unavailable"
-	msgMCPAllCatalogsFailed = "every MCP server in scope failed to list tools"
-	msgMCPCredentialMissing = "upstream credential unavailable"
-	msgMCPAggregateFailed   = "failed to aggregate tool catalog"
+	msgMCPScopeUnavailable   = "request scope unavailable"
+	msgMCPAllCatalogsFailed  = "every MCP server in scope failed to list tools"
+	msgMCPCredentialMissing  = "upstream credential unavailable"
+	msgMCPCredentialRejected = "upstream rejected credential"
+	msgMCPAggregateFailed    = "failed to aggregate tool catalog"
 )
 
 // errScopeUnavailable 是中间件内部哨兵；固定文案由 internalRPCError 给出。
@@ -404,6 +405,9 @@ func callUpstreamError(srv *Server, err error) error {
 	if errors.Is(err, errUpstreamCredential) {
 		return internalRPCError(msgMCPCredentialMissing)
 	}
+	if errors.Is(err, errUpstreamUnauthorized) {
+		return internalRPCError(msgMCPCredentialRejected)
+	}
 	return internalRPCError(fmt.Sprintf("failed to reach MCP server '%s'", srv.Name))
 }
 
@@ -418,6 +422,7 @@ func internalRPCError(message string) error {
 
 // Close 在停机预算内关闭所有下游 SDK 会话，并清空会话绑定表。
 func (g *Gateway) Close(ctx context.Context) error {
+	g.stopRegistryRefresh(ctx)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("close mcp gateway: %w", err)
 	}
@@ -438,10 +443,7 @@ func (g *Gateway) Close(ctx context.Context) error {
 		closeErr = fmt.Errorf("close mcp gateway: %w", ctx.Err())
 	}
 	// 无论 SDK 会话是否在预算内关完，绑定表都要清掉，避免复用时残留旧身份。
-	g.sessions.Range(func(key, _ any) bool {
-		g.sessions.Delete(key)
-		return true
-	})
+	g.sessions.clear()
 	// 最后排空审计队列：与其余 Stop 共用同一停机预算，不延长停机。
 	g.writer.Stop(ctx)
 	return closeErr

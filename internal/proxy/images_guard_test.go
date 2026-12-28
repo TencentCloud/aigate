@@ -36,7 +36,7 @@ func newImageGuardEnv(t *testing.T) (*env, string) {
 	t.Helper()
 	e := newEnv(t, respondConstantJSON(http.StatusOK, `{"object":"list","data":[]}`))
 	m := newProviderModel("up-image", e.upstream.URL+"/v1")
-	m.ProtocolType = model.ModelTypeImages
+	m.Protocols = []string{model.ModelTypeImages}
 	m.BillingMode = model.BillingModeInputOnly
 	mustCreateProviderModel(t, e.store, m)
 	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
@@ -82,6 +82,9 @@ func TestImageFamilyGuards(t *testing.T) {
 				if msg := assertAnthropicError(t, resp, http.StatusBadRequest, "invalid_request_error"); msg != "no available upstream model for this model" {
 					t.Fatalf("error.message = %q, want %q", msg, "no available upstream model for this model")
 				}
+			} else if tc.path == "/v1/responses" {
+				assertResponsesError(t, resp, http.StatusBadRequest,
+					"no available upstream model for this model")
 			} else {
 				assertErrorResponse(t, resp, http.StatusBadRequest,
 					"no available upstream model for this model")

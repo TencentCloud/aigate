@@ -122,12 +122,12 @@ func TestServiceModelClassificationFrequencyImport(t *testing.T) {
 		"dry_run": false,
 		"service_models": []map[string]any{ // renamed:asserts-absence
 			{"name": "chat-session", "routing_strategy": "decision",
-				"routing_strategy_args":    `{"decision_model_id":1}`,
+				"routing_strategy_args":    `{"decision_model_id":1,"tiers":[{"id":"simple","name":"SIMPLE"}],"fallback_tier":"simple"}`,
 				"classification_frequency": "per_session"},
 			{"name": "chat-default", "routing_strategy": "decision",
-				"routing_strategy_args": `{"decision_model_id":1}`},
+				"routing_strategy_args": `{"decision_model_id":1,"tiers":[{"id":"simple","name":"SIMPLE"}],"fallback_tier":"simple"}`},
 			{"name": "chat-bogus", "routing_strategy": "decision",
-				"routing_strategy_args":    `{"decision_model_id":1}`,
+				"routing_strategy_args":    `{"decision_model_id":1,"tiers":[{"id":"simple","name":"SIMPLE"}],"fallback_tier":"simple"}`,
 				"classification_frequency": "bogus"},
 		},
 	}

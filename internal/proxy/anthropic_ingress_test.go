@@ -14,10 +14,12 @@
 package proxy_test
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -265,6 +267,128 @@ func TestAnthropicIngress_PassthroughStreaming(t *testing.T) {
 		t.Fatalf("passthrough streaming response must match upstream except the echoed model\n got=%q\nwant=%q",
 			got, want)
 	}
+}
+
+// TestAnthropicPassthrough_RetryBudget 覆盖 Anthropic 直通路径消费 compat_options.max_retries：
+// 非流式与流式都只在首字节写出前重试；预算为 0 时只请求一次；首字节后断流不再重试。
+func TestAnthropicPassthrough_RetryBudget(t *testing.T) {
+	const upstreamErr = `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`
+
+	busy := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, upstreamErr)
+	}
+	newPassthrough := func(t *testing.T, handler func(http.ResponseWriter, *http.Request), maxRetries int) (*env, string) {
+		t.Helper()
+		e := newEnv(t, handler)
+		m := mustCreateProviderModel(t, e.store, withCompat(
+			newAnthropicProviderModel("mock-claude", e.upstream.URL),
+			compatJSON(t, model.CompatOptions{MaxRetries: maxRetries})))
+		_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+		return e, token
+	}
+
+	t.Run("non_stream_retries_within_budget", func(t *testing.T) {
+		var calls atomic.Int32
+		e, token := newPassthrough(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				busy(w)
+				return
+			}
+			respondConstantJSON(http.StatusOK, okAnthropicMessage)(w, r)
+		}, 1)
+
+		resp := e.postMessagesBearer(t, token, anthropicReq("mock-claude", 64))
+		assertStatus(t, resp, http.StatusOK)
+		if body := readBody(t, resp); !strings.Contains(body, "hello from anthropic") {
+			t.Fatalf("body = %q, want upstream success body", body)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("upstream calls = %d, want 2 (one retry)", got)
+		}
+	})
+
+	t.Run("non_stream_zero_budget_single_call", func(t *testing.T) {
+		var calls atomic.Int32
+		e, token := newPassthrough(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			busy(w)
+		}, 0)
+
+		resp := e.postMessagesBearer(t, token, anthropicReq("mock-claude", 64))
+		assertStatus(t, resp, http.StatusServiceUnavailable)
+		if body := readBody(t, resp); body != upstreamErr {
+			t.Fatalf("body = %q, want preserved upstream error %q", body, upstreamErr)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("upstream calls = %d, want 1 (retry budget disabled)", got)
+		}
+	})
+
+	t.Run("stream_retries_within_budget", func(t *testing.T) {
+		var calls atomic.Int32
+		ok := respondSSE(anthropicSSEChunks)
+		e, token := newPassthrough(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				busy(w)
+				return
+			}
+			ok(w, r)
+		}, 1)
+
+		resp := e.postMessagesBearer(t, token,
+			`{"model":"mock-claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		assertStatus(t, resp, http.StatusOK)
+		if body := readStreamBody(t, resp); !strings.Contains(body, "event: message_delta") {
+			t.Fatalf("stream body = %q, want upstream SSE", body)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("upstream calls = %d, want 2 (one retry)", got)
+		}
+	})
+
+	t.Run("stream_zero_budget_single_call", func(t *testing.T) {
+		var calls atomic.Int32
+		e, token := newPassthrough(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			busy(w)
+		}, 0)
+
+		resp := e.postMessagesBearer(t, token,
+			`{"model":"mock-claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		assertStatus(t, resp, http.StatusServiceUnavailable)
+		if body := readBody(t, resp); body != upstreamErr {
+			t.Fatalf("body = %q, want preserved upstream error %q", body, upstreamErr)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("upstream calls = %d, want 1 (retry budget disabled)", got)
+		}
+	})
+
+	t.Run("no_retry_after_first_byte", func(t *testing.T) {
+		var calls atomic.Int32
+		e, token := newPassthrough(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if f, ok := w.(http.Flusher); ok {
+				_, _ = io.WriteString(w, anthropicSSEChunks[0])
+				f.Flush()
+			}
+			panic(http.ErrAbortHandler)
+		}, 2)
+
+		resp := e.postMessagesBearer(t, token,
+			`{"model":"mock-claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("upstream calls = %d, want 1 (must not retry after streaming started)", got)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

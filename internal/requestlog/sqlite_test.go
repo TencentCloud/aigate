@@ -229,6 +229,7 @@ func assertEntryEqual(t *testing.T, got, want requestlog.Entry) {
 	t.Helper()
 	if got.ID != want.ID || !got.CreatedAt.Equal(want.CreatedAt) ||
 		got.Method != want.Method || got.Path != want.Path || got.Model != want.Model ||
+		got.ProviderModelID != want.ProviderModelID ||
 		got.APIKeyHash != want.APIKeyHash || got.StatusCode != want.StatusCode ||
 		got.LatencyMS != want.LatencyMS || got.Stream != want.Stream ||
 		got.RequestBody != want.RequestBody || got.ResponseBody != want.ResponseBody ||
@@ -281,8 +282,8 @@ func TestSQLite_InitCreatesOwnTable(t *testing.T) {
 
 	cols := tableColumns(t, db, "request_logs")
 	for _, want := range []string{
-		"id", "created_at", "method", "path", "model", "api_key_hash",
-		"status_code", "latency_ms", "stream",
+		"id", "created_at", "method", "path", "model", "api_key_hash", "provider_model_id",
+		"status_code", "latency_ms", "ttft_ms", "stream",
 		"request_body", "response_body", "request_headers", "response_headers",
 		"error", "truncated",
 	} {
@@ -292,7 +293,7 @@ func TestSQLite_InitCreatesOwnTable(t *testing.T) {
 	}
 
 	indexes := indexColumns(t, db)
-	for _, col := range []string{"created_at", "api_key_hash", "model", "status_code", "path", "latency_ms"} {
+	for _, col := range []string{"created_at", "api_key_hash", "model", "status_code", "path", "latency_ms", "provider_model_id"} {
 		found := false
 		for _, cols := range indexes {
 			if len(cols) == 1 && cols[0] == col {
@@ -320,6 +321,48 @@ func TestSQLite_InitCreatesOwnTable(t *testing.T) {
 	}
 	if mode != "wal" {
 		t.Errorf("journal_mode = %q，期望 wal", mode)
+	}
+}
+
+// TestSQLite_MigratesExistingTable：已有旧表（无 provider_model_id）在 Init 时自动补列与索引。
+func TestSQLite_MigratesExistingTable(t *testing.T) {
+	path := tempDBPath(t)
+	db := openReadDB(t, path)
+	if _, err := db.Exec(`CREATE TABLE request_logs (
+		id varchar(255) NOT NULL PRIMARY KEY,
+		created_at datetime,
+		method varchar(16),
+		path varchar(255),
+		model varchar(128),
+		api_key_hash varchar(128),
+		status_code integer,
+		latency_ms integer,
+		ttft_ms integer,
+		stream numeric,
+		request_body text,
+		response_body text,
+		request_headers text,
+		response_headers text,
+		error text,
+		truncated numeric
+	)`); err != nil {
+		t.Fatalf("创建旧版 request_logs 表失败：%v", err)
+	}
+
+	openSQLiteAt(t, path, nil)
+
+	if cols := tableColumns(t, db, "request_logs"); !cols["provider_model_id"] {
+		t.Errorf("Init 应给旧表补上 provider_model_id 列；实得 %v", cols)
+	}
+	found := false
+	for _, cols := range indexColumns(t, db) {
+		if len(cols) == 1 && cols[0] == "provider_model_id" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("Init 应为旧表补上 provider_model_id 单列索引；实得 %v", indexColumns(t, db))
 	}
 }
 
@@ -505,6 +548,66 @@ func TestSQLite_OrderTieBreak(t *testing.T) {
 	assertIDs(t, p, requestlog.Query{}, "bbb", "aaa")
 }
 
+// TestSQLite_ProviderModelID：provider_model_id 列持久化、列表行回传与等值筛选。
+func TestSQLite_ProviderModelID(t *testing.T) {
+	ctx := context.Background()
+	p := openSQLiteAt(t, tempDBPath(t), nil)
+	t0 := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
+	e1 := makeEntry("pm-1", t0)
+	e1.ProviderModelID = 11
+	e2 := makeEntry("pm-2", t0.Add(time.Hour))
+	e2.ProviderModelID = 22
+	if err := p.Write(ctx, []requestlog.Entry{e1, e2}); err != nil {
+		t.Fatalf("Write 失败：%v", err)
+	}
+
+	all, err := p.Search(ctx, requestlog.Query{})
+	if err != nil {
+		t.Fatalf("Search 无过滤失败：%v", err)
+	}
+	if all.Total != 2 || len(all.Rows) != 2 {
+		t.Fatalf("Search 无过滤应返回 2 行，实得 total=%d rows=%+v", all.Total, all.Rows)
+	}
+	wantRows := []struct {
+		id string
+		pm uint
+	}{
+		{"pm-2", 22},
+		{"pm-1", 11},
+	}
+	for i, want := range wantRows {
+		if got := all.Rows[i]; got.ID != want.id || got.ProviderModelID != want.pm {
+			t.Errorf("第 %d 行 = (id=%q provider_model_id=%d)，期望 (id=%q provider_model_id=%d)",
+				i, got.ID, got.ProviderModelID, want.id, want.pm)
+		}
+	}
+
+	filtered, err := p.Search(ctx, requestlog.Query{ProviderModelID: 11})
+	if err != nil {
+		t.Fatalf("Search(ProviderModelID=11) 失败：%v", err)
+	}
+	if filtered.Total != 1 || len(filtered.Rows) != 1 || filtered.Rows[0].ID != "pm-1" ||
+		filtered.Rows[0].ProviderModelID != 11 {
+		t.Errorf("Search(ProviderModelID=11) 应只命中 pm-1，实得 total=%d rows=%+v", filtered.Total, filtered.Rows)
+	}
+
+	none, err := p.Search(ctx, requestlog.Query{ProviderModelID: 999})
+	if err != nil {
+		t.Fatalf("Search(ProviderModelID=999) 失败：%v", err)
+	}
+	if none.Rows == nil || len(none.Rows) != 0 || none.Total != 0 {
+		t.Errorf("Search(ProviderModelID=999) 应为空非 nil 切片，实得 %+v", none)
+	}
+
+	detail, err := p.Get(ctx, "pm-1")
+	if err != nil {
+		t.Fatalf("Get(pm-1) 失败：%v", err)
+	}
+	if detail.ProviderModelID != 11 {
+		t.Errorf("Get(pm-1).ProviderModelID = %d，期望 11", detail.ProviderModelID)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 全量筛选（R16：Start/End 已是解析好的 UTC 时刻，插件不解析日期字符串）
 // ---------------------------------------------------------------------------
@@ -523,22 +626,27 @@ func filterSet(t *testing.T, p requestlog.Plugin) (day0, day1 time.Time) {
 		makeEntry("e4", day1),
 	}
 	entries[0].APIKeyHash, entries[0].Model, entries[0].Path = "h0", "m0", "/v1/chat/completions"
+	entries[0].ProviderModelID = 100
 	entries[0].StatusCode, entries[0].LatencyMS, entries[0].Stream = 200, 10, false
 	entries[0].RequestBody, entries[0].ResponseBody = "alpha", "resp0"
 
 	entries[1].APIKeyHash, entries[1].Model, entries[1].Path = "h1", "m1", "/v1/messages"
+	entries[1].ProviderModelID = 101
 	entries[1].StatusCode, entries[1].LatencyMS, entries[1].Stream = 400, 100, true
 	entries[1].RequestBody, entries[1].ResponseBody = "beta", "resp1"
 
 	entries[2].APIKeyHash, entries[2].Model, entries[2].Path = "h2", "m2", "/v1/chat/completions"
+	entries[2].ProviderModelID = 102
 	entries[2].StatusCode, entries[2].LatencyMS, entries[2].Stream = 429, 500, false
 	entries[2].RequestBody, entries[2].ResponseBody = "gamma", "resp2"
 
 	entries[3].APIKeyHash, entries[3].Model, entries[3].Path = "h3", "m3", "/v1/responses"
+	entries[3].ProviderModelID = 103
 	entries[3].StatusCode, entries[3].LatencyMS, entries[3].Stream = 500, 1000, true
 	entries[3].RequestBody, entries[3].ResponseBody = "delta", "resp3"
 
 	entries[4].APIKeyHash, entries[4].Model, entries[4].Path = "h4", "m4", "/v1/chat/completions"
+	entries[4].ProviderModelID = 104
 	entries[4].StatusCode, entries[4].LatencyMS, entries[4].Stream = 200, 2000, false
 	entries[4].RequestBody, entries[4].ResponseBody = "epsilon", "resp4"
 
@@ -580,6 +688,9 @@ func TestSQLite_AllFilters(t *testing.T) {
 
 	t.Run("api_key_hash", func(t *testing.T) { assertIDs(t, p, requestlog.Query{APIKeyHash: "h2"}, "e2") })
 	t.Run("model", func(t *testing.T) { assertIDs(t, p, requestlog.Query{Model: "m3"}, "e3") })
+	t.Run("provider_model_id", func(t *testing.T) {
+		assertIDs(t, p, requestlog.Query{ProviderModelID: 102}, "e2")
+	})
 	t.Run("path", func(t *testing.T) {
 		assertIDs(t, p, requestlog.Query{Path: "/v1/chat/completions"}, "e4", "e2", "e0")
 	})
@@ -610,16 +721,17 @@ func TestSQLite_AllFilters(t *testing.T) {
 
 	t.Run("all combined", func(t *testing.T) {
 		assertIDs(t, p, requestlog.Query{
-			Start:        timePtr(day0),
-			End:          timePtr(day1),
-			APIKeyHash:   "h2",
-			Model:        "m2",
-			Path:         "/v1/chat/completions",
-			StatusCode:   429,
-			Stream:       boolPtr(false),
-			MinLatencyMS: 100,
-			MaxLatencyMS: 1000,
-			Q:            "gamma",
+			Start:           timePtr(day0),
+			End:             timePtr(day1),
+			APIKeyHash:      "h2",
+			Model:           "m2",
+			ProviderModelID: 102,
+			Path:            "/v1/chat/completions",
+			StatusCode:      429,
+			Stream:          boolPtr(false),
+			MinLatencyMS:    100,
+			MaxLatencyMS:    1000,
+			Q:               "gamma",
 		}, "e2")
 	})
 

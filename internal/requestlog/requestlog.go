@@ -37,7 +37,9 @@ type Entry struct {
 	ID                                     string
 	CreatedAt                              time.Time
 	Method, Path, Model, APIKeyHash        string
+	ProviderModelID                        uint
 	StatusCode, LatencyMS                  int
+	TTFTMS                                 int
 	Stream                                 bool
 	RequestBody, ResponseBody              string
 	RequestHeaders, ResponseHeaders, Error string
@@ -50,7 +52,9 @@ type Row struct {
 	ID                              string
 	CreatedAt                       time.Time
 	Method, Path, Model, APIKeyHash string
+	ProviderModelID                 uint
 	StatusCode, LatencyMS           int
+	TTFTMS                          int
 	Stream                          bool
 	Error                           string
 	Truncated                       bool
@@ -60,6 +64,7 @@ type Row struct {
 type Query struct {
 	Start, End                 *time.Time
 	APIKeyHash, Model, Path    string
+	ProviderModelID            uint // 0 表示不按上游模型过滤
 	StatusCode                 int
 	Stream                     *bool
 	MinLatencyMS, MaxLatencyMS int

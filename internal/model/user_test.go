@@ -14,6 +14,7 @@
 package model_test
 
 import (
+	"strings"
 	"testing"
 
 	"aigate/internal/model"
@@ -32,10 +33,6 @@ func TestUser_CreateDefaultsAndQueries(t *testing.T) {
 	if !alice.Enabled {
 		t.Fatal("newly created user should be enabled by default")
 	}
-	if alice.APITokenPrefix == "" {
-		t.Fatal("token prefix should be populated")
-	}
-
 	byID, err := store.GetUserByID(ctx, alice.ID)
 	if err != nil {
 		t.Fatalf("GetUserByID: %v", err)
@@ -177,7 +174,49 @@ func TestUser_DeleteCascadesKeysAndBindings(t *testing.T) {
 	}
 }
 
-// 换发用户 token 后旧哈希失效、新哈希可查。
+// 删除用户清理其名下密钥的 MCP/Agent 授权行，其他用户的授权不受影响。
+func TestUser_DeleteCascadesMCPAndAgentGrants(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+
+	owner := mustCreateUser(t, store, "grant-owner")
+	keeper := mustCreateUser(t, store, "grant-keeper")
+	mcp := mustCreateMCPServer(t, store, "user_grant_mcp")
+	agent := mustCreateAgent(t, store, "user-grant-agent")
+	firstKey, _ := mustCreateAPIKey(t, store, owner.ID)
+	secondKey, _ := mustCreateAPIKey(t, store, owner.ID)
+	keeperKey, _ := mustCreateAPIKey(t, store, keeper.ID)
+	for _, keyID := range []uint{firstKey.ID, secondKey.ID, keeperKey.ID} {
+		if err := store.ReplaceKeyMCPServers(ctx, keyID, []model.APIKeyMCPServer{
+			{MCPServerID: mcp.ID, AllowedTools: "[]"},
+		}); err != nil {
+			t.Fatalf("ReplaceKeyMCPServers(%d): %v", keyID, err)
+		}
+		if err := store.ReplaceKeyAgents(ctx, keyID, []model.APIKeyAgent{{AgentID: agent.ID}}); err != nil {
+			t.Fatalf("ReplaceKeyAgents(%d): %v", keyID, err)
+		}
+	}
+
+	if err := store.DeleteUser(ctx, owner.ID); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+	for _, keyID := range []uint{firstKey.ID, secondKey.ID} {
+		if rows, err := store.ListKeyMCPServers(ctx, keyID); err != nil || len(rows) != 0 {
+			t.Fatalf("删除用户后密钥 %d 的 MCP 授权 = (%+v, %v), want none", keyID, rows, err)
+		}
+		if ok, err := store.HasKeyAgent(ctx, keyID, agent.ID); err != nil || ok {
+			t.Fatalf("删除用户后密钥 %d 的 Agent 授权 = (%v, %v), want false", keyID, ok, err)
+		}
+	}
+	if rows, err := store.ListKeyMCPServers(ctx, keeperKey.ID); err != nil || len(rows) != 1 {
+		t.Fatalf("其他用户密钥的 MCP 授权 = (%+v, %v), want 1 row", rows, err)
+	}
+	if ok, err := store.HasKeyAgent(ctx, keeperKey.ID, agent.ID); err != nil || !ok {
+		t.Fatalf("其他用户密钥的 Agent 授权 = (%v, %v), want true", ok, err)
+	}
+}
+
+// 换发用户 token 后旧哈希失效、新哈希可查，且只更新哈希。
 func TestUser_RotateTokenInvalidatesOldHash(t *testing.T) {
 	store := newTestStore(t)
 	ctx := testCtx()
@@ -185,18 +224,15 @@ func TestUser_RotateTokenInvalidatesOldHash(t *testing.T) {
 	u, oldPlain := mustCreateUserWithToken(t, store, "rotator")
 	oldHash := model.HashToken(oldPlain)
 
-	newPlain, display, err := store.RotateUserToken(ctx, u.ID)
+	newPlain, err := store.RotateUserToken(ctx, u.ID)
 	if err != nil {
 		t.Fatalf("RotateUserToken: %v", err)
 	}
 	if newPlain == oldPlain {
 		t.Fatal("rotated token equals old token")
 	}
-	if len(newPlain) == 0 || len(display) == 0 {
-		t.Fatalf("RotateUserToken returned empty plain/display: %q / %q", newPlain, display)
-	}
-	if len(display) != 8+len("…")+4 {
-		t.Fatalf("display = %q, want first-8 + … + last-4 format", display)
+	if !strings.HasPrefix(newPlain, model.TokenPrefixAccess) {
+		t.Fatalf("new token = %q, want prefix %q", newPlain, model.TokenPrefixAccess)
 	}
 
 	if _, err := store.GetUserByTokenHash(ctx, oldHash); !model.IsNotFound(err) {
@@ -209,8 +245,55 @@ func TestUser_RotateTokenInvalidatesOldHash(t *testing.T) {
 	if got.ID != u.ID {
 		t.Fatalf("new token hash resolved id = %d, want %d", got.ID, u.ID)
 	}
-	if got.APITokenPrefix != display {
-		t.Fatalf("stored token prefix = %q, want %q", got.APITokenPrefix, display)
+	if got.APITokenHash != model.HashToken(newPlain) {
+		t.Fatalf("stored token hash = %q, want %q", got.APITokenHash, model.HashToken(newPlain))
+	}
+	if got.Username != u.Username || got.Role != u.Role || !got.Enabled {
+		t.Fatalf("RotateUserToken changed unrelated fields: %+v", got)
+	}
+}
+
+// 未生成 token 的用户哈希同为空串，唯一索引会互相冲突；普通索引下应可同时创建。
+func TestUser_MultipleTokenlessUsersAllowed(t *testing.T) {
+	store := newTestStore(t)
+	ctx := testCtx()
+
+	for _, name := range []string{"tokenless-a", "tokenless-b"} {
+		u := &model.User{Username: name}
+		if err := store.CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser(%q): %v", name, err)
+		}
+		if u.APITokenHash != "" {
+			t.Fatalf("new tokenless user hash = %q, want empty", u.APITokenHash)
+		}
+	}
+}
+
+// 历史 SQLite 库上的 api_token_hash 唯一索引应在 AutoMigrate 时改为普通索引。
+func TestUser_LegacyTokenUniqueIndexMigrated(t *testing.T) {
+	_, dsn := newTestStoreAt(t)
+	db := openReadDB(t, dsn)
+	if err := db.Exec("DROP INDEX IF EXISTS idx_users_api_token_hash").Error; err != nil {
+		t.Fatalf("drop new index: %v", err)
+	}
+	if err := db.Exec("CREATE UNIQUE INDEX uk_users_api_token_hash ON users(api_token_hash, deleted_at)").Error; err != nil {
+		t.Fatalf("create legacy unique index: %v", err)
+	}
+
+	store, err := model.Open(model.DBTypeSQLite, dsn)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.AutoMigrate(); err != nil {
+		t.Fatalf("AutoMigrate legacy db: %v", err)
+	}
+
+	for _, name := range []string{"legacy-a", "legacy-b"} {
+		u := &model.User{Username: name}
+		if err := store.CreateUser(testCtx(), u); err != nil {
+			t.Fatalf("CreateUser(%q) after migration: %v", name, err)
+		}
 	}
 }
 

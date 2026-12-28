@@ -52,6 +52,9 @@ type registerFixture struct {
 func newRegisterFixture(t *testing.T) *registerFixture {
 	t.Helper()
 	store, _ := newTestStore(t)
+	for _, id := range []uint{7, 8} {
+		mustEnsureTestOwner(t, store, id)
+	}
 	srv := mustCreateMCPServer(t, store, newMCPServer(registerServerName))
 	for _, tc := range []struct {
 		name            string

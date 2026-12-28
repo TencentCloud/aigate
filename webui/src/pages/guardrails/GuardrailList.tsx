@@ -93,7 +93,7 @@ export function GuardrailList({
       key: "lastError",
       header: t("guardrail.lastError"),
       render: (g) =>
-        g.runtime?.last_error ? <span className="text-xs text-red-600">{g.runtime.last_error}</span> : "—",
+        g.runtime?.last_error ? <span className="text-xs text-red-600 dark:text-red-400">{g.runtime.last_error}</span> : "—",
     },
     {
       key: "effectiveStreamMode",
@@ -116,7 +116,7 @@ export function GuardrailList({
           <Button variant="ghost" onClick={() => onEdit(g)}>
             {t("common.edit")}
           </Button>
-          <Button variant="ghost" className="text-red-600" onClick={() => setDeleting(g)}>
+          <Button variant="danger-ghost" onClick={() => setDeleting(g)}>
             {t("common.delete")}
           </Button>
         </div>

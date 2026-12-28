@@ -37,6 +37,8 @@ type KeyResponse struct {
 	// RPMLimit / TPMLimit 密钥整体每分钟请求数 / token 上限（0 = 不限）。
 	RPMLimit int `json:"rpm_limit"`
 	TPMLimit int `json:"tpm_limit"`
+	// MaxParallelRequests 密钥最大并发请求数（0 = 不限）。
+	MaxParallelRequests int `json:"max_parallel_requests"`
 	// ModelRPMLimit / ModelTPMLimit 按下游名给出上限：只含非零项，未配置为 {}。
 	ModelRPMLimit map[string]int `json:"model_rpm_limit"`
 	ModelTPMLimit map[string]int `json:"model_tpm_limit"`
@@ -49,6 +51,7 @@ type KeyResponse struct {
 	UpdatedAt       time.Time                       `json:"updated_at"`
 	Bindings        []model.ServiceModelBindingInfo `json:"bindings"`
 	MCPServers      []KeyMCPServerGrant             `json:"mcp_servers"`
+	Agents          []KeyAgentGrant                 `json:"agents"`
 	Token           string                          `json:"token,omitempty"`
 }
 
@@ -60,6 +63,13 @@ type KeyMCPServerGrant struct {
 	Name         string   `json:"name"`
 	Prefix       string   `json:"prefix"`
 	AllowedTools []string `json:"allowed_tools"`
+}
+
+// KeyAgentGrant 是密钥级 Agent 授权的对外表示，也用作请求项：
+// Name 由 Agent 配置补出（只读），请求侧只认 AgentID。
+type KeyAgentGrant struct {
+	AgentID uint   `json:"agent_id"`
+	Name    string `json:"name"`
 }
 
 // BindingRequest 是密钥绑定请求体的一项：只表达「该密钥可见哪个下游模型」。
@@ -76,6 +86,7 @@ func NewKeyResponse(
 	k *model.APIKey,
 	bindings []model.ServiceModelBindingInfo,
 	grants []KeyMCPServerGrant,
+	agents []KeyAgentGrant,
 	modelRPM, modelTPM map[string]int,
 ) KeyResponse {
 	if bindings == nil {
@@ -84,6 +95,9 @@ func NewKeyResponse(
 	if grants == nil {
 		grants = []KeyMCPServerGrant{}
 	}
+	if agents == nil {
+		agents = []KeyAgentGrant{}
+	}
 	if modelRPM == nil {
 		modelRPM = map[string]int{}
 	}
@@ -91,24 +105,26 @@ func NewKeyResponse(
 		modelTPM = map[string]int{}
 	}
 	return KeyResponse{
-		ID:               k.ID,
-		Name:             k.Name,
-		UserID:           k.UserID,
-		GroupID:          k.GroupID,
-		ProxyTokenPrefix: k.ProxyTokenPrefix,
-		MaxTokens:        k.MaxTokens,
-		RPMLimit:         k.RPMLimit,
-		TPMLimit:         k.TPMLimit,
-		ModelRPMLimit:    modelRPM,
-		ModelTPMLimit:    modelTPM,
-		TokenQuotaRules:  k.TokenQuotaRules,
-		Enabled:          k.Enabled,
-		ExpiresAt:        k.ExpiresAt,
-		ExpiredAt:        k.ExpiredAt,
-		CreatedAt:        k.CreatedAt,
-		UpdatedAt:        k.UpdatedAt,
-		Bindings:         bindings,
-		MCPServers:       grants,
+		ID:                  k.ID,
+		Name:                k.Name,
+		UserID:              k.UserID,
+		GroupID:             k.GroupID,
+		ProxyTokenPrefix:    k.ProxyTokenPrefix,
+		MaxTokens:           k.MaxTokens,
+		RPMLimit:            k.RPMLimit,
+		TPMLimit:            k.TPMLimit,
+		MaxParallelRequests: k.MaxParallelRequests,
+		ModelRPMLimit:       modelRPM,
+		ModelTPMLimit:       modelTPM,
+		TokenQuotaRules:     k.TokenQuotaRules,
+		Enabled:             k.Enabled,
+		ExpiresAt:           k.ExpiresAt,
+		ExpiredAt:           k.ExpiredAt,
+		CreatedAt:           k.CreatedAt,
+		UpdatedAt:           k.UpdatedAt,
+		Bindings:            bindings,
+		MCPServers:          grants,
+		Agents:              agents,
 	}
 }
 
@@ -133,6 +149,14 @@ func BuildKeyResponse(ctx context.Context, store *model.Store, k *model.APIKey) 
 	if err != nil {
 		return KeyResponse{}, err
 	}
+	agentNames, err := agentNamesByID(ctx, store)
+	if err != nil {
+		return KeyResponse{}, err
+	}
+	agentGrants, err := keyAgentGrants(ctx, store, k.ID, agentNames)
+	if err != nil {
+		return KeyResponse{}, err
+	}
 	rows, err := store.ListAPIKeyModelRateLimits(ctx, k.ID)
 	if err != nil {
 		return KeyResponse{}, err
@@ -142,7 +166,7 @@ func BuildKeyResponse(ctx context.Context, store *model.Store, k *model.APIKey) 
 		return KeyResponse{}, err
 	}
 	rpm, tpm := keyModelRateLimitMaps(rows, names)
-	return NewKeyResponse(k, bindings, grants, rpm, tpm), nil
+	return NewKeyResponse(k, bindings, grants, agentGrants, rpm, tpm), nil
 }
 
 // ListKeyResponses 批量组装密钥对外表示：一次取回全部绑定视图、限流行与服务器目录
@@ -167,6 +191,10 @@ func ListKeyResponses(ctx context.Context, store *model.Store, keys []model.APIK
 	if err != nil {
 		return nil, err
 	}
+	agentNames, err := agentNamesByID(ctx, store)
+	if err != nil {
+		return nil, err
+	}
 	limitsByKey, err := store.ListAPIKeyModelRateLimitsByKeyIDs(ctx, ids)
 	if err != nil {
 		return nil, err
@@ -181,8 +209,12 @@ func ListKeyResponses(ctx context.Context, store *model.Store, keys []model.APIK
 		if err != nil {
 			return nil, err
 		}
+		agentGrants, err := keyAgentGrants(ctx, store, keys[i].ID, agentNames)
+		if err != nil {
+			return nil, err
+		}
 		rpm, tpm := keyModelRateLimitMaps(limitsByKey[keys[i].ID], names)
-		out = append(out, NewKeyResponse(&keys[i], bindingsByKey[keys[i].ID], grants, rpm, tpm))
+		out = append(out, NewKeyResponse(&keys[i], bindingsByKey[keys[i].ID], grants, agentGrants, rpm, tpm))
 	}
 	return out, nil
 }
@@ -240,6 +272,58 @@ func keyMCPGrants(
 			Prefix:       srv.Prefix,
 			AllowedTools: allowed,
 		})
+	}
+	return out, nil
+}
+
+// agentNamesByID 一次取回 Agent 目录（id → 网关名），供授权视图补出 name。
+func agentNamesByID(ctx context.Context, store *model.Store) (map[uint]string, error) {
+	rows, err := store.ListAgents(ctx, false)
+	if err != nil {
+		return nil, fmt.Errorf("list agents: %w", err)
+	}
+	out := make(map[uint]string, len(rows))
+	for i := range rows {
+		out[rows[i].ID] = rows[i].Name
+	}
+	return out, nil
+}
+
+// keyAgentGrants 组装一把密钥的 Agent 授权视图；授权行指向已删除 Agent 时与数据面一致跳过。
+func keyAgentGrants(
+	ctx context.Context,
+	store *model.Store,
+	keyID uint,
+	names map[uint]string,
+) ([]KeyAgentGrant, error) {
+	rows, err := store.ListKeyAgents(ctx, keyID)
+	if err != nil {
+		return nil, fmt.Errorf("list key agents: %w", err)
+	}
+	out := make([]KeyAgentGrant, 0, len(rows))
+	for i := range rows {
+		name, ok := names[rows[i].AgentID]
+		if !ok {
+			continue
+		}
+		out = append(out, KeyAgentGrant{AgentID: rows[i].AgentID, Name: name})
+	}
+	return out, nil
+}
+
+// ToKeyAgents 将请求授权转为存储层实体，并拒绝零值 id 与重复授权。
+func ToKeyAgents(reqs []KeyAgentGrant) ([]model.APIKeyAgent, error) {
+	out := make([]model.APIKeyAgent, 0, len(reqs))
+	seen := make(map[uint]struct{}, len(reqs))
+	for _, g := range reqs {
+		if g.AgentID == 0 {
+			return nil, errors.New("agent id must be > 0")
+		}
+		if _, ok := seen[g.AgentID]; ok {
+			return nil, errors.New("duplicate agent grant")
+		}
+		seen[g.AgentID] = struct{}{}
+		out = append(out, model.APIKeyAgent{AgentID: g.AgentID})
 	}
 	return out, nil
 }

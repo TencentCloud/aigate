@@ -50,6 +50,8 @@ type geminiStreamTranslator struct {
 	toolCallIdx   int
 	usage         *Usage
 	wroteRolePart bool
+	// finished 标记已处理过带 finishReason 的候选并写出 finish 分片（流的终止信号）。
+	finished bool
 }
 
 // newGeminiStreamTranslator 创建翻译器（工具序号从 -1 起计数）。
@@ -139,6 +141,7 @@ func (t *geminiStreamTranslator) handleFrame(data string) error {
 			usage = &Usage{}
 		}
 		t.writeChunk(buildOpenAIStreamChunkWithUsage(t.messageID, t.chunkIndex, finish, usage))
+		t.finished = true
 	}
 	return nil
 }

@@ -34,6 +34,7 @@ func testCtx() context.Context { return context.Background() }
 // Status.Kind 的取值（与被测包约定一致）。
 const (
 	kindGlobal = "global"
+	kindGroup  = "group"
 	kindModel  = "model"
 	kindUser   = "user"
 	kindKey    = "key"
@@ -144,11 +145,22 @@ func sameInt64(a, b *int64) bool {
 // mustCreateUser 入库一个普通用户。
 func mustCreateUser(t *testing.T, store *model.Store, name string) *model.User {
 	t.Helper()
-	_, hash, prefix, err := model.GenerateToken(model.TokenPrefixAccess)
+	return mustCreateUserWithRules(t, store, name, "")
+}
+
+// mustCreateUserWithRules 入库一个带用户级配额规则（token_quota_rules）的普通用户。
+func mustCreateUserWithRules(t *testing.T, store *model.Store, name, rules string) *model.User {
+	t.Helper()
+	_, hash, _, err := model.GenerateToken(model.TokenPrefixAccess)
 	if err != nil {
 		t.Fatalf("generate user token: %v", err)
 	}
-	u := &model.User{Username: name, APITokenHash: hash, APITokenPrefix: prefix, Enabled: true}
+	u := &model.User{
+		Username:        name,
+		TokenQuotaRules: rules,
+		APITokenHash:    hash,
+		Enabled:         true,
+	}
 	if err := store.CreateUser(testCtx(), u); err != nil {
 		t.Fatalf("create user %q: %v", name, err)
 	}
@@ -164,7 +176,7 @@ func mustCreateModel(t *testing.T, store *model.Store, modelID string, quotaDay 
 		ModelName:         "name-" + modelID,
 		URL:               "https://upstream.test/v1",
 		ModelType:         model.AIModelKindUp,
-		ProtocolType:      model.ModelTypeOpenAI,
+		Protocols:         []string{model.ModelTypeOpenAI},
 		CustomHTTPHeaders: "{}",
 		QuotaDay:          quotaDay,
 		Enabled:           true,
@@ -243,6 +255,29 @@ func mustLogKeyUsage(t *testing.T, store *model.Store, apiKeyID, userID, groupID
 	}
 	if err := store.InsertUsageLog(testCtx(), entry); err != nil {
 		t.Fatalf("insert key usage log: %v", err)
+	}
+}
+
+// mustLogKeyUsageCost 写入一条带平台结算金额的密钥维度用量日志（cost 配额规则用）。
+func mustLogKeyUsageCost(
+	t *testing.T,
+	store *model.Store,
+	apiKeyID, userID, groupID uint,
+	tokens int,
+	costNanos int64,
+	at time.Time,
+) {
+	t.Helper()
+	entry := &model.LLMUsageLog{
+		APIKeyID:          apiKeyID,
+		UserID:            userID,
+		GroupID:           groupID,
+		TotalTokens:       tokens,
+		CostPlatformNanos: costNanos,
+		CreatedAt:         at.UTC(),
+	}
+	if err := store.InsertUsageLog(testCtx(), entry); err != nil {
+		t.Fatalf("insert key usage cost log: %v", err)
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"aigate/internal/imagex"
+	"aigate/internal/protocol"
 )
 
 const (
@@ -753,7 +754,7 @@ func (p *AnthropicProvider) postAnthropicMessages(
 	body []byte,
 	customHeaders map[string]string,
 ) (*http.Response, error) {
-	httpReq, err := newUpstreamRequest(ctx, p.baseURL(apiBase)+"/v1/messages", body, anthropicAuthHeaders(apiKey), customHeaders)
+	httpReq, err := newUpstreamRequest(ctx, ChatEndpoint(p.baseURL(apiBase), protocol.TypeAnthropicMessages), body, anthropicAuthHeaders(apiKey), customHeaders)
 	if err != nil {
 		return nil, err
 	}
@@ -774,7 +775,7 @@ func OpenAnthropicMessagesStream(
 	customHeaders map[string]string,
 ) (*http.Response, error) {
 	p := &AnthropicProvider{}
-	httpReq, err := newUpstreamRequest(ctx, p.baseURL(apiBase)+"/v1/messages", body, anthropicAuthHeaders(apiKey), customHeaders)
+	httpReq, err := newUpstreamRequest(ctx, ChatEndpoint(p.baseURL(apiBase), protocol.TypeAnthropicMessages), body, anthropicAuthHeaders(apiKey), customHeaders)
 	if err != nil {
 		return nil, err
 	}
@@ -845,6 +846,11 @@ func (p *AnthropicProvider) ChatCompletionStream(
 		}
 		eventType, _ := event["type"].(string)
 		translator.handleEvent(eventType, event)
+		if eventType == "message_stop" {
+			// message_stop 即 Anthropic 流的终态：此时立即成功返回，不再等上游关闭连接，
+			// 避免「终端已写出但记账/客户端终态仍绑在上游 EOF」被延迟或丢弃。
+			return &StreamResult{Usage: translator.usage}, http.StatusOK, nil
+		}
 	}
 	// 读取中断（连接重置、单行超限等）必须显式报错：否则调用方会把截断当作正常结束。
 	if err := scanner.Err(); err != nil {
@@ -1130,7 +1136,7 @@ func (p *AnthropicProvider) CheckConnectivityWithChat(
 		return 0, ProbeOutcome{}, &ConnectivityError{Kind: ErrNetworkUnreachable, Cause: err}
 	}
 
-	httpReq, err := newProbeRequest(ctx, p.baseURL(apiBase)+"/v1/messages", body, func(h http.Header) {
+	httpReq, err := newProbeRequest(ctx, ChatEndpoint(p.baseURL(apiBase), protocol.TypeAnthropicMessages), body, func(h http.Header) {
 		if apiKey != "" {
 			h.Set("x-api-key", apiKey)
 		}
@@ -1190,4 +1196,14 @@ func (p *AnthropicProvider) ImageGenerations(
 	customHeaders map[string]string,
 ) (*CompletionResult, int, error) {
 	return nil, 0, ErrImageGenerationNotSupported
+}
+
+// Rerank 不支持该协议的重排请求（/v1/rerank 只接受 cohere-rerank 模型）。
+func (p *AnthropicProvider) Rerank(
+	ctx context.Context,
+	apiKey, apiBase, model string,
+	reqBody []byte,
+	customHeaders map[string]string,
+) (*CompletionResult, int, error) {
+	return nil, 0, ErrRerankNotSupported
 }

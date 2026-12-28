@@ -10,7 +10,6 @@
 // A copy of the Apache 2.0 License is included in this file.
 //
 //
-//
 
 package admin_test
 
@@ -29,6 +28,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"aigate/internal/accounting"
 	"aigate/internal/admin"
 	"aigate/internal/billing"
 	"aigate/internal/proxy"
@@ -38,7 +38,7 @@ import (
 // 装配（与 cmd/aigate 同路径）验证未知策略返回 400 与固定文案，且分类命中共享哨兵。
 func TestUnknownRoutingStrategyWithRealProxyWiring(t *testing.T) {
 	store := newTestStore(t)
-	usage := proxy.NewUsageWriter(store, 0, nil)
+	usage := accounting.NewRecorder(store, nil)
 	handler := proxy.NewHandler(store, usage, http.StatusTooManyRequests)
 	handler.SetAutoPriceSource(billing.NewStoreSource(store))
 
@@ -57,7 +57,7 @@ func TestUnknownRoutingStrategyWithRealProxyWiring(t *testing.T) {
 
 	// 真实 HTTP：POST /admin/service-models 用未知策略必须 400 且文案固定。
 	mux := http.NewServeMux()
-	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil)
+	admin.Register(mux, store, billing.NewStoreSource(store), nil, nil, nil, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	_, token := seedAdmin(t, store)

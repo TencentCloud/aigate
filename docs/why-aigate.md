@@ -29,7 +29,7 @@ it into a standalone project and open-sourced it: AIGate.
 AIGate is built around one question: what does it take for an enterprise to
 actually operate a model gateway? The answers became its design principles:
 
-- **Governance is built in, not bolted on.** Model routing, four-level token
+- **Governance is built in, not bolted on.** Model routing, five-level token
   quotas, per-request usage accounting, key lifecycle, and webhook events are
   core capabilities — not features reserved for an enterprise edition.
 - **Protocols are contracts.** OpenAI and Anthropic formats are accepted on
@@ -41,12 +41,16 @@ actually operate a model gateway? The answers became its design principles:
   laptop and MySQL for production; no sidecars and no proxy fleet. Small teams
   should be able to run it, and enterprises to standardize on it.
 - **Secure by default.** Upstream and webhook requests are SSRF-hardened (URL
-  validation, dial-time re-resolution, redirect checks); data-plane keys are
-  stored as SHA-256 hashes only; upstream secrets are encrypted at rest when a
-  master key is configured.
-- **Observable by construction.** Every request is accounted for; usage is
-  written asynchronously so forwarding is never blocked; logs, daily
-  aggregates, exports, and signed webhook events keep consumption auditable.
+  validation, dial-time re-resolution, redirect checks); private and loopback
+  upstreams are denied by default and must be explicitly allowed. Outside `-dev`
+  a master key is required (startup refuses without one); upstream secrets are
+  stored as `enc:v2` ciphertexts with online rotation via `-previous-master-key`;
+  data-plane keys are stored as SHA-256 hashes only; startup logs a security
+  self-check report.
+- **Observable by construction.** Every request is accounted for; usage ledger
+  rows are committed before a success terminal and derived aggregates are
+  projected asynchronously; logs, daily aggregates, exports, and signed webhook
+  events keep consumption auditable.
 
 ## Production validation
 

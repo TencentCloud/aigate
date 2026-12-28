@@ -78,16 +78,33 @@ func TestE2E_MySQLFreshInit(t *testing.T) {
 
 	t.Run("1. init.sql creates every table of the GORM model set", func(t *testing.T) {
 		want := map[string]bool{
-			"users": true, "ai_model": true, "api_keys": true,
+			"users": true, "user_sessions": true, "ai_model": true, "api_keys": true,
 			"llm_usage_logs": true, "daily_usage_summaries": true, "user_groups": true,
+			"daily_usage_models": true, "daily_usage_keys": true, "daily_usage_users": true,
+			"daily_usage_groups": true, "daily_usage_agents": true, "daily_usage_errors": true,
 			"settings": true, "credentials": true, "webhooks": true, "webhook_deliveries": true,
 			"response_states": true,
 			"ai_model_prices": true, "ai_model_price_rates": true, "ai_model_price_corrections": true,
 			"billing_calendar": true, "currency_rates": true,
 			"mcp_servers": true, "api_key_mcp_servers": true, "mcp_tool_calls": true,
+			"agents": true, "api_key_agents": true, "agent_calls": true,
 			"guardrails": true, "guardrail_bindings": true, "guardrail_runs": true,
 			"ai_model_targets": true, "api_key_service_models": true,
 			"api_key_model_rate_limits": true,
+			"admin_audit_logs":          true,
+			"quota_soft_alerts":         true,
+			"quota_requests":            true,
+			"agent_context_policies":    true,
+			"user_group_admins":         true,
+			"user_project_admins":       true,
+			"notifications":             true,
+			"finops_alert_overrides":    true,
+			"finops_alert_states":       true,
+			"agent_ua_samples":          true,
+			"quota_buckets":             true,
+			"quota_reservations":        true,
+			"quota_reservation_items":   true,
+			"usage_outbox":              true,
 		}
 		rows, err := freshDBHandle.Query("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()")
 		if err != nil {
@@ -150,7 +167,8 @@ func TestE2E_MySQLFreshInit(t *testing.T) {
 			t.Fatalf("chat completion on a fresh install: status = %d, body = %s", status, body)
 		}
 
-		// 用量是异步落库的：等价于 llm_usage_logs 的每个列都参与了一次真实 INSERT。
+		// 账本行在成功终态前同步落库（等价于 llm_usage_logs 的每个列都参与了一次真实 INSERT）；
+		// 这里保留轮询以兼容 outbox 投影等异步副作用。
 		var count int
 		waitFor(t, "usage row persisted on a fresh install", 10*time.Second, func() error {
 			if err := freshDBHandle.QueryRow("SELECT COUNT(*) FROM `llm_usage_logs`").Scan(&count); err != nil {
@@ -172,15 +190,21 @@ func TestE2E_MySQLFreshInit(t *testing.T) {
 		// 逐表执行 SELECT * LIMIT 0，确认表存在且可读；SELECT * 不会暴露缺列或列名漂移，
 		// 关键列在下面的显式列清单里另行校验。这一步覆盖那些本次没被写到的表（如 webhook_deliveries）。
 		for _, table := range []string{
-			"users", "ai_model", "api_keys", "llm_usage_logs",
+			"users", "user_sessions", "ai_model", "api_keys", "llm_usage_logs",
 			"daily_usage_summaries", "user_groups", "settings", "credentials",
 			"webhooks", "webhook_deliveries", "response_states",
 			"ai_model_prices", "ai_model_price_rates", "ai_model_price_corrections",
 			"billing_calendar", "currency_rates",
 			"mcp_servers", "api_key_mcp_servers", "mcp_tool_calls",
+			"agents", "api_key_agents", "agent_calls",
 			"guardrails", "guardrail_bindings", "guardrail_runs",
 			"ai_model_targets", "api_key_service_models",
 			"api_key_model_rate_limits",
+			"admin_audit_logs", "agent_context_policies",
+			"quota_requests",
+			"user_group_admins",
+			"user_project_admins", "notifications",
+			"quota_buckets", "quota_reservations", "quota_reservation_items", "usage_outbox",
 		} {
 			rows, err := freshDBHandle.Query("SELECT * FROM `" + table + "` LIMIT 0")
 			if err != nil {
@@ -193,6 +217,7 @@ func TestE2E_MySQLFreshInit(t *testing.T) {
 		}
 		for _, q := range []string{
 			"SELECT cost_vendor_nanos, cost_platform_nanos, price_id, pricing_period, pricing_source, fx_rate_micros FROM llm_usage_logs LIMIT 0",
+			"SELECT usage_id FROM llm_usage_logs LIMIT 0",
 			"SELECT cost_nanos FROM mcp_tool_calls LIMIT 0",
 			"SELECT base_input_nanos, base_output_nanos, base_cache_read_nanos, base_cache_write_nanos FROM ai_model_prices LIMIT 0",
 			"SELECT cost_vendor_nanos, cost_platform_nanos FROM daily_usage_summaries LIMIT 0",

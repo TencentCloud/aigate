@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/metrics"
 	"aigate/internal/model"
 	"aigate/internal/proxy"
 	"aigate/internal/routemetrics"
@@ -36,6 +37,62 @@ const (
 	attemptMetricsPollInterval = 5 * time.Millisecond
 	attemptMetricsPollTimeout  = 5 * time.Second
 )
+
+// metricsTokenCall / metricsCostCall / metricsUpstreamCall 记录一次观测的参数。
+type metricsTokenCall struct {
+	endpoint, model string
+	input, output   int64
+}
+
+type metricsCostCall struct {
+	endpoint, model string
+	nanos           int64
+}
+
+type metricsUpstreamCall struct {
+	providerModel, outcome, latencyKind string
+	duration                            time.Duration
+}
+
+// recordingMetricsObserver 是 metrics.Observer 的桩：只记录调用，不做任何 I/O。
+type recordingMetricsObserver struct {
+	mu        sync.Mutex
+	tokens    []metricsTokenCall
+	costs     []metricsCostCall
+	upstreams []metricsUpstreamCall
+}
+
+var _ metrics.Observer = (*recordingMetricsObserver)(nil)
+
+func (o *recordingMetricsObserver) ObserveRequest(string, int, time.Duration) {}
+
+func (o *recordingMetricsObserver) ObserveTokens(endpoint, model string, input, output int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.tokens = append(o.tokens, metricsTokenCall{endpoint: endpoint, model: model, input: input, output: output})
+}
+
+func (o *recordingMetricsObserver) ObserveCost(endpoint, model string, nanos int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.costs = append(o.costs, metricsCostCall{endpoint: endpoint, model: model, nanos: nanos})
+}
+
+func (o *recordingMetricsObserver) ObserveUpstream(providerModel, outcome, latencyKind string, d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.upstreams = append(o.upstreams, metricsUpstreamCall{
+		providerModel: providerModel, outcome: outcome, latencyKind: latencyKind, duration: d,
+	})
+}
+
+func (o *recordingMetricsObserver) snapshot() ([]metricsTokenCall, []metricsCostCall, []metricsUpstreamCall) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]metricsTokenCall(nil), o.tokens...),
+		append([]metricsCostCall(nil), o.costs...),
+		append([]metricsUpstreamCall(nil), o.upstreams...)
+}
 
 type httpAttemptFinish struct {
 	providerModelID uint
@@ -115,6 +172,42 @@ func waitForAttemptFinishes(t *testing.T, rm *httpAttemptMetrics, want int) {
 			t.Fatalf("attempt finishes = %d, want %d within %s", rm.finishCount(), want, attemptMetricsPollTimeout)
 		}
 		time.Sleep(attemptMetricsPollInterval)
+	}
+}
+
+// TestAttemptMetrics_HTTPObserverWiring 用真实 HTTP 验证两个 setter 的端到端口径：
+// 用量观测拿到下游对外名，上游尝试观测拿到上游展示名与结果分类，且各只记一次。
+func TestAttemptMetrics_HTTPObserverWiring(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, responsesOKChatBody))
+	obs := &recordingMetricsObserver{}
+	e.usage.SetObserver(obs)
+	e.handler.SetMetricsObserver(obs)
+
+	m := mustCreateProviderModel(t, e.store, newProviderModel("mock-a", e.upstream.URL))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+	resp := e.postChat(t, token, reqWithModel("mock-a"), nil)
+	assertStatus(t, resp, http.StatusOK)
+	_ = readBody(t, resp)
+	e.stopUsage()
+
+	tokens, costs, upstreams := obs.snapshot()
+	if len(tokens) != 1 || tokens[0] != (metricsTokenCall{
+		endpoint: "/v1/chat/completions", model: "mock-a", input: 3, output: 2,
+	}) {
+		t.Fatalf("ObserveTokens = %+v, want one call with endpoint/model=3/2", tokens)
+	}
+	if len(costs) != 1 || costs[0] != (metricsCostCall{
+		endpoint: "/v1/chat/completions", model: "mock-a", nanos: 0,
+	}) {
+		t.Fatalf("ObserveCost = %+v, want one call with zero cost (no biller in fixture)", costs)
+	}
+	if len(upstreams) != 1 {
+		t.Fatalf("ObserveUpstream = %+v, want exactly one call", upstreams)
+	}
+	got := upstreams[0]
+	if got.providerModel != "name-mock-a" || got.outcome != "success" || got.latencyKind != metrics.LatencyTotal {
+		t.Fatalf("ObserveUpstream = %+v, want provider=name-mock-a outcome=success kind=total", got)
 	}
 }
 
@@ -686,7 +779,7 @@ func TestAttemptMetrics_RouterDecisionCall(t *testing.T) {
 	rm := &httpAttemptMetrics{}
 	e.handler.SetRouterMetrics(rm)
 	m := newProviderModel("up-decider", e.upstream.URL+"/v1")
-	m.ProtocolType = model.ModelTypeDecisions
+	m.Protocols = []string{model.ModelTypeDecisions}
 	m.BillingMode = model.BillingModeInputOnly
 	pm := mustCreateProviderModel(t, e.store, m)
 

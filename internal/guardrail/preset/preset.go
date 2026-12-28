@@ -11,7 +11,7 @@
 //
 //
 
-// Package preset 是网关内嵌的预置模式库：14 条预置
+// Package preset 是网关内嵌的预置模式库：15 条预置
 // 正则模式，以及 3 个预置策略模板与 8 个分类数据集。
 //
 // 边界（见 docs/plans/2026-12-14-guardrail-design.md §内置护栏规格 0）：
@@ -66,7 +66,7 @@ type Matcher interface {
 	// Category 返回分类（"PII Patterns" / "Credential Patterns" / ...），用于审计与展示。
 	Category() string
 	// DefaultAction 返回该预置自带的动作（如 "MASK" / "BLOCK"），空串表示由引用处决定。
-	// 模式级动作在加载期就定死，优先于引用处配置；保留的 14 条均不带自带动作。
+	// 模式级动作在加载期就定死，优先于引用处配置；15 条预置均不带自带动作。
 	DefaultAction() string
 	// Description 返回 patterns.json 的 description 原文，供 /kinds 与 /presets 展示。
 	Description() string

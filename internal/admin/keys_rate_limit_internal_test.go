@@ -40,6 +40,8 @@ func TestResolveModelRateLimitMaps_LookupFailure(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	// 该路径已迁到部门作用域路由，白盒调用需自行注入系统管理员作用域。
+	ctx = context.WithValue(ctx, adminScopeKey{}, adminScope{all: true})
 	req := httptest.NewRequest(http.MethodPost, "/admin/keys", strings.NewReader(
 		`{"name":"k","user_id":1,"model_rpm_limit":{"svc-a":1}}`,
 	)).WithContext(ctx)

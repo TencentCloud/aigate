@@ -16,6 +16,7 @@ package userapi_test
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,4 +197,80 @@ func TestUsage_SummaryCarriesCostTotal(t *testing.T) {
 	if got.Platform != "CNY" {
 		t.Fatalf("platform_currency: want CNY, got %q", got.Platform)
 	}
+}
+
+// TestUsage_SummaryDateFill 覆盖用户面按日聚合补齐缺失日期：
+// 显式合法区间补齐零值行且按日期升序、已有日期不重复；非 date 维度与非法/超长区间保持原行为。
+func TestUsage_SummaryDateFill(t *testing.T) {
+	srv, store := newTestServer(t)
+	uid, token := seedUser(t, store, "alice", model.RoleUser, 0, true)
+	day1 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	day3 := time.Date(2026, 1, 3, 10, 0, 0, 0, time.UTC)
+	seedUsage(t, store, uid, 11, 0, 31, 100, day1)
+	seedUsage(t, store, uid, 11, 0, 31, 300, day3)
+
+	assertDates := func(t *testing.T, rows []usageSummaryRowResp, wantDates []string) {
+		t.Helper()
+		if len(rows) != len(wantDates) {
+			t.Fatalf("row count want %d, got %d: %+v", len(wantDates), len(rows), rows)
+		}
+		for i, want := range wantDates {
+			if !strings.HasPrefix(rows[i].Date, want) {
+				t.Fatalf("row %d date want prefix %q, got %q", i, want, rows[i].Date)
+			}
+		}
+	}
+
+	t.Run("fills missing middle date", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/api/user/usage/summary?group_by=date&start=2026-01-01&end=2026-01-03", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		rows := mustDecode[usageSummaryResp](t, body).Rows
+		assertDates(t, rows, []string{"2026-01-01", "2026-01-02", "2026-01-03"})
+		if rows[0].TotalTokens != 100 || rows[1].TotalTokens != 0 || rows[2].TotalTokens != 300 {
+			t.Fatalf("rows tokens = %d/%d/%d, want 100/0/300", rows[0].TotalTokens, rows[1].TotalTokens, rows[2].TotalTokens)
+		}
+	})
+
+	t.Run("negative offset timezone keeps UTC date labels", func(t *testing.T) {
+		model.SetLocation(time.FixedZone("UTC-4", -4*3600))
+		t.Cleanup(func() { model.SetLocation(time.UTC) })
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/api/user/usage/summary?group_by=date&start=2026-01-01&end=2026-01-03", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		assertDates(t, mustDecode[usageSummaryResp](t, body).Rows,
+			[]string{"2026-01-01", "2026-01-02", "2026-01-03"})
+	})
+
+	t.Run("other dimensions are not padded", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/api/user/usage/summary?group_by=model&start=2026-01-01&end=2026-01-03", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		rows := mustDecode[usageSummaryResp](t, body).Rows
+		if len(rows) != 1 || rows[0].ProviderModelID != 31 || rows[0].Date != "" {
+			t.Fatalf("group_by=model rows = %+v, want one model row without date", rows)
+		}
+	})
+
+	t.Run("missing endpoint keeps data rows", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/api/user/usage/summary?group_by=date&start=2026-01-01", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		assertDates(t, mustDecode[usageSummaryResp](t, body).Rows,
+			[]string{"2026-01-01", "2026-01-03"})
+	})
+
+	t.Run("reversed or excessive span keeps data rows", func(t *testing.T) {
+		status, body := doRequest(t, srv, http.MethodGet,
+			"/api/user/usage/summary?group_by=date&start=2026-01-03&end=2026-01-01", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		if rows := mustDecode[usageSummaryResp](t, body).Rows; len(rows) != 0 {
+			t.Fatalf("reversed span rows = %+v, want empty", rows)
+		}
+		status, body = doRequest(t, srv, http.MethodGet,
+			"/api/user/usage/summary?group_by=date&start=2020-01-01&end=2099-12-31", token, nil)
+		assertStatus(t, status, http.StatusOK, body)
+		assertDates(t, mustDecode[usageSummaryResp](t, body).Rows,
+			[]string{"2026-01-01", "2026-01-03"})
+	})
 }

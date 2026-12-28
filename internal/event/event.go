@@ -36,6 +36,8 @@ const (
 	TypeRequestCompleted = "request.completed"
 	// TypeQuotaExceeded 请求因配额超限被拒绝。
 	TypeQuotaExceeded = "quota.exceeded"
+	// TypeQuotaSoftExceeded 请求达到软预算阈值（同一规则同一窗口只发一次）。
+	TypeQuotaSoftExceeded = "quota.soft_exceeded"
 	// TypeKeyDisabled 密钥被管理面禁用或删除。
 	TypeKeyDisabled = "key.disabled"
 	// TypeKeyExpired 密钥首次因过期被数据面拒绝（同一有效期内只发一次）。
@@ -46,6 +48,10 @@ const (
 	TypeGuardrailFlagged = "guardrail.flagged"
 	// TypeGuardrailError 护栏自身失败（载荷另带 error_type）。
 	TypeGuardrailError = "guardrail.error"
+	// TypeAlertTriggered 内置阈值告警规则命中。
+	TypeAlertTriggered = "alert.triggered"
+	// TypeAlertResolved 内置阈值告警规则条件恢复。
+	TypeAlertResolved = "alert.resolved"
 )
 
 // Event 是投递信封：JSON 序列化结果即投递 body（id 为投递 ID）。

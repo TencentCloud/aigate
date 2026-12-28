@@ -23,24 +23,25 @@ import (
 	"gorm.io/gorm"
 )
 
-// APIKey 数据面密钥（sk-）。token 只存哈希，明文仅创建/rotate 时返回一次。
+// APIKey 数据面密钥（sk-ag-）。token 只存哈希，明文仅创建/rotate 时返回一次。
 type APIKey struct {
-	ID               uint           `gorm:"primaryKey"`
-	Name             string         `gorm:"size:128;not null;default:''"`
-	UserID           uint           `gorm:"not null;default:0;index"`
-	GroupID          uint           `gorm:"not null;default:0;index"`
-	ProxyTokenHash   string         `gorm:"size:64;not null;default:'';uniqueIndex:uk_api_keys_proxy_token_hash,priority:1"`
-	ProxyTokenPrefix string         `gorm:"column:proxy_token_prefix;size:32;not null;default:''"`
-	MaxTokens        int            `gorm:"not null;default:0"` // >0 时截断请求的 max_tokens 上限
-	TokenQuotaRules  string         `gorm:"type:text;not null"` // 密钥级周期配额 JSON（空串 = 不限制）
-	RPMLimit         int            `gorm:"not null;default:0"` // 密钥整体每分钟请求数上限（0 = 不限）
-	TPMLimit         int            `gorm:"not null;default:0"` // 密钥整体每分钟 token 上限（0 = 不限）
-	Enabled          bool           `gorm:"not null;default:true"`
-	ExpiresAt        *time.Time     `gorm:"default:null"` // 可选有效期（UTC）；NULL = 永不过期
-	ExpiredAt        *time.Time     `gorm:"default:null"` // 首次因过期被拒绝的观测时间（key.expired 去重用）
-	DeletedAt        gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_api_keys_proxy_token_hash,priority:2"`
-	CreatedAt        time.Time      `gorm:"not null"`
-	UpdatedAt        time.Time      `gorm:"not null"`
+	ID                  uint           `gorm:"primaryKey"`
+	Name                string         `gorm:"size:128;not null;default:''"`
+	UserID              uint           `gorm:"not null;default:0;index"`
+	GroupID             uint           `gorm:"not null;default:0;index"`
+	ProxyTokenHash      string         `gorm:"size:64;not null;default:'';uniqueIndex:uk_api_keys_proxy_token_hash,priority:1"`
+	ProxyTokenPrefix    string         `gorm:"column:proxy_token_prefix;size:32;not null;default:''"`
+	MaxTokens           int            `gorm:"not null;default:0"` // >0 时截断请求的 max_tokens 上限
+	TokenQuotaRules     string         `gorm:"type:text;not null"` // 密钥级周期配额 JSON（空串 = 不限制）
+	RPMLimit            int            `gorm:"not null;default:0"` // 密钥整体每分钟请求数上限（0 = 不限）
+	TPMLimit            int            `gorm:"not null;default:0"` // 密钥整体每分钟 token 上限（0 = 不限）
+	MaxParallelRequests int            `gorm:"not null;default:0"` // 密钥最大并发请求数（0 = 不限）
+	Enabled             bool           `gorm:"not null;default:true"`
+	ExpiresAt           *time.Time     `gorm:"default:null"` // 可选有效期（UTC）；NULL = 永不过期
+	ExpiredAt           *time.Time     `gorm:"default:null"` // 首次因过期被拒绝的观测时间（key.expired 去重用）
+	DeletedAt           gorm.DeletedAt `gorm:"not null;default:'1970-01-01 00:00:00';zerovalue:1970-01-01 00:00:00;uniqueIndex:uk_api_keys_proxy_token_hash,priority:2"`
+	CreatedAt           time.Time      `gorm:"not null"`
+	UpdatedAt           time.Time      `gorm:"not null"`
 }
 
 // APIKeyServiceModel 密钥与下游模型（ai_model 的 down 行）的绑定：只表达可见性，与上游无关。
@@ -71,25 +72,26 @@ type ServiceModelBindingInfo struct {
 }
 
 // Candidate 是路由候选：由 ai_model_targets 关联边 JOIN ai_model 构造。
-// 需要 ModelType（排除决策协议）与 Currency（比价），故不并入 ServiceModelBindingInfo
+// 需要 Protocols（排除决策协议）与 Currency（比价），故不并入 ServiceModelBindingInfo
 // ——后者是对外展示视图，不应因路由需求而膨胀。
 //
 // 候选可指向 down 行（递归路由）：此时 IsDownstream=true、DownstreamID=该行 id，
-// ModelType 为空串（down 行的 protocol_type 恒为空）；up 行 IsDownstream=false、
-// DownstreamID=0、ModelType 为协议值。数据面据此区分二者（见设计 A2/评审修订）。
+// Protocols 为空集合（down 行的 protocol_type 恒为空）；up 行 IsDownstream=false、
+// DownstreamID=0、Protocols 为协议集合。数据面据此区分二者（见设计 A2/评审修订）。
 type Candidate struct {
 	ProviderModelID uint
 	// DownstreamID 是候选指向的 down 行 id（仅 IsDownstream=true 时有意义）。
 	DownstreamID uint
 	// IsDownstream 标记候选是否为 down 行（递归解析：该行自身还有候选边）。
-	IsDownstream  bool
-	ModelID       string
-	ModelName     string
-	Provider      string
-	ModelType     string
-	Currency      string
-	Priority      int
-	Scope         string
+	IsDownstream bool
+	ModelID      string
+	ModelName    string
+	Provider     string
+	Protocols    ProtocolList `gorm:"column:protocol_type"`
+	Currency     string
+	Priority     int
+	// Tier 是候选边上的层级标签（为空串表示未标注层级）。
+	Tier          string
 	ContextWindow int
 	RPMLimit      int
 	TPMLimit      int
@@ -101,10 +103,11 @@ type Resolved struct {
 	ServiceModelID  uint
 	// ServiceModelName 是下游对外模型名（ai_model.name 的 down 行）：响应体与 /v1/models 回显它，
 	// 与上游 model_id 刻意不同（裁决 38）。
-	ServiceModelName  string
-	ModelID           string
-	ModelName         string
-	Provider          string
+	ServiceModelName string
+	ModelID          string
+	ModelName        string
+	Provider         string
+	// ModelType 是本次请求选中的单协议（来自上游行的协议集合），转发层按它分发。
 	ModelType         string
 	BillingMode       string
 	URL               string
@@ -125,6 +128,8 @@ type Resolved struct {
 	// Candidates 是本次请求的候选集（按 (priority, upstream_id) 排序），
 	// 由解析链装配后交给候选集内 fallback 链使用。
 	Candidates []Candidate
+	// RoutePath 是本次命中的服务模型链（由外到内，运行时使用）。
+	RoutePath []uint
 }
 
 var (
@@ -205,10 +210,18 @@ func (s *Store) GetAPIKeyByID(ctx context.Context, id uint) (*APIKey, error) {
 }
 
 // GetAPIKeyByTokenHash 按 token 哈希查询密钥（数据面鉴权入口）。
+// 仅返回属主用户存在且启用的密钥；属主被禁用、删除或不存在的密钥按不存在处理。
 func (s *Store) GetAPIKeyByTokenHash(ctx context.Context, hash string) (*APIKey, error) {
 	var k APIKey
 	if err := s.db.WithContext(ctx).Where("proxy_token_hash = ?", hash).First(&k).Error; err != nil {
 		return nil, err
+	}
+	owner, err := s.GetUserByID(ctx, k.UserID)
+	if err != nil {
+		return nil, err
+	}
+	if !owner.Enabled {
+		return nil, gorm.ErrRecordNotFound
 	}
 	return &k, nil
 }
@@ -263,7 +276,7 @@ func (s *Store) UpdateAPIKey(ctx context.Context, id uint, fields map[string]any
 	return s.GetAPIKeyByID(ctx, id)
 }
 
-// DeleteAPIKey 删除密钥并清理其下游模型绑定、限流配置、护栏绑定与 scope=key 的路由关联边。
+// DeleteAPIKey 删除密钥并清理其下游模型绑定、限流配置、护栏绑定与 MCP/Agent 授权。
 func (s *Store) DeleteAPIKey(ctx context.Context, id uint) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("api_key_id = ?", id).Delete(&APIKeyServiceModel{}).Error; err != nil {
@@ -276,8 +289,11 @@ func (s *Store) DeleteAPIKey(ctx context.Context, id uint) error {
 			Delete(&GuardrailBinding{}).Error; err != nil {
 			return fmt.Errorf("delete guardrail bindings: %w", err)
 		}
-		if _, err := deleteAIModelTargetsByScope(tx, RouterScopeKey, id); err != nil {
-			return err
+		if err := tx.Where("api_key_id = ?", id).Delete(&APIKeyMCPServer{}).Error; err != nil {
+			return fmt.Errorf("delete key mcp server grants: %w", err)
+		}
+		if err := tx.Where("api_key_id = ?", id).Delete(&APIKeyAgent{}).Error; err != nil {
+			return fmt.Errorf("delete key agent grants: %w", err)
 		}
 		if err := tx.Delete(&APIKey{}, id).Error; err != nil {
 			return fmt.Errorf("delete api key: %w", err)
@@ -409,16 +425,20 @@ func (s *Store) ListKeyServiceModelBindings(
 // ErrNotUpstreamModel（"not an upstream model"）。
 // 凭据只经 credential_id 取首条 header 密钥；凭据不可用时返回包装
 // ErrCredentialUnavailable 的错误，供解析链顺延下一个候选。
-func (s *Store) ResolveUpstreamByID(ctx context.Context, id uint) (*Resolved, error) {
+//
+// desiredProtocol 是本次调用的期望下游入口协议：多协议上游优先选它；为空表示
+// 没有入口协议的内部调用，按单元素或对话协议优先级选择。
+func (s *Store) ResolveUpstreamByID(ctx context.Context, id uint, desiredProtocol string) (*Resolved, error) {
 	m, err := s.GetProviderModel(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("get provider model %d: %w", id, err)
 	}
-	return s.resolvedFromProviderModel(ctx, *m)
+	return s.resolvedFromProviderModel(ctx, *m, desiredProtocol)
 }
 
-// LookupServiceModel 按「归一化名 → name_key → 权限 → 分档候选」取出下游模型与候选集。
-// 持有 service_model_id = 0 通配绑定的密钥可解析任意已启用的下游名，跳过逐条绑定计数。
+// LookupServiceModel 按「归一化名 → name_key（未命中再按别名）→ 权限 → 有效模型集合 → 候选集」
+// 取出下游模型与候选集。持有 service_model_id = 0 通配绑定的密钥可解析任意已启用的下游名，
+// 跳过逐条绑定计数，但仍受分组 / 成员的有效允许模型集合约束。
 //
 // 模型层只取数：策略选择与 Resolved 装配在 proxy 层完成（model 不 import proxy）。
 func (s *Store) LookupServiceModel(
@@ -431,6 +451,10 @@ func (s *Store) LookupServiceModel(
 		return nil, nil, ErrModelRequired
 	}
 	svc, err := s.GetServiceModelByNameKey(ctx, requested)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// 别名命中后完全复用规范名解析链路：停用、密钥绑定与候选集口径不变。
+		svc, err = s.GetServiceModelByAlias(ctx, requested)
+	}
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil, ErrUnknownModel
@@ -455,7 +479,17 @@ func (s *Store) LookupServiceModel(
 			return nil, nil, ErrModelNotAllowed
 		}
 	}
-	candidates, err := s.MatchTargets(ctx, svc.ID, key)
+	// 绑定只是最后一层收紧：Key 所在分组与成员的白名单同时生效，受限且不在集合内即拒绝。
+	allowed, restricted, err := s.EffectiveAllowedModelIDs(ctx, key.UserID, key.GroupID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve allowed models for key %d: %w", key.ID, err)
+	}
+	if restricted {
+		if _, ok := allowed[svc.ID]; !ok {
+			return nil, nil, ErrModelNotAllowed
+		}
+	}
+	candidates, err := s.MatchTargets(ctx, svc.ID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -479,7 +513,7 @@ func (s *Store) ListKeyServiceModels(ctx context.Context, keyID uint, onlyEnable
 
 // resolvedFromProviderModel 把命中的模型装配为转发目标，并实时解析上游鉴权密钥。
 // 密钥只经 CredentialID 取凭据首条 header 密钥；绑定行密钥与模型自身 api_key 均不参与。
-func (s *Store) resolvedFromProviderModel(ctx context.Context, m AIModel) (*Resolved, error) {
+func (s *Store) resolvedFromProviderModel(ctx context.Context, m AIModel, desiredProtocol string) (*Resolved, error) {
 	apiKey, err := ResolveAPIKeyForModel(ctx, s, &m)
 	if err != nil {
 		return nil, err
@@ -489,7 +523,7 @@ func (s *Store) resolvedFromProviderModel(ctx context.Context, m AIModel) (*Reso
 		ModelID:           m.ModelID,
 		ModelName:         m.ModelName,
 		Provider:          m.Provider,
-		ModelType:         m.ProtocolType,
+		ModelType:         SelectProtocol(desiredProtocol, m.Protocols),
 		BillingMode:       m.BillingMode,
 		URL:               m.URL,
 		APIKey:            apiKey,

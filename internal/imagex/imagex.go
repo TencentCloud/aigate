@@ -1,3 +1,16 @@
+//
+//
+// Tencent is pleased to support the open source community by making Tencent Cloud AIGate available.
+//
+// Copyright (C) 2026 Tencent.
+// All rights reserved.
+//
+// If you have downloaded a copy of the Tencent Cloud AIGate source code from Tencent,
+// please note that Tencent Cloud AIGate source code is licensed under the Apache 2.0 License,
+// A copy of the Apache 2.0 License is included in this file.
+//
+//
+
 // Package imagex 在把内联图片发给上游之前做兼容性规整。
 //
 // 背景：Anthropic Messages API 名义上支持 WebP，但实际对部分 WebP（大尺寸、无损编码、

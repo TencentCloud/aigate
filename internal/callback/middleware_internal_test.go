@@ -59,6 +59,13 @@ func TestRequestIDHeaderValue(t *testing.T) {
 	}
 }
 
+func TestRerankPathNotCaptured(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader(`{}`))
+	if shouldCapture(req) {
+		t.Fatal("/v1/rerank must not be captured by callbacks")
+	}
+}
+
 func TestMiddlewareCapturesAndSubmits(t *testing.T) {
 	sink := &captureSink{}
 	var gotBody []byte

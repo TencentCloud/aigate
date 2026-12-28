@@ -22,7 +22,7 @@ import (
 // usersDataBody 是 create/update 用例经 --data 传入并期望逐字节送达的请求体。
 var usersDataBody = []byte(`{"username":"u"}`)
 
-// TestUsersCommands 逐字覆盖 §5 表格的 5 条 users 命令。
+// TestUsersCommands 逐字覆盖 §5 表格的 4 条 users 命令。
 func TestUsersCommands(t *testing.T) {
 	runCommandCases(t, []commandCase{
 		{
@@ -51,12 +51,6 @@ func TestUsersCommands(t *testing.T) {
 			wantMethod: http.MethodDelete,
 			wantPath:   "/admin/users/2",
 		},
-		{
-			name:       "users rotate --id 2",
-			args:       []string{"users", "rotate", "--id", "2"},
-			wantMethod: http.MethodPost,
-			wantPath:   "/admin/users/2/rotate",
-		},
 	})
 }
 
@@ -77,5 +71,24 @@ func TestUsersNoGet(t *testing.T) {
 	}
 	if *hits != 0 {
 		t.Fatalf("users get 不应发出请求（服务端无 GET /admin/users/{id}），实际命中 %d 次", *hits)
+	}
+}
+
+// TestUsersNoRotate 断言注册表里不存在 users rotate：接口已迁移为自助
+// /api/user/token，旧命令经 cli.Run 应被判为未知命令且不发出任何 HTTP 请求。
+func TestUsersNoRotate(t *testing.T) {
+	srv, hits := newMockServer(t)
+	got := runCLI(t, "--url", srv.URL, "--id", "2", "users", "rotate")
+	if got.code != 2 {
+		t.Fatalf("users rotate 退出码 = %d, 期望 2 (stdout=%q stderr=%q)", got.code, got.stdout, got.stderr)
+	}
+	if got.stdout != "" {
+		t.Fatalf("未知命令不应写 stdout，实际 %q", got.stdout)
+	}
+	if !strings.Contains(got.stderr, "unknown") {
+		t.Fatalf("stderr = %q, 期望含英文诊断关键词 %q", got.stderr, "unknown")
+	}
+	if *hits != 0 {
+		t.Fatalf("users rotate 不应发出请求，实际命中 %d 次", *hits)
 	}
 }

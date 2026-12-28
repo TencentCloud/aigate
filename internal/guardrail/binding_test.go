@@ -58,7 +58,7 @@ func mustCreateBindingUpstream(t *testing.T, store *model.Store, modelID string)
 	t.Helper()
 	m := &model.AIModel{
 		Provider: "test", ModelID: modelID, ModelName: modelID,
-		URL: "https://upstream.test/v1", ModelType: model.AIModelKindUp, ProtocolType: model.ModelTypeOpenAI,
+		URL: "https://upstream.test/v1", ModelType: model.AIModelKindUp, Protocols: []string{model.ModelTypeOpenAI},
 		QuotaDay: -1, Enabled: true, CustomHTTPHeaders: "{}", CompatOptions: "{}",
 	}
 	if err := store.CreateProviderModel(context.Background(), m); err != nil {
@@ -143,7 +143,7 @@ func TestGuardrailBindingSurvivesCandidateDrift(t *testing.T) {
 	for _, up := range []*model.AIModel{upA, upB} {
 		if err := store.CreateAIModelTarget(ctx, &model.AIModelTarget{
 			RouterID: svc.ID, UpstreamID: up.ID,
-			Scope: model.RouterScopeGlobal, ScopeID: 0, Priority: 0, Enabled: true,
+			Priority: 0, Enabled: true,
 		}); err != nil {
 			t.Fatalf("create target for %q: %v", up.ModelID, err)
 		}
@@ -152,7 +152,7 @@ func TestGuardrailBindingSurvivesCandidateDrift(t *testing.T) {
 	e := newLoadedEngine(t, store)
 
 	// 漂移前：候选集含 A 与 B，路由选中 A。
-	before, err := store.MatchTargets(ctx, svc.ID, key)
+	before, err := store.MatchTargets(ctx, svc.ID)
 	if err != nil {
 		t.Fatalf("match targets before drift: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestGuardrailBindingSurvivesCandidateDrift(t *testing.T) {
 	if _, err := store.UpdateProviderModel(ctx, upA.ID, map[string]any{"enabled": false}); err != nil {
 		t.Fatalf("disable upstream a: %v", err)
 	}
-	after, err := store.MatchTargets(ctx, svc.ID, key)
+	after, err := store.MatchTargets(ctx, svc.ID)
 	if err != nil {
 		t.Fatalf("match targets after drift: %v", err)
 	}

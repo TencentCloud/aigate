@@ -74,11 +74,9 @@ const (
 
 // messagesStreamConverter 把一个 Anthropic 流翻译为一个 Responses 流。
 type messagesStreamConverter struct {
-	tools      *messagesToolContext
-	model      string
-	responseID string
-	store      bool
-	createdAt  int64
+	tools *messagesToolContext
+	// meta 保存本请求的身份字段、回显字段与创建时间（由 reqBody 构建）。
+	meta responsesMeta
 
 	started         bool
 	outcome         messagesStreamOutcome
@@ -98,13 +96,10 @@ type messagesStreamConverter struct {
 	terminal map[string]any
 }
 
-func newMessagesStreamConverter(tools *messagesToolContext, requestedModel, respID string, store bool) *messagesStreamConverter {
+func newMessagesStreamConverter(tools *messagesToolContext, meta responsesMeta) *messagesStreamConverter {
 	return &messagesStreamConverter{
 		tools:          tools,
-		model:          requestedModel,
-		responseID:     respID,
-		store:          store,
-		createdAt:      time.Now().Unix(),
+		meta:           meta,
 		blocks:         map[int]*messagesStreamBlock{},
 		pendingMessage: -1,
 		usage:          map[string]any{},
@@ -433,9 +428,6 @@ func (c *messagesStreamConverter) complete() [][]byte {
 		c.blockStop(idx, &out)
 	}
 	status, reason := mapMessagesStopReason(c.stopReason)
-	if reason == "content_filter" {
-		return append(out, c.fail("the upstream model refused to answer this request", "content_filter")...)
-	}
 	if c.brokenTool != "" && status != respStatusIncomplete {
 		return append(out, c.fail("upstream produced invalid tool arguments for "+c.brokenTool, "invalid_upstream_response")...)
 	}
@@ -495,7 +487,7 @@ func (c *messagesStreamConverter) responsesUsage() map[string]any {
 	input := fresh + cacheRead + cacheWrite
 	return map[string]any{
 		"input_tokens":          input,
-		"input_tokens_details":  map[string]any{"cached_tokens": cacheRead},
+		"input_tokens_details":  map[string]any{"cached_tokens": cacheRead, "cache_write_tokens": cacheWrite},
 		"output_tokens":         output,
 		"output_tokens_details": map[string]any{"reasoning_tokens": 0},
 		"total_tokens":          input + output,
@@ -517,19 +509,7 @@ func (c *messagesStreamConverter) providerUsage() *provider.Usage {
 }
 
 func (c *messagesStreamConverter) baseResponse(status string, output []any, usage map[string]any) map[string]any {
-	resp := map[string]any{
-		"id":         c.responseID,
-		"object":     respObjectResponse,
-		"created_at": c.createdAt,
-		"status":     status,
-		"model":      c.model,
-		"output":     output,
-		"store":      c.store,
-	}
-	if usage != nil {
-		resp["usage"] = usage
-	}
-	return resp
+	return buildResponsesResponse(c.meta, status, output, usage)
 }
 
 func (c *messagesStreamConverter) textDelta(st *messagesStreamBlock, text string) []byte {
@@ -540,7 +520,7 @@ func (c *messagesStreamConverter) textDelta(st *messagesStreamBlock, text string
 }
 
 func (c *messagesStreamConverter) event(name string, data map[string]any) []byte {
-	data["sequence_number"] = c.sequence
+	normalizeResponsesEvent(data, c.sequence, c.meta)
 	c.sequence++
 	encoded, err := json.Marshal(data)
 	if err != nil {

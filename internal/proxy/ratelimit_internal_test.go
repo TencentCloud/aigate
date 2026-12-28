@@ -83,7 +83,7 @@ func TestKeyScopes_OrderAndClasses(t *testing.T) {
 		{Kind: ratelimit.RPM, Key: "key:3:model:7:rpm", Limit: 3, Class: "key-model"},
 		{Kind: ratelimit.TPM, Key: "key:3:model:7:tpm", Limit: 4, Class: "key-model"},
 	}
-	got := keyScopes(key, row, 7)
+	got := keyScopes(key, key.RPMLimit, key.TPMLimit, row, 7)
 	if len(got) != len(want) {
 		t.Fatalf("keyScopes len = %d, want %d: %+v", len(got), len(want), got)
 	}
@@ -93,10 +93,10 @@ func TestKeyScopes_OrderAndClasses(t *testing.T) {
 		}
 	}
 	// 只有 Limit>0 的桶参与；row 为 nil 时没有按模型桶。
-	if got := keyScopes(&model.APIKey{ID: 3, RPMLimit: 1}, nil, 7); len(got) != 1 || got[0].Key != "key:3:rpm" {
+	if got := keyScopes(&model.APIKey{ID: 3, RPMLimit: 1}, 1, 0, nil, 7); len(got) != 1 || got[0].Key != "key:3:rpm" {
 		t.Errorf("keyScopes(no row) = %+v, want one overall rpm scope", got)
 	}
-	if got := keyScopes(&model.APIKey{ID: 3}, nil, 7); len(got) != 0 {
+	if got := keyScopes(&model.APIKey{ID: 3}, 0, 0, nil, 7); len(got) != 0 {
 		t.Errorf("keyScopes(no limits) = %+v, want empty", got)
 	}
 }
@@ -237,6 +237,56 @@ func TestRateLimitState_SettleOnceAndRefund(t *testing.T) {
 	if d := reserveForTest(t, lim3, keyScope4, 100); !d.Allowed {
 		t.Errorf("refundUnsettled did not fully refund key: %+v", d)
 	}
+
+	// 并发租约：settle 释放；重复释放无副作用。
+	lim5 := ratelimit.NewMemory()
+	pScope := ratelimit.ParallelScope{Key: "test:key:parallel", Limit: 1, Class: rateLimitClassKey}
+	st5 := &rateLimitState{limiter: lim5}
+	if d, err := lim5.AcquireParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "lease-settle", time.Now()); err != nil || !d.Allowed {
+		t.Fatalf("seed parallel lease = (%+v, %v)", d, err)
+	}
+	st5.setParallel(newParallelLease([]ratelimit.ParallelScope{pScope}, "lease-settle"))
+	if d, err := lim5.AcquireParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "probe", time.Now()); err != nil || d.Allowed {
+		t.Fatalf("parallel lease should be held before settle: (%+v, %v)", d, err)
+	}
+	st5.settle(0, 0)
+	if d, err := lim5.AcquireParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "probe-after-settle", time.Now()); err != nil || !d.Allowed {
+		t.Fatalf("settle did not release parallel lease: (%+v, %v)", d, err)
+	}
+	_ = lim5.ReleaseParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "probe-after-settle")
+	st5.settle(0, 0)
+	st5.refundUnsettled()
+
+	// 并发租约：refundUnsettled 释放；重复释放无副作用。
+	lim6 := ratelimit.NewMemory()
+	st6 := &rateLimitState{limiter: lim6}
+	if d, err := lim6.AcquireParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "lease-refund", time.Now()); err != nil || !d.Allowed {
+		t.Fatalf("seed parallel lease = (%+v, %v)", d, err)
+	}
+	st6.setParallel(newParallelLease([]ratelimit.ParallelScope{pScope}, "lease-refund"))
+	st6.refundUnsettled()
+	st6.refundUnsettled()
+	if d, err := lim6.AcquireParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "probe-refund", time.Now()); err != nil || !d.Allowed {
+		t.Fatalf("refundUnsettled did not release parallel lease: (%+v, %v)", d, err)
+	}
+	_ = lim6.ReleaseParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "probe-refund")
+
+	// 并发租约：transfer 后普通兜底不释放，force 才释放。
+	lim7 := ratelimit.NewMemory()
+	st7 := &rateLimitState{limiter: lim7}
+	if d, err := lim7.AcquireParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "lease-transfer", time.Now()); err != nil || !d.Allowed {
+		t.Fatalf("seed parallel lease = (%+v, %v)", d, err)
+	}
+	st7.setParallel(newParallelLease([]ratelimit.ParallelScope{pScope}, "lease-transfer"))
+	st7.transfer()
+	st7.refundUnsettled()
+	if d, err := lim7.AcquireParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "probe-transfer", time.Now()); err != nil || d.Allowed {
+		t.Fatalf("transferred refundUnsettled must not release parallel lease: (%+v, %v)", d, err)
+	}
+	st7.refundUnsettledForce()
+	if d, err := lim7.AcquireParallel(context.Background(), []ratelimit.ParallelScope{pScope}, "probe-force", time.Now()); err != nil || !d.Allowed {
+		t.Fatalf("refundUnsettledForce did not release parallel lease: (%+v, %v)", d, err)
+	}
 }
 
 func TestRateLimitState_ContextHelpers(t *testing.T) {
@@ -304,7 +354,10 @@ func TestNextAttemptTarget_SkipsRateLimitedUpstream(t *testing.T) {
 	ctx := withRateLimitState(context.Background(), st)
 	tried := map[uint]bool{}
 	sel := &fallbackSelection{}
-	got := h.nextAttemptTarget(ctx, chain, tried, sel, 10)
+	got, err := h.nextAttemptTarget(ctx, chain, tried, sel, 10, attemptQuotaTarget{})
+	if err != nil {
+		t.Fatalf("nextAttemptTarget error = %v, want nil", err)
+	}
 	if got != backup {
 		t.Fatalf("nextAttemptTarget = %+v, want backup", got)
 	}
@@ -317,7 +370,7 @@ func TestNextAttemptTarget_SkipsRateLimitedUpstream(t *testing.T) {
 	if st.upstream == nil || st.upstream.providerModelID != 2 {
 		t.Errorf("unlimited backup lease = %+v, want provider 2 (counted, not rate limited)", st.upstream)
 	}
-	if got := h.nextAttemptTarget(ctx, chain, map[uint]bool{1: true, 2: true}, &fallbackSelection{}, 10); got != nil {
+	if got, err := h.nextAttemptTarget(ctx, chain, map[uint]bool{1: true, 2: true}, &fallbackSelection{}, 10, attemptQuotaTarget{}); err != nil || got != nil {
 		t.Errorf("nextAttemptTarget(exhausted) = %+v, want nil", got)
 	}
 
@@ -325,7 +378,7 @@ func TestNextAttemptTarget_SkipsRateLimitedUpstream(t *testing.T) {
 	lim2 := ratelimit.NewMemory()
 	st2 := &rateLimitState{limiter: lim2, reserved: 10}
 	ctx2 := withRateLimitState(context.Background(), st2)
-	if got := h.nextAttemptTarget(ctx2, chain, map[uint]bool{}, &fallbackSelection{}, 10); got != primary {
+	if got, err := h.nextAttemptTarget(ctx2, chain, map[uint]bool{}, &fallbackSelection{}, 10, attemptQuotaTarget{}); err != nil || got != primary {
 		t.Fatalf("nextAttemptTarget(free) = %+v, want primary", got)
 	}
 	if st2.upstream == nil || st2.upstream.providerModelID != 1 || st2.upstream.reserved != 10 {
@@ -337,7 +390,7 @@ func TestNextAttemptTarget_SkipsRateLimitedUpstream(t *testing.T) {
 	}
 
 	// 无限流器时等价于原有 nextFallbackTarget：直接返回链首且不预留。
-	if got := h.nextAttemptTarget(context.Background(), chain, map[uint]bool{}, &fallbackSelection{}, 10); got != primary {
+	if got, err := h.nextAttemptTarget(context.Background(), chain, map[uint]bool{}, &fallbackSelection{}, 10, attemptQuotaTarget{}); err != nil || got != primary {
 		t.Errorf("nextAttemptTarget(no state) = %+v, want primary", got)
 	}
 }
@@ -458,5 +511,36 @@ func TestReserveTokensFor_Embedding(t *testing.T) {
 	}
 	if got := reserveTokensFor(KindEmbedding, map[string]any{"input": map[string]any{}}); got != 1 {
 		t.Fatalf("reserveTokensFor(KindEmbedding, unknown input) = %d, want 1", got)
+	}
+}
+
+func TestReserveTokensFor_Rerank(t *testing.T) {
+	body := map[string]any{
+		"query": "hello world",
+		"documents": []any{
+			"abc",
+			map[string]any{"text": "defg", "image": "ignored"},
+		},
+	}
+	// query 11 + "abc" 3 + text "defg" 4 = 18 字符，(18+3)/4 = 5；image 等非文本不计。
+	if got := reserveTokensFor(KindRerank, body); got != 5 {
+		t.Fatalf("reserveTokensFor(KindRerank) = %d, want 5 (no output reserve)", got)
+	}
+	if got := reserveTokensFor(KindRerank, map[string]any{}); got != 1 {
+		t.Fatalf("reserveTokensFor(KindRerank, missing text) = %d, want 1", got)
+	}
+	if got := reserveTokensFor(KindRerank, body, 3); got != 3 {
+		t.Fatalf("reserveTokensFor(KindRerank, cap 3) = %d, want 3", got)
+	}
+	// 与 provider 的兜底估算同口径：逐字段容错，一个字段类型异常不丢弃另一个字段的文本。
+	longDoc := strings.Repeat("a", 400)
+	malformed := map[string]any{"query": []any{"q"}, "documents": []any{longDoc}}
+	if got := reserveTokensFor(KindRerank, malformed); got != 100 {
+		t.Fatalf("reserveTokensFor(KindRerank, malformed query) = %d, want 100", got)
+	}
+	if got := reserveTokensFor(KindRerank, map[string]any{
+		"query": "hello world", "documents": "not-an-array",
+	}); got != 3 {
+		t.Fatalf("reserveTokensFor(KindRerank, malformed documents) = %d, want 3", got)
 	}
 }

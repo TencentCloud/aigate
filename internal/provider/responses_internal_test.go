@@ -143,6 +143,54 @@ func TestBuildResponsesRequest_SystemToInstructions(t *testing.T) {
 	}
 }
 
+// TestBuildResponsesRequest_ReasoningEffort 断言 chat 的 reasoning_effort 映射为
+// Responses 的 reasoning.effort，顶层不再残留 reasoning_effort；Anthropic 专用的
+// thinking 被丢弃。两者原样透传都会被 Responses 上游以 unknown field 拒绝。
+func TestBuildResponsesRequest_ReasoningEffort(t *testing.T) {
+	in := `{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none",` +
+		`"thinking":{"type":"enabled"}}`
+	body, err := buildResponsesRequest("x", []byte(in), false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var req map[string]interface{}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatalf("output is not JSON: %v", err)
+	}
+	if _, ok := req["reasoning_effort"]; ok {
+		t.Fatalf("输出不应包含 reasoning_effort: %s", body)
+	}
+	reasoning, _ := req["reasoning"].(map[string]interface{})
+	if reasoning == nil || reasoning["effort"] != "none" {
+		t.Fatalf("reasoning = %v, want {effort: none}", req["reasoning"])
+	}
+	if _, ok := req["thinking"]; ok {
+		t.Fatalf("输出不应包含 thinking: %s", body)
+	}
+}
+
+// TestBuildResponsesRequest_ExplicitReasoningWins 断言入站已带 Responses 原生 reasoning 时
+// 以其为准，只丢弃 reasoning_effort。
+func TestBuildResponsesRequest_ExplicitReasoningWins(t *testing.T) {
+	in := `{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low",` +
+		`"reasoning":{"effort":"high","summary":"auto"}}`
+	body, err := buildResponsesRequest("x", []byte(in), false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var req map[string]interface{}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatalf("output is not JSON: %v", err)
+	}
+	if _, ok := req["reasoning_effort"]; ok {
+		t.Fatalf("输出不应包含 reasoning_effort: %s", body)
+	}
+	reasoning, _ := req["reasoning"].(map[string]interface{})
+	if reasoning == nil || reasoning["effort"] != "high" || reasoning["summary"] != "auto" {
+		t.Fatalf("reasoning = %v, want 原生 reasoning 原样保留", req["reasoning"])
+	}
+}
+
 // TestResponsesToChatResponse_ToolCalls 断言 function_call 输出项转为 chat tool_calls。
 func TestResponsesToChatResponse_ToolCalls(t *testing.T) {
 	body := []byte(`{"id":"resp_abc","object":"response","status":"completed","output":[` +

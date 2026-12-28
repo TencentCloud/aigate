@@ -58,12 +58,19 @@ func (h *Handler) handleGetResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := row.ResponseBody
-	if len(body) == 0 {
-		body = []byte("{}")
+	var resp map[string]any
+	if len(body) == 0 || json.Unmarshal(body, &resp) != nil || resp == nil {
+		resp = map[string]any{}
+	}
+	// 兼容历史存储体：只补缺失的 required 字段，不回写数据库。
+	ensureResponsesResponseShape(resp)
+	out, err := json.Marshal(resp)
+	if err != nil {
+		out = body
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	_, _ = w.Write(out)
 }
 
 // handleDeleteResponse 处理 DELETE /v1/responses/{id}：只允许删已终态的行。
@@ -91,7 +98,7 @@ func (h *Handler) handleDeleteResponse(w http.ResponseWriter, r *http.Request) {
 	deleted, err := h.store.DeleteResponseStateIfStatus(r.Context(), row.ID, terminalResponseStatuses...)
 	if err != nil {
 		slog.Error("delete response state failed", "error", err, "response_id", row.ID)
-		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
+		writeResponsesError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}
 	if deleted == 0 {
@@ -99,18 +106,18 @@ func (h *Handler) handleDeleteResponse(w http.ResponseWriter, r *http.Request) {
 		current, err := h.store.GetResponseState(r.Context(), row.ID)
 		switch {
 		case errors.Is(err, model.ErrResponseStateNotFound):
-			httpx.WriteError(w, http.StatusNotFound, msgResponsesNotFound)
+			writeResponsesError(w, http.StatusNotFound, msgResponsesNotFound)
 			return
 		case err != nil:
 			slog.Error("reload response state failed", "error", err, "response_id", row.ID)
-			httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
+			writeResponsesError(w, http.StatusInternalServerError, msgInternalError)
 			return
 		case !isTerminalResponseStatus(current.Status):
-			httpx.WriteError(w, http.StatusBadRequest, msgResponsesDeleteInFlight)
+			writeResponsesError(w, http.StatusBadRequest, msgResponsesDeleteInFlight)
 			return
 		}
 		// 状态已是终态却删不掉：只可能是并发删除抢先一步，按「已不存在」处理。
-		httpx.WriteError(w, http.StatusNotFound, msgResponsesNotFound)
+		writeResponsesError(w, http.StatusNotFound, msgResponsesNotFound)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
@@ -143,11 +150,11 @@ func (h *Handler) handleCancelResponse(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil:
 	case errors.Is(err, model.ErrResponseStateNotFound):
-		httpx.WriteError(w, http.StatusNotFound, msgResponsesNotFound)
+		writeResponsesError(w, http.StatusNotFound, msgResponsesNotFound)
 		return
 	default:
 		slog.Error("cancel response state failed", "error", err, "response_id", row.ID)
-		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
+		writeResponsesError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}
 	if !cancelled {
@@ -167,7 +174,7 @@ func (h *Handler) handleCancelResponse(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) responsePathID(w http.ResponseWriter, r *http.Request) (string, bool) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
-		httpx.WriteError(w, http.StatusNotFound, msgResponsesNotFound)
+		writeResponsesError(w, http.StatusNotFound, msgResponsesNotFound)
 		return "", false
 	}
 	return id, true
@@ -198,18 +205,18 @@ func (h *Handler) loadOwnedResponseStateByID(
 	switch {
 	case err == nil:
 	case errors.Is(err, model.ErrResponseStateNotFound):
-		httpx.WriteError(w, http.StatusNotFound, msgResponsesNotFound)
+		writeResponsesError(w, http.StatusNotFound, msgResponsesNotFound)
 		return nil, false
 	default:
 		slog.Error("load response state failed", "error", err, "response_id", id)
-		httpx.WriteError(w, http.StatusInternalServerError, msgInternalError)
+		writeResponsesError(w, http.StatusInternalServerError, msgInternalError)
 		return nil, false
 	}
 	// 归属失配走与「不存在」相同的出口；日志不记录该行属于谁（避免运维侧出现影子信息）。
 	if row.OwnerUserID != key.UserID {
 		slog.Warn("response state owner mismatch", "response_id", row.ID, "api_key_id", key.ID,
 			"endpoint", r.Method+" "+r.URL.Path)
-		httpx.WriteError(w, http.StatusNotFound, msgResponsesNotFound)
+		writeResponsesError(w, http.StatusNotFound, msgResponsesNotFound)
 		return nil, false
 	}
 	return row, true
@@ -260,6 +267,7 @@ func cancelResponseObject(current, fallback *model.ResponseState) map[string]any
 	if row.RequestModel != "" {
 		out["model"] = row.RequestModel
 	}
+	ensureResponsesResponseShape(out)
 	return out
 }
 
@@ -267,12 +275,7 @@ func cancelResponseObject(current, fallback *model.ResponseState) map[string]any
 // 规格要求「返回当前对象或 400」——这里两者都给：错误说明为什么拒绝，response 字段让客户端不必
 // 再发一次 GET 就能拿到结果。
 func cancelConflictBody(row *model.ResponseState, message string) map[string]any {
-	body := map[string]any{
-		"error": map[string]any{
-			"message": message,
-			"type":    "invalid_request_error",
-		},
-	}
+	body := responsesErrorBody("invalid_request_error", message, nil, nil, nil)
 	if row == nil {
 		return body
 	}
@@ -285,6 +288,7 @@ func cancelConflictBody(row *model.ResponseState, message string) map[string]any
 	if _, exists := current["status"]; !exists {
 		current["status"] = row.Status
 	}
+	ensureResponsesResponseShape(current)
 	body["response"] = current
 	return body
 }

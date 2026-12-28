@@ -1,0 +1,2005 @@
+{
+  "currency": "CNY",
+  "providers": {
+    "deepseek": {
+      "sources": [
+        "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
+      ],
+      "models": {
+        "deepseek-flash": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "0.02",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "2"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.04"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "workdays": true,
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "workdays": true,
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        },
+        "deepseek-v4-pro": {
+          "input_per_million": "4.5",
+          "output_per_million": "13.5",
+          "cache_read_per_million": "0.15",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "9"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "27"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.3"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "workdays": true,
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "workdays": true,
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "moonshot": {
+      "sources": [
+        "https://platform.moonshot.cn/docs/pricing/chat"
+      ],
+      "models": {
+        "kimi-k2.6": {
+          "input_per_million": "6.5",
+          "output_per_million": "27",
+          "cache_read_per_million": "1.1",
+          "cache_write_per_million": ""
+        },
+        "kimi-k2.7-code": {
+          "input_per_million": "6.5",
+          "output_per_million": "27",
+          "cache_read_per_million": "1.3",
+          "cache_write_per_million": ""
+        },
+        "kimi-k3": {
+          "input_per_million": "20",
+          "output_per_million": "100",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": "20"
+        },
+        "kimi-k3.1-pro": {
+          "input_per_million": "13",
+          "output_per_million": "68",
+          "cache_read_per_million": "1.3",
+          "cache_write_per_million": "13"
+        },
+        "kimi-k3.1-pro-highspeed": {
+          "input_per_million": "26",
+          "output_per_million": "136",
+          "cache_read_per_million": "1.3",
+          "cache_write_per_million": "26"
+        }
+      }
+    },
+    "dashscope": {
+      "sources": [
+        "https://platform.qianwenai.com/docs/developer-guides/getting-started/model-prices",
+        "https://platform.qianwenai.com/docs/developer-guides/run-and-scale/context-cache",
+        "https://platform.qianwenai.com/pricing/api?region=cn-beijing",
+        "https://www.qianwenai.com/models"
+      ],
+      "models": {
+        "deepseek-v4-flash-0731": {
+          "input_per_million": "1.5",
+          "output_per_million": "4.5",
+          "cache_read_per_million": "0.15",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "3"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "9"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.3"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "workdays": true,
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "workdays": true,
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        },
+        "deepseek-v4-pro": {
+          "input_per_million": "12",
+          "output_per_million": "24",
+          "cache_read_per_million": "1",
+          "cache_write_per_million": ""
+        },
+        "deepseek-v4-pro-0813": {
+          "input_per_million": "4.5",
+          "output_per_million": "13.5",
+          "cache_read_per_million": "0.45",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "9"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "27"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.9"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "workdays": true,
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "workdays": true,
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        },
+        "deepseek-v4.1-flash": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "0.02",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "2"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.04"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "workdays": true,
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "workdays": true,
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        },
+        "deepseek-v4.1-flash-1017": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "0.02",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "2"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.04"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "workdays": true,
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "workdays": true,
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        },
+        "glm-5.1": {
+          "input_per_million": "6",
+          "output_per_million": "24",
+          "cache_read_per_million": "1.2",
+          "cache_write_per_million": "7.5",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "28"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "1.6"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "10"
+            }
+          ]
+        },
+        "glm-5.2": {
+          "input_per_million": "8",
+          "output_per_million": "28",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": ""
+        },
+        "glm-5.2-fast-preview": {
+          "input_per_million": "16",
+          "output_per_million": "56",
+          "cache_read_per_million": "4",
+          "cache_write_per_million": ""
+        },
+        "glm-5.3": {
+          "input_per_million": "8",
+          "output_per_million": "28",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": ""
+        },
+        "kimi-k2.7-code": {
+          "input_per_million": "6.5",
+          "output_per_million": "27",
+          "cache_read_per_million": "1.3",
+          "cache_write_per_million": "8.125"
+        },
+        "kimi-k3": {
+          "input_per_million": "20",
+          "output_per_million": "100",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": "20"
+        },
+        "kimi-k3.1-pro": {
+          "input_per_million": "13",
+          "output_per_million": "68",
+          "cache_read_per_million": "1.3",
+          "cache_write_per_million": "13"
+        },
+        "qwen-flash": {
+          "input_per_million": "0.15",
+          "output_per_million": "1.5",
+          "cache_read_per_million": "0.03",
+          "cache_write_per_million": "0.188",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.6"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "6"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.12"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.75"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "12"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "0.24"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.5"
+            }
+          ]
+        },
+        "qwen-flash-2025-07-28": {
+          "input_per_million": "0.15",
+          "output_per_million": "1.5",
+          "cache_read_per_million": "",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.6"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "6"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "12"
+            }
+          ]
+        },
+        "qwen-max": {
+          "input_per_million": "2.4",
+          "output_per_million": "9.6",
+          "cache_read_per_million": "0.48",
+          "cache_write_per_million": ""
+        },
+        "qwen-plus": {
+          "input_per_million": "0.8",
+          "output_per_million": "2",
+          "cache_read_per_million": "0.16",
+          "cache_write_per_million": "1",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2.4"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "20"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.48"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "3"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4.8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "48"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "0.96"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "6"
+            }
+          ]
+        },
+        "qwen-plus-2025-01-25": {
+          "input_per_million": "0.8",
+          "output_per_million": "2",
+          "cache_read_per_million": "",
+          "cache_write_per_million": ""
+        },
+        "qwen-plus-2025-04-28": {
+          "input_per_million": "0.8",
+          "output_per_million": "2",
+          "cache_read_per_million": "",
+          "cache_write_per_million": ""
+        },
+        "qwen-plus-2025-07-14": {
+          "input_per_million": "0.8",
+          "output_per_million": "2",
+          "cache_read_per_million": "",
+          "cache_write_per_million": ""
+        },
+        "qwen-plus-2025-12-01": {
+          "input_per_million": "0.8",
+          "output_per_million": "2",
+          "cache_read_per_million": "",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2.4"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "20"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4.8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "48"
+            }
+          ]
+        },
+        "qwen-plus-latest": {
+          "input_per_million": "0.8",
+          "output_per_million": "2",
+          "cache_read_per_million": "",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2.4"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "20"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4.8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "48"
+            }
+          ]
+        },
+        "qwen3-coder-flash": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "0.2",
+          "cache_write_per_million": "1.25",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "1.5"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "6"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.3"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "1.875"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2.5"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "10"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.5"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "3.125"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "5"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "25"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "6.25"
+            }
+          ]
+        },
+        "qwen3-coder-flash-2025-07-28": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "1.5"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "6"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2.5"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "10"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "5"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "25"
+            }
+          ]
+        },
+        "qwen3-vl-plus": {
+          "input_per_million": "1",
+          "output_per_million": "10",
+          "cache_read_per_million": "0.2",
+          "cache_write_per_million": "1.25",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "1.5"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "15"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.3"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "1.875"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "3"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "30"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.6"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "3.75"
+            }
+          ]
+        },
+        "qwen3.5-flash": {
+          "input_per_million": "0.2",
+          "output_per_million": "2",
+          "cache_read_per_million": "0.02",
+          "cache_write_per_million": "0.25",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.08"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "1"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "12"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "0.12"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.5"
+            }
+          ]
+        },
+        "qwen3.5-flash-2026-02-23": {
+          "input_per_million": "0.2",
+          "output_per_million": "2",
+          "cache_read_per_million": "",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "12"
+            }
+          ]
+        },
+        "qwen3.5-plus": {
+          "input_per_million": "0.8",
+          "output_per_million": "4.8",
+          "cache_read_per_million": "0.08",
+          "cache_write_per_million": "1",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "12"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.2"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2.5"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "24"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "0.4"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "5"
+            }
+          ]
+        },
+        "qwen3.5-plus-2026-02-15": {
+          "input_per_million": "0.8",
+          "output_per_million": "4.8",
+          "cache_read_per_million": "",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "12"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "24"
+            }
+          ]
+        },
+        "qwen3.5-plus-2026-04-20": {
+          "input_per_million": "0.8",
+          "output_per_million": "4.8",
+          "cache_read_per_million": "0.08",
+          "cache_write_per_million": "1",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "12"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "0.2"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "2.5"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "24"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "0.4"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "5"
+            }
+          ]
+        },
+        "qwen3.6-flash": {
+          "input_per_million": "1.2",
+          "output_per_million": "7.2",
+          "cache_read_per_million": "0.12",
+          "cache_write_per_million": "1.5",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4.8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "28.8"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "0.48"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "6"
+            }
+          ]
+        },
+        "qwen3.6-flash-2026-04-16": {
+          "input_per_million": "1.2",
+          "output_per_million": "7.2",
+          "cache_read_per_million": "",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4.8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "28.8"
+            }
+          ]
+        },
+        "qwen3.6-plus": {
+          "input_per_million": "2",
+          "output_per_million": "12",
+          "cache_read_per_million": "0.2",
+          "cache_write_per_million": "2.5",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "48"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "0.8"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "10"
+            }
+          ]
+        },
+        "qwen3.6-plus-2026-04-02": {
+          "input_per_million": "2",
+          "output_per_million": "12",
+          "cache_read_per_million": "",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "48"
+            }
+          ]
+        },
+        "qwen3.7-flash": {
+          "input_per_million": "0.2",
+          "output_per_million": "0.8",
+          "cache_read_per_million": "0.04",
+          "cache_write_per_million": "0.25",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.6"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "2.4"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.12"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.75"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4.8"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "0.24"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.5"
+            }
+          ]
+        },
+        "qwen3.7-flash-2026-07-15": {
+          "input_per_million": "0.2",
+          "output_per_million": "0.8",
+          "cache_read_per_million": "0.04",
+          "cache_write_per_million": "0.25",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.6"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "2.4"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.12"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.75"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "4.8"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "0.24"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.5"
+            }
+          ]
+        },
+        "qwen3.7-max": {
+          "input_per_million": "12",
+          "output_per_million": "36",
+          "cache_read_per_million": "2.4",
+          "cache_write_per_million": "15"
+        },
+        "qwen3.7-max-2026-05-20": {
+          "input_per_million": "12",
+          "output_per_million": "36",
+          "cache_read_per_million": "2.4",
+          "cache_write_per_million": "15"
+        },
+        "qwen3.7-max-2026-06-08": {
+          "input_per_million": "12",
+          "output_per_million": "36",
+          "cache_read_per_million": "2.4",
+          "cache_write_per_million": "15"
+        },
+        "qwen3.7-plus": {
+          "input_per_million": "2",
+          "output_per_million": "8",
+          "cache_read_per_million": "0.4",
+          "cache_write_per_million": "2.5",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "6"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "24"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.2"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "7.5"
+            }
+          ]
+        },
+        "qwen3.7-plus-2026-05-26": {
+          "input_per_million": "2",
+          "output_per_million": "8",
+          "cache_read_per_million": "0.4",
+          "cache_write_per_million": "2.5",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "6"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "24"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "1.2"
+            },
+            {
+              "component": "cache_write",
+              "period": "",
+              "context_min_tokens": 256000,
+              "amount_per_million": "7.5"
+            }
+          ]
+        },
+        "qwen3.8-flash": {
+          "input_per_million": "0.8",
+          "output_per_million": "2.7",
+          "cache_read_per_million": "0.1",
+          "cache_write_per_million": "1.25"
+        },
+        "qwen3.8-max": {
+          "input_per_million": "12",
+          "output_per_million": "36",
+          "cache_read_per_million": "1.5",
+          "cache_write_per_million": "15"
+        },
+        "qwen3.8-omni-flash": {
+          "input_per_million": "0.8",
+          "output_per_million": "2.7",
+          "cache_read_per_million": "0.1",
+          "cache_write_per_million": ""
+        },
+        "qwen4-max": {
+          "input_per_million": "10",
+          "output_per_million": "30",
+          "cache_read_per_million": "0.5",
+          "cache_write_per_million": "12.5"
+        }
+      }
+    },
+    "zai": {
+      "sources": [
+        "https://docs.bigmodel.cn/cn/guide/start/pricing"
+      ],
+      "models": {
+        "glm-4.7": {
+          "input_per_million": "2",
+          "output_per_million": "8",
+          "cache_read_per_million": "0.4",
+          "cache_write_per_million": "0",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "4"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "16"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.8"
+            }
+          ]
+        },
+        "glm-4.7-flash": {
+          "input_per_million": "0",
+          "output_per_million": "0",
+          "cache_read_per_million": "0",
+          "cache_write_per_million": "0"
+        },
+        "glm-4.5-air": {
+          "input_per_million": "0.8",
+          "output_per_million": "2",
+          "cache_read_per_million": "0.16",
+          "cache_write_per_million": "0",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "1.2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.24"
+            }
+          ]
+        },
+        "glm-4.5v": {
+          "input_per_million": "2",
+          "output_per_million": "6",
+          "cache_read_per_million": "0.4",
+          "cache_write_per_million": "0",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "4"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "12"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.8"
+            }
+          ]
+        },
+        "glm-5": {
+          "input_per_million": "4",
+          "output_per_million": "18",
+          "cache_read_per_million": "1",
+          "cache_write_per_million": "0",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "6"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "22"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "1.5"
+            }
+          ]
+        },
+        "glm-5.1": {
+          "input_per_million": "6",
+          "output_per_million": "24",
+          "cache_read_per_million": "1.3",
+          "cache_write_per_million": "0",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "28"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "2"
+            }
+          ]
+        },
+        "glm-5.2": {
+          "input_per_million": "8",
+          "output_per_million": "28",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": "0"
+        },
+        "glm-5.3": {
+          "input_per_million": "8",
+          "output_per_million": "28",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": "0"
+        },
+        "glm-5.3-flash": {
+          "input_per_million": "0.8",
+          "output_per_million": "2.8",
+          "cache_read_per_million": "0.23",
+          "cache_write_per_million": "0"
+        },
+        "glm-5.4": {
+          "input_per_million": "8",
+          "output_per_million": "28",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": "0"
+        },
+        "glm-5v-turbo": {
+          "input_per_million": "5",
+          "output_per_million": "22",
+          "cache_read_per_million": "1.2",
+          "cache_write_per_million": "0",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "7"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "26"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "1.8"
+            }
+          ]
+        }
+      }
+    },
+    "volcengine": {
+      "sources": [
+        "https://www.volcengine.com/docs/82379/1544106"
+      ],
+      "models": {
+        "doubao-seed-2-0-pro-260215": {
+          "input_per_million": "3.2",
+          "output_per_million": "16",
+          "cache_read_per_million": "0.64",
+          "cache_write_per_million": "0",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "4.8"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "24"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 32000,
+              "amount_per_million": "0.96"
+            },
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "9.6"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "48"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 128000,
+              "amount_per_million": "1.92"
+            }
+          ]
+        },
+        "doubao-seed-2-1-lite-260915": {
+          "input_per_million": "0.8",
+          "output_per_million": "2.7",
+          "cache_read_per_million": "0.16",
+          "cache_write_per_million": "0"
+        },
+        "doubao-seed-2-1-pro-260628": {
+          "input_per_million": "6",
+          "output_per_million": "30",
+          "cache_read_per_million": "1.2",
+          "cache_write_per_million": "0"
+        },
+        "doubao-seed-2-1-pro-260915": {
+          "input_per_million": "6",
+          "output_per_million": "30",
+          "cache_read_per_million": "1.2",
+          "cache_write_per_million": "0"
+        },
+        "doubao-seed-2-1-turbo-260628": {
+          "input_per_million": "3",
+          "output_per_million": "15",
+          "cache_read_per_million": "0.6",
+          "cache_write_per_million": "0"
+        }
+      }
+    },
+    "tencent": {
+      "sources": [
+        "https://cloud.tencent.com/document/product/1823/130055"
+      ],
+      "models": {
+        "deepseek-v4-pro": {
+          "input_per_million": "12",
+          "output_per_million": "24",
+          "cache_read_per_million": "1",
+          "cache_write_per_million": ""
+        },
+        "deepseek-v4-pro-0813": {
+          "input_per_million": "4.5",
+          "output_per_million": "13.5",
+          "cache_read_per_million": "0.15",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "9"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "27"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.3"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "days": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5
+                ],
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "days": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5
+                ],
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        },
+        "deepseek-v4-pro-202606": {
+          "input_per_million": "4.5",
+          "output_per_million": "13.5",
+          "cache_read_per_million": "0.15",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "9"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "27"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.3"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "days": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5
+                ],
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "days": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5
+                ],
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        },
+        "deepseek-v4.1-flash": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "0.02",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "2"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.04"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "days": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5
+                ],
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "days": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5
+                ],
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        },
+        "deepseek-v4.1-flash-1017": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "0.02",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "2"
+            },
+            {
+              "component": "output",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "8"
+            },
+            {
+              "component": "cache_read",
+              "period": "peak",
+              "context_min_tokens": 0,
+              "amount_per_million": "0.04"
+            }
+          ],
+          "peak_hours": {
+            "timezone": "Asia/Shanghai",
+            "windows": [
+              {
+                "days": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5
+                ],
+                "start": "09:00",
+                "end": "12:00"
+              },
+              {
+                "days": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5
+                ],
+                "start": "14:00",
+                "end": "18:00"
+              }
+            ]
+          }
+        },
+        "glm-5.2": {
+          "input_per_million": "8",
+          "output_per_million": "28",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": ""
+        },
+        "glm-5.3": {
+          "input_per_million": "8",
+          "output_per_million": "28",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": ""
+        },
+        "glm-5.3-flash": {
+          "input_per_million": "0.8",
+          "output_per_million": "2.8",
+          "cache_read_per_million": "0.23",
+          "cache_write_per_million": ""
+        },
+        "glm-5.3-flashx": {
+          "input_per_million": "2",
+          "output_per_million": "7",
+          "cache_read_per_million": "0.57",
+          "cache_write_per_million": ""
+        },
+        "glm-5.4": {
+          "input_per_million": "8",
+          "output_per_million": "28",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": ""
+        },
+        "hy3": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "0.25",
+          "cache_write_per_million": ""
+        },
+        "hy4": {
+          "input_per_million": "6",
+          "output_per_million": "18",
+          "cache_read_per_million": "0.3",
+          "cache_write_per_million": ""
+        },
+        "hy4-flash": {
+          "input_per_million": "0.5",
+          "output_per_million": "2",
+          "cache_read_per_million": "0.02",
+          "cache_write_per_million": ""
+        },
+        "kimi-k2.6": {
+          "input_per_million": "6.5",
+          "output_per_million": "27",
+          "cache_read_per_million": "1.1",
+          "cache_write_per_million": ""
+        },
+        "kimi-k2.7-code": {
+          "input_per_million": "6.5",
+          "output_per_million": "27",
+          "cache_read_per_million": "1.3",
+          "cache_write_per_million": ""
+        },
+        "kimi-k2.7-code-highspeed": {
+          "input_per_million": "13",
+          "output_per_million": "54",
+          "cache_read_per_million": "2.6",
+          "cache_write_per_million": ""
+        },
+        "kimi-k2.8-preview": {
+          "input_per_million": "6.5",
+          "output_per_million": "27",
+          "cache_read_per_million": "1.7",
+          "cache_write_per_million": ""
+        },
+        "kimi-k3": {
+          "input_per_million": "20",
+          "output_per_million": "100",
+          "cache_read_per_million": "2",
+          "cache_write_per_million": "20"
+        },
+        "kimi-k3.1-pro": {
+          "input_per_million": "13",
+          "output_per_million": "68",
+          "cache_read_per_million": "1.3",
+          "cache_write_per_million": "13"
+        },
+        "kimi-k3.1-pro-highspeed": {
+          "input_per_million": "26",
+          "output_per_million": "136",
+          "cache_read_per_million": "1.3",
+          "cache_write_per_million": "26"
+        },
+        "minimax-m3": {
+          "input_per_million": "2.1",
+          "output_per_million": "8.4",
+          "cache_read_per_million": "0.42",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 512000,
+              "amount_per_million": "4.2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 512000,
+              "amount_per_million": "16.8"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 512000,
+              "amount_per_million": "0.84"
+            }
+          ]
+        },
+        "minimax-m3.1-flash": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "0.1",
+          "cache_write_per_million": ""
+        },
+        "minimax-m4": {
+          "input_per_million": "5",
+          "output_per_million": "20",
+          "cache_read_per_million": "0.3",
+          "cache_write_per_million": ""
+        }
+      }
+    },
+    "minimax": {
+      "sources": [
+        "https://platform.minimax.cn/docs/pricing/overview"
+      ],
+      "models": {
+        "MiniMax-M3": {
+          "input_per_million": "2.1",
+          "output_per_million": "8.4",
+          "cache_read_per_million": "0.42",
+          "cache_write_per_million": "",
+          "rates": [
+            {
+              "component": "input",
+              "period": "",
+              "context_min_tokens": 512000,
+              "amount_per_million": "4.2"
+            },
+            {
+              "component": "output",
+              "period": "",
+              "context_min_tokens": 512000,
+              "amount_per_million": "16.8"
+            },
+            {
+              "component": "cache_read",
+              "period": "",
+              "context_min_tokens": 512000,
+              "amount_per_million": "0.84"
+            }
+          ]
+        },
+        "MiniMax-M3.1-Flash": {
+          "input_per_million": "1",
+          "output_per_million": "4",
+          "cache_read_per_million": "0.1",
+          "cache_write_per_million": ""
+        }
+      }
+    }
+  }
+}

@@ -206,6 +206,40 @@ func TestCatalogCacheKeyByCredential(t *testing.T) {
 	}
 }
 
+// TestCatalogCacheKeyByBearerCredential 断言 bearer 模式的凭据状态也进入缓存键：
+// 凭据停用后目录必须重新解析凭据并失败，不得命中旧目录。
+func TestCatalogCacheKeyByBearerCredential(t *testing.T) {
+	allowLoopbackUpstreams(t)
+	store := newUpstreamTestStore(t)
+	credID := mustCreateUpstreamCredential(t, store, true,
+		model.SecretItem{Key: "api_key", Value: "ghp_token", Location: model.SecretLocationHeader})
+	up := startCatalogUpstream(t, newPagedSDKUpstream([]string{"alpha"}, 1000, 0), 0)
+	g := NewGateway(store)
+	srv := newCatalogServer(18, "git", up.url, credID)
+	srv.AuthMode = "bearer"
+	scope := newCatalogScope(srv)
+
+	if _, err := g.fetchCatalog(context.Background(), srv, scope); err != nil {
+		t.Fatalf("fetchCatalog (bearer credential): %v", err)
+	}
+	if got := up.listCalls.Load(); got != 1 {
+		t.Fatalf("upstream tools/list calls = %d, want 1", got)
+	}
+	if _, err := store.UpdateCredential(context.Background(), credID, map[string]any{"enabled": false}); err != nil {
+		t.Fatalf("disable credential: %v", err)
+	}
+	entry, err := g.fetchCatalog(context.Background(), srv, scope)
+	if err == nil {
+		t.Fatal("fetchCatalog succeeded with a disabled bearer credential")
+	}
+	if got := entry.outcomes[srv.Name]; got != "unauthorized" {
+		t.Errorf("outcome = %q, want unauthorized", got)
+	}
+	if got := up.listCalls.Load(); got != 1 {
+		t.Errorf("upstream tools/list calls = %d, want 1 (cache must miss after credential change)", got)
+	}
+}
+
 // TestCatalogConcurrencyAndTTL 断言 maxCatalogConcurrency 生效、ttl_ms 小于 60s 时提前过期。
 func TestCatalogConcurrencyAndTTL(t *testing.T) {
 	t.Run("concurrency", func(t *testing.T) {
@@ -332,6 +366,24 @@ func TestFetchCatalogOutcomeKinds(t *testing.T) {
 		entry, err := g.fetchCatalog(context.Background(), srv, newCatalogScope(srv))
 		if err == nil {
 			t.Fatal("fetchCatalog succeeded with a disabled credential")
+		}
+		if got := entry.outcomes[srv.Name]; got != "unauthorized" {
+			t.Errorf("outcome = %q, want unauthorized", got)
+		}
+	})
+
+	t.Run("upstream rejects credentials", func(t *testing.T) {
+		allowLoopbackUpstreams(t)
+		store := newUpstreamTestStore(t)
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer up.Close()
+		g := NewGateway(store)
+		srv := newCatalogServer(17, "git", up.URL, 0)
+		entry, err := g.fetchCatalog(context.Background(), srv, newCatalogScope(srv))
+		if err == nil {
+			t.Fatal("fetchCatalog succeeded against a 401 upstream")
 		}
 		if got := entry.outcomes[srv.Name]; got != "unauthorized" {
 			t.Errorf("outcome = %q, want unauthorized", got)

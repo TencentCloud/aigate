@@ -62,7 +62,27 @@ type Decision struct {
 	RetryAfter time.Duration // 向上取整到整秒、≥1s 的剩余窗口
 }
 
-// Limiter 是限流引擎接口；Reserve 的所有 scope 必须全检查后再原子写入。
+// ParallelScope 是一个并发租约计数桶；Key 为不含前缀的桶标识（Redis 实现会加
+// KeyPrefix+"conc:" 前缀），Limit<=0 表示忽略该 scope。
+type ParallelScope struct {
+	Key   string
+	Limit int
+	Class string
+}
+
+// ParallelDecision 是一次 AcquireParallel 的结论。
+type ParallelDecision struct {
+	Allowed bool
+	Scope   string // 拒绝时命中的 ParallelScope.Key（不含前缀）
+	Class   string // 拒绝时命中的 ParallelScope.Class
+	Limit   int
+	Used    int // 拒绝时命中 scope 的当前活跃租约数
+}
+
+// ParallelLeaseTTL 是并发租约的有效期：成功占用后在 now+ParallelLeaseTTL 过期。
+const ParallelLeaseTTL = 60 * time.Second
+
+// Limiter 是限流引擎接口；Reserve 与 AcquireParallel 的所有 scope 必须全检查后再原子写入。
 type Limiter interface {
 	// Reserve 一次检查并占用；now 由调用方注入（内存实现用它推进窗口，Redis 实现忽略）。
 	Reserve(ctx context.Context, scopes []Scope, tpmTokens int, now time.Time) (Decision, error)
@@ -71,6 +91,13 @@ type Limiter interface {
 	// Snapshot 返回各 scope 当前窗口已用量；不创建/不修改桶，null 窗口视为 0。
 	// map 的 key 是 Scope.Key；缺失的 key 按 0 处理（实现可省略或写 0，调用方统一查询）。
 	Snapshot(ctx context.Context, scopes []Scope, now time.Time) (map[string]int64, error)
+	// AcquireParallel 原子地清理过期租约、检查并在全部 scope 上占用 leaseID；
+	// 任一 scope 当前活跃租约数 >= Limit 时拒绝且不占用任何 scope，Limit<=0 的 scope 忽略。
+	AcquireParallel(ctx context.Context, scopes []ParallelScope, leaseID string, now time.Time) (ParallelDecision, error)
+	// RefreshParallel 把已存在的租约续期到 now+ParallelLeaseTTL；未占用的 scope 不新建租约。
+	RefreshParallel(ctx context.Context, scopes []ParallelScope, leaseID string, now time.Time) error
+	// ReleaseParallel 移除租约；未占用的 scope 视为成功。
+	ReleaseParallel(ctx context.Context, scopes []ParallelScope, leaseID string) error
 	// Close 释放实现持有的资源。
 	Close() error
 }

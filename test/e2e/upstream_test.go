@@ -40,6 +40,12 @@ const anthropicNonStreamBody = `{"id":"msg_mock","type":"message","role":"assist
 const imageGenerationsBody = `{"created":1,"data":[{"b64_json":"aGVsbG8gZnJvbSBtb2Nr"}]` +
 	`,"usage":{"input_tokens":25}}`
 
+// rerankBody 是 Cohere 兼容重排形状的固定响应：model 由网关回显为下游名，
+// usage.total_tokens 与 cost 用于验证重排计费口径（search_units 不入库、不计价）。
+const rerankBody = `{"id":"rerank-mock","model":"e2e-rerank-model","results":[` +
+	`{"index":0,"relevance_score":0.9,"document":{"text":"a gateway"}}],` +
+	`"usage":{"search_units":1,"total_tokens":18,"cost":0.25}}`
+
 // openAIStreamChunks 是 OpenAI 型 SSE 的 3 个 data 分片：2 个 content + 1 个带 usage。
 var openAIStreamChunks = []string{
 	`{"id":"chatcmpl-mock","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant",` +
@@ -103,6 +109,7 @@ func newUpstreamMock(kind upstreamKind) *upstreamMock {
 	case kindOpenAI:
 		mux.HandleFunc("/v1/chat/completions", m.handleOpenAI)
 		mux.HandleFunc("/v1/images/generations", m.handleImages)
+		mux.HandleFunc("/v1/rerank", m.handleRerank)
 	case kindAnthropic:
 		mux.HandleFunc("/v1/messages", m.handleAnthropic)
 	}
@@ -176,6 +183,21 @@ func (m *upstreamMock) handleImages(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprint(w, imageGenerationsBody)
+}
+
+// handleRerank 响应 POST /v1/rerank：记录请求并回固定重排响应体
+// （路径精确匹配，其它路径落到 mux 的 404）。
+func (m *upstreamMock) handleRerank(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	m.record(r, body)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, rerankBody)
 }
 
 func (m *upstreamMock) handleAnthropic(w http.ResponseWriter, r *http.Request) {

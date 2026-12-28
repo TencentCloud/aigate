@@ -14,15 +14,16 @@
 package proxy_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/model"
 	"aigate/internal/proxy"
 
@@ -210,7 +211,7 @@ func TestResponseState_StorageDisabledByConfig(t *testing.T) {
 
 	t.Run("explicit store:true is rejected with 400", func(t *testing.T) {
 		resp := e.postResponses(t, token, `{"model":"mock-a","input":"hi","store":true}`)
-		assertErrorResponse(t, resp, http.StatusBadRequest, responsesStorageDisabledMessage)
+		assertResponsesError(t, resp, http.StatusBadRequest, responsesStorageDisabledMessage)
 	})
 
 	t.Run("stateful fields are rejected while disabled", func(t *testing.T) {
@@ -219,7 +220,7 @@ func TestResponseState_StorageDisabledByConfig(t *testing.T) {
 			`{"model":"mock-a","input":"hi","conversation":"conv_1"}`,
 		} {
 			resp := e.postResponses(t, token, body)
-			assertErrorResponse(t, resp, http.StatusBadRequest, responsesStatefulDisabledMessage)
+			assertResponsesError(t, resp, http.StatusBadRequest, responsesStatefulDisabledMessage)
 		}
 	})
 
@@ -251,7 +252,7 @@ func TestResponseState_InvalidStoreRejected(t *testing.T) {
 				`{"model":"mock-a","input":"hi","store":1}`,
 			} {
 				resp := e.postResponses(t, token, body)
-				assertErrorResponse(t, resp, http.StatusBadRequest, invalidStoreMessage)
+				assertResponsesError(t, resp, http.StatusBadRequest, invalidStoreMessage)
 			}
 			if calls := e.rec.Calls(); calls != 0 {
 				t.Fatalf("upstream calls = %d, want 0", calls)
@@ -318,6 +319,68 @@ func TestResponseState_PreviousResponseIDContinues(t *testing.T) {
 	if !strings.Contains(string(rows[1].Items), "turn one question") ||
 		!strings.Contains(string(rows[1].Items), "turn two question") {
 		t.Fatalf("second row must snapshot the whole conversation, got %s", rows[1].Items)
+	}
+}
+
+// TestResponseState_MultiTurnSnapshotDoesNotDuplicateHistory：多轮 previous_response_id 续接后，
+// 每行的 items 快照只能保存一份历史（上一轮快照 + 本轮输入 + 本轮输出），必须线性增长。
+// 回归点：prepareResponsesState 已把历史拼进 reqBody["input"]，快照若再前置 history 就会重复两份，
+// 第 N 轮快照量约 2^N-2，逐轮指数膨胀。
+func TestResponseState_MultiTurnSnapshotDoesNotDuplicateHistory(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, responsesAnswerBody("reply")))
+	m := mustCreateProviderModel(t, e.store, newProviderModel("mock-a", e.upstream.URL))
+	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
+
+	const turns = 5
+	markers := make([]string, 0, turns)
+	prevID := ""
+	for i := 1; i <= turns; i++ {
+		marker := fmt.Sprintf("turn-%d-marker", i)
+		markers = append(markers, marker)
+		body := fmt.Sprintf(`{"model":"mock-a","input":%q`, marker)
+		if prevID != "" {
+			body += fmt.Sprintf(`,"previous_response_id":%q`, prevID)
+		}
+		body += "}"
+
+		resp := e.postResponses(t, token, body)
+		assertStatus(t, resp, http.StatusOK)
+		id, _ := decodeResponsesBody(t, readBody(t, resp))["id"].(string)
+		if id == "" {
+			t.Fatalf("turn %d response missing id", i)
+		}
+		prevID = id
+
+		rows := waitStoredResponses(t, e, i)
+		var (
+			stored []byte
+			found  bool
+		)
+		for _, row := range rows {
+			if row.ID == id {
+				stored = row.Items
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("turn %d row %q not persisted", i, id)
+		}
+		var items []any
+		if err := json.Unmarshal(stored, &items); err != nil {
+			t.Fatalf("turn %d decode items snapshot: %v (raw=%s)", i, err, stored)
+		}
+		// 每轮净增一条本轮输入与一条本轮输出：第 i 轮应为 2*i 条，不能重复历史。
+		if want := 2 * i; len(items) != want {
+			t.Fatalf("turn %d snapshot has %d items, want %d (history duplicated? raw=%s)",
+				i, len(items), want, stored)
+		}
+		for _, marker := range markers {
+			if got := strings.Count(string(stored), marker); got != 1 {
+				t.Fatalf("turn %d snapshot contains %q %d times, want exactly once (raw=%s)",
+					i, marker, got, stored)
+			}
+		}
 	}
 }
 
@@ -398,7 +461,7 @@ func TestResponseState_BothIDAndConversationRejected(t *testing.T) {
 
 	resp := e.postResponses(t, token,
 		`{"model":"mock-a","input":"hi","previous_response_id":"resp_x","conversation":"conv_1"}`)
-	assertErrorResponse(t, resp, http.StatusBadRequest, responsesMutuallyExclusiveMessage)
+	assertResponsesError(t, resp, http.StatusBadRequest, responsesMutuallyExclusiveMessage)
 
 	if calls := e.rec.Calls(); calls != 0 {
 		t.Fatalf("upstream calls = %d, want 0 (rejected request must not be forwarded)", calls)
@@ -445,7 +508,7 @@ func TestResponseState_ExpiredIs404(t *testing.T) {
 
 	// previous_response_id 点查已清理的行 → 404。
 	resp := e.postResponses(t, token, `{"model":"mock-a","input":"hi","previous_response_id":"`+firstID+`"}`)
-	assertErrorResponse(t, resp, http.StatusNotFound, responsesNotFoundMessage)
+	assertResponsesError(t, resp, http.StatusNotFound, responsesNotFoundMessage)
 	// 会话没有可用行不等于错误：这是一段新会话，正常放行（本任务不提供建会话端点）。
 	fresh := e.postResponses(t, token, `{"model":"mock-a","input":"hi","conversation":"conv-never-existed"}`)
 	assertStatus(t, fresh, http.StatusOK)
@@ -460,9 +523,7 @@ func TestResponseState_ExpiredIs404(t *testing.T) {
 // 且保留期 ≤ 0 时不启动（= 永不清理）。
 func TestResponseState_RetentionLoopPrunes(t *testing.T) {
 	store, _ := newTestStore(t)
-	usage := proxy.NewUsageWriter(store, 0, nil)
-	usage.Start()
-	t.Cleanup(func() { usage.Stop(context.Background()) })
+	usage := accounting.NewRecorder(store, nil)
 
 	seed := func(id string) {
 		if err := store.CreateResponseState(ctx(), &model.ResponseState{
@@ -488,9 +549,7 @@ func TestResponseState_RetentionLoopPrunes(t *testing.T) {
 	t.Run("zero retention keeps rows", func(t *testing.T) {
 		// 独立 store：零保留期的语义要在干净库上验证，不与前一个子用例的行/循环相互影响。
 		zeroStore, _ := newTestStore(t)
-		zeroUsage := proxy.NewUsageWriter(zeroStore, 0, nil)
-		zeroUsage.Start()
-		t.Cleanup(func() { zeroUsage.Stop(context.Background()) })
+		zeroUsage := accounting.NewRecorder(zeroStore, nil)
 		old := time.Now().UTC().Add(-30 * 24 * time.Hour)
 		if err := zeroStore.CreateResponseState(ctx(), &model.ResponseState{
 			ID:           "resp_old_keep",

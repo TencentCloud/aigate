@@ -15,13 +15,20 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"aigate/internal/accounting"
 	"aigate/internal/model"
+	"aigate/internal/provider"
 )
 
 // mustJSONMap 把 JSON 文本解析为 map（测试辅助）。
@@ -340,9 +347,16 @@ func TestMessagesStreamConverter_ThinkingTextAndCustomTool(t *testing.T) {
 	tools := newMessagesToolContext(map[string]any{"tools": []any{
 		map[string]any{"type": "custom", "name": "apply_patch"},
 	}}, false)
-	c := newMessagesStreamConverter(tools, "claude", "resp_1", true)
+	meta := newResponsesMeta(map[string]any{
+		"instructions":        "be brief",
+		"temperature":         0.25,
+		"top_p":               0.75,
+		"parallel_tool_calls": false,
+		"metadata":            map[string]any{"trace": "messages"},
+	}, "resp_1", "claude", true)
+	c := newMessagesStreamConverter(tools, meta)
 	events := pushAll(t, c,
-		`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":5}}}`,
+		`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":3}}}`,
 		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
 		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think"}}`,
 		`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG"}}`,
@@ -361,7 +375,32 @@ func TestMessagesStreamConverter_ThinkingTextAndCustomTool(t *testing.T) {
 	if types[0] != "response.created" || types[len(types)-1] != "response.completed" {
 		t.Fatalf("event order = %v", types)
 	}
+	for i, ev := range events {
+		if got, _ := ev["sequence_number"].(float64); got != float64(i) {
+			t.Fatalf("event %d sequence_number = %v, want %d", i, ev["sequence_number"], i)
+		}
+		assertResponsesContract(t, "event", ev)
+	}
+	created, _ := events[0]["response"].(map[string]any)
+	for key, want := range map[string]any{
+		"id":                  "resp_1",
+		"model":               "claude",
+		"store":               true,
+		"instructions":        "be brief",
+		"temperature":         0.25,
+		"top_p":               0.75,
+		"parallel_tool_calls": false,
+		"metadata":            map[string]any{"trace": "messages"},
+	} {
+		if !reflect.DeepEqual(created[key], want) {
+			t.Fatalf("response.created[%q] = %#v, want %#v", key, created[key], want)
+		}
+	}
 	resp := c.terminal
+	assertResponsesContract(t, "response", resp)
+	if resp["id"] != "resp_1" || resp["model"] != "claude" || resp["instructions"] != "be brief" {
+		t.Fatalf("terminal echo fields = %v", resp)
+	}
 	output := resp["output"].([]any)
 	if len(output) != 3 {
 		t.Fatalf("output = %v", output)
@@ -379,8 +418,12 @@ func TestMessagesStreamConverter_ThinkingTextAndCustomTool(t *testing.T) {
 		t.Fatalf("custom tool call = %v", call)
 	}
 	usage := resp["usage"].(map[string]any)
-	if usage["input_tokens"] != 15 || usage["output_tokens"] != 7 {
+	details := usage["input_tokens_details"].(map[string]any)
+	if usage["input_tokens"] != 18 || usage["output_tokens"] != 7 || usage["total_tokens"] != 25 {
 		t.Fatalf("usage = %v", usage)
+	}
+	if details["cached_tokens"] != 5 || details["cache_write_tokens"] != 3 {
+		t.Fatalf("input_tokens_details = %v", details)
 	}
 	if u := c.providerUsage(); u == nil || u.CompletionTokens != 7 {
 		t.Fatalf("provider usage = %+v", u)
@@ -392,34 +435,54 @@ func TestMessagesStreamConverter_ThinkingTextAndCustomTool(t *testing.T) {
 func TestMessagesStreamConverter_Terminals(t *testing.T) {
 	tools := newMessagesToolContext(map[string]any{"tools": []any{map[string]any{"type": "function", "name": "shell"}}}, false)
 	cases := []struct {
-		name     string
-		events   []string
-		wantType string
-		wantCode string
+		name       string
+		events     []string
+		wantType   string
+		wantStatus string
+		wantCode   string
+		wantReason string
 	}{
 		{"max tokens", []string{
 			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}`,
 			`{"type":"content_block_stop","index":0}`,
 			`{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}`,
 			`{"type":"message_stop"}`,
-		}, "response.incomplete", ""},
+		}, "response.incomplete", "incomplete", "", "max_output_tokens"},
+		{"refusal", []string{
+			`{"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"sorry"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"message_delta","delta":{"stop_reason":"refusal"}}`,
+			`{"type":"message_stop"}`,
+		}, "response.incomplete", "incomplete", "", "content_filter"},
 		{"broken tool", []string{
 			`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"shell"}}`,
 			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":"}}`,
 			`{"type":"content_block_stop","index":0}`,
 			`{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`,
 			`{"type":"message_stop"}`,
-		}, "response.failed", "invalid_upstream_response"},
-		{"empty", []string{`{"type":"message_start","message":{}}`, `{"type":"message_stop"}`}, "response.failed", "empty_response"},
-		{"error event", []string{`{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`}, "response.failed", "overloaded_error"},
+		}, "response.failed", "failed", "invalid_upstream_response", ""},
+		{"empty", []string{`{"type":"message_start","message":{}}`, `{"type":"message_stop"}`}, "response.failed", "failed", "empty_response", ""},
+		{"error event", []string{`{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`}, "response.failed", "failed", "overloaded_error", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newMessagesStreamConverter(tools, "m", "resp", false)
+			c := newMessagesStreamConverter(tools, newResponsesMeta(nil, "resp", "m", false))
 			events := pushAll(t, c, tc.events...)
+			for i, ev := range events {
+				if got, _ := ev["sequence_number"].(float64); got != float64(i) {
+					t.Fatalf("event %d sequence_number = %v, want %d", i, ev["sequence_number"], i)
+				}
+				assertResponsesContract(t, "event", ev)
+			}
 			last := events[len(events)-1]
 			if last["type"] != tc.wantType {
 				t.Fatalf("terminal = %v, want %s", eventTypes(events), tc.wantType)
+			}
+			resp := c.terminal
+			assertResponsesContract(t, "response", resp)
+			if resp["status"] != tc.wantStatus {
+				t.Fatalf("terminal status = %v, want %s", resp["status"], tc.wantStatus)
 			}
 			if tc.wantCode != "" {
 				errObj := last["response"].(map[string]any)["error"].(map[string]any)
@@ -427,14 +490,23 @@ func TestMessagesStreamConverter_Terminals(t *testing.T) {
 					t.Fatalf("error = %v, want code %s", errObj, tc.wantCode)
 				}
 			}
+			if tc.wantReason != "" {
+				details, _ := resp["incomplete_details"].(map[string]any)
+				if details["reason"] != tc.wantReason {
+					t.Fatalf("incomplete_details = %v, want reason %s", resp["incomplete_details"], tc.wantReason)
+				}
+			}
 		})
 	}
 
-	c := newMessagesStreamConverter(tools, "m", "resp", false)
+	c := newMessagesStreamConverter(tools, newResponsesMeta(nil, "resp", "m", false))
 	pushAll(t, c, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"a"}}`)
 	events := streamEvents(t, c.interrupt("upstream stream idle timeout"))
 	if last := events[len(events)-1]; last["type"] != "response.failed" {
 		t.Fatalf("interrupt terminal = %v", eventTypes(events))
+	}
+	for _, ev := range events {
+		assertResponsesContract(t, "event", ev)
 	}
 	if c.interrupt("again") != nil {
 		t.Fatal("interrupt after a terminal must be a no-op")
@@ -518,5 +590,69 @@ func TestAnthropicImageBlock_WebPBecomesPNG(t *testing.T) {
 	data, _ := base64.StdEncoding.DecodeString(src["data"].(string))
 	if src["media_type"] != "image/png" || !bytes.HasPrefix(data, []byte("\x89PNG")) {
 		t.Fatalf("media_type = %v, want PNG bytes", src["media_type"])
+	}
+}
+
+// TestResponsesBackgroundMessagesReusesRequestMeta：后台 messages 路径必须复用请求开始时
+// 固定的 meta（created_at / 回显字段），而不是在终态落库时重新构造。
+func TestResponsesBackgroundMessagesReusesRequestMeta(t *testing.T) {
+	provider.SetAllowPrivateUpstreams(true)
+	t.Cleanup(func() { provider.SetAllowPrivateUpstreams(false) })
+
+	stream := "" +
+		"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(stream))
+	}))
+	defer upstream.Close()
+
+	store := newFallbackKindStore(t)
+	ctx := context.Background()
+	const respID = "resp_bgmeta000000000000000000000000"
+	if err := store.CreateResponseState(ctx, &model.ResponseState{
+		ID: respID, OwnerUserID: 1, OwnerAPIKeyID: 1, Status: model.ResponseStateStatusQueued,
+	}); err != nil {
+		t.Fatalf("create response state: %v", err)
+	}
+
+	reqBody := map[string]any{"model": "claude-bg", "input": "hello", "stream": true, "instructions": "keep me"}
+	meta := newResponsesMeta(reqBody, respID, "claude-bg", true)
+	meta.CreatedAt = 1234567890
+	bg := &responsesBackgroundRequest{
+		key:            &model.APIKey{ID: 1, UserID: 1},
+		resolved:       &model.Resolved{ModelID: "claude-bg", URL: upstream.URL},
+		state:          &responsesStatefulInput{store: true},
+		respID:         respID,
+		requestedModel: "claude-bg",
+		meta:           meta,
+		reqBody:        reqBody,
+		customHeaders:  map[string]string{},
+	}
+	usage := accounting.NewRecorder(store, nil)
+	h := &Handler{store: store, usage: usage}
+	h.runResponseBackgroundMessages(ctx, ctx, bg, time.Now())
+
+	row, err := store.GetResponseState(ctx, respID)
+	if err != nil {
+		t.Fatalf("load response state: %v", err)
+	}
+	if row.Status != model.ResponseStateStatusCompleted {
+		t.Fatalf("status = %q, want completed", row.Status)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(row.ResponseBody, &resp); err != nil {
+		t.Fatalf("decode stored response %q: %v", row.ResponseBody, err)
+	}
+	if got, _ := resp["created_at"].(float64); int64(got) != meta.CreatedAt {
+		t.Fatalf("stored created_at = %v, want request meta created_at %d", resp["created_at"], meta.CreatedAt)
+	}
+	if resp["instructions"] != "keep me" {
+		t.Fatalf("stored instructions = %v, want request meta instructions", resp["instructions"])
 	}
 }

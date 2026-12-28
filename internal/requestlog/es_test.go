@@ -573,8 +573,8 @@ func TestES_InitCreatesMapping(t *testing.T) {
 	want := map[string]string{
 		"id": "keyword", "created_at": "date_nanos",
 		"method": "keyword", "path": "keyword", "model": "keyword",
-		"api_key_hash": "keyword", "status_code": "integer",
-		"latency_ms": "integer", "stream": "boolean", "truncated": "boolean",
+		"api_key_hash": "keyword", "provider_model_id": "long", "status_code": "integer",
+		"latency_ms": "integer", "ttft_ms": "integer", "stream": "boolean", "truncated": "boolean",
 		"request_body": "text", "response_body": "text",
 		"request_headers": "text", "response_headers": "text", "error": "text",
 	}
@@ -674,7 +674,7 @@ func TestES_SearchFilters(t *testing.T) {
 	base := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
 	e1 := makeEntry("s1", base.Add(time.Hour))
 	e2 := makeEntry("s2", base.Add(2*time.Hour))
-	e2.Model, e2.StatusCode, e2.LatencyMS, e2.Stream = "m-special", 429, 250, true
+	e2.Model, e2.StatusCode, e2.LatencyMS, e2.TTFTMS, e2.Stream = "m-special", 429, 250, 17, true
 	e3 := makeEntry("s3", base.Add(3*time.Hour))
 	if err := p.Write(ctx, []requestlog.Entry{e1, e2, e3}); err != nil {
 		t.Fatalf("Write 失败：%v", err)
@@ -696,7 +696,7 @@ func TestES_SearchFilters(t *testing.T) {
 		t.Errorf("默认排序 IDs = %v，期望 [s3 s2 s1]", gotIDs)
 	}
 	row := all.Rows[1] // s2
-	if row.Model != "m-special" || row.StatusCode != 429 || row.LatencyMS != 250 || !row.Stream ||
+	if row.Model != "m-special" || row.StatusCode != 429 || row.LatencyMS != 250 || row.TTFTMS != 17 || !row.Stream ||
 		!row.CreatedAt.Equal(e2.CreatedAt) || row.APIKeyHash != e2.APIKeyHash {
 		t.Errorf("_source → Row 字段映射不一致：%+v", row)
 	}
@@ -862,7 +862,7 @@ func TestES_SearchFilters(t *testing.T) {
 		t.Error("track_total_hits 应为 true")
 	}
 	wantCols := []string{"id", "created_at", "method", "path", "model", "api_key_hash",
-		"status_code", "latency_ms", "stream", "error", "truncated"}
+		"provider_model_id", "status_code", "latency_ms", "ttft_ms", "stream", "error", "truncated"}
 	for _, col := range wantCols {
 		if !slices.Contains(body.Source, col) {
 			t.Errorf("_source 缺少列 %s：%v", col, body.Source)
@@ -872,6 +872,82 @@ func TestES_SearchFilters(t *testing.T) {
 		if slices.Contains(body.Source, col) {
 			t.Errorf("_source 不应包含正文列 %s", col)
 		}
+	}
+}
+
+// TestES_ProviderModelIDRoundTripAndFilter：写入的 ProviderModelID 经 _source 回读
+// 保持不变（Row 与 Get 的 Entry），且 Query.ProviderModelID 映射为 provider_model_id term 过滤。
+func TestES_ProviderModelIDRoundTripAndFilter(t *testing.T) {
+	m := newMockES(t)
+	p := openES(t, m, nil)
+	ctx := context.Background()
+	base := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	e11 := makeEntry("p11", base.Add(time.Hour))
+	e11.ProviderModelID = 11
+	e22 := makeEntry("p22", base.Add(2*time.Hour))
+	e22.ProviderModelID = 22
+	if err := p.Write(ctx, []requestlog.Entry{e11, e22}); err != nil {
+		t.Fatalf("Write 失败：%v", err)
+	}
+
+	all, err := p.Search(ctx, requestlog.Query{})
+	if err != nil {
+		t.Fatalf("Search 全量失败：%v", err)
+	}
+	got := map[string]uint{}
+	for _, row := range all.Rows {
+		got[row.ID] = row.ProviderModelID
+	}
+	if len(all.Rows) != 2 || got["p11"] != 11 || got["p22"] != 22 {
+		t.Errorf("Row.ProviderModelID 回读 = %v，期望 p11=11, p22=22", got)
+	}
+
+	gotEntry, err := p.Get(ctx, "p22")
+	if err != nil {
+		t.Fatalf("Get 失败：%v", err)
+	}
+	if gotEntry.ProviderModelID != 22 {
+		t.Errorf("Entry.ProviderModelID = %d，期望 22", gotEntry.ProviderModelID)
+	}
+
+	filtered, err := p.Search(ctx, requestlog.Query{ProviderModelID: 11})
+	if err != nil {
+		t.Fatalf("Search 过滤失败：%v", err)
+	}
+	if filtered.Total != 1 || len(filtered.Rows) != 1 || filtered.Rows[0].ID != "p11" {
+		t.Errorf("ProviderModelID=11 结果 = %+v，期望只有 p11", filtered.Rows)
+	}
+
+	var search *esRequest
+	for _, r := range m.requests() {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.Path, "/_search") {
+			rr := r
+			search = &rr
+		}
+	}
+	if search == nil {
+		t.Fatal("过滤 Search 应发送 _search 请求")
+	}
+	var body struct {
+		Query struct {
+			Bool struct {
+				Filter []map[string]any `json:"filter"`
+			} `json:"bool"`
+		} `json:"query"`
+	}
+	if err := json.Unmarshal(search.Body, &body); err != nil {
+		t.Fatalf("解析 _search 请求体失败：%v", err)
+	}
+	found := false
+	for _, f := range body.Query.Bool.Filter {
+		if term, ok := f["term"].(map[string]any); ok {
+			if v, ok := term["provider_model_id"]; ok && reflect.DeepEqual(v, float64(11)) {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Errorf("bool.filter 缺少 term.provider_model_id = 11：%v", body.Query.Bool.Filter)
 	}
 }
 

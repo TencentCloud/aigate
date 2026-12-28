@@ -54,7 +54,8 @@ func TestResponsesProvider_ChatCompletion(t *testing.T) {
 	defer srv.Close()
 
 	p := &provider.OpenAIResponsesProvider{}
-	result, status, err := p.ChatCompletion(context.Background(), "sk-test", srv.URL+"/v1", "gpt-5",
+	// BaseUrl 不带 /v1 时，端点仍须补齐 /v1/responses。
+	result, status, err := p.ChatCompletion(context.Background(), "sk-test", srv.URL, "gpt-5",
 		[]byte(`{"model":"gpt-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`), nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

@@ -1,0 +1,42 @@
+{
+  "rules": [
+    {
+      "name": "error_rate",
+      "kind": "error_rate",
+      "threshold": 0.05,
+      "window": "5m",
+      "min_samples": 20,
+      "cooldown": "10m",
+      "model": "",
+      "provider_model": ""
+    },
+    {
+      "name": "latency",
+      "kind": "latency",
+      "threshold": 10,
+      "window": "5m",
+      "min_samples": 20,
+      "cooldown": "10m",
+      "model": "",
+      "provider_model": ""
+    },
+    {
+      "name": "upstream_failure_rate",
+      "kind": "upstream_failure_rate",
+      "threshold": 0.10,
+      "window": "5m",
+      "min_samples": 20,
+      "cooldown": "10m",
+      "model": "",
+      "provider_model": ""
+    },
+    {
+      "name": "slow_request",
+      "kind": "slow_request",
+      "threshold": 30,
+      "cooldown": "5m",
+      "model": "",
+      "provider_model": ""
+    }
+  ]
+}

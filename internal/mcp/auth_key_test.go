@@ -36,6 +36,7 @@ import (
 func newAuthTestGateway(t *testing.T) (*Gateway, *model.Store, map[string]uint) {
 	t.Helper()
 	store := newUpstreamTestStore(t)
+	mustEnsureTestOwner(t, store, 7)
 	ids := map[string]uint{}
 	for _, name := range []string{"alpha", "beta", "gamma"} {
 		srv := &model.MCPServer{
@@ -188,6 +189,37 @@ func TestAuthKeyMCPHeaders(t *testing.T) {
 	}
 	if stored.ExpiredAt == nil {
 		t.Error("过期密钥应记录 ExpiredAt 首次观测时间")
+	}
+}
+
+// TestAuthKeyMCPDisabledUser 覆盖属主用户被禁用时密钥鉴权返回 401，重新启用后恢复。
+func TestAuthKeyMCPDisabledUser(t *testing.T) {
+	g, store, ids := newAuthTestGateway(t)
+	key := mustCreateAuthKey(t, store, "disabled-owner", "sk-disabled-owner", nil)
+	mustGrantAuthServers(t, store, key.ID, ids["alpha"])
+	if _, err := store.UpdateUser(context.Background(), key.UserID, map[string]any{"enabled": false}); err != nil {
+		t.Fatalf("disable owner user: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	keyOut, scope, ok := g.authKeyMCP(rec, authTestRequest(http.MethodPost, "/mcp", "",
+		map[string]string{"x-api-key": "sk-disabled-owner"}))
+	if ok || keyOut != nil || scope != nil {
+		t.Fatalf("禁用用户的密钥不应准入: ok=%v key=%+v scope=%+v", ok, keyOut, scope)
+	}
+	assertMCPErrorBody(t, rec, http.StatusUnauthorized)
+	if !strings.Contains(rec.Body.String(), "invalid API key") {
+		t.Errorf("错误文案应为 invalid API key: %s", rec.Body.String())
+	}
+
+	if _, err := store.UpdateUser(context.Background(), key.UserID, map[string]any{"enabled": true}); err != nil {
+		t.Fatalf("enable owner user: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	keyOut, scope, ok = g.authKeyMCP(rec, authTestRequest(http.MethodPost, "/mcp", "",
+		map[string]string{"x-api-key": "sk-disabled-owner"}))
+	if !ok || keyOut == nil || scope == nil {
+		t.Fatalf("重新启用后应准入: ok=%v body=%s", ok, rec.Body.String())
 	}
 }
 

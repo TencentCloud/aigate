@@ -87,8 +87,8 @@ type guardrailSink struct {
 	// acc 按写出路径累积 SSE 文本；off 与 eng=nil 时为 nil。
 	acc *guardrail.StreamAccumulator
 
-	// writeError 是可选的错误体写出通道（Anthropic 入口需要自己的错误形态）；
-	// nil 时用 writeGuardrailError（OpenAI 风格 httpx.ErrorBody）。
+	// writeError 是可选的错误体写出通道（Responses 入口写入自己的错误信封，
+	// chat 入口用 nil 走 writeGuardrailError）；nil 时用 writeGuardrailError（OpenAI 风格 httpx.ErrorBody）。
 	writeError func(http.ResponseWriter, int, guardrailErrorDetail)
 
 	statusCode  int  // 内层写出的状态码（WriteHeader 记录，未写时为 0）
@@ -104,7 +104,10 @@ type guardrailSink struct {
 
 	// pendingUsage 是推迟到 Commit 才提交的用量记账：post_call 可能把结论改成
 	// block 并把最终状态码改成 400，而 token 已经在上游消耗，仍须落库（设计 §5.7）。
-	pendingUsage []func(status int)
+	pendingUsage []func(status int) error
+	// pendingErrorOutcome 标记本批推迟的记账来自非 2xx 结果（错误响应/错误终态）：
+	// 记账失败时尾帧门应释放而非丢弃尾部，保证错误终态不受阻；flush 后复位。
+	pendingErrorOutcome bool
 	// detok 是响应侧令牌还原器；nil 表示本次请求没产生令牌（零开销，不做转换）。
 	detok *guardrail.Detokenizer
 	// rewriter 是流式 SSE 重写器（仅流式且持有 detok 时非 nil）。
@@ -320,26 +323,35 @@ func (s *guardrailSink) statusOr() int {
 func (s *guardrailSink) Commit(makeSurface func([]byte) (guardrail.Surface, error)) error {
 	if s.meta.Stream {
 		status, err := s.commitStream()
-		s.flushPendingUsage(status)
+		if ferr := s.flushPendingUsage(status); ferr != nil {
+			return ferr
+		}
 		return err
 	}
 	// 最终状态码供推迟的用量记账使用：post_call block 会成为 400，token 已消耗仍记账。
 	finalStatus := s.statusOr()
-	defer func() { s.flushPendingUsage(finalStatus) }()
+	// 记账先于任何客户端响应写出：flush 失败时不释放 sink 缓冲、也不写错误/阻断正文，
+	// 由调用方按入口协议转换为 503；成功后才执行既有的 block/fail/mask/release 写出。
+	finalize := func(status int, write func()) error {
+		if err := s.flushPendingUsage(status); err != nil {
+			return err
+		}
+		if write != nil {
+			write()
+		}
+		return nil
+	}
 
 	if s.eng == nil || makeSurface == nil {
-		s.release()
-		return nil
+		return finalize(finalStatus, s.release)
 	}
 	// 已 Abort：内层以错误收尾，不得再跑 After，也不得改写状态码。
 	// 已缓冲的内容（若保留）由 release 原样下发。
 	if s.aborted || s.headerSent {
-		s.release()
-		return nil
+		return finalize(finalStatus, s.release)
 	}
 	if !isSuccessStatus(finalStatus) || s.buf.Len() == 0 {
-		s.release()
-		return nil
+		return finalize(finalStatus, s.release)
 	}
 
 	surface, err := makeSurface(s.buf.Bytes())
@@ -348,13 +360,16 @@ func (s *guardrailSink) Commit(makeSurface func([]byte) (guardrail.Surface, erro
 			"error", err, "request_id", s.meta.RequestID, "route", s.meta.Route)
 		emitGuardrailEngineError(metaForResponse(s.meta), err)
 		finalStatus = http.StatusInternalServerError
-		s.fail(http.StatusInternalServerError, "error", msgInternalError)
+		if ferr := finalize(finalStatus, func() {
+			s.fail(http.StatusInternalServerError, "error", msgInternalError)
+		}); ferr != nil {
+			return ferr
+		}
 		return err
 	}
 	if surface == nil {
 		// 上游返回的不是本入口认识的 JSON 形态：不拦死，原样下发。
-		s.release()
-		return nil
+		return finalize(finalStatus, s.release)
 	}
 
 	meta := s.meta
@@ -367,36 +382,45 @@ func (s *guardrailSink) Commit(makeSurface func([]byte) (guardrail.Surface, erro
 			"error", err, "request_id", meta.RequestID, "route", meta.Route)
 		emitGuardrailEngineError(meta, err)
 		finalStatus = status
-		s.fail(status, typ, message)
+		if ferr := finalize(finalStatus, func() {
+			s.fail(status, typ, message)
+		}); ferr != nil {
+			return ferr
+		}
 		return err
 	}
 	if dec == nil {
-		s.release()
-		return nil
+		return finalize(finalStatus, s.release)
 	}
 
 	// 响应侧裁决的 flag / block / error 事件在这里发（载荷取 meta 与 Result），
 	// 不再从错误体或响应头反推；emitGuardrailEvent 走非阻塞投递。
 	emitGuardrailDecisionEvents(meta, dec)
-	s.writeOutcomeHeader(dec.Action)
 	switch dec.Action {
 	case guardrail.ActionBlock:
 		// 「内容命中 block」按 §5.6 回 400；用量仍记账（由 deferred 提交，状态码 400）。
 		finalStatus = http.StatusBadRequest
-		s.block(dec)
-		return nil
+		return finalize(finalStatus, func() {
+			s.writeOutcomeHeader(dec.Action)
+			s.block(dec)
+		})
 	case guardrail.ActionError:
 		// 护栏自身失败且 fail_closed（§5.6：503 guardrail_unavailable）。
 		finalStatus = http.StatusServiceUnavailable
-		s.fail(http.StatusServiceUnavailable, guardrailUnavailableType, msgGuardrailUnavailable)
-		return nil
+		return finalize(finalStatus, func() {
+			s.fail(http.StatusServiceUnavailable, guardrailUnavailableType, msgGuardrailUnavailable)
+		})
 	case guardrail.ActionMask:
 		if err := guardrail.ApplyDecision(surface, dec); err != nil {
 			slog.Error("guardrail response rewrite rejected",
 				"error", err, "request_id", meta.RequestID)
 			emitGuardrailEngineError(meta, err)
 			finalStatus = http.StatusInternalServerError
-			s.fail(http.StatusInternalServerError, "error", msgInternalError)
+			if ferr := finalize(finalStatus, func() {
+				s.fail(http.StatusInternalServerError, "error", msgInternalError)
+			}); ferr != nil {
+				return ferr
+			}
 			return err
 		}
 		body, err := surface.Bytes()
@@ -405,15 +429,23 @@ func (s *guardrailSink) Commit(makeSurface func([]byte) (guardrail.Surface, erro
 				"error", err, "request_id", meta.RequestID)
 			emitGuardrailEngineError(meta, err)
 			finalStatus = http.StatusInternalServerError
-			s.fail(http.StatusInternalServerError, "error", msgInternalError)
+			if ferr := finalize(finalStatus, func() {
+				s.fail(http.StatusInternalServerError, "error", msgInternalError)
+			}); ferr != nil {
+				return ferr
+			}
 			return err
 		}
-		s.replaceBody(body)
-		s.release()
-		return nil
+		return finalize(finalStatus, func() {
+			s.writeOutcomeHeader(dec.Action)
+			s.replaceBody(body)
+			s.release()
+		})
 	default:
-		s.release()
-		return nil
+		return finalize(finalStatus, func() {
+			s.writeOutcomeHeader(dec.Action)
+			s.release()
+		})
 	}
 }
 
@@ -663,7 +695,7 @@ func (s *guardrailSink) fail(status int, typ, message string) {
 	s.headerSent = true
 }
 
-// writeErrorResponse 走可选的错误体通道（Anthropic 入口要自己的错误形态）。
+// writeErrorResponse 走可选的错误体写出通道（Responses 入口写入自己的错误信封）。
 func (s *guardrailSink) writeErrorResponse(status int, d guardrailErrorDetail) {
 	if s.writeError != nil {
 		s.writeError(s.w, status, d)
@@ -705,18 +737,45 @@ func (s *guardrailSink) context() context.Context {
 	return context.Background()
 }
 
-// deferUsage 登记一次推迟提交的用量记账（Commit 时按最终状态码提交）。
-func (s *guardrailSink) deferUsage(submit func(status int)) {
+// deferUsage 登记一次推迟提交的用量记账（Commit 时按最终状态码提交，失败返回错误）。
+func (s *guardrailSink) deferUsage(submit func(status int) error) {
 	s.pendingUsage = append(s.pendingUsage, submit)
 }
 
 // flushPendingUsage 按最终状态码提交全部推迟的用量记录（每个只提交一次）。
-func (s *guardrailSink) flushPendingUsage(status int) {
+// 无待处理记账时不得改变尾帧门；全部回调成功且结果为 2xx 才执行成功回调并释放终态，
+// 任一失败按结果类型丢弃/保留尾部并返回首个错误。
+func (s *guardrailSink) flushPendingUsage(status int) error {
 	pending := s.pendingUsage
 	s.pendingUsage = nil
-	for _, submit := range pending {
-		submit(status)
+	pendingError := s.pendingErrorOutcome
+	s.pendingErrorOutcome = false
+	if len(pending) == 0 {
+		return nil
 	}
+	var firstErr error
+	for _, submit := range pending {
+		if err := submit(status); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if gate := terminalGateFromContext(s.context()); gate != nil {
+		successOutcome := isSuccessStatus(status) && !pendingError
+		if firstErr != nil {
+			// 非 2xx 结果已持有错误响应/错误终态：记账失败时仍释放，避免吞掉错误响应；
+			// 成功结果失败则 abort，丢弃尾帧门扣住的成功终态。
+			if successOutcome {
+				gate.Abort()
+			} else {
+				gate.Release()
+			}
+		} else if successOutcome {
+			gate.AccountingSuccess()
+		} else {
+			gate.Release()
+		}
+	}
+	return firstErr
 }
 
 // isSuccessStatus 报告状态码是否为 2xx。

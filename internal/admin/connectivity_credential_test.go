@@ -39,13 +39,13 @@ func TestModelConnectivity_UsesCredentialSecret(t *testing.T) {
 	}, nil)
 
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider":      "mock",
-		"model_id":      "m-cred-probe",
-		"model_name":    "m-cred-probe",
-		"url":           upstream.URL + "/v1",
-		"api_key":       upstreamPlainKey,
-		"credential_id": cred.ID,
-		"model_type":    "openai-completions",
+		"provider":       "mock",
+		"model_id":       "m-cred-probe",
+		"model_name":     "m-cred-probe",
+		"url":            upstream.URL + "/v1",
+		"api_key":        upstreamPlainKey,
+		"credential_id":  cred.ID,
+		"protocol_types": []string{"openai-completions"},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	modelID := mustDecode[modelCredResp](t, body).ID
@@ -80,13 +80,13 @@ func TestModelConnectivity_DisabledCredentialFailsWithoutFallback(t *testing.T) 
 		headerSecret("Authorization", "sk-cred-probe"),
 	}, nil)
 	status, body := doRequest(t, srv, http.MethodPost, "/admin/provider-models", adminToken, map[string]any{
-		"provider":      "mock",
-		"model_id":      "m-disabled-cred",
-		"model_name":    "m-disabled-cred",
-		"url":           upstream.URL + "/v1",
-		"api_key":       upstreamPlainKey,
-		"credential_id": cred.ID,
-		"model_type":    "openai-completions",
+		"provider":       "mock",
+		"model_id":       "m-disabled-cred",
+		"model_name":     "m-disabled-cred",
+		"url":            upstream.URL + "/v1",
+		"api_key":        upstreamPlainKey,
+		"credential_id":  cred.ID,
+		"protocol_types": []string{"openai-completions"},
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	modelID := mustDecode[modelCredResp](t, body).ID

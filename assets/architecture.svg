@@ -17,12 +17,12 @@
   <text x="66" y="213" class="t item">Anthropic SDK</text>
   <circle cx="52" cy="238" r="3.5" fill="#0052D9"/>
   <text x="66" y="243" class="t item">curl / any HTTP client</text>
-  <text x="48" y="276" class="t muted">one sk- key · one base URL</text>
+  <text x="48" y="276" class="t muted">one sk-ag- key · one base URL</text>
 
   <!-- arrow 1 -->
   <line x1="284" y1="200" x2="342" y2="200" stroke="#94A3B8" stroke-width="2"/>
   <path d="M342 193 L354 200 L342 207 Z" fill="#94A3B8"/>
-  <text x="284" y="184" class="t muted">sk- keys</text>
+  <text x="284" y="184" class="t muted">sk-ag- keys</text>
 
   <!-- middle: gateway -->
   <rect x="358" y="40" width="484" height="320" rx="18" fill="#F0F6FF" stroke="#BFD7FF" stroke-width="1.5"/>

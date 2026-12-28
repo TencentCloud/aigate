@@ -29,7 +29,7 @@ var ErrUnknownStrategy = errors.New("unknown routing strategy")
 // RouterStrategyField 是策略配置里的一个字段。
 type RouterStrategyField struct {
 	Key         string   `json:"key"`
-	Type        string   `json:"type"` // string | int | bool | enum | model | json
+	Type        string   `json:"type"` // string | int | bool | enum | model | json | keyword_rules
 	Title       string   `json:"title"`
 	Description string   `json:"description,omitempty"`
 	Default     any      `json:"default,omitempty"`
@@ -37,14 +37,25 @@ type RouterStrategyField struct {
 	Min         *int     `json:"min,omitempty"`
 	Max         *int     `json:"max,omitempty"`
 	Required    bool     `json:"required,omitempty"`
+	ModelMode   string   `json:"model_mode,omitempty"`
 }
+
+// 策略的候选边来源（RouterStrategy.CandidateSource）。
+const (
+	// CandidateSourceManual 表示候选边由人工配置维护。
+	CandidateSourceManual = "manual"
+	// CandidateSourceDerived 表示候选边由策略配置（routing_strategy_args）派生。
+	CandidateSourceDerived = "derived"
+)
 
 // RouterStrategy 是对外描述的一种可用策略。
 type RouterStrategy struct {
-	Name        string                `json:"name"`
-	Title       string                `json:"title"`
-	Description string                `json:"description,omitempty"`
-	Fields      []RouterStrategyField `json:"fields"`
+	Name            string                `json:"name"`
+	Category        string                `json:"category"` // simple | auto
+	Title           string                `json:"title"`
+	Description     string                `json:"description,omitempty"`
+	CandidateSource string                `json:"candidate_source,omitempty"`
+	Fields          []RouterStrategyField `json:"fields"`
 }
 
 // RouterPreviewResult 是一次路由预览的结果。

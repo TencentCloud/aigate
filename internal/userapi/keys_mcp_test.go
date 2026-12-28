@@ -239,7 +239,7 @@ func TestUserKeyMCPGrantScopeUnion(t *testing.T) {
 // 403 时既有绑定与授权都不得被替换（范围校验必须先于任何 Replace*）。
 func TestUserKeyUpdateScopeRejectsWithoutPartialWrite(t *testing.T) {
 	f := newKeyMCPScopeFixture(t)
-	// 第二把已有密钥绑定 m2，使 m2 落在用户的模型范围内，bindings 更新本身合法。
+	// 用户无模型白名单，bindings 更新到 m2 本身合法；用例只验证 mcp_servers 越权时不产生半更新。
 	model2 := seedServiceModelViaAPI(t, f.srv, f.adminToken, "uk-mcp-m2")
 	seedAdminKeyForUser(t, f.srv, f.adminToken, f.userID, model2)
 	detail := "/api/user/keys/" + itoa(f.keyID)

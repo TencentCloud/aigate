@@ -14,6 +14,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -26,7 +27,19 @@ import (
 	"aigate/internal/callback"
 	"aigate/internal/model"
 	"aigate/internal/provider"
+	"aigate/internal/quota"
 )
+
+// internalUsageRecorder 是最小 UsageRecorder 桩：不落库，只记录调用并可选返回错误。
+type internalUsageRecorder struct {
+	calls int
+	err   error
+}
+
+func (r *internalUsageRecorder) Record(context.Context, *model.LLMUsageLog, []*quota.Reservation) error {
+	r.calls++
+	return r.err
+}
 
 type eventSink struct {
 	mu     sync.Mutex
@@ -51,7 +64,7 @@ func (s *eventSink) last(t *testing.T) callback.Event {
 
 func TestLogUsageInjectsCallbackFacts(t *testing.T) {
 	sink := &eventSink{}
-	h := &Handler{usage: NewUsageWriter(nil, 1, nil)}
+	h := &Handler{usage: &internalUsageRecorder{}}
 	key := &model.APIKey{ID: 7, UserID: 3, GroupID: 1}
 	resolved := &model.Resolved{ModelID: "ccr/gpt", Provider: "openai"}
 
@@ -95,7 +108,7 @@ func TestLogUsageInjectsCallbackFacts(t *testing.T) {
 
 func TestLogUsageLastObserveWins(t *testing.T) {
 	sink := &eventSink{}
-	h := &Handler{usage: NewUsageWriter(nil, 2, nil)}
+	h := &Handler{usage: &internalUsageRecorder{}}
 	key := &model.APIKey{ID: 1}
 	resolved := &model.Resolved{ModelID: "m1", Provider: "p"}
 

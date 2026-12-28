@@ -55,15 +55,15 @@ func TestResponsesPreCallBlock(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400 (body=%s)", resp.StatusCode, readBody(t, resp))
 	}
-	detail := decodeGuardrailError(t, resp)
-	if detail.Error.Type != "guardrail_violation" {
-		t.Fatalf("error.type = %q, want guardrail_violation", detail.Error.Type)
+	errObj := assertResponsesErrorEnvelope(t, readBody(t, resp), "")
+	if errObj["type"] != "guardrail_violation" {
+		t.Fatalf("error.type = %v, want guardrail_violation", errObj["type"])
 	}
-	if detail.Error.GuardrailName != "resp-pre-block" || detail.Error.GuardrailKind != "keyword" {
-		t.Fatalf("error.name/kind = %q/%q", detail.Error.GuardrailName, detail.Error.GuardrailKind)
+	if errObj["guardrail_name"] != "resp-pre-block" || errObj["guardrail_kind"] != "keyword" {
+		t.Fatalf("error.name/kind = %v/%v", errObj["guardrail_name"], errObj["guardrail_kind"])
 	}
-	if detail.Error.Stage != "pre_call" {
-		t.Fatalf("error.stage = %q, want pre_call", detail.Error.Stage)
+	if errObj["stage"] != "pre_call" {
+		t.Fatalf("error.stage = %v, want pre_call", errObj["stage"])
 	}
 	if got := resp.Header.Get("X-AIGate-Guardrails"); got != "resp-pre-block" {
 		t.Fatalf("X-AIGate-Guardrails = %q, want resp-pre-block", got)
@@ -311,11 +311,35 @@ func TestResponsesPreCallFailClosedRejects(t *testing.T) {
 		t.Fatalf("status = %d, want 503（fail_closed 必须阻断）body=%s",
 			resp.StatusCode, readBody(t, resp))
 	}
-	if detail := decodeGuardrailError(t, resp); detail.Error.Type != "guardrail_unavailable" {
-		t.Fatalf("error.type = %q, want guardrail_unavailable", detail.Error.Type)
+	if errObj := assertResponsesErrorEnvelope(t, readBody(t, resp), ""); errObj["type"] != "guardrail_unavailable" {
+		t.Fatalf("error.type = %v, want guardrail_unavailable", errObj["type"])
 	}
 	if calls := e.rec.Calls(); calls != 0 {
 		t.Fatalf("上游调用次数 = %d, want 0", calls)
+	}
+}
+
+// TestResponsesPostCallBlockUsesErrorEnvelope：post_call 拒绝经 guardrail sink 写出时，
+// 也必须走 Responses 错误信封（param/code 为 null），不能退回 chat 的 httpx 信封。
+func TestResponsesPostCallBlockUsesErrorEnvelope(t *testing.T) {
+	e, eng := newGuardrailEnv(t, respondConstantJSON(http.StatusOK, okResponsesBody))
+	proxy.CreateKeywordGuardrailForTest(t, e.store, proxy.KeywordGuardrailSpec{
+		Name: "resp-post-block", Hooks: `["post_call"]`,
+		Config: `{"words":[{"value":"native answer","action":"block"}]}`, BindSite: true,
+	})
+	proxy.ReloadGuardrailEngineForTest(t, eng)
+	token := bindResponsesPassthrough(t, e)
+
+	resp := e.postResponses(t, token, `{"model":"mock-responses","input":"hi"}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (body=%s)", resp.StatusCode, readBody(t, resp))
+	}
+	errObj := assertResponsesErrorEnvelope(t, readBody(t, resp), "")
+	if errObj["type"] != "guardrail_violation" {
+		t.Fatalf("error.type = %v, want guardrail_violation", errObj["type"])
+	}
+	if errObj["guardrail_name"] != "resp-post-block" {
+		t.Fatalf("guardrail_name = %v, want resp-post-block", errObj["guardrail_name"])
 	}
 }
 

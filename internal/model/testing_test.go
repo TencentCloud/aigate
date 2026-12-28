@@ -89,11 +89,11 @@ func openReadDB(t *testing.T, dsn string) *gorm.DB {
 // newTestUser 构造一个带随机访问 token 的用户（未入库），同时返回 token 明文。
 func newTestUser(t *testing.T, name string) (*model.User, string) {
 	t.Helper()
-	plain, hash, prefix, err := model.GenerateToken(model.TokenPrefixAccess)
+	plain, hash, _, err := model.GenerateToken(model.TokenPrefixAccess)
 	if err != nil {
 		t.Fatalf("generate user token: %v", err)
 	}
-	return &model.User{Username: name, APITokenHash: hash, APITokenPrefix: prefix}, plain
+	return &model.User{Username: name, APITokenHash: hash}, plain
 }
 
 // mustCreateUser 入库一个默认角色（user）的用户。
@@ -121,7 +121,7 @@ func newTestProviderModel(modelID string) *model.AIModel {
 		ModelName:         "name-" + modelID,
 		URL:               "https://upstream.test/v1",
 		ModelType:         model.AIModelKindUp,
-		ProtocolType:      model.ModelTypeOpenAI,
+		Protocols:         []string{model.ModelTypeOpenAI},
 		CustomHTTPHeaders: `{"X-Test":"1"}`,
 		QuotaDay:          -1,
 		Enabled:           true,

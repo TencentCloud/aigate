@@ -10,7 +10,6 @@
 // A copy of the Apache 2.0 License is included in this file.
 //
 //
-//
 
 //go:build e2e
 

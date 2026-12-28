@@ -16,7 +16,6 @@ package userapi
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 
@@ -28,10 +27,11 @@ import (
 // 自助密钥的提示文案（与 spec/design 的措辞对齐）。
 const (
 	msgNoAvailableModels     = "no available models, please contact an administrator"
-	msgModelNotAvailable     = "model not available for this user"
+	msgModelNotAllowed       = "model not available for this user"
 	msgKeyNotFound           = "key not found"
 	msgMCPServerNotAvailable = "mcp server not available for this user"
 	msgMCPToolNotAvailable   = "mcp tool not available for this user"
+	msgAgentNotAvailable     = "agent not available for this user"
 )
 
 // userKeyResponse 是自助密钥的对外表示：绝不含 token 哈希。
@@ -46,19 +46,21 @@ type userKeyCreateRequest struct {
 	MaxTokens  int                     `json:"max_tokens"`
 	Bindings   []userKeyBindingRequest `json:"bindings"`
 	MCPServers []dto.KeyMCPServerGrant `json:"mcp_servers"`
+	Agents     []dto.KeyAgentGrant     `json:"agents"`
 }
 
 // userKeyUpdateRequest 是局部更新请求：指针字段用于区分「未传」与「零值」；
-// bindings、mcp_servers 为指针，非 nil 时整体替换（同样需通过范围校验）。
+// bindings、mcp_servers、agents 为指针，非 nil 时整体替换（同样需通过范围校验）。
 type userKeyUpdateRequest struct {
 	Name       *string                  `json:"name"`
 	MaxTokens  *int                     `json:"max_tokens"`
 	Enabled    *bool                    `json:"enabled"`
 	Bindings   *[]userKeyBindingRequest `json:"bindings"`
 	MCPServers *[]dto.KeyMCPServerGrant `json:"mcp_servers"`
+	Agents     *[]dto.KeyAgentGrant     `json:"agents"`
 }
 
-// handleCreateUserKey 实现 `POST /api/user/keys`：数量上限 → 通配绑定 403 → 模型/MCP 授权范围 → 落库的校验顺序。
+// handleCreateUserKey 实现 `POST /api/user/keys`：数量上限 → 通配绑定 403 → 模型/MCP/Agent 授权范围 → 落库的校验顺序。
 func handleCreateUserKey(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		self, ok := currentUser(w, r)
@@ -84,10 +86,10 @@ func handleCreateUserKey(store *model.Store) http.HandlerFunc {
 		}
 		// 自助接口不接受通配绑定，范围校验之前先拒：0 不是该用户可自助选择的模型。
 		if containsAllModelsBinding(req.Bindings) {
-			httpx.WriteError(w, http.StatusForbidden, msgModelNotAvailable)
+			httpx.WriteError(w, http.StatusForbidden, msgModelNotAllowed)
 			return
 		}
-		if ok, msg, err := validateModelScope(r.Context(), store, target.ID, req.Bindings); err != nil {
+		if ok, msg, err := validateModelScope(r.Context(), store, target.ID, target.GroupID, req.Bindings); err != nil {
 			writeInternalError(w, err)
 			return
 		} else if !ok {
@@ -100,6 +102,18 @@ func handleCreateUserKey(store *model.Store) http.HandlerFunc {
 			return
 		}
 		if ok, msg, err := validateMCPGrantScope(r.Context(), store, target.ID, req.MCPServers); err != nil {
+			writeInternalError(w, err)
+			return
+		} else if !ok {
+			httpx.WriteError(w, http.StatusForbidden, msg)
+			return
+		}
+		agentGrants, err := dto.ToKeyAgents(req.Agents)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if ok, msg, err := validateAgentGrantScope(r.Context(), store, target.ID, req.Agents); err != nil {
 			writeInternalError(w, err)
 			return
 		} else if !ok {
@@ -130,6 +144,12 @@ func handleCreateUserKey(store *model.Store) http.HandlerFunc {
 		}
 		if len(grants) > 0 {
 			if err := store.ReplaceKeyMCPServers(r.Context(), key.ID, grants); err != nil {
+				writeMutationError(w, err)
+				return
+			}
+		}
+		if len(agentGrants) > 0 {
+			if err := store.ReplaceKeyAgents(r.Context(), key.ID, agentGrants); err != nil {
 				writeMutationError(w, err)
 				return
 			}
@@ -185,7 +205,7 @@ func handleGetUserKey(store *model.Store) http.HandlerFunc {
 	}
 }
 
-// handleUpdateUserKey 实现 `PUT /api/user/keys/{id}`：bindings、mcp_servers 非 nil 时整体替换（先校验范围）。
+// handleUpdateUserKey 实现 `PUT /api/user/keys/{id}`：bindings、mcp_servers、agents 非 nil 时整体替换（先校验范围）。
 func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key, target, ok := loadOwnedKey(w, r, store)
@@ -200,11 +220,12 @@ func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 		// 所有范围/参数校验先完成，再执行任何写操作：403/400 返回时不得留下半更新。
 		// 自助接口不接受通配绑定，范围校验之前先拒：0 不是该用户可自助选择的模型。
 		if req.Bindings != nil && containsAllModelsBinding(*req.Bindings) {
-			httpx.WriteError(w, http.StatusForbidden, msgModelNotAvailable)
+			httpx.WriteError(w, http.StatusForbidden, msgModelNotAllowed)
 			return
 		}
 		if req.Bindings != nil {
-			if ok, msg, err := validateModelScope(r.Context(), store, target.ID, *req.Bindings); err != nil {
+			// 已有 Key 以自身的 group_id 快照做分组归因，换组后不随用户当前分组变化。
+			if ok, msg, err := validateModelScope(r.Context(), store, target.ID, key.GroupID, *req.Bindings); err != nil {
 				writeInternalError(w, err)
 				return
 			} else if !ok {
@@ -228,6 +249,22 @@ func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 				return
 			}
 		}
+		var agentGrants []model.APIKeyAgent
+		if req.Agents != nil {
+			var err error
+			agentGrants, err = dto.ToKeyAgents(*req.Agents)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if ok, msg, err := validateAgentGrantScope(r.Context(), store, target.ID, *req.Agents); err != nil {
+				writeInternalError(w, err)
+				return
+			} else if !ok {
+				httpx.WriteError(w, http.StatusForbidden, msg)
+				return
+			}
+		}
 		if req.Bindings != nil {
 			if err := store.ReplaceKeyServiceModels(
 				r.Context(), key.ID, dto.ToServiceModelIDs(*req.Bindings),
@@ -238,6 +275,12 @@ func handleUpdateUserKey(store *model.Store) http.HandlerFunc {
 		}
 		if req.MCPServers != nil {
 			if err := store.ReplaceKeyMCPServers(r.Context(), key.ID, grants); err != nil {
+				writeMutationError(w, err)
+				return
+			}
+		}
+		if req.Agents != nil {
+			if err := store.ReplaceKeyAgents(r.Context(), key.ID, agentGrants); err != nil {
 				writeMutationError(w, err)
 				return
 			}
@@ -304,8 +347,8 @@ func handleRotateUserKey(store *model.Store) http.HandlerFunc {
 	}
 }
 
-// resolveUserTarget 解析目标用户并统一处理错误：user 角色强制 self（quota.go 的既有口径），
-// admin 可用 `?user_id=` 指定任意用户。
+// resolveUserTarget 解析目标所有者并统一处理错误：project_admin 带 project_id 时以项目为目标，
+// 否则沿用既有口径（user 角色强制 self，admin 可用 `?user_id=` 指定任意用户）。
 func resolveUserTarget(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -314,8 +357,7 @@ func resolveUserTarget(
 ) (*model.User, bool) {
 	target, err := resolveTargetUser(r, store, self)
 	if err != nil {
-		if errors.Is(err, errInvalidUserID) {
-			httpx.WriteError(w, http.StatusBadRequest, "invalid user_id")
+		if writeResolveError(w, err) {
 			return nil, false
 		}
 		writeLookupError(w, err, "user")
@@ -377,24 +419,30 @@ func enforceKeyLimit(ctx context.Context, store *model.Store, ownerID uint) (int
 	return 0, "", nil
 }
 
-// validateModelScope 校验请求绑定均落在「该用户名下任意已有密钥绑定的下游模型集合」内。
+// validateModelScope 校验请求绑定均落在该成员的有效允许模型集合（所在分组 ∩ 成员）内。
+// 分组与成员都没有显式白名单（restricted=false）时放行任意存在的下游模型；
+// 有白名单但交集为空时返回 msgNoAvailableModels，绑定越界返回 msgModelNotAllowed。
 // 返回 (是否通过, 提示文案, error)。
 func validateModelScope(
 	ctx context.Context,
 	store *model.Store,
 	ownerID uint,
+	groupID uint,
 	bindings []userKeyBindingRequest,
 ) (bool, string, error) {
-	allowed, err := allowedModelIDs(ctx, store, ownerID)
+	allowed, restricted, err := store.EffectiveAllowedModelIDs(ctx, ownerID, groupID)
 	if err != nil {
 		return false, "", err
+	}
+	if !restricted {
+		return true, "", nil
 	}
 	if len(allowed) == 0 {
 		return false, msgNoAvailableModels, nil
 	}
 	for _, b := range bindings {
 		if _, ok := allowed[b.ServiceModelID]; !ok {
-			return false, msgModelNotAvailable, nil
+			return false, msgModelNotAllowed, nil
 		}
 	}
 	return true, "", nil
@@ -409,20 +457,6 @@ func containsAllModelsBinding(bindings []userKeyBindingRequest) bool {
 		}
 	}
 	return false
-}
-
-// allowedModelIDs 计算用户可绑定的下游模型集合：该用户名下所有已有密钥的绑定并集
-// （一次 JOIN 查询取回，避免按密钥逐条查询）。
-func allowedModelIDs(ctx context.Context, store *model.Store, ownerID uint) (map[uint]struct{}, error) {
-	ids, err := store.ListServiceModelIDsByOwner(ctx, ownerID)
-	if err != nil {
-		return nil, err
-	}
-	allowed := make(map[uint]struct{}, len(ids))
-	for _, id := range ids {
-		allowed[id] = struct{}{}
-	}
-	return allowed, nil
 }
 
 // mcpGrantCeiling 是单台服务器在该用户名下已有密钥的工具上限：
@@ -501,6 +535,50 @@ func allowedMCPGrantScope(ctx context.Context, store *model.Store, ownerID uint)
 			for _, tool := range tools {
 				ceiling.tools[tool] = struct{}{}
 			}
+		}
+	}
+	return out, nil
+}
+
+// validateAgentGrantScope 校验请求授权落在「该用户名下已有 key 已授予的 Agent 并集」内
+// （用户级上限，不是全站级），否则员工可自建密钥自授任意 Agent。
+// 返回 (是否通过, 提示文案, error)；越权由调用方以 403 响应。
+func validateAgentGrantScope(
+	ctx context.Context,
+	store *model.Store,
+	ownerID uint,
+	grants []dto.KeyAgentGrant,
+) (bool, string, error) {
+	if len(grants) == 0 {
+		return true, "", nil
+	}
+	allowed, err := allowedAgentIDs(ctx, store, ownerID)
+	if err != nil {
+		return false, "", err
+	}
+	for _, g := range grants {
+		if _, ok := allowed[g.AgentID]; !ok {
+			return false, msgAgentNotAvailable, nil
+		}
+	}
+	return true, "", nil
+}
+
+// allowedAgentIDs 计算用户可授予的 Agent 集合：该用户名下所有已有密钥的授权并集
+// （授权行没有批量查询接口，按密钥逐条取回）。
+func allowedAgentIDs(ctx context.Context, store *model.Store, ownerID uint) (map[uint]struct{}, error) {
+	keys, err := store.ListAPIKeysByOwner(ctx, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[uint]struct{})
+	for i := range keys {
+		rows, err := store.ListKeyAgents(ctx, keys[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		for j := range rows {
+			out[rows[j].AgentID] = struct{}{}
 		}
 	}
 	return out, nil

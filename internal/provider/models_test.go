@@ -39,6 +39,55 @@ func newListingServer(t *testing.T, body string) string {
 	return srv.URL
 }
 
+// TestListModels_DialogProtocolBaseURLNormalization 验证三种对话协议的模型列表探测
+// 沿用与转发一致的 base 归一：以版本段结尾时保留该版本段并拼 /models，否则补 /v1；
+// 裸 host 与带 /v1 的写法等价，带 /v4 的前缀不会被重复拼接版本段。
+func TestListModels_DialogProtocolBaseURLNormalization(t *testing.T) {
+	allowPrivateForTest(t)
+
+	protocols := []string{
+		protocol.TypeOpenAICompletions,
+		protocol.TypeOpenAIResponses,
+		protocol.TypeAnthropicMessages,
+	}
+	suffixes := []struct {
+		suffix   string
+		wantPath string
+	}{
+		{suffix: "", wantPath: "/v1/models"},
+		{suffix: "/v1", wantPath: "/v1/models"},
+		{suffix: "/v1/", wantPath: "/v1/models"},
+		{suffix: "/v4", wantPath: "/v4/models"},
+		{suffix: "/v4/", wantPath: "/v4/models"},
+		{suffix: "/api/paas/v4", wantPath: "/api/paas/v4/models"},
+		{suffix: "/api/paas", wantPath: "/api/paas/v1/models"},
+	}
+	for _, modelType := range protocols {
+		for _, tc := range suffixes {
+			t.Run(modelType+tc.suffix, func(t *testing.T) {
+				var gotPath string
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotPath = r.URL.Path
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"data":[{"id":"m1"}]}`)
+				}))
+				defer srv.Close()
+
+				ids, err := provider.ListModels(context.Background(), modelType, "sk", srv.URL+tc.suffix)
+				if err != nil {
+					t.Fatalf("ListModels: %v", err)
+				}
+				if gotPath != tc.wantPath {
+					t.Fatalf("requested path = %q, want %q", gotPath, tc.wantPath)
+				}
+				if len(ids) != 1 || ids[0].ID != "m1" {
+					t.Fatalf("ids = %v, want [m1]", ids)
+				}
+			})
+		}
+	}
+}
+
 // Gemini 的列表接口响应是 models[].name 而不是 data[].id。
 func TestListModels_Gemini(t *testing.T) {
 	provider.SetAllowPrivateUpstreams(true)

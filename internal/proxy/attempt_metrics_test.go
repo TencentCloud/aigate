@@ -26,10 +26,138 @@ import (
 	"testing"
 	"time"
 
+	"aigate/internal/metrics"
 	"aigate/internal/model"
 	"aigate/internal/provider"
 	"aigate/internal/routemetrics"
 )
+
+// attemptObserverCall 是一次 ObserveUpstream 调用的观测记录。
+type attemptObserverCall struct {
+	providerModel, outcome, latencyKind string
+	duration                            time.Duration
+}
+
+// attemptMetricsObserver 是 metrics.Observer 的桩：只记录上游尝试观测。
+type attemptMetricsObserver struct {
+	mu    sync.Mutex
+	calls []attemptObserverCall
+}
+
+var _ metrics.Observer = (*attemptMetricsObserver)(nil)
+
+func (o *attemptMetricsObserver) ObserveRequest(string, int, time.Duration)  {}
+func (o *attemptMetricsObserver) ObserveTokens(string, string, int64, int64) {}
+func (o *attemptMetricsObserver) ObserveCost(string, string, int64)          {}
+
+func (o *attemptMetricsObserver) ObserveUpstream(providerModel, outcome, latencyKind string, d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.calls = append(o.calls, attemptObserverCall{
+		providerModel: providerModel, outcome: outcome, latencyKind: latencyKind, duration: d,
+	})
+}
+
+func (o *attemptMetricsObserver) snapshot() []attemptObserverCall {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]attemptObserverCall(nil), o.calls...)
+}
+
+func newObserverHandler(observer metrics.Observer) *Handler {
+	return &Handler{routerMetrics: &recordingAttemptMetrics{}, metricsObserver: observer}
+}
+
+// TestAttemptMetricsObservesOutcome 覆盖三种结果与流式/非流式的延迟分类：
+// 成功且有首次写出记 ttft，其余一律记 total；重复 finish 只观测一次。
+func TestAttemptMetricsObservesOutcome(t *testing.T) {
+	cases := []struct {
+		name        string
+		outcome     routemetrics.Outcome
+		streaming   bool
+		firstWrite  bool
+		wantOutcome string
+		wantKind    string
+	}{
+		{"success non-stream", routemetrics.OutcomeSuccess, false, false, "success", metrics.LatencyTotal},
+		{"success stream with first write", routemetrics.OutcomeSuccess, true, true, "success", metrics.LatencyTTFT},
+		{"success stream without first write", routemetrics.OutcomeSuccess, true, false, "success", metrics.LatencyTotal},
+		{"failure", routemetrics.OutcomeFailure, false, false, "failure", metrics.LatencyTotal},
+		{"neutral stream", routemetrics.OutcomeNeutral, true, true, "neutral", metrics.LatencyTotal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := &attemptMetricsObserver{}
+			am := newObserverHandler(obs).beginAttemptMetrics(context.Background(),
+				&model.Resolved{ProviderModelID: 7, ModelName: "up-display", ModelID: "up-id"}, tc.streaming)
+			if am == nil {
+				t.Fatal("beginAttemptMetrics returned nil with observer configured")
+			}
+			if tc.firstWrite {
+				am.markFirstWrite()
+			}
+			am.finish(tc.outcome)
+			am.finish(routemetrics.OutcomeFailure) // 幂等：不应再观测一次
+
+			calls := obs.snapshot()
+			if len(calls) != 1 {
+				t.Fatalf("ObserveUpstream calls = %+v, want exactly one", calls)
+			}
+			got := calls[0]
+			if got.providerModel != "up-display" || got.outcome != tc.wantOutcome || got.latencyKind != tc.wantKind {
+				t.Fatalf("ObserveUpstream = %+v, want provider=up-display outcome=%s kind=%s",
+					got, tc.wantOutcome, tc.wantKind)
+			}
+			if got.duration < 0 {
+				t.Fatalf("ObserveUpstream duration = %s, want non-negative", got.duration)
+			}
+		})
+	}
+}
+
+// TestAttemptMetricsObservesModelIDFallback 覆盖展示名为空时回退上游 model_id。
+func TestAttemptMetricsObservesModelIDFallback(t *testing.T) {
+	obs := &attemptMetricsObserver{}
+	am := newObserverHandler(obs).beginAttemptMetrics(context.Background(),
+		&model.Resolved{ProviderModelID: 7, ModelID: "up-id"}, false)
+	am.finish(routemetrics.OutcomeSuccess)
+	calls := obs.snapshot()
+	if len(calls) != 1 || calls[0].providerModel != "up-id" {
+		t.Fatalf("ObserveUpstream = %+v, want provider=up-id (ModelID fallback)", calls)
+	}
+}
+
+// TestAttemptMetricsObservesWithoutRouterMetrics 覆盖与 routemetrics 并列：
+// 只注入 observer 时仍观测上游尝试，且不改动路由运行态语义。
+func TestAttemptMetricsObservesWithoutRouterMetrics(t *testing.T) {
+	obs := &attemptMetricsObserver{}
+	h := &Handler{metricsObserver: obs}
+	am := h.beginAttemptMetrics(context.Background(), &model.Resolved{ProviderModelID: 7, ModelName: "up-display"}, false)
+	if am == nil {
+		t.Fatal("beginAttemptMetrics returned nil with only observer configured")
+	}
+	am.finish(routemetrics.OutcomeSuccess)
+	calls := obs.snapshot()
+	if len(calls) != 1 || calls[0].outcome != "success" || calls[0].latencyKind != metrics.LatencyTotal {
+		t.Fatalf("ObserveUpstream = %+v, want one success/total call", calls)
+	}
+}
+
+// TestAttemptMetricsNilObserver 覆盖未注入 observer 时 finish 仍安全且 routemetrics 行为不变。
+func TestAttemptMetricsNilObserver(t *testing.T) {
+	rm := &recordingAttemptMetrics{}
+	h := &Handler{routerMetrics: rm}
+	am := h.beginAttemptMetrics(context.Background(), &model.Resolved{ProviderModelID: 7, ModelName: "up-display"}, false)
+	am.markFirstWrite()
+	am.finish(routemetrics.OutcomeSuccess)
+	am.finish(routemetrics.OutcomeSuccess)
+
+	begins, finishes, latencies := rm.snapshot()
+	if len(begins) != 1 || len(finishes) != 1 || finishes[0].outcome != routemetrics.OutcomeSuccess ||
+		len(latencies) != 1 || latencies[0].kind != routemetrics.LatencyTotal {
+		t.Fatalf("routemetrics records = begins=%v finishes=%+v latencies=%+v", begins, finishes, latencies)
+	}
+}
 
 // attemptFinishRecord 是一次 Finish 调用的观测记录。
 type attemptFinishRecord struct {

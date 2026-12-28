@@ -72,7 +72,7 @@ function makeModel(overrides: Partial<ProviderModel> = {}): ProviderModel {
     model_name: "Mock",
     url: "http://127.0.0.1:19090/v1",
     credential_id: 1,
-    protocol_type: "openai-completions",
+    protocol_types: ["openai-completions"],
     billing_mode: "per_token",
     custom_http_headers: null,
     quota_day: 0,
@@ -154,18 +154,18 @@ describe("PriceEditor", () => {
     STATE.resynced = 0;
   });
 
-  it("renders four base inputs and submits nanos strings with an empty rates array", async () => {
-    renderEditor(makeModel());
-    const input = await screen.findByTestId("price-base-input_nanos");
-    expect(screen.getByTestId("price-base-output_nanos")).toBeInTheDocument();
-    expect(screen.getByTestId("price-base-cache_read_nanos")).toBeInTheDocument();
-    expect(screen.getByTestId("price-base-cache_write_nanos")).toBeInTheDocument();
-    expect(screen.getByText(translate("en", "price.rateEmpty"))).toBeInTheDocument();
+  it("renders the tier matrix and submits base nanos strings with an empty rates array", async () => {
+    const { container } = renderEditor(makeModel());
+    const input = await screen.findByTestId("price-base-input");
+    expect(screen.getByTestId("price-base-output")).toBeInTheDocument();
+    expect(screen.getByTestId("price-base-cache_read")).toBeInTheDocument();
+    expect(screen.getByTestId("price-base-cache_write")).toBeInTheDocument();
+    expect(container.querySelector('[data-testid^="price-rate-"]')).toBeNull();
 
     fireEvent.change(input, { target: { value: "0.075" } });
-    fireEvent.change(screen.getByTestId("price-base-output_nanos"), { target: { value: "4" } });
-    fireEvent.change(screen.getByTestId("price-base-cache_read_nanos"), { target: { value: "0.015" } });
-    fireEvent.change(screen.getByTestId("price-base-cache_write_nanos"), { target: { value: "0.05" } });
+    fireEvent.change(screen.getByTestId("price-base-output"), { target: { value: "4" } });
+    fireEvent.change(screen.getByTestId("price-base-cache_read"), { target: { value: "0.015" } });
+    fireEvent.change(screen.getByTestId("price-base-cache_write"), { target: { value: "0.05" } });
     fireEvent.click(screen.getByTestId("price-submit-append"));
 
     await waitFor(() => expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices$/)).toHaveLength(1));
@@ -184,65 +184,72 @@ describe("PriceEditor", () => {
     expect(typeof body.effective_at).toBe("string");
   });
 
-  it("adds, removes and submits rate rows with nanos amount strings", async () => {
+  it("submits a peak rate row when peak pricing is enabled", async () => {
     renderEditor(makeModel());
-    await screen.findByTestId("price-base-input_nanos");
+    await screen.findByTestId("price-base-input");
 
-    fireEvent.click(screen.getByTestId("price-rate-add"));
-    fireEvent.click(screen.getByTestId("price-rate-add"));
-    fireEvent.click(screen.getByTestId("price-rate-add"));
-    expect(screen.getByTestId("price-rate-2")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("price-rate-1-remove"));
-    expect(screen.queryByTestId("price-rate-2")).toBeNull();
-    expect(screen.getByTestId("price-rate-0")).toBeInTheDocument();
-    expect(screen.getByTestId("price-rate-1")).toBeInTheDocument();
-
-    fireEvent.change(screen.getByTestId("price-rate-0-component"), { target: { value: "output" } });
-    fireEvent.change(screen.getByTestId("price-rate-0-period"), { target: { value: "peak" } });
-    fireEvent.change(screen.getByTestId("price-rate-0-context"), { target: { value: "0" } });
-    fireEvent.change(screen.getByTestId("price-rate-0-amount"), { target: { value: "8" } });
-    fireEvent.change(screen.getByTestId("price-rate-1-component"), { target: { value: "cache_read" } });
-    fireEvent.change(screen.getByTestId("price-rate-1-period"), { target: { value: "" } });
-    fireEvent.change(screen.getByTestId("price-rate-1-context"), { target: { value: "128000" } });
-    fireEvent.change(screen.getByTestId("price-rate-1-amount"), { target: { value: "0.5" } });
+    fireEvent.change(screen.getByTestId("price-peak-output"), { target: { value: "8" } });
     fireEvent.click(screen.getByTestId("price-submit-append"));
 
     await waitFor(() => expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices$/)).toHaveLength(1));
     const body = postBody(/^\/admin\/provider-model-groups\/1\/prices$/);
     expect(body.rates).toEqual([
       { component: "output", period: "peak", context_min_tokens: 0, amount_nanos: "8000000000" },
-      { component: "cache_read", period: "", context_min_tokens: 128000, amount_nanos: "500000000" },
     ]);
-    for (const rate of body.rates as { amount_nanos: unknown }[]) {
-      expect(typeof rate.amount_nanos).toBe("string");
-    }
   });
 
-  it("shows the wildcard-only hint when peak pricing is disabled", async () => {
-    renderEditor(makeModel({ enable_peak_pricing: false }));
-    const hint = await screen.findByTestId("price-peak-disabled-hint");
-    expect(hint).toHaveTextContent(translate("en", "price.peakDisabledRatesHint"));
-    expect(hint.textContent).toContain("only base prices and wildcard rates");
-  });
-
-  it("requires confirmation before submitting when cache write price is zero", async () => {
+  it("adds a context tier and submits its base and peak rows", async () => {
     renderEditor(makeModel());
-    await screen.findByTestId("price-base-input_nanos");
-    fireEvent.change(screen.getByTestId("price-base-input_nanos"), { target: { value: "1" } });
+    await screen.findByTestId("price-base-input");
+
+    fireEvent.click(screen.getByTestId("price-tier-add"));
+    fireEvent.change(screen.getByTestId("price-tier-0-threshold"), { target: { value: "128000" } });
+    fireEvent.change(screen.getByTestId("price-tier-0-base-input"), { target: { value: "2" } });
+    fireEvent.change(screen.getByTestId("price-tier-0-peak-output"), { target: { value: "3" } });
     fireEvent.click(screen.getByTestId("price-submit-append"));
 
-    const dialog = await screen.findByRole("alertdialog");
-    expect(dialog).toHaveTextContent(translate("en", "price.cacheWriteFreeWarning"));
-    expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices$/)).toHaveLength(0);
-
-    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm" }));
     await waitFor(() => expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices$/)).toHaveLength(1));
     const body = postBody(/^\/admin\/provider-model-groups\/1\/prices$/);
-    expect((body.base as Record<string, string>).input_nanos).toBe("1000000000");
-    expect((body.base as Record<string, string>).cache_write_nanos).toBe("0");
+    expect(body.rates).toEqual(
+      expect.arrayContaining([
+        { component: "input", period: "", context_min_tokens: 128000, amount_nanos: "2000000000" },
+        { component: "output", period: "peak", context_min_tokens: 128000, amount_nanos: "3000000000" },
+      ]),
+    );
   });
 
-  it("corrects a snapshot with readonly identity, blocks delete, and reports recalculated rows", async () => {
+  it("rejects duplicate thresholds without posting", async () => {
+    renderEditor(makeModel());
+    await screen.findByTestId("price-base-input");
+
+    fireEvent.click(screen.getByTestId("price-tier-add"));
+    fireEvent.click(screen.getByTestId("price-tier-add"));
+    fireEvent.change(screen.getByTestId("price-tier-0-threshold"), { target: { value: "128000" } });
+    fireEvent.change(screen.getByTestId("price-tier-1-threshold"), { target: { value: "128000" } });
+    fireEvent.click(screen.getByTestId("price-submit-append"));
+
+    expect(await screen.findByText(translate("en", "price.tier.invalid"))).toBeInTheDocument();
+    expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices$/)).toHaveLength(0);
+  });
+
+  it("hides the peak column when the switch is off and restores entered values", async () => {
+    renderEditor(makeModel());
+    await screen.findByTestId("price-base-input");
+    const peak = screen.getByTestId("price-peak-output");
+    fireEvent.change(peak, { target: { value: "7" } });
+
+    const toggle = screen.getByTestId("price-peak-pricing");
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("price-peak-output")).toBeNull();
+    expect(screen.getByTestId("price-peak-disabled-hint")).toHaveTextContent(
+      translate("en", "price.peakDisabledRatesHint"),
+    );
+
+    fireEvent.click(toggle);
+    expect((screen.getByTestId("price-peak-output") as HTMLInputElement).value).toBe("7");
+  });
+
+  it("corrects a snapshot prefilled with peak rows, blocks delete, and reports recalculated rows", async () => {
     const original = makePrice({ usage_count: 3 });
     STATE.prices = [original];
     STATE.correctionPrice = {
@@ -264,13 +271,10 @@ describe("PriceEditor", () => {
     const currency = screen.getByTestId("price-currency-readonly") as HTMLInputElement;
     expect(currency.readOnly).toBe(true);
     expect(currency.value).toBe("CNY");
-    expect((screen.getByTestId("price-base-output_nanos") as HTMLInputElement).value).toBe("4");
-    expect((screen.getByTestId("price-rate-0-component") as HTMLSelectElement).value).toBe("output");
-    expect((screen.getByTestId("price-rate-0-period") as HTMLSelectElement).value).toBe("peak");
-    expect((screen.getByTestId("price-rate-0-context") as HTMLInputElement).value).toBe("0");
-    expect((screen.getByTestId("price-rate-0-amount") as HTMLInputElement).value).toBe("8");
+    expect((screen.getByTestId("price-base-output") as HTMLInputElement).value).toBe("4");
+    expect((screen.getByTestId("price-peak-output") as HTMLInputElement).value).toBe("8");
 
-    fireEvent.change(screen.getByTestId("price-base-output_nanos"), { target: { value: "2" } });
+    fireEvent.change(screen.getByTestId("price-base-output"), { target: { value: "2" } });
     fireEvent.click(screen.getByTestId("price-submit-correct"));
     const confirm = await screen.findByRole("alertdialog");
     expect(confirm).toHaveTextContent(translate("en", "price.correctConfirm"));
@@ -278,7 +282,9 @@ describe("PriceEditor", () => {
     expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices\/7\/correct$/)).toHaveLength(0);
 
     fireEvent.click(within(confirm).getByRole("button", { name: "Confirm" }));
-    await waitFor(() => expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices\/7\/correct$/)).toHaveLength(1));
+    await waitFor(() =>
+      expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices\/7\/correct$/)).toHaveLength(1),
+    );
     const body = postBody(/^\/admin\/provider-model-groups\/1\/prices\/7\/correct$/);
     expect(body).not.toHaveProperty("currency");
     expect(body).not.toHaveProperty("effective_at");
@@ -308,17 +314,23 @@ describe("PriceEditor", () => {
     });
     STATE.prices = [makePrice({ peak_hours: peakHours })];
     renderEditor(makeModel({ enable_peak_pricing: false }));
-    await screen.findByTestId("price-base-input_nanos");
+    await screen.findByTestId("price-base-input");
 
     fireEvent.click(screen.getByTestId("price-row-correct-7"));
     expect((screen.getByTestId("peak-timezone") as HTMLSelectElement).value).toBe("Asia/Shanghai");
+    expect(screen.queryByTestId("price-peak-output")).toBeNull();
     fireEvent.click(screen.getByTestId("price-submit-correct"));
     const confirm = await screen.findByRole("alertdialog");
     fireEvent.click(within(confirm).getByRole("button", { name: "Confirm" }));
 
-    await waitFor(() => expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices\/7\/correct$/)).toHaveLength(1));
+    await waitFor(() =>
+      expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices\/7\/correct$/)).toHaveLength(1),
+    );
     const body = postBody(/^\/admin\/provider-model-groups\/1\/prices\/7\/correct$/);
     expect(body.peak_hours).toBe(peakHours);
+    expect(body.rates).toEqual([
+      { component: "output", period: "peak", context_min_tokens: 0, amount_nanos: "8000000000" },
+    ]);
   });
 
   it("marks only a snapshot that is already effective as current", async () => {
@@ -334,35 +346,21 @@ describe("PriceEditor", () => {
     expect(within(rows[1]).getByText(translate("en", "price.current"))).toBeInTheDocument();
   });
 
-  it("canonicalizes context_min_tokens when checking duplicates", async () => {
+  it("asks for confirmation before submitting when the base tier cache write price is zero", async () => {
     renderEditor(makeModel());
-    await screen.findByTestId("price-base-input_nanos");
-    fireEvent.click(screen.getByTestId("price-rate-add"));
-    fireEvent.click(screen.getByTestId("price-rate-add"));
-    fireEvent.change(screen.getByTestId("price-rate-0-context"), { target: { value: "01" } });
-    fireEvent.change(screen.getByTestId("price-rate-0-amount"), { target: { value: "1" } });
-    fireEvent.change(screen.getByTestId("price-rate-1-context"), { target: { value: "1" } });
-    fireEvent.change(screen.getByTestId("price-rate-1-amount"), { target: { value: "1" } });
+    await screen.findByTestId("price-base-input");
+    fireEvent.change(screen.getByTestId("price-base-input"), { target: { value: "1" } });
     fireEvent.click(screen.getByTestId("price-submit-append"));
 
-    expect(await screen.findByText(translate("en", "price.duplicateRate"))).toBeInTheDocument();
-    expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices$/)).toHaveLength(0);
-  });
-
-  it("rejects context_min_tokens outside the safe integer range", async () => {
-    renderEditor(makeModel());
-    await screen.findByTestId("price-base-input_nanos");
-    fireEvent.click(screen.getByTestId("price-rate-add"));
-    fireEvent.change(screen.getByTestId("price-rate-0-amount"), { target: { value: "1" } });
-
-    fireEvent.change(screen.getByTestId("price-rate-0-context"), { target: { value: "9223372036854775808" } });
-    fireEvent.click(screen.getByTestId("price-submit-append"));
-    expect(await screen.findByText(translate("en", "price.invalidContext"))).toBeInTheDocument();
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent(translate("en", "price.cacheWriteFreeWarning"));
     expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices$/)).toHaveLength(0);
 
-    fireEvent.change(screen.getByTestId("price-rate-0-context"), { target: { value: "9007199254740993" } });
-    fireEvent.click(screen.getByTestId("price-submit-append"));
-    expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices$/)).toHaveLength(0);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(calls("POST", /^\/admin\/provider-model-groups\/1\/prices$/)).toHaveLength(1));
+    const body = postBody(/^\/admin\/provider-model-groups\/1\/prices$/);
+    expect((body.base as Record<string, string>).input_nanos).toBe("1000000000");
+    expect((body.base as Record<string, string>).cache_write_nanos).toBe("0");
   });
 
   it("disables deleting snapshots while a correction is in progress", async () => {

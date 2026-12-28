@@ -136,7 +136,7 @@ func TestUserKeyModel_API(t *testing.T) {
 		"model_id":          "byok-model",
 		"model_name":        "BYOK",
 		"url":               "https://upstream.example/v1",
-		"model_type":        "openai-completions",
+		"protocol_types":    []string{"openai-completions"},
 		"user_key_required": true, // renamed:asserts-absence
 	})
 	assertStatus(t, status, http.StatusCreated, body)
@@ -148,7 +148,7 @@ func TestUserKeyModel_API(t *testing.T) {
 	// 模型侧明文 api_key 入参同样被忽略，且绝不回显。
 	status, body = doRequest(t, srv, http.MethodPost, "/admin/provider-models", admin, map[string]any{
 		"provider": "byok", "model_id": "byok-bad", "url": "https://u.example/v1",
-		"model_type": "openai-completions", "api_key": "sk-shared",
+		"protocol_types": []string{"openai-completions"}, "api_key": "sk-shared",
 	})
 	assertStatus(t, status, http.StatusCreated, body)
 	if strings.Contains(string(body), "sk-shared") {
@@ -191,8 +191,8 @@ func TestUserKeyModel_API(t *testing.T) {
 
 func TestUsageExport_API(t *testing.T) {
 	srv, store, admin := newAdminServer(t)
-	ownerA := seedOwner(t, store)
-	ownerB := seedOwner(t, store)
+	ownerA, _ := seedUser(t, store, "owner-a", model.RoleUser, true)
+	ownerB, _ := seedUser(t, store, "owner-b", model.RoleUser, true)
 
 	seed := func(userID uint, tokens int) {
 		if err := store.InsertUsageLog(context.Background(), &model.LLMUsageLog{

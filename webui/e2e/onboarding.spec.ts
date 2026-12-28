@@ -1,12 +1,20 @@
 import { expect, test } from "@playwright/test";
 
-import { createCredential, createCredentialInDialog, createDecisionModel, login, providerModelID } from "./helpers";
+import {
+  createCredential,
+  createCredentialInDialog,
+  createDecisionModel,
+  login,
+  openAutoNewService,
+  openModelServices,
+  providerModelID,
+} from "./helpers";
 
 test("guides an empty install to a working key", async ({ page, request }) => {
   await login(page);
 
   // 供应商 = 凭据 + 上游地址 + 模型列表；凭据在同一个表单里内联创建。
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   // 不假定库是空的：同一轮里其他 spec 可能已经建过供应商，这里只等页面就绪。
   // 供应商页空态与页头各有一个 New provider，strict mode 下要点第一个。
   await expect(page.getByRole("button", { name: "New provider" }).first()).toBeVisible();
@@ -39,14 +47,12 @@ test("guides an empty install to a working key", async ({ page, request }) => {
     credentialID: await createCredential(request, "e2e-decision-cred"),
   });
 
-  await page.getByRole("link", { name: "Model services" }).click();
-  await expect(page.getByRole("heading", { name: "Model services" })).toBeVisible();
-  await page.getByRole("button", { name: "New model service" }).click();
-  const serviceDialog = page.getByRole("dialog", { name: "New model service" });
+  // 新建默认策略按 Tab 分类决定：这个用例要走 decision（自动路由），先切到自动 Tab。
+  await openModelServices(page);
+  const serviceDialog = await openAutoNewService(page);
   await serviceDialog.getByTestId("service-model-name").fill("e2e-chat");
   await serviceDialog.getByTestId("service-model-display-name").fill("E2E chat");
-  // 新建默认策略是 simple-shuffle；这个用例要走 decision 的决策模型字段。
-  await serviceDialog.getByTestId("service-model-strategy").selectOption("decision");
+  await expect(serviceDialog.getByTestId("service-model-strategy")).toHaveValue("decision");
   await serviceDialog.getByTestId("strategy-field-decision_model_id").selectOption(String(decisionModelID));
   await serviceDialog.getByRole("button", { name: "Save" }).click();
   await expect(serviceDialog).toHaveCount(0);
@@ -55,12 +61,15 @@ test("guides an empty install to a working key", async ({ page, request }) => {
   const serviceRow = page.getByRole("row").filter({ hasText: "e2e-chat" }).first();
   await expect(serviceRow).toBeVisible();
 
-  // 候选上游：一条 global 边，让这个对外名有实际可达的上游。
+  // 候选上游：一条候选边，让这个对外名有实际可达的上游。
   await serviceRow.getByRole("button", { name: "Routing settings" }).click();
   const targetsDialog = page.getByRole("dialog", { name: /Routing settings/ });
-  await targetsDialog.getByTestId("new-target-provider").selectOption(String(upstreamID));
-  await targetsDialog.getByTestId("new-target-add").click();
-  await expect(targetsDialog.getByTestId(/^target-enabled-/).first()).toBeVisible();
+  await expect(targetsDialog.getByTestId("tier-card-simple")).toBeVisible();
+  await expect(
+    targetsDialog.getByTestId("tier-add-model-simple").locator(`option[value="${upstreamID}"]`),
+  ).toHaveCount(1);
+  await targetsDialog.getByTestId("tier-add-model-simple").selectOption(String(upstreamID));
+  await expect(targetsDialog.getByTestId(/^tier-target-\d+$/).first()).toBeVisible();
   // 抽屉的 × 与底部按钮都叫 Close，用 Escape 关闭避免 strict mode 冲突。
   await page.keyboard.press("Escape");
   await expect(targetsDialog).toHaveCount(0);
@@ -68,9 +77,11 @@ test("guides an empty install to a working key", async ({ page, request }) => {
   await page.getByRole("link", { name: "Users" }).click();
   await page.getByRole("button", { name: "New user" }).click();
   await page.getByLabel("Username").fill("e2e-user");
+  await page.getByLabel("Login email").fill("e2e-user@example.com");
+  await page.getByLabel("Password").fill("e2e-user-password");
   await page.getByRole("button", { name: "Save" }).click();
-  await expect(page.getByTestId("token-value")).toBeVisible();
-  await page.getByRole("button", { name: "Close" }).click();
+  await expect(page.getByRole("dialog", { name: "New user" })).toHaveCount(0);
+  await expect(page.getByRole("row").filter({ hasText: "e2e-user" })).toBeVisible();
 
   // 密钥只绑定下游名（可见性）：没有 primary/fallback 角色，也没有绑定级密钥。
   await page.getByRole("link", { name: "Keys" }).click();
@@ -81,7 +92,7 @@ test("guides an empty install to a working key", async ({ page, request }) => {
   await page.getByLabel("e2e-chat").check();
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByTestId("token-value")).toBeVisible();
-  await expect(page.getByTestId("token-value")).toHaveText(/^sk-/);
+  await expect(page.getByTestId("token-value")).toHaveText(/^sk-ag-/);
 
   // 端到端：用这个密钥按对外名发一次请求，应该真的走通。
   const key = page.getByTestId("token-value");

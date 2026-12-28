@@ -2,8 +2,9 @@
 
 `test/e2e/` is an end-to-end smoke suite independent from the unit tests: it drives the **real gateway
 binary** and the **real `aigatectl` CLI binary** as black boxes, starts in-process mock upstreams
-(OpenAI and Anthropic protocols), and connects directly to the database (MySQL or SQLite) to assert
-that usage is persisted. It **does not import the `internal` package**.
+(OpenAI/Anthropic chat, Responses, images, rerank, decision protocols and MCP servers), and connects
+directly to the database (MySQL or SQLite) to assert that usage is persisted. It **does not import
+the `internal` package**.
 
 ## Entry points (read this before editing a test)
 
@@ -27,12 +28,20 @@ error; see `cliExitOK` … `cliExitTransport` in `helpers_test.go`.
 | `helpers_test.go` | shared constants, HTTP primitives, CLI primitives, DB assertions |
 | `gateway_test.go` | starts/stops the real gateway process on a random port |
 | `upstream_test.go` | OpenAI / Anthropic mock upstreams and their fixed bodies |
-| `admin_test.go` | `TestE2E_Admin_*` — provider models, service models and their edges, credentials, import, key TTL, quotas |
+| `admin_test.go` | `TestE2E_Admin_*` — provider models, auto-created service models, credentials, import, key TTL, quotas |
 | `user_test.go` | `TestE2E_User_*` — self-service keys, credential-backed upstream auth |
-| `dataplane_test.go` | `TestE2E_DataPlane_*` — forwarding, streaming, Anthropic ingress |
+| `dataplane_test.go` | `TestE2E_DataPlane_*` and `TestE2E_M5_ResponsesAPI` — forwarding, streaming, Anthropic ingress, image generation, Responses API |
+| `rerank_test.go` | `TestE2E_DataPlane_Rerank` — `/v1/rerank` with a `cohere-rerank` upstream |
+| `decision_test.go` | `TestE2E_DecisionModels_BothIngests` — decision-model ingress and cross-protocol translation |
+| `guardrail_test.go` | `TestE2E_GuardrailKeywordBlockThenLog` — keyword guardrail block/log and run persistence |
+| `mcp_test.go` | `TestE2E_MCPGateway` — MCP gateway tool authorization, JSON-RPC errors and call audit |
+| `metrics_test.go` | `TestE2E_Metrics` / `TestE2E_MetricsPublic` — `/metrics` auth and the nine metric families |
+| `usage_turns_test.go` | `TestE2E_Admin_UsageTurns` — turn grouping and `/admin/usage/turns` |
 | `webhook_test.go` | `TestE2E_Webhook_*` — subscriptions, signed delivery, events |
 | `webui_test.go` | `TestE2E_WebUI_*` — static hosting contract for `/ui/` |
 | `cli_test.go` | `TestE2E_CLI_*` — CLI closed loop and exit-code contract |
+| `mysql_fresh_init_test.go` | `TestE2E_MySQLFreshInit` — a fresh MySQL database initialized from `sql/init.sql` serves traffic end to end |
+| `reconciliation_e2e_test.go` | `TestE2E_UsageLedgerBeforeSuccessTerminal` (ledger row and outbox exist when the non-streaming body / streaming `data: [DONE]` arrives), `TestE2E_QuotaConcurrencyNoOversell` (two concurrent requests under a 20-token key quota admit exactly one), `TestE2E_UsageReconciliationAndRetry` (reconciliation counts match the database, both endpoints require an admin token, outbox retry re-drives a seeded dead row via empty body and `usage_ids: null` and the worker reprocesses it) |
 | `version_test.go` | `TestE2E_Version` / `TestE2E_CLI_VersionCommands` — public `GET /version` and the gateway-vs-CLI version distinction |
 | `billing_test.go` | `TestE2E_Billing_*` — cost billing: prices, currency rates, settlement currency, cost quotas |
 | `billing_correction_test.go` | `TestE2E_BillingPriceCorrection` — price snapshot correction: recalculates historical computed usage, syncs the daily summary and audit row |
@@ -54,9 +63,10 @@ AIGATE_E2E_DB_TYPE=sqlite bash test/e2e/run.sh
 
 The script owns the whole environment lifecycle, so every run starts clean and leaves nothing behind:
 
-- SQLite: delete and recreate the database file (`./.e2e/aigate_e2e.db` by default) and wait until it
-  is writable. The gateway creates the tables via `AutoMigrate` on startup, so `sql/init.sql` is not
-  involved. The file is deleted again after the run.
+- SQLite: delete and recreate the database file (`./.e2e/aigate_e2e.db` by default; override with
+  `AIGATE_E2E_SQLITE_DSN`) and wait until it is writable. The gateway creates the tables via
+  `AutoMigrate` on startup, so `sql/init.sql` is not involved. The file is deleted again after the
+  run.
 - MySQL: remove any leftover container with the same name, start a fresh container
   (`mysql:8.0` by default, `AIGATE_E2E_MYSQL_CONTAINER` / `AIGATE_E2E_MYSQL_IMAGE`), wait until it
   accepts connections (up to 180s), then reset the database `aigate_e2e` and import `sql/init.sql`.
@@ -112,38 +122,43 @@ environment without a database. Any test that drives the CLI checks `AIGATE_E2E_
 
 ## Prerequisites
 
-- MySQL mode: `docker` is available and the `mysql` client image is pullable (the script starts the
-  container itself). The host port defaults to `127.0.0.1:3306` and must be free; override with
-  `MYSQL_HOST` / `MYSQL_PORT`, or `AIGATE_E2E_MYSQL_CONTAINER` /
+- MySQL mode (self-started container): `docker` is available and the `mysql` client image is pullable
+  (the script starts the container itself). The host port defaults to `127.0.0.1:3306` and must be
+  free; override with `MYSQL_HOST` / `MYSQL_PORT`, or `AIGATE_E2E_MYSQL_CONTAINER` /
   `AIGATE_E2E_MYSQL_IMAGE` / `AIGATE_E2E_MYSQL_PASSWORD`.
-  With `AIGATE_E2E_MYSQL_USE_EXISTING=1` a `docker` CLI on the host is still required (the script
-  reaches the database through `docker exec`), but no container is created or removed.
-- MySQL mode: nothing else — the image's own `mysql` client inside the container creates the database
-  and imports the schema via `docker exec`; nothing is installed on the host.
+  With `AIGATE_E2E_MYSQL_USE_EXISTING=1` no container is created or removed; the script runs SQL
+  through the host `mysql` client over TCP when available, otherwise through `docker exec` into the
+  container found by image and published port, so a `docker` CLI is needed only when there is no
+  host `mysql` client.
+- MySQL mode (self-started container): nothing else — the image's own `mysql` client inside the
+  container creates the database and imports the schema via `docker exec`; nothing is installed on
+  the host.
 - MySQL mode: `sql/init.sql` exists at the repository root (the source of truth for the schema).
 - SQLite mode: only the Go toolchain — the database file is created by the script itself.
 - The Go toolchain is available (used to build the binary and to run the tests).
 
 ## Covered groups
 
-`e2e_test.go` and `cli_test.go` contain the groups below; run them all with
+Each test file's groups are listed below; run them all with
 `go test -tags e2e -count=1 -v ./test/e2e/`. Each group starts its own gateway
-process against the shared test database; `cli_test.go` additionally drives the real
-`bin/aigatectl` binary against that gateway.
+process against the shared test database, and admin/user writes go through the real
+`bin/aigatectl` binary (see "Entry points").
 
-| Group | Scope | Key assertions |
-|-------|-------|----------------|
-| `TestE2E_M1_ForwardingSmoke` | Model/key creation, `/v1/models`, non-streaming and streaming forwarding, the Anthropic path, auth failures | 201/200 statuses; `sk-` token shape; plaintext never echoed; the upstream receives the resolved model and (Anthropic) the native body; usage lands in `llm_usage_logs` / `daily_usage_summaries` |
-| `TestE2E_M2_QuotaAndUsage` | Limited (day=5) vs explicitly unlimited groups; admin and user usage queries | The first request is allowed and the next one returns `429` + `Retry-After`; the unlimited group is unaffected; per-user row-level isolation on the user plane |
-| `TestE2E_M3_AnthropicIngress` | `/v1/messages` conversion (Anthropic to/from OpenAI) and native passthrough | Stream and non-stream event sequences; `cache_control` preserved on the passthrough path; persisted usage |
-| `TestE2E_M3b_GatewayOps` | Credentials (ciphertext at rest), import dry-run/idempotency, connectivity probes, self-service keys, key TTL lifecycle, model-deletion fallback promotion | `enc:v1:` ciphertext in the database; idempotent import; an expired key is rejected and records `expired_at`; a referenced upstream cannot be deleted (409) and, once its edge is detached, the remaining edge serves the next request |
-| `TestE2E_M4_Webhooks` | Subscription CRUD, signed delivery, event coverage, delivery records | The HMAC signature verifies; `request.completed` / `quota.exceeded` / `key.disabled` / `key.expired` are delivered; `key.expired` fires once per validity window; `GET .../deliveries` paginates |
-| `TestE2E_CLI_ClosedLoop` (`cli_test.go`) | Drive the real `aigatectl` binary through the 8-step closed loop: `health` → `provider-models create` → `provider-models list`/`get` (plus a `service-models` entry and one edge) → `users create` → `keys create` → data-plane forwarding → `self me`/`self keys list` → `keys rotate` | Every step exits 0 with JSON on stdout and empty stderr; the created upstream model row exists in `provider_models` (direct database query); the `sk-` token issued by the CLI really drives `/v1/chat/completions` and its usage lands in `llm_usage_logs`; the rotated-away token is rejected with 401 |
-| `TestE2E_CLI_ExitCodes` (`cli_test.go`) | One case per CLI exit code: 0 / 2 / 3 / 4 / 5 | Errors appear only on stderr and stdout is empty |
-| `TestE2E_CLI_SpecialSemantics` (`cli_test.go`) | `provider-models connectivity` (`ok:false` but HTTP 200), `import run` (partial failure but HTTP 200), `usage export --format csv` | All still exit 0 with the body verbatim; CSV is raw text and is never JSON-decoded |
-| `TestE2E_BillingCostLoop` (`billing_test.go`) | The whole cost-billing chain on one CNY-priced model: price snapshot, `CNY→USD` rate, `platform_currency: USD`, base price (`enable_peak_pricing: false`), a real chat completion, the settlement-currency report and a key-level `unit: cost` quota | `llm_usage_logs` carries `cost_vendor_nanos=2000000` (500 output tokens × 4 CNY/M) and `cost_platform_nanos=280000`; `daily_usage_summaries` agrees; `GET /admin/usage/summary?group_by=model` reports `platform_currency` and a total including `280000`; billing calendar / prices / rates round-trip; the cost quota rejects with `error.unit == "cost"` and `error.currency` |
-| `TestE2E_BillingUpstreamReportedCost` (`billing_test.go`) | `use_upstream_cost: true` with an upstream that reports `usage.cost` | `cost_vendor_nanos == 3500000` (the reported `0.0035`), not the price-derived amount, even though a price is configured |
-| `TestE2E_BillingPriceCorrection` (`billing_correction_test.go`) | Price snapshot correction with historical computed usage and an upstream-sourced row | `affected_usage_count == 1` and `skipped_upstream_count` counts the untouched upstream row; `llm_usage_logs` and `daily_usage_summaries` are recalculated; `ai_model_price_corrections` stores before/after JSON; the next request is billed at the corrected price |
+| Group(s) | File(s) | Scope | Key assertions |
+|----------|---------|-------|----------------|
+| `TestE2E_Admin_QuotaAndUsage`, `TestE2E_Admin_KeyLevelQuota`, `TestE2E_Admin_GroupQuotaOverride` | `admin_test.go` | Limited (day=20 with `max_tokens=10`, so the admission estimate ~11 lets the first request through) vs explicitly unlimited groups; key and group shared quota rules; admin and user usage queries | The first request is allowed and the next one returns `429` + `Retry-After`; the unlimited group is unaffected; per-user row-level isolation on the user plane |
+| `TestE2E_Admin_CredentialAndImport`, `TestE2E_Admin_KeyTTLAndBindingPromotion` | `admin_test.go` | Credentials (ciphertext at rest), import dry-run/idempotency, connectivity probes, usage export/trend, key TTL lifecycle, referenced-upstream deletion protection | `enc:v2:` ciphertext in the database; an expired key is rejected and records `expired_at`; clearing the TTL restores access; a referenced upstream cannot be deleted (409); exported CSV/JSON and the single-key usage trend round-trip |
+| `TestE2E_Admin_ModelsAndForwardingFixture`, `TestE2E_Admin_AutoServiceModelFlow` | `admin_test.go` | Model/key creation, `/v1/models`, non-streaming and streaming forwarding, the Anthropic path, auto-created service models and candidate edges | 201/200 statuses; `sk-ag-` token shape; plaintext never echoed; the upstream receives the resolved model and (Anthropic) the native body; usage lands in `llm_usage_logs`; the auto service model has one `auto_created` target; weights in `routing_strategy_args` are accepted |
+| `TestE2E_User_SelfServiceKeys` | `user_test.go` | Self-service keys (creation, scope narrowing, per-user limit, row isolation), credential-backed upstream auth | `sk-ag-` token shape; unbound downstream names rejected; upstream auth comes only from the credential |
+| `TestE2E_DataPlane_AnthropicIngress`, `TestE2E_DataPlane_ImageGeneration`, `TestE2E_DataPlane_Rerank`, `TestE2E_M5_ResponsesAPI` | `dataplane_test.go`, `rerank_test.go` | `/v1/messages` conversion and native passthrough, `/v1/images/generations` pass-through, `/v1/rerank`, Responses API stateful/background/lifecycle flows | Stream and non-stream event sequences; `cache_control` preserved; original request fields preserved on rerank; the image upstream body is returned verbatim; Responses output, `store`/`previous_response_id`/`background`/lifecycle and cross-user 404; persisted usage |
+| `TestE2E_DecisionModels_BothIngests`, `TestE2E_GuardrailKeywordBlockThenLog` | `decision_test.go`, `guardrail_test.go` | Decision-model ingress across both protocols; keyword guardrail block then log mode | Four ingress/upstream combinations; rejected streaming/chat-only fields; `input_only` usage; guardrail block returns 400 with the error body/header, then log mode returns 200 and persists a run |
+| `TestE2E_MCPGateway` | `mcp_test.go` | MCP tool authorization, JSON-RPC errors and call audit | SDK client talks to `/mcp`; unauthorized tools rejected; audit rows land asynchronously |
+| `TestE2E_Metrics`, `TestE2E_MetricsPublic` | `metrics_test.go` | `/metrics` authentication and metric families | Default requires the admin token; `-metrics-public=true` allows anonymous scrapes; nine `aigate_` metric names and help lines are exposed |
+| `TestE2E_Webhook_Delivery` | `webhook_test.go` | Subscription CRUD, signed delivery, event coverage, delivery records | The HMAC signature verifies; `request.completed` / `quota.exceeded` / `key.disabled` / `key.expired` are delivered; `key.expired` fires once per validity window; `GET .../deliveries` paginates |
+| `TestE2E_UsageLedgerBeforeSuccessTerminal`, `TestE2E_QuotaConcurrencyNoOversell`, `TestE2E_UsageReconciliationAndRetry` | `reconciliation_e2e_test.go` | Durable accounting ordering, concurrent quota admission, reconciliation report/outbox retry | Ledger row and outbox exist when the response body / streaming `data: [DONE]` arrives; two concurrent requests under a 20-token key quota admit exactly one; both endpoints require an admin token; retry re-drives a seeded dead row |
+| `TestE2E_BillingCostLoop`, `TestE2E_BillingUpstreamReportedCost`, `TestE2E_BillingPriceCorrection`, `TestE2E_Billing_ModelCurrencyEmptyUsesPriceCurrency`, `TestE2E_Billing_ModelCapabilitiesInModelList` | `billing_test.go`, `billing_correction_test.go` | Cost billing chain and model metadata | `cost_vendor_nanos=2000000` and `cost_platform_nanos=280000`; upstream-reported cost overrides price; price correction recalculates usage and daily summaries; currency fallback and model capabilities; cost quota rejects with `error.unit == "cost"` and `error.currency` |
+| `TestE2E_CLI_ClosedLoop`, `TestE2E_CLI_ExitCodes`, `TestE2E_CLI_SpecialSemantics`, `TestE2E_CLI_VersionCommands` | `cli_test.go`, `version_test.go` | Real `aigatectl` closed loop, exit-code contract and version commands | Every step exits 0 with JSON on stdout and empty stderr; errors appear only on stderr; `users create` issues no access token; special-success commands (`connectivity`, `import run`, CSV export) keep the body verbatim; the gateway and CLI versions are distinguished |
+| `TestE2E_Version`, `TestE2E_WebUI_ServesSPA`, `TestE2E_Admin_UsageTurns`, `TestE2E_MySQLFreshInit` | `version_test.go`, `webui_test.go`, `usage_turns_test.go`, `mysql_fresh_init_test.go` | Public version, `/ui/` hosting, turn grouping and fresh MySQL initialization | `GET /version` fields; SPA index and fallback; turn grouping via `X-Conversation-Request-ID` and fallback; a new MySQL database initialized from `sql/init.sql` serves traffic |
 
 Peak-tier pricing is deliberately **not** covered here: this suite does not control the clock, so
 `enable_peak_pricing` stays `false` and the tests exercise only base prices and `period=""` rate
@@ -169,9 +184,11 @@ accounting instant.
 - **Admin API 401/403**: make sure `-init-admin-token` matches `e2e-admin-token` used by the test
   cases, and that the first startup really created the administrator (a repeated startup should be
   idempotent and should not recreate it).
-- **Usage assertion failure**: usage is persisted asynchronously (bounded queue + flush on shutdown)
-  and the test case already polls for it; if it stays 0 for a long time, suspect first that the
-  metering path was never triggered or that the DSN points at another database.
+- **Usage assertion failure**: the ledger row is committed synchronously before a success terminal,
+  while derived projections (e.g. `daily_usage_summaries`) are projected asynchronously through the
+  outbox; select cases still poll for those derived rows. If the ledger row is missing right after
+  a success response, suspect first that the metering path was never triggered or that the DSN
+  points at another database.
 
 ## Notes
 

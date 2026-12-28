@@ -9,6 +9,7 @@ import { useToast } from "@/components/ui/Toast";
 import { Badge, Button, EmptyState, Input, PageHeader, Spinner } from "@/components/ui/primitives";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { resolveProviderIcon } from "@/lib/brandIcons";
 import { modeLabelKey } from "@/lib/modelMode";
 
 import { runBatch } from "./batch";
@@ -23,6 +24,29 @@ function providerInitials(name: string): string {
     deepseek: "DS", moonshot: "MS", qwen: "QW", zhipu: "ZP", baidu: "BD",
   };
   return known[name.toLowerCase()] ?? (name.slice(0, 2).toUpperCase() || "??");
+}
+
+// ProviderAvatar 对已知供应商展示品牌 Logo，未识别的供应商沿用缩写底片。
+function ProviderAvatar({ name }: { name: string }) {
+  const icon = resolveProviderIcon(name);
+  if (!icon) {
+    return (
+      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-[11px] font-semibold text-blue-700 ring-1 ring-blue-100 dark:bg-blue-500/10 dark:text-blue-300 dark:ring-blue-500/20">
+        {providerInitials(name || "?")}
+      </span>
+    );
+  }
+  return (
+    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white p-1.5 ring-1 ring-black/10">
+      <img
+        src={icon.src}
+        alt=""
+        aria-hidden="true"
+        data-provider-logo={icon.key}
+        className="h-full w-full object-contain"
+      />
+    </span>
+  );
 }
 
 export function ProvidersPage() {
@@ -120,6 +144,7 @@ export function ProvidersPage() {
     <section>
       <PageHeader
         title={t("provider.title")}
+        description={t("provider.subtitle")}
         actions={
           <>
             <span className="w-64">
@@ -147,8 +172,8 @@ export function ProvidersPage() {
           action={<Button onClick={() => setCreating(true)}>{t("provider.new")}</Button>}
         />
       ) : (
-        <div className="overflow-x-auto rounded-xl border border-line bg-surface">
-          <div className="grid min-w-[940px] grid-cols-[minmax(220px,1.2fr)_80px_minmax(160px,1fr)_minmax(200px,1fr)_200px] items-center gap-3 border-b border-line bg-surface-muted px-4 py-2 text-xs font-medium uppercase tracking-wide text-slate-500">
+        <div className="overflow-x-auto rounded-2xl border border-line bg-surface shadow-card">
+          <div className="grid min-w-[940px] grid-cols-[minmax(220px,1.2fr)_80px_minmax(160px,1fr)_minmax(200px,1fr)_200px] items-center gap-3 border-b border-line bg-surface-muted px-4 py-3 text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500">
             <div>{t("provider.name")}</div>
             <div>{t("provider.models")}</div>
             <div>{t("provider.credential")}</div>
@@ -169,10 +194,11 @@ export function ProvidersPage() {
               ),
             ].filter(Boolean);
             const endpoints = [...new Set(group.models.map((m) => m.url).filter(Boolean))];
+            const protocols = [...new Set(group.models.flatMap((m) => m.protocol_types ?? []))];
             return (
               <div key={group.key} className="border-b border-line last:border-b-0">
                 <div
-                  className="grid min-w-[940px] grid-cols-[minmax(220px,1.2fr)_80px_minmax(160px,1fr)_minmax(200px,1fr)_200px] items-center gap-3 px-4 py-2.5 hover:bg-surface-raised"
+                  className="grid min-w-[940px] grid-cols-[minmax(220px,1.2fr)_80px_minmax(160px,1fr)_minmax(200px,1fr)_200px] items-center gap-3 px-4 py-2.5 transition-colors hover:bg-surface-hover"
                   data-testid={"provider-row-" + group.key}
                 >
                   <button
@@ -181,32 +207,33 @@ export function ProvidersPage() {
                     onClick={() => toggleExpanded(group.key)}
                     className="flex min-w-0 items-center gap-3 rounded-md text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-400"
                   >
-                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-on-accent text-[11px] font-semibold text-[rgb(var(--slate-900))]">
-                      {providerInitials(group.key || "?")}
-                    </span>
+                    <ProviderAvatar name={group.key || "?"} />
                     <span className="min-w-0">
-                      <span className="block truncate text-sm font-medium">{group.key || t("provider.unnamed")}</span>
+                      <span
+                        className="block truncate text-sm font-medium"
+                        title={group.key || t("provider.unnamed")}
+                      >
+                        {group.key || t("provider.unnamed")}
+                      </span>
                       <span className="block truncate text-xs text-slate-500">
-                        {[...new Set(group.models.map((m) => m.protocol_type))].join(", ")}
+                        {protocols.join(", ")}
                       </span>
                     </span>
                   </button>
                   <div><Badge>{modelGroups.length}</Badge></div>
-                  <div className="truncate text-xs text-slate-600">{credentialNames.join(", ") || "—"}</div>
+                  <div className="truncate text-xs text-slate-600" title={credentialNames.join(", ") || "—"}>
+                    {credentialNames.join(", ") || "—"}
+                  </div>
                   <div className="truncate font-mono text-xs text-slate-500" title={endpoints.join("\n")}>
                     {endpoints[0] ?? "—"}
                     {endpoints.length > 1 ? " +" + (endpoints.length - 1) : ""}
                   </div>
                   <div className="flex items-center justify-end gap-1">
-                    <button
-                      type="button"
-                      className="rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-surface-raised"
-                      onClick={() => void setEnabledAll(ids, !allEnabled)}
-                    >
+                    <Button variant="ghost" onClick={() => void setEnabledAll(ids, !allEnabled)}>
                       {allEnabled ? t("provider.disableAll") : t("provider.enableAll")}
-                    </button>
+                    </Button>
                     <Button variant="ghost" onClick={() => setEditingProviderKey(group.key)}>{t("common.edit")}</Button>
-                    <Button variant="ghost" className="text-red-600" onClick={() => setDeletingProviderKey(group.key)}>
+                    <Button variant="danger-ghost" onClick={() => setDeletingProviderKey(group.key)}>
                       {t("common.delete")}
                     </Button>
                   </div>
@@ -214,7 +241,7 @@ export function ProvidersPage() {
 
                 {isOpen ? (
                   <div className="border-t border-line bg-surface-muted/60 px-4 py-3">
-                    <div className="grid min-w-[1210px] grid-cols-[minmax(200px,1.2fr)_110px_150px_minmax(120px,0.7fr)_minmax(170px,1fr)_380px] items-center gap-3 px-3 pb-1 text-xs font-medium uppercase tracking-wide text-slate-500">
+                    <div className="grid min-w-[1210px] grid-cols-[minmax(200px,1.2fr)_110px_150px_minmax(120px,0.7fr)_minmax(170px,1fr)_380px] items-center gap-3 px-3 pb-1 text-xs font-medium text-slate-500">
                       <div />
                       <div>{t("model.mode")}</div>
                       <div />
@@ -237,7 +264,7 @@ export function ProvidersPage() {
                             >
                               <div className="min-w-0">
                                 <div className="flex items-center gap-2">
-                                  <span className="truncate font-medium">{rep.model_name}</span>
+                                  <span className="truncate font-medium" title={rep.model_name}>{rep.model_name}</span>
                                   {modelConfigInconsistent(mg.rows) ? (
                                     <Badge tone="amber">{t("model.inconsistent")}</Badge>
                                   ) : null}
@@ -269,7 +296,7 @@ export function ProvidersPage() {
                                 {price.kind === "ok" ? (
                                   <Badge tone="green">{price.currency}</Badge>
                                 ) : price.kind === "missing" ? (
-                                  <span className="text-amber-600">{t("model.priceStatus.missing")}</span>
+                                  <span className="text-amber-700">{t("model.priceStatus.missing")}</span>
                                 ) : (
                                   <Badge tone="amber">{t("model.priceInconsistent")}</Badge>
                                 )}
@@ -298,8 +325,7 @@ export function ProvidersPage() {
                                   {t("price.title")}
                                 </Button>
                                 <Button
-                                  variant="ghost"
-                                  className="text-red-600"
+                                  variant="danger-ghost"
                                   onClick={() => setDeletingGroupKey(mg.key)}
                                 >
                                   {t("common.delete")}

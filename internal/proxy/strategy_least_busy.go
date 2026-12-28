@@ -39,6 +39,7 @@ func (leastBusyStrategy) usesRuntimeMetrics() {}
 func (leastBusyStrategy) Describe() StrategyDescriptor {
 	return StrategyDescriptor{
 		Name:        strategyLeastBusy,
+		Category:    StrategyCategorySimple,
 		Title:       "Least busy",
 		Description: "Picks the candidate with the fewest inflight requests; ties are broken at random.",
 	}

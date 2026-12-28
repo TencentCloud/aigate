@@ -41,10 +41,12 @@ func (h *Handler) List() []dto.RouterStrategy {
 			fields = append(fields, dto.RouterStrategyField(f))
 		}
 		out = append(out, dto.RouterStrategy{
-			Name:        d.Name,
-			Title:       d.Title,
-			Description: d.Description,
-			Fields:      fields,
+			Name:            d.Name,
+			Category:        d.Category,
+			Title:           d.Title,
+			Description:     d.Description,
+			CandidateSource: d.CandidateSource,
+			Fields:          fields,
 		})
 	}
 	return out
@@ -60,10 +62,25 @@ func (h *Handler) ValidateConfig(ctx context.Context, strategy, raw string) (jso
 	return s.ValidateConfig(ctx, raw)
 }
 
+// DeriveTargets 实现 admin.RouterStrategies：返回策略配置派生的有序目标上游 ID。
+// 策略不存在时返回包装 dto.ErrUnknownStrategy 的错误；策略未实现 TargetDeriver 时返回 nil, false, nil。
+func (h *Handler) DeriveTargets(_ context.Context, strategy, raw string) ([]uint, bool, error) {
+	s, err := StrategyByName(strategy)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %s", dto.ErrUnknownStrategy, strategy)
+	}
+	d, ok := s.(TargetDeriver)
+	if !ok {
+		return nil, false, nil
+	}
+	return d.DeriveTargets(json.RawMessage(raw)), true, nil
+}
+
 // Preview 实现 admin.RouterPreviewer：对指定下游模型跑一次策略判断，不发出转发请求。
 //
-// 决策策略在预览时会真实调用一次决策模型（否则预览结果与线上不一致）；
-// 调用成本照常记账，与线上路径同口径。策略报错时按线上同样的不变量兜底到首个候选。
+// decision / llm 策略预览时会真实调用对应的判定模型（否则预览结果与线上不一致）；
+// 调用成本照常记账，与线上路径同口径。策略报错时按线上同样的不变量兜底到首个候选；
+// 唯一例外是记账基础设施失败：与线上一样把 error 原样返回，不返回兜底成功结果。
 //
 // 选中的是 down 候选时与数据面同样递归解析到最终 up 行（同一切换顺序、循环与深度上限），
 // 预览结果报告最终 up 的 provider_model_id / model_id / model_name；Cause 始终是外层策略的
@@ -83,21 +100,27 @@ func (h *Handler) Preview(
 	if err != nil {
 		return dto.RouterPreviewResult{}, err
 	}
-	pool, err := h.store.MatchTargets(ctx, svc.ID, key)
+	pool, err := h.store.MatchTargets(ctx, svc.ID)
 	if err != nil {
 		return dto.RouterPreviewResult{}, fmt.Errorf("match targets: %w", err)
 	}
-	// 预览契约没有入口 kind：从候选集推断，避免决策型下游名被误判成配置错误。
-	candidates := candidatesForKind(pool, candidatesKind(pool))
+	// 预览契约没有入口 kind：从递归后的叶子协议推断，避免决策型下游名或 down 候选被误判。
+	protocols, err := h.store.ServiceModelProtocols(ctx, []uint{svc.ID})
+	if err != nil {
+		return dto.RouterPreviewResult{}, fmt.Errorf("service model protocols: %w", err)
+	}
+	kind := ingressKindForProtocols(protocols[svc.ID])
+	candidates := candidatesForKind(pool, kind)
 	if len(candidates) == 0 {
 		return dto.RouterPreviewResult{}, errors.New("this service model has no routable candidates")
 	}
 
-	shape := requestShape(reqBody)
+	shape := requestShapeForKind(reqBody, kind)
 	// 预览没有准入/限流上下文：只计入候选上游的 TPM 上限（密钥与密钥模型上限按 0 处理），
 	// 与线上候选过滤同一预留公式。
-	shape.TPMReserveTokens = int(reserveTokens(reqBody, reserveTokenLimits(0, 0, nil, candidates)...))
-	chosen, result := selectCandidate(ctx, strategy, jsonRaw(svc.RoutingStrategyArgs), RouteInput{
+	shape.TPMReserveTokens = int(reserveTokensFor(kind, reqBody,
+		reserveTokenLimits(0, 0, rateLimitHierarchy{}, nil, candidates)...))
+	chosen, result, selErr := selectCandidateWithError(ctx, strategy, jsonRaw(svc.RoutingStrategyArgs), RouteInput{
 		ServiceModel: svc,
 		Candidates:   candidates,
 		Request:      shape,
@@ -105,11 +128,16 @@ func (h *Handler) Preview(
 		Now:          autoNow(),
 		RandIntn:     previewRandIntn,
 	}, h.strategyDeps())
+	if selErr != nil {
+		// 判定调用的记账基础设施失败：交给 admin 错误处理，不返回兜底候选的成功预览。
+		return dto.RouterPreviewResult{}, selErr
+	}
 
 	// 目标装配与数据面共用同一条顺延链：down 候选递归解析到最终 up 行，
 	// 循环/深度守卫与凭据顺延口径完全一致。
 	path := map[uint]bool{svc.ID: true}
-	res, innerCause, rerr := h.resolveCandidateOrder(ctx, nil, key, reqBody, candidatesKind(pool),
+	// 预览没有入口协议，传空期望协议：多协议上游按自身优先级选择。
+	res, innerCause, rerr := h.resolveCandidateOrder(ctx, nil, key, reqBody, kind, "",
 		svc, 0, path, candidateOrder(candidates, chosen))
 	if rerr != nil {
 		return dto.RouterPreviewResult{}, rerr

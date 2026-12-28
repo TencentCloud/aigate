@@ -30,7 +30,7 @@ func newEmbeddingIngressEnv(t *testing.T, respond func(http.ResponseWriter, *htt
 	t.Helper()
 	e := newEnv(t, respond)
 	m := newProviderModel("up-embed", e.upstream.URL+"/v1")
-	m.ProtocolType = model.ModelTypeEmbeddings
+	m.Protocols = []string{model.ModelTypeEmbeddings}
 	m.BillingMode = model.BillingModeInputOnly
 	mustCreateProviderModel(t, e.store, m)
 	_, token := mustCreateKey(t, e.store, e.user.ID, 0, primary(m.ID, 0))
@@ -142,11 +142,11 @@ func TestEmbeddingsIngressFallbackToEmbeddingCandidate(t *testing.T) {
 		_, _ = w.Write([]byte(embeddingUpstreamReply))
 	})
 	primary := newProviderModel("embed-primary", e.upstream.URL+"/primary/v1")
-	primary.ProtocolType = model.ModelTypeEmbeddings
+	primary.Protocols = []string{model.ModelTypeEmbeddings}
 	primary.CompatOptions = `{"fallback":"on"}`
 	mustCreateProviderModel(t, e.store, primary)
 	backup := newProviderModel("embed-backup", e.upstream.URL+"/backup/v1")
-	backup.ProtocolType = model.ModelTypeEmbeddings
+	backup.Protocols = []string{model.ModelTypeEmbeddings}
 	mustCreateProviderModel(t, e.store, backup)
 	svc := mustAddCandidateService(t, e.store, "up-embed", primary, backup)
 	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
@@ -178,5 +178,32 @@ func TestEmbeddingsIngressNoUsageStillLogs(t *testing.T) {
 	}
 	if row.PromptTokens <= 0 || row.TotalTokens != row.PromptTokens {
 		t.Fatalf("usage = %+v, want prompt>0 and total=prompt", row)
+	}
+}
+
+// TestEmbeddingsIngressRecursesThroughServiceModels：embeddings 入口经两层服务模型
+// 递归到嵌入上游，验证 down 候选在所有入口都参与路由。
+func TestEmbeddingsIngressRecursesThroughServiceModels(t *testing.T) {
+	e := newEnv(t, respondConstantJSON(http.StatusOK, embeddingUpstreamReply))
+	up := newProviderModel("leaf-embed", e.upstream.URL)
+	up.Protocols = []string{model.ModelTypeEmbeddings}
+	up.BillingMode = model.BillingModeInputOnly
+	leaf := mustCreateProviderModel(t, e.store, up)
+
+	downB := mustCreateServiceModel(t, e.store, "embed-b")
+	mustAddTarget(t, e.store, downB.ID, leaf.ID, 0)
+	downA := mustCreateServiceModel(t, e.store, "embed-a")
+	mustAddTarget(t, e.store, downA.ID, downB.ID, 0)
+	key, token := mustCreateKey(t, e.store, e.user.ID, 0)
+	mustBindServiceModels(t, e.store, key.ID, downA.ID)
+
+	resp := postEmbeddings(t, e, token, `{"model":"embed-a","input":"hello"}`)
+	assertStatus(t, resp, http.StatusOK)
+	body := readBody(t, resp)
+	if !strings.Contains(body, `"model":"embed-a"`) {
+		t.Fatalf("response must echo outermost downstream name: %s", body)
+	}
+	if got := e.rec.Body()["model"]; got != "leaf-embed" {
+		t.Fatalf("upstream model = %v, want leaf-embed", got)
 	}
 }

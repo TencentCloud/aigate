@@ -29,10 +29,10 @@ const otherMasterKey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba98
 // withMasterKey 启用主密钥，并在测试结束时恢复为禁用态（crypto 是包级状态，避免串扰其它用例）。
 func withMasterKey(t *testing.T, key string) {
 	t.Helper()
-	if err := crypto.Configure(key); err != nil {
+	if err := crypto.Configure(key, ""); err != nil {
 		t.Fatalf("configure master key: %v", err)
 	}
-	t.Cleanup(func() { _ = crypto.Configure("") })
+	t.Cleanup(func() { _ = crypto.Configure("", "") })
 }
 
 // mustCreateCredential 入库一条带 header 密钥的凭据。
@@ -175,7 +175,7 @@ func TestCredential_SecretsEncryptedAtRest(t *testing.T) {
 	if err := db.First(&raw, c.ID).Error; err != nil {
 		t.Fatalf("read raw credential row: %v", err)
 	}
-	if !strings.HasPrefix(raw.SecretsJSON, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(raw.SecretsJSON, crypto.CiphertextPrefixV2) {
 		t.Fatalf("persisted column missing ciphertext prefix: %q", raw.SecretsJSON)
 	}
 
@@ -332,7 +332,7 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 		cred := mustCreateCredential(t, store, "cred", "sk-from-credential")
 		m := mustModelWithCredential(t, store, "m-cred", cred.ID)
 
-		got, err := store.ResolveUpstreamByID(ctx, m.ID)
+		got, err := store.ResolveUpstreamByID(ctx, m.ID, "")
 		if err != nil {
 			t.Fatalf("ResolveUpstreamByID: %v", err)
 		}
@@ -356,7 +356,7 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 		if _, err := store.UpdateCredential(ctx, cred.ID, map[string]any{"secrets_json": sealed}); err != nil {
 			t.Fatalf("UpdateCredential: %v", err)
 		}
-		got, err := store.ResolveUpstreamByID(ctx, m.ID)
+		got, err := store.ResolveUpstreamByID(ctx, m.ID, "")
 		if err != nil {
 			t.Fatalf("ResolveUpstreamByID: %v", err)
 		}
@@ -370,7 +370,7 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 		ctx := testCtx()
 		m := mustModelWithCredential(t, store, "m-plain", 0)
 
-		got, err := store.ResolveUpstreamByID(ctx, m.ID)
+		got, err := store.ResolveUpstreamByID(ctx, m.ID, "")
 		if err != nil {
 			t.Fatalf("ResolveUpstreamByID: %v", err)
 		}
@@ -388,7 +388,7 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 			t.Fatalf("disable credential: %v", err)
 		}
 
-		if got, err := store.ResolveUpstreamByID(ctx, m.ID); err == nil {
+		if got, err := store.ResolveUpstreamByID(ctx, m.ID, ""); err == nil {
 			t.Fatalf("disabled credential: want error and no model key fallback, got %+v", got)
 		}
 	})
@@ -401,7 +401,7 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 			t.Fatalf("set credential_id: %v", err)
 		}
 
-		if got, err := store.ResolveUpstreamByID(ctx, m.ID); err == nil {
+		if got, err := store.ResolveUpstreamByID(ctx, m.ID, ""); err == nil {
 			t.Fatalf("missing credential: want error and no model key fallback, got %+v", got)
 		}
 	})
@@ -418,7 +418,7 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 		}
 		m := mustModelWithCredential(t, store, "m-noheader", cred.ID)
 
-		if got, err := store.ResolveUpstreamByID(ctx, m.ID); err == nil {
+		if got, err := store.ResolveUpstreamByID(ctx, m.ID, ""); err == nil {
 			t.Fatalf("no header secret: want error and no model key fallback, got %+v", got)
 		}
 	})
@@ -431,10 +431,10 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 		m := mustModelWithCredential(t, store, "m-badkey", cred.ID)
 
 		// 更换主密钥：凭据密文不可解，必须显式失败而不是回退。
-		if err := crypto.Configure(otherMasterKey); err != nil {
+		if err := crypto.Configure(otherMasterKey, ""); err != nil {
 			t.Fatalf("configure other key: %v", err)
 		}
-		got, err := store.ResolveUpstreamByID(ctx, m.ID)
+		got, err := store.ResolveUpstreamByID(ctx, m.ID, "")
 		if err == nil {
 			t.Fatalf("ResolveUpstreamByID after key change: want error, got success: %+v", got)
 		}
@@ -449,10 +449,10 @@ func TestResolveUpstreamByID_CredentialChain(t *testing.T) {
 		withMasterKey(t, testMasterKey)
 		m := mustModelWithCredential(t, store, "m-badkey2", 0)
 
-		if err := crypto.Configure(otherMasterKey); err != nil {
+		if err := crypto.Configure(otherMasterKey, ""); err != nil {
 			t.Fatalf("configure other key: %v", err)
 		}
-		got, err := store.ResolveUpstreamByID(ctx, m.ID)
+		got, err := store.ResolveUpstreamByID(ctx, m.ID, "")
 		if err != nil {
 			t.Fatalf("ResolveUpstreamByID: %v", err)
 		}
@@ -562,7 +562,7 @@ func TestResolveAPIKeyForModelNoFallback(t *testing.T) {
 		withMasterKey(t, testMasterKey)
 		cred := mustCreateCredential(t, store, "cred-enc", "sk-encrypted")
 		m := mustModelWithCredential(t, store, "m-enc", cred.ID)
-		if err := crypto.Configure(otherMasterKey); err != nil {
+		if err := crypto.Configure(otherMasterKey, ""); err != nil {
 			t.Fatalf("configure other master key: %v", err)
 		}
 
@@ -586,8 +586,9 @@ func TestResolveAPIKeyForModelNoFallback(t *testing.T) {
 	})
 }
 
-// TestReencryptKeepsCredentialAndWebhookSecrets 覆盖迁移只扫 credentials.secrets_json 与
-// webhooks.secret 两个目标（模型与绑定行已无密钥列），重跑幂等。
+// TestReencryptKeepsCredentialAndWebhookSecrets 覆盖迁移对 credentials.secrets_json 与
+// webhooks.secret 的加密（settings.smtp_password 见 TestSMTPSettingsAndReencrypt；模型与
+// 绑定行已无密钥列），重跑幂等。
 func TestReencryptKeepsCredentialAndWebhookSecrets(t *testing.T) {
 	store, dsn := newTestStoreAt(t)
 	ctx := testCtx()
@@ -628,14 +629,14 @@ func TestReencryptKeepsCredentialAndWebhookSecrets(t *testing.T) {
 	if err := db.First(&rawCred, plainCred.ID).Error; err != nil {
 		t.Fatalf("read raw credential row: %v", err)
 	}
-	if !strings.HasPrefix(rawCred.SecretsJSON, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(rawCred.SecretsJSON, crypto.CiphertextPrefixV2) {
 		t.Fatalf("secrets_json not encrypted after migration: %q", rawCred.SecretsJSON)
 	}
 	var rawHook model.Webhook
 	if err := db.First(&rawHook, hook.ID).Error; err != nil {
 		t.Fatalf("read raw webhook row: %v", err)
 	}
-	if !strings.HasPrefix(rawHook.Secret, crypto.CiphertextPrefix) {
+	if !strings.HasPrefix(rawHook.Secret, crypto.CiphertextPrefixV2) {
 		t.Fatalf("webhooks.secret not encrypted after migration: %q", rawHook.Secret)
 	}
 

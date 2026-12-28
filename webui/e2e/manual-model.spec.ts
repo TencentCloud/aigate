@@ -4,7 +4,7 @@ import { createCredentialInDialog, login } from "./helpers";
 
 test("creates a provider and its models without the upstream model list", async ({ page }) => {
   await login(page);
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   await page.getByRole("button", { name: "New provider" }).click();
   await page.getByLabel("Provider", { exact: true }).fill("manual-provider");
   await page.getByLabel("Endpoint").fill("http://127.0.0.1:19090/v1");
@@ -70,7 +70,7 @@ test("creates a provider and its models without the upstream model list", async 
 
 test("manual entry wins over a fetched duplicate", async ({ page }) => {
   await login(page);
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   await page.getByRole("button", { name: "New provider" }).click();
   await page.getByLabel("Provider", { exact: true }).fill("manual-provider-dup");
   await page.getByLabel("Endpoint").fill("http://127.0.0.1:19090/v1");
@@ -105,7 +105,7 @@ test("manual entry wins over a fetched duplicate", async ({ page }) => {
 
 test("requires a credential before saving", async ({ page }) => {
   await login(page);
-  await page.getByRole("link", { name: "Providers" }).click();
+  await page.getByRole("link", { name: "Providers", exact: true }).click();
   await page.getByRole("button", { name: "New provider" }).click();
   await page.getByLabel("Provider", { exact: true }).fill("no-cred-provider");
   await page.getByLabel("Endpoint").fill("http://127.0.0.1:19090/v1");
@@ -120,7 +120,7 @@ test("requires a credential before saving", async ({ page }) => {
   });
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByText(credRequired, { exact: true })).toHaveCount(2);
-  await expect(page.locator("p.text-amber-600", { hasText: credRequired })).toHaveCount(1);
+  await expect(page.locator("p.text-amber-700", { hasText: credRequired })).toHaveCount(1);
   await expect(page.locator("p.text-red-600", { hasText: credRequired })).toHaveCount(1);
   await expect(page.getByRole("dialog")).toBeVisible();
   expect(posts).toHaveLength(0);

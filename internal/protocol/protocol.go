@@ -18,11 +18,11 @@ package protocol
 
 // 上游协议类型取值（对应 ai_model.model_type 列）。
 const (
-	// TypeOpenAICompletions 是 OpenAI 兼容端点（URL 含 /v1，转发时拼 /chat/completions）。
+	// TypeOpenAICompletions 是 OpenAI 兼容对话端点（URL 带版本段时直接拼 /chat/completions，否则补 /v1）。
 	TypeOpenAICompletions = "openai-completions"
-	// TypeAnthropicMessages 是 Anthropic Messages 协议（URL 为 host，转发时拼 /v1/messages）。
+	// TypeAnthropicMessages 是 Anthropic Messages 协议（URL 带版本段时直接拼 /messages，否则补 /v1）。
 	TypeAnthropicMessages = "anthropic-messages"
-	// TypeOpenAIResponses 是 OpenAI Responses 协议（URL 含 /v1，转发时拼 /responses）。
+	// TypeOpenAIResponses 是 OpenAI Responses 协议（URL 带版本段时直接拼 /responses，否则补 /v1）。
 	TypeOpenAIResponses = "openai-responses"
 	// TypeOpenAIDecisions 是 OpenAI Decisions 决策协议（URL 含 /v1，转发时拼 /decisions）。
 	TypeOpenAIDecisions = "openai-decisions"
@@ -35,6 +35,8 @@ const (
 	TypeOpenAIEmbeddings = "openai-embeddings"
 	// TypeOpenAIImages 是 OpenAI 兼容生图协议（URL 含 /v1，转发时拼 /images/generations）。
 	TypeOpenAIImages = "openai-images"
+	// TypeCohereRerank 是 Cohere/OpenRouter 风格的重排兼容协议（URL 含 /v1，转发时拼 /rerank）。
+	TypeCohereRerank = "cohere-rerank"
 )
 
 // DecisionFormat 标识上游决策协议说哪种线上格式。

@@ -130,7 +130,8 @@ func TestChatResponseToResponses_RestoresNamespaceAndCustomCalls(t *testing.T) {
 	chat := `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[` +
 		`{"id":"call_a","type":"function","function":{"name":"mcp__workchat__thread_statuses_get","arguments":"{\"threadIds\":[]}"}},` +
 		`{"id":"call_b","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\\n\"}"}}]}}]}`
-	raw, err := chatResponseToResponsesWithTools([]byte(chat), "kimi", "resp_1", tools)
+	meta := newResponsesMeta(nil, "resp_1", "kimi", false)
+	raw, err := chatResponseToResponsesWithTools([]byte(chat), meta, tools)
 	if err != nil {
 		t.Fatalf("chatResponseToResponses: %v", err)
 	}
@@ -158,7 +159,8 @@ func TestResponsesStream_RestoresNamespaceAndCustomCalls(t *testing.T) {
 		t.Fatalf("convert: %v", err)
 	}
 	rec := httptest.NewRecorder()
-	tr := newResponsesStreamTranslatorWithTools(rec, rec, "kimi", "resp_s", tools)
+	meta := newResponsesMeta(nil, "resp_s", "kimi", false)
+	tr := newResponsesStreamTranslatorWithTools(rec, rec, meta, tools)
 	payload := respStreamSSE(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"mcp__workchat__thread_statuses_get","arguments":"{\"threadIds\""}}]}}]}`) +
 		respStreamSSE(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":[]}"}}]}}]}`) +
 		respStreamSSE(`{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"apply_patch","arguments":"{\"input\":"}}]}}]}`) +

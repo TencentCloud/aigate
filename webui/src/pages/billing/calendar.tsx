@@ -132,7 +132,19 @@ export function BillingCalendarPage() {
         }
       />
 
-      <p className="mb-3 text-xs text-slate-500">{t("calendar.hint")}</p>
+      <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
+        <p>{t("calendar.hint")}</p>
+        <div className="flex items-center gap-3" data-testid="calendar-legend">
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-100 ring-1 ring-emerald-300" />
+            {t("calendar.workday")}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-sm bg-rose-100 ring-1 ring-rose-300" />
+            {t("calendar.holiday")}
+          </span>
+        </div>
+      </div>
 
       {query.isError ? (
         <QueryError error={query.error} onRetry={() => void query.refetch()} />
@@ -196,11 +208,11 @@ function MonthGrid({
   const [resetting, setResetting] = useState<string | null>(null);
 
   return (
-    <div className="rounded-xl border border-line bg-surface p-3">
+    <div className="rounded-2xl border border-line bg-surface p-4 shadow-card">
       <div className="mb-2 text-sm font-medium text-slate-700">
         {year}-{pad(month)}
       </div>
-      <div className="grid grid-cols-7 gap-1 text-center text-xs uppercase text-slate-500">
+      <div className="grid grid-cols-7 gap-1 text-center text-xs font-medium text-slate-500">
         {[t("weekday.sun"), t("weekday.mon"), t("weekday.tue"), t("weekday.wed"), t("weekday.thu"), t("weekday.fri"), t("weekday.sat")].map(
           (label, index) => (
             <div key={index}>{label.slice(0, 2)}</div>

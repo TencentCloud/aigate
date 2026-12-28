@@ -28,14 +28,15 @@ import (
 
 // 模型接口类型。
 const (
-	ModelTypeOpenAI     = protocol.TypeOpenAICompletions     // OpenAI 兼容端点（URL 含 /v1，转发时拼 /chat/completions）
-	ModelTypeAnthropic  = protocol.TypeAnthropicMessages     // Anthropic Messages（URL 为 host，转发时拼 /v1/messages）
-	ModelTypeResponses  = protocol.TypeOpenAIResponses       // OpenAI Responses（URL 含 /v1，转发时拼 /responses）
+	ModelTypeOpenAI     = protocol.TypeOpenAICompletions     // OpenAI 兼容对话端点（URL 带版本段时直接拼 /chat/completions，否则补 /v1）
+	ModelTypeAnthropic  = protocol.TypeAnthropicMessages     // Anthropic Messages（URL 带版本段时直接拼 /messages，否则补 /v1）
+	ModelTypeResponses  = protocol.TypeOpenAIResponses       // OpenAI Responses（URL 带版本段时直接拼 /responses，否则补 /v1）
 	ModelTypeDecisions  = protocol.TypeOpenAIDecisions       // OpenAI Decisions（URL 含 /v1，转发时拼 /decisions）
 	ModelTypeSystemOne  = protocol.TypeSystemOne             // TypeSafe System One（URL 含 /v1，转发时拼 /systemone）
 	ModelTypeGemini     = protocol.TypeGeminiGenerateContent // Google Gemini（URL 含 /v1beta，转发时拼 /models/{model}:generateContent）
 	ModelTypeEmbeddings = protocol.TypeOpenAIEmbeddings      // OpenAI 兼容嵌入（URL 含 /v1，转发时拼 /embeddings）
 	ModelTypeImages     = protocol.TypeOpenAIImages          // OpenAI 兼容生图（URL 含 /v1，转发时拼 /images/generations）
+	ModelTypeRerank     = protocol.TypeCohereRerank          // Cohere/OpenRouter 风格重排（URL 含 /v1，转发时拼 /rerank）
 )
 
 // 计费口径（ai_model.billing_mode，仅 up 行使用）。
@@ -56,10 +57,14 @@ func ValidBillingMode(m string) bool {
 //
 // 模型行不含任何密钥列（凭据经 CredentialID 关联），因此创建路径没有任何加密步骤。
 func (s *Store) CreateProviderModel(ctx context.Context, m *AIModel) error {
-	// 上游模型在单表里以 model_type='up' 落库；协议列为空时按默认协议补齐，
-	// 与 sql/init.sql 的 protocol_type 默认值保持一致（down 行不经过此处）。
+	// 上游模型在单表里以 model_type='up' 落库；协议集合为空时按默认协议补齐
+	// （down 行不经过此处）。
 	m.ModelType = AIModelKindUp
-	m.ProtocolType = defaultUpstreamProtocol(m.ProtocolType)
+	normalized, err := NormalizeProtocols(defaultUpstreamProtocols(m.Protocols))
+	if err != nil {
+		return fmt.Errorf("create provider model: %w", err)
+	}
+	m.Protocols = normalized
 	if err := s.db.WithContext(ctx).Create(m).Error; err != nil {
 		return fmt.Errorf("create provider model: %w", err)
 	}
@@ -83,7 +88,7 @@ func (s *Store) GetProviderModel(ctx context.Context, id uint) (*AIModel, error)
 }
 
 // GetAIModelByID 按 ID 读取任意 ai_model 行（up 或 down 都返回），不校验种类。
-// 递归路由据此加载 down 候选行；up 行的转发目标装配仍走 ResolveUpstreamByID。
+// 递归路由据此加载 down 候选行；up 行的转发目标装配仍走 ResolveUpstreamByID（带期望入口协议）。
 func (s *Store) GetAIModelByID(ctx context.Context, id uint) (*AIModel, error) {
 	var m AIModel
 	if err := s.db.WithContext(ctx).First(&m, id).Error; err != nil {

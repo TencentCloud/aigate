@@ -22,7 +22,7 @@ import (
 	"testing"
 )
 
-// presetCases 是 14 条保留模式的命中/不命中语料，spans 为 UTF-8 字节偏移、左闭右开。
+// presetCases 是 15 条预置模式的命中/不命中语料，spans 为 UTF-8 字节偏移、左闭右开。
 var presetCases = []struct {
 	name, category, text string
 	spans                [][2]int
@@ -55,6 +55,8 @@ var presetCases = []struct {
 	{"generic_api_key", "Credential Patterns", "APIKEY: abcdefghijklmnopqrstuvwxyz", [][2]int{{0, 34}}},
 	{"generic_api_key", "Credential Patterns", "api_key=short", nil},
 	{"generic_api_key", "Credential Patterns", "API KEY: abcdefghijklmnopqrstuvwxyz", nil},
+	{"sk_api_key", "Credential Patterns", "key sk-abcdefghijklmnop_0123456789-xyz here", [][2]int{{4, 38}}},
+	{"sk_api_key", "Credential Patterns", "key sk-abcdefghijklmno here", nil},
 	{"github_token", "Credential Patterns", "token ghp_16C7e42F292c6912E7710c838347Ae178B4a here", [][2]int{{6, 46}}},
 	{"github_token", "Credential Patterns", "token ghp_16C7e42F292c6912E7710c838347Ae178B here", nil},
 	{"iban", "Payment Card Patterns", "IBAN DE89370400440532013000", [][2]int{{5, 27}}},
@@ -198,8 +200,8 @@ func TestContextRejectsGapWithDigits(t *testing.T) {
 // TestLookupAndNames 断言按名字解析与排序后的名字列表。
 func TestLookupAndNames(t *testing.T) {
 	names := Names()
-	if len(names) != 14 {
-		t.Fatalf("Names() = %d, want 14", len(names))
+	if len(names) != 15 {
+		t.Fatalf("Names() = %d, want 15", len(names))
 	}
 	for i := 1; i < len(names); i++ {
 		if names[i-1] >= names[i] {
@@ -244,6 +246,43 @@ func TestConcurrentFindAll(t *testing.T) {
 	}
 }
 
+// TestFindFromLongInputNoStackOverflow 回归 P1：findFrom 曾按字节递归推进候选起点，
+// Go 没有尾调用优化，长数字串会让调用栈持续加深直至进程崩溃；改为循环后必须稳定返回。
+func TestFindFromLongInputNoStackOverflow(t *testing.T) {
+	// 16 MiB 连续数字：旧实现递归深度可达千万级，必然触发栈溢出致命错误。
+	text := strings.Repeat("1", 16<<20)
+	// au_abn 是纯数字边界模式，aws_secret_key 是连续单词字符模式；
+	// 两者都会在去掉 \b 后命中首个起点，又因边界不成立而逐位回退。
+	for _, name := range []string{"au_abn", "aws_secret_key"} {
+		m, ok := Lookup(name)
+		if !ok {
+			t.Fatalf("预置 %q 不存在", name)
+		}
+		if got := m.FindAll(text); len(got) != 0 {
+			t.Errorf("%s: 连续数字长串不应命中，got %v", name, got[:min(len(got), 3)])
+		}
+	}
+}
+
+// TestFindFromLongInputBoundarySemantics 回归：长输入下边界成功/失败语义保持不变。
+func TestFindFromLongInputBoundarySemantics(t *testing.T) {
+	m, ok := Lookup("visa")
+	if !ok {
+		t.Fatal("预置 visa 不存在")
+	}
+	const card = "4111111111111111"
+	const prefix = 1 << 20
+	// 前缀数字与卡号紧邻，起点前缀边界不成立 → 不命中。
+	if got := m.FindAll(strings.Repeat("1", prefix) + card); len(got) != 0 {
+		t.Errorf("缺前缀边界不应命中，got %v", got)
+	}
+	// 长数字前缀后隔一个空格，边界成立 → 命中且偏移正确。
+	got := m.FindAll(strings.Repeat("1", prefix) + " " + card)
+	if len(got) != 1 || got[0] != (Span{Start: prefix + 1, End: prefix + 1 + len(card)}) {
+		t.Errorf("长数字前缀后应命中 [%d,%d)，got %v", prefix+1, prefix+1+len(card), got)
+	}
+}
+
 // TestProvenanceFiles 断言归属件齐全（LICENSE 全文、README 来源、NOTICE 段落）。
 func TestProvenanceFiles(t *testing.T) {
 	license, err := os.ReadFile("data/LICENSE.third-party-data")
@@ -259,7 +298,7 @@ func TestProvenanceFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("缺少 data/README.md: %v", err)
 	}
-	for _, want := range []string{"d0db042c6dd", "14 条模式", "8 个分类", "3 个模板"} {
+	for _, want := range []string{"d0db042c6dd", "15 条模式", "8 个分类", "3 个模板"} {
 		if !strings.Contains(string(readme), want) {
 			t.Errorf("README.md 缺少 %q", want)
 		}
@@ -297,7 +336,7 @@ func TestClassTranslation(t *testing.T) {
 	}
 }
 
-// TestBranchBoundaryInvariants 断言边界重放的前提：14 条模式的  只出现在分支首/尾。
+// TestBranchBoundaryInvariants 断言边界重放的前提：15 条模式的  只出现在分支首/尾。
 // 这条不变式在 newBoundaryPattern 里 panic 校验，这里正向确认全部模式都能构造成功。
 func TestBranchBoundaryInvariants(t *testing.T) {
 	for _, name := range Names() {
@@ -343,8 +382,8 @@ func TestMatcherMetadata(t *testing.T) {
 				name, m.Contextual(), want.KeywordPattern != "")
 		}
 	}
-	if len(Names()) != 14 || declared != 1 || contextual != 1 {
-		t.Fatalf("元数据覆盖：共 %d 条、数据声明上下文型 %d 条、Contextual()=true %d 条，want 14/1/1",
+	if len(Names()) != 15 || declared != 1 || contextual != 1 {
+		t.Fatalf("元数据覆盖：共 %d 条、数据声明上下文型 %d 条、Contextual()=true %d 条，want 15/1/1",
 			len(Names()), declared, contextual)
 	}
 }

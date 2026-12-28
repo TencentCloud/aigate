@@ -63,23 +63,9 @@ func handleDiscoverModels(store *model.Store) http.HandlerFunc {
 			return
 		}
 
-		apiKey := strings.TrimSpace(req.APIKey)
-		if apiKey == "" && req.CredentialID > 0 {
-			cred, err := store.GetCredentialByID(r.Context(), req.CredentialID)
-			if err != nil {
-				writeLookupError(w, err, "credential")
-				return
-			}
-			secret, err := cred.FirstHeaderSecretValue()
-			if err != nil {
-				writeInternalError(w, err)
-				return
-			}
-			if secret == "" {
-				httpx.WriteError(w, http.StatusBadRequest, "credential has no header secret to use")
-				return
-			}
-			apiKey = secret
+		apiKey, ok := resolveUpstreamAPIKey(w, r, store, req.CredentialID, req.APIKey)
+		if !ok {
+			return
 		}
 
 		models, err := provider.ListModels(r.Context(), req.ModelType, apiKey, req.URL)
@@ -100,4 +86,36 @@ func handleDiscoverModels(store *model.Store) http.HandlerFunc {
 		}
 		httpx.WriteJSON(w, http.StatusOK, discoverResponse{OK: true, Models: &ids, ModelInfo: &models})
 	}
+}
+
+// resolveUpstreamAPIKey 按 discover 与协议端点探测共用的口径解析上游密钥：
+// 请求里的临时明文 api_key 优先；否则用 credential_id 解析凭据首条 header 密钥；
+// 两者均为空时返回空串，按匿名请求处理（不发送鉴权头）。
+// 解析失败时已写出错误响应，ok 为 false。
+func resolveUpstreamAPIKey(
+	w http.ResponseWriter,
+	r *http.Request,
+	store *model.Store,
+	credentialID uint,
+	apiKey string,
+) (string, bool) {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey != "" || credentialID == 0 {
+		return apiKey, true
+	}
+	cred, err := store.GetCredentialByID(r.Context(), credentialID)
+	if err != nil {
+		writeLookupError(w, err, "credential")
+		return "", false
+	}
+	secret, err := cred.FirstHeaderSecretValue()
+	if err != nil {
+		writeInternalError(w, err)
+		return "", false
+	}
+	if secret == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "credential has no header secret to use")
+		return "", false
+	}
+	return secret, true
 }

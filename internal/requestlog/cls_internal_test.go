@@ -35,6 +35,7 @@ func TestBuildCLSQuery(t *testing.T) {
 		{"empty is wildcard", Query{}, "*"},
 		{"api key hash", Query{APIKeyHash: "abc123"}, `api_key_hash:"abc123"`},
 		{"model", Query{Model: "gpt-4"}, `model:"gpt-4"`},
+		{"provider model id", Query{ProviderModelID: 42}, "provider_model_id:42"},
 		{"path", Query{Path: "/v1/messages"}, `path:"/v1/messages"`},
 		{"status code", Query{StatusCode: 200}, "status_code:200"},
 		{
@@ -71,6 +72,11 @@ func TestBuildCLSQuery(t *testing.T) {
 			`api_key_hash:"h" AND model:"m" AND path:"/p" AND status_code:500 AND err`,
 		},
 		{
+			"combined provider model id after model",
+			Query{APIKeyHash: "h", Model: "m", ProviderModelID: 42, Path: "/p", StatusCode: 500, Q: "err"},
+			`api_key_hash:"h" AND model:"m" AND provider_model_id:42 AND path:"/p" AND status_code:500 AND err`,
+		},
+		{
 			"quotes and backslashes are escaped",
 			Query{Model: `a"b\c`},
 			`model:"a\"b\\c"`,
@@ -105,32 +111,36 @@ func TestCLSWindowDefaults(t *testing.T) {
 func TestCLSEntryFields(t *testing.T) {
 	created := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	e := Entry{
-		ID:         "rid",
-		CreatedAt:  created,
-		Method:     "POST",
-		Path:       "/v1/chat/completions",
-		Model:      "gpt-4",
-		APIKeyHash: "h",
-		StatusCode: 200,
-		LatencyMS:  42,
-		Stream:     true,
-		Truncated:  false,
+		ID:              "rid",
+		CreatedAt:       created,
+		Method:          "POST",
+		Path:            "/v1/chat/completions",
+		Model:           "gpt-4",
+		ProviderModelID: 42,
+		APIKeyHash:      "h",
+		StatusCode:      200,
+		LatencyMS:       42,
+		TTFTMS:          7,
+		Stream:          true,
+		Truncated:       false,
 	}
 	got := map[string]string{}
 	for _, f := range clsEntryFields(e) {
 		got[f.Key] = f.Value
 	}
 	want := map[string]string{
-		clsFieldID:         "rid",
-		clsFieldCreatedAt:  "1796637600000",
-		clsFieldMethod:     "POST",
-		clsFieldPath:       "/v1/chat/completions",
-		clsFieldModel:      "gpt-4",
-		clsFieldAPIKeyHash: "h",
-		clsFieldStatusCode: "200",
-		clsFieldLatencyMS:  "42",
-		clsFieldStream:     "true",
-		clsFieldTruncated:  "false",
+		clsFieldID:              "rid",
+		clsFieldCreatedAt:       "1796637600000",
+		clsFieldMethod:          "POST",
+		clsFieldPath:            "/v1/chat/completions",
+		clsFieldModel:           "gpt-4",
+		clsFieldProviderModelID: "42",
+		clsFieldAPIKeyHash:      "h",
+		clsFieldStatusCode:      "200",
+		clsFieldLatencyMS:       "42",
+		clsFieldTTFTMS:          "7",
+		clsFieldStream:          "true",
+		clsFieldTruncated:       "false",
 	}
 	for k, v := range want {
 		if got[k] != v {

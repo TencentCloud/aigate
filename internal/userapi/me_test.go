@@ -15,6 +15,7 @@ package userapi_test
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"testing"
 
@@ -50,6 +51,9 @@ func TestMe_ReturnsIdentityWithoutSecrets(t *testing.T) {
 	srv, store := newTestServer(t)
 	gid := seedGroup(t, store, "team-a", "[]")
 	uid, token := seedUser(t, store, "alice", model.RoleUser, gid, true)
+	if _, err := store.UpdateUser(context.Background(), uid, map[string]any{"display_name": "Alice Wang"}); err != nil {
+		t.Fatalf("set display name: %v", err)
+	}
 
 	status, body := doRequest(t, srv, http.MethodGet, "/api/user/me", token, nil)
 	assertStatus(t, status, http.StatusOK, body)
@@ -58,7 +62,7 @@ func TestMe_ReturnsIdentityWithoutSecrets(t *testing.T) {
 	if got.ID != uid {
 		t.Errorf("id: want %d, got %d", uid, got.ID)
 	}
-	if got.Username != "alice" || got.Role != model.RoleUser {
+	if got.Username != "alice" || got.DisplayName != "Alice Wang" || got.Role != model.RoleUser {
 		t.Errorf("name/role mismatch, got %+v", got)
 	}
 	if got.GroupID != gid || got.GroupName != "team-a" {
@@ -87,4 +91,25 @@ func TestMe_ReturnsIdentityWithoutSecrets(t *testing.T) {
 			t.Errorf("dangling group: want group_id=4242 and empty group_name, got %+v", got)
 		}
 	})
+}
+
+// TestMe_ReturnsQuotaUnit 覆盖 /api/user/me 返回全局预算计量单位：缺省 token，切换后 cost。
+func TestMe_ReturnsQuotaUnit(t *testing.T) {
+	srv, store := newTestServer(t)
+	_, token := seedUser(t, store, "alice", model.RoleUser, 0, true)
+
+	status, body := doRequest(t, srv, http.MethodGet, "/api/user/me", token, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	if got := mustDecode[meResp](t, body).QuotaUnit; got != "token" {
+		t.Errorf("quota_unit default: want token, got %q", got)
+	}
+
+	if _, err := store.UpdateSettings(context.Background(), map[string]any{"quota_unit": "cost"}); err != nil {
+		t.Fatalf("update quota_unit: %v", err)
+	}
+	status, body = doRequest(t, srv, http.MethodGet, "/api/user/me", token, nil)
+	assertStatus(t, status, http.StatusOK, body)
+	if got := mustDecode[meResp](t, body).QuotaUnit; got != "cost" {
+		t.Errorf("quota_unit after switch: want cost, got %q", got)
+	}
 }

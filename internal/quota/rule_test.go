@@ -183,6 +183,39 @@ func TestValidateRules(t *testing.T) {
 	}
 }
 
+// ValidateRules：软阈值校验（> 0、limit >= 0 时必须小于 limit、cost 上界）。
+func TestValidateRules_SoftLimit(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{"soft limit below limit valid", `[{"mode":"day","limit":100,"soft_limit":80}]`, ""},
+		{"unlimited rule with soft limit valid", `[{"mode":"day","limit":-1,"soft_limit":10}]`, ""},
+		{"cost soft limit at bound valid", `[{"mode":"day","limit":-1,"unit":"cost","soft_limit":9223372036}]`, ""},
+		{"negative soft limit rejected", `[{"mode":"day","limit":100,"soft_limit":-1}]`, "soft_limit must not be negative"},
+		{"soft limit equal to limit rejected", `[{"mode":"day","limit":100,"soft_limit":100}]`, "soft_limit must be less than limit"},
+		{"soft limit above limit rejected", `[{"mode":"day","limit":100,"soft_limit":120}]`, "soft_limit must be less than limit"},
+		{"zero limit with soft limit rejected", `[{"mode":"day","limit":0,"soft_limit":10}]`, "soft_limit must be less than limit"},
+		{"cost soft limit above bound rejected", `[{"mode":"day","limit":-1,"unit":"cost","soft_limit":9223372037}]`, "soft_limit must be <= 9223372036"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rules, _ := quota.ParseRules(tc.raw)
+			err := quota.ValidateRules(rules)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateRules(%s) = %v, want nil", tc.raw, err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("ValidateRules(%s) = %v, want %q", tc.raw, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // NormalizeRules：解析 → 校验 → custom 补齐锚点 → 规范化输出。
 func TestNormalizeRules(t *testing.T) {
 	t.Run("empty string rejected", func(t *testing.T) {
@@ -286,6 +319,20 @@ func TestNormalizeRules(t *testing.T) {
 	})
 }
 
+// NormalizeRules：未配置 soft_limit 的规则输出中不出现该字段。
+func TestNormalizeRules_OmitsAbsentSoftLimit(t *testing.T) {
+	got, err := quota.NormalizeRules(`[{"mode":"day","limit":100}]`)
+	if err != nil {
+		t.Fatalf("NormalizeRules: %v", err)
+	}
+	if strings.Contains(got, "soft_limit") {
+		t.Fatalf("normalized rules must omit absent soft_limit: %s", got)
+	}
+	if got != `[{"mode":"day","limit":100}]` {
+		t.Fatalf("NormalizeRules = %q, want unchanged JSON", got)
+	}
+}
+
 // EffectiveUnit：未配置 unit（含空串）按 token 处理，旧规则行为不变。
 func TestRule_EffectiveUnitDefaultsToToken(t *testing.T) {
 	if got := (quota.Rule{Mode: quota.ModeDay, Limit: 100}).EffectiveUnit(); got != quota.UnitToken {
@@ -338,4 +385,37 @@ func TestMarshalRules_OmitsTokenUnit(t *testing.T) {
 	if want := `[{"mode":"day","limit":100},{"mode":"month","limit":5,"unit":"cost"}]`; got != want {
 		t.Fatalf("MarshalRules = %q, want %q", got, want)
 	}
+}
+
+func TestNormalizeRulesForUnit(t *testing.T) {
+	t.Run("cost rules keep unit", func(t *testing.T) {
+		got, err := quota.NormalizeRulesForUnit(`[{"mode":"month","limit":10,"unit":"cost"}]`, quota.UnitCost)
+		if err != nil || got != `[{"mode":"month","limit":10,"unit":"cost"}]` {
+			t.Fatalf("got (%q, %v), want cost rules unchanged", got, err)
+		}
+	})
+	t.Run("token rules drop explicit unit", func(t *testing.T) {
+		got, err := quota.NormalizeRulesForUnit(`[{"mode":"month","limit":10,"unit":"token"}]`, quota.UnitToken)
+		if err != nil || got != `[{"mode":"month","limit":10}]` {
+			t.Fatalf("got (%q, %v), want unit omitted", got, err)
+		}
+	})
+	t.Run("mismatch rejected", func(t *testing.T) {
+		_, err := quota.NormalizeRulesForUnit(`[{"mode":"month","limit":10,"unit":"cost"}]`, quota.UnitToken)
+		if err == nil || err.Error() != `rule unit "cost" does not match quota_unit "token"` {
+			t.Fatalf("err = %v, want rule unit mismatch", err)
+		}
+		_, err = quota.NormalizeRulesForUnit(`[{"mode":"month","limit":10}]`, quota.UnitCost)
+		if err == nil || err.Error() != `rule unit "token" does not match quota_unit "cost"` {
+			t.Fatalf("err = %v, want omitted unit rejected for cost", err)
+		}
+	})
+	t.Run("empty rules accepted for both units", func(t *testing.T) {
+		for _, unit := range []string{quota.UnitToken, quota.UnitCost} {
+			got, err := quota.NormalizeRulesForUnit(`[]`, unit)
+			if err != nil || got != `[]` {
+				t.Fatalf("unit %s: got (%q, %v), want []", unit, got, err)
+			}
+		}
+	})
 }
